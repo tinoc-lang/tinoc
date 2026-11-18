@@ -19,6 +19,7 @@
 *.exe
 *.out
 *.dSYM/
+*.pch
 
 # === debug & crash dumps ===
 *.log
