@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+static const char *current_input = nullptr;
+
 NORETURN void error(const char *fmt, ...)
 {
     va_list ap;
@@ -18,26 +20,30 @@ NORETURN void error(const char *fmt, ...)
     exit(1);
 }
 
-// Reports an error location and exit.
-static void verror_at(char *loc, char *fmt, va_list ap)
+NORETURN [[gnu::format(printf, 2, 0)]]
+static void verror_at(const char *loc, const char *fmt, va_list ap)
 {
-    int pos = loc - current_input;
-    fprintf(stderr, "%s\n", current_input);
-    fprintf(stderr, "%*s", pos, ""); // print pos spaces.
-    fprintf(stderr, "^ ");
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    if (current_input != nullptr && loc >= current_input)
+    {
+        int pos = (int)(loc - current_input);
+        (void)fprintf(stderr, "%s\n", current_input);
+        (void)fprintf(stderr, "%*s^ ", pos, "");
+    }
+
+    (void)vfprintf(stderr, fmt, ap);
+    (void)fprintf(stderr, "\n");
+    va_end(ap);
     exit(1);
 }
 
-static void error_at(char *loc, char *fmt, ...)
+NORETURN void error_at(const char *loc, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
     verror_at(loc, fmt, ap);
 }
 
-static void error_tok(Token *tok, char *fmt, ...)
+NORETURN void error_tok(const Token *tok, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -53,7 +59,7 @@ Token *skip(Token *tok, const char *s)
 {
     if (!equal(tok, s))
     {
-        error("expected '%s', got '%.*s'", s, tok->len, tok->loc);
+        error_tok(tok, "expected '%s', got '%.*s'", s, tok->len, tok->loc);
     }
     return tok->next;
 }
@@ -62,7 +68,7 @@ int get_number(const Token *tok)
 {
     if (tok->kind != TK_NUM)
     {
-        error("expected a number, got '%.*s'", tok->len, tok->loc);
+        error_tok(tok, "expected a number, got '%.*s'", tok->len, tok->loc);
     }
     return tok->val;
 }
@@ -82,6 +88,8 @@ static Token *new_token(TokenKind kind, const char *start, const char *end)
 
 Token *lexme(const char *p)
 {
+    current_input = p;
+
     Token  head = {};
     Token *cur  = &head;
 
@@ -112,7 +120,7 @@ Token *lexme(const char *p)
             continue;
         }
 
-        error("invalid token: '%c'", *p);
+        error_at(p, "invalid token: '%c'", *p);
     }
 
     cur->next = new_token(TK_EOF, p, p);
