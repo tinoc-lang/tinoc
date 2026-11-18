@@ -1,0 +1,749 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <dirent.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+// === constants & types ===
+
+constexpr size_t MAX_CMD_ARGS  = 128;
+constexpr size_t MAX_SRC_FILES = 256;
+constexpr size_t MAX_PATH_LEN  = 512;
+
+static const char *const CC         = "clang";
+static const char *const BUILD_DIR  = "out";
+static const char *const OUT_BIN    = "out/tinoc";
+static const char *const MODE_FILE  = "out/.last_mode";
+static const char *const UNITY_FILE = "src/unity.c";
+static const char *const COMPDB_OUT = "compile_commands.json";
+
+typedef enum
+{
+    MODE_DEBUG,
+    MODE_FAST,
+    MODE_RELEASE,
+} BuildMode;
+
+typedef struct
+{
+    const char *items[MAX_CMD_ARGS];
+    size_t      count;
+} Cmd;
+
+typedef struct
+{
+    char   paths[MAX_SRC_FILES][MAX_PATH_LEN];
+    size_t count;
+} FileList;
+
+// === helpers ===
+
+[[noreturn]]
+static void die(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    (void)fprintf(stderr, "[build] error: ");
+    (void)vfprintf(stderr, fmt, args);
+    (void)fprintf(stderr, "\n");
+    va_end(args);
+    exit(1);
+}
+
+static bool str_ends_with(const char *str, const char *suffix)
+{
+    size_t str_len = strlen(str);
+    size_t suf_len = strlen(suffix);
+    if (suf_len > str_len)
+    {
+        return false;
+    }
+
+    return memcmp(str + (str_len - suf_len), suffix, suf_len) == 0;
+}
+
+static bool file_exists(const char *path)
+{
+    struct stat st = {};
+    return stat(path, &st) == 0;
+}
+
+static bool is_newer_than(const char *src_path, const char *dst_path)
+{
+    struct stat src_st = {};
+    struct stat dst_st = {};
+
+    if (stat(src_path, &src_st) != 0)
+    {
+        return false;
+    }
+
+    if (stat(dst_path, &dst_st) != 0)
+    {
+        return true;
+    }
+
+    return src_st.st_mtime > dst_st.st_mtime;
+}
+
+static void ensure_dir(const char *path)
+{
+    if (mkdir(path, 0755) == 0)
+    {
+        return;
+    }
+
+    if (errno == EEXIST)
+    {
+        struct stat st = {};
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+        {
+            return;
+        }
+        die("'%s' exists and is not a directory", path);
+    }
+
+    die("failed to create directory '%s': %s", path, strerror(errno));
+}
+
+// === command execution ===
+
+static void cmd_push(Cmd *cmd, const char *arg)
+{
+    if (cmd->count + 1 >= MAX_CMD_ARGS)
+    {
+        die("command argument limit exceeded");
+    }
+
+    cmd->items[cmd->count++] = arg;
+    cmd->items[cmd->count]   = nullptr;
+}
+
+static void cmd_push_common_flags(Cmd *cmd)
+{
+    cmd_push(cmd, "-std=c23");
+    cmd_push(cmd, "-Isrc");
+    cmd_push(cmd, "-Wall");
+    cmd_push(cmd, "-Wextra");
+    cmd_push(cmd, "-Wpedantic");
+    cmd_push(cmd, "-Wshadow");
+    cmd_push(cmd, "-Wconversion");
+    cmd_push(cmd, "-Wsign-conversion");
+    cmd_push(cmd, "-Wundef");
+    cmd_push(cmd, "-Wdouble-promotion");
+    cmd_push(cmd, "-Wformat=2");
+}
+
+static const char *mode_name(BuildMode mode)
+{
+    switch (mode)
+    {
+        case MODE_DEBUG:
+            {
+                return "debug";
+            }
+        case MODE_FAST:
+            {
+                return "fast";
+            }
+        case MODE_RELEASE:
+            {
+                return "release";
+            }
+    }
+
+    return "debug";
+}
+
+static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
+{
+    switch (mode)
+    {
+        case MODE_DEBUG:
+            {
+                cmd_push(cmd, "-O0");
+                cmd_push(cmd, "-g3");
+                cmd_push(cmd, "-fsanitize=address,undefined");
+                cmd_push(cmd, "-fno-omit-frame-pointer");
+                break;
+            }
+        case MODE_FAST:
+            {
+                cmd_push(cmd, "-O1");
+                cmd_push(cmd, "-g");
+                break;
+            }
+        case MODE_RELEASE:
+            {
+                cmd_push(cmd, "-O3");
+                cmd_push(cmd, "-DNDEBUG");
+                break;
+            }
+    }
+}
+
+static bool cmd_run(const Cmd *cmd)
+{
+    (void)printf("[build]");
+    for (size_t i = 0; i < cmd->count; i++)
+    {
+        (void)printf(" %s", cmd->items[i]);
+    }
+    (void)printf("\n");
+    (void)fflush(stdout);
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        die("fork failed: %s", strerror(errno));
+    }
+
+    if (pid == 0)
+    {
+        execvp(cmd->items[0], (char *const *)(void *)cmd->items);
+        (void)fprintf(
+            stderr,
+            "[build] execvp failed for '%s': %s\n",
+            cmd->items[0],
+            strerror(errno)
+        );
+        _exit(127);
+    }
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0)
+    {
+        die("waitpid failed: %s", strerror(errno));
+    }
+
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// === file discovery ===
+
+static int cmp_paths(const void *a, const void *b)
+{
+    return strcmp((const char *)a, (const char *)b);
+}
+
+static void collect_files(const char *dir_path, const char *ext, FileList *out)
+{
+    DIR *dir = opendir(dir_path);
+    if (dir == nullptr)
+    {
+        return;
+    }
+
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr)
+    {
+        if (entry->d_name[0] == '.')
+        {
+            continue;
+        }
+
+        if (!str_ends_with(entry->d_name, ext))
+        {
+            continue;
+        }
+
+        if (out->count >= MAX_SRC_FILES)
+        {
+            (void)closedir(dir);
+            die("too many files in '%s'", dir_path);
+        }
+
+        int written = snprintf(
+            out->paths[out->count],
+            MAX_PATH_LEN,
+            "%s/%s",
+            dir_path,
+            entry->d_name
+        );
+        if (written < 0 || (size_t)written >= MAX_PATH_LEN)
+        {
+            (void)closedir(dir);
+            die("file path too long in '%s'", dir_path);
+        }
+
+        out->count++;
+    }
+
+    (void)closedir(dir);
+
+    if (out->count > 1)
+    {
+        qsort(out->paths, out->count, MAX_PATH_LEN, cmp_paths);
+    }
+}
+
+// === compile_commands.json ===
+
+static void write_compdb_entry(
+    FILE       *fp,
+    const char *cwd,
+    const char *file,
+    BuildMode   mode,
+    bool       *first
+)
+{
+    if (!*first)
+    {
+        (void)fprintf(fp, ",\n");
+    }
+    *first = false;
+
+    Cmd cmd = {};
+    cmd_push(&cmd, CC);
+    cmd_push_common_flags(&cmd);
+    cmd_push_mode_flags(&cmd, mode);
+    cmd_push(&cmd, "-c");
+    cmd_push(&cmd, file);
+
+    (void)fprintf(fp, "  {\n");
+    (void)fprintf(fp, "    \"directory\": \"%s\",\n", cwd);
+    (void)fprintf(fp, "    \"file\": \"%s\",\n", file);
+    (void)fprintf(fp, "    \"arguments\": [");
+
+    for (size_t i = 0; i < cmd.count; i++)
+    {
+        (void)fprintf(fp, "%s\"%s\"", i == 0 ? "" : ", ", cmd.items[i]);
+    }
+
+    (void)fprintf(fp, "]\n");
+    (void)fprintf(fp, "  }");
+}
+
+static void generate_compdb(BuildMode mode)
+{
+    char cwd[PATH_MAX] = {};
+    if (getcwd(cwd, sizeof(cwd)) == nullptr)
+    {
+        die("getcwd failed: %s", strerror(errno));
+    }
+
+    FileList c_files = {};
+    collect_files("src", ".c", &c_files);
+
+    FILE *fp = fopen(COMPDB_OUT, "w");
+    if (fp == nullptr)
+    {
+        die("failed to write '%s': %s", COMPDB_OUT, strerror(errno));
+    }
+
+    bool first = true;
+    (void)fprintf(fp, "[\n");
+
+    if (file_exists(UNITY_FILE))
+    {
+        write_compdb_entry(fp, cwd, UNITY_FILE, mode, &first);
+    }
+
+    for (size_t i = 0; i < c_files.count; i++)
+    {
+        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        {
+            continue;
+        }
+        write_compdb_entry(fp, cwd, c_files.paths[i], mode, &first);
+    }
+
+    write_compdb_entry(fp, cwd, "build.c", MODE_FAST, &first);
+
+    (void)fprintf(fp, "\n]\n");
+    (void)fclose(fp);
+}
+
+// === build actions ===
+
+static void rebuild_self(char **argv)
+{
+    const char *bin_path = argv[0];
+    if (!file_exists(bin_path) || !is_newer_than("build.c", bin_path))
+    {
+        return;
+    }
+
+    (void)printf("[build] build.c changed, rebuilding...\n");
+
+    const char *tmp_bin = "build.tmp";
+    Cmd         cmd     = {};
+    cmd_push(&cmd, CC);
+    cmd_push_common_flags(&cmd);
+    cmd_push(&cmd, "-O1");
+    cmd_push(&cmd, "build.c");
+    cmd_push(&cmd, "-o");
+    cmd_push(&cmd, tmp_bin);
+
+    if (!cmd_run(&cmd))
+    {
+        (void)unlink(tmp_bin);
+        die("failed to rebuild build.c");
+    }
+
+    if (rename(tmp_bin, bin_path) != 0)
+    {
+        (void)unlink(tmp_bin);
+        die("failed to replace '%s': %s", bin_path, strerror(errno));
+    }
+
+    execv(bin_path, argv);
+    die("failed to restart '%s': %s", bin_path, strerror(errno));
+}
+
+static bool any_source_newer(const char *dir_path, const char *target_path)
+{
+    DIR *dir = opendir(dir_path);
+    if (dir == nullptr)
+    {
+        return false;
+    }
+
+    struct dirent *entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr)
+    {
+        if (entry->d_name[0] == '.')
+        {
+            continue;
+        }
+
+        char child_path[MAX_PATH_LEN] = {};
+        int  written                  = snprintf(
+            child_path,
+            sizeof(child_path),
+            "%s/%s",
+            dir_path,
+            entry->d_name
+        );
+        if (written < 0 || (size_t)written >= sizeof(child_path))
+        {
+            (void)closedir(dir);
+            die("path too long in '%s'", dir_path);
+        }
+
+        struct stat st = {};
+        if (stat(child_path, &st) != 0)
+        {
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode))
+        {
+            if (any_source_newer(child_path, target_path))
+            {
+                (void)closedir(dir);
+                return true;
+            }
+            continue;
+        }
+
+        bool is_c_or_h = str_ends_with(entry->d_name, ".c") ||
+                         str_ends_with(entry->d_name, ".h");
+        if (is_c_or_h && is_newer_than(child_path, target_path))
+        {
+            (void)closedir(dir);
+            return true;
+        }
+    }
+
+    (void)closedir(dir);
+    return false;
+}
+
+static bool matches_last_mode(BuildMode mode)
+{
+    FILE *fp = fopen(MODE_FILE, "r");
+    if (fp == nullptr)
+    {
+        return false;
+    }
+
+    char buf[32] = {};
+    bool ok      = fgets(buf, sizeof(buf), fp) != nullptr;
+    (void)fclose(fp);
+
+    if (!ok)
+    {
+        return false;
+    }
+
+    buf[strcspn(buf, "\r\n")] = '\0';
+    return strcmp(buf, mode_name(mode)) == 0;
+}
+
+static void write_last_mode(BuildMode mode)
+{
+    FILE *fp = fopen(MODE_FILE, "w");
+    if (fp == nullptr)
+    {
+        die("failed to write '%s': %s", MODE_FILE, strerror(errno));
+    }
+
+    (void)fprintf(fp, "%s\n", mode_name(mode));
+    (void)fclose(fp);
+}
+
+static bool is_build_up_to_date(BuildMode mode)
+{
+    if (!file_exists(OUT_BIN))
+    {
+        return false;
+    }
+
+    if (!matches_last_mode(mode))
+    {
+        return false;
+    }
+
+    if (is_newer_than("build.c", OUT_BIN))
+    {
+        return false;
+    }
+
+    if (any_source_newer("src", OUT_BIN))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+static bool build_unity(BuildMode mode, bool force)
+{
+    if (!file_exists(UNITY_FILE))
+    {
+        die("missing '%s'", UNITY_FILE);
+    }
+
+    ensure_dir(BUILD_DIR);
+
+    if (!force && is_build_up_to_date(mode))
+    {
+        if (!file_exists(COMPDB_OUT))
+        {
+            generate_compdb(mode);
+        }
+        (void)printf("[build] up to date (%s)\n", mode_name(mode));
+        return true;
+    }
+
+    generate_compdb(mode);
+
+    Cmd cmd = {};
+    cmd_push(&cmd, CC);
+    cmd_push_common_flags(&cmd);
+    cmd_push_mode_flags(&cmd, mode);
+    cmd_push(&cmd, UNITY_FILE);
+    cmd_push(&cmd, "-o");
+    cmd_push(&cmd, OUT_BIN);
+
+    if (!cmd_run(&cmd))
+    {
+        return false;
+    }
+
+    write_last_mode(mode);
+    return true;
+}
+
+static bool check_standalone_units(void)
+{
+    FileList c_files = {};
+    collect_files("src", ".c", &c_files);
+
+    bool   all_ok  = true;
+    size_t checked = 0;
+
+    for (size_t i = 0; i < c_files.count; i++)
+    {
+        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        {
+            continue;
+        }
+
+        Cmd cmd = {};
+        cmd_push(&cmd, CC);
+        cmd_push_common_flags(&cmd);
+        cmd_push(&cmd, "-fsyntax-only");
+        cmd_push(&cmd, c_files.paths[i]);
+
+        if (!cmd_run(&cmd))
+        {
+            all_ok = false;
+        }
+        checked++;
+    }
+
+    (void)printf("[build] checked %zu standalone unit(s)\n", checked);
+    return all_ok;
+}
+
+static bool format_sources(void)
+{
+    FileList c_files = {};
+    FileList h_files = {};
+    collect_files("src", ".c", &c_files);
+    collect_files("src", ".h", &h_files);
+
+    Cmd cmd = {};
+    cmd_push(&cmd, "clang-format");
+    cmd_push(&cmd, "-i");
+    cmd_push(&cmd, "build.c");
+
+    for (size_t i = 0; i < h_files.count; i++)
+    {
+        cmd_push(&cmd, h_files.paths[i]);
+    }
+
+    for (size_t i = 0; i < c_files.count; i++)
+    {
+        cmd_push(&cmd, c_files.paths[i]);
+    }
+
+    return cmd_run(&cmd);
+}
+
+static void clean_outputs(void)
+{
+    if (file_exists(OUT_BIN) && unlink(OUT_BIN) == 0)
+    {
+        (void)printf("[build] removed %s\n", OUT_BIN);
+    }
+
+    if (file_exists(MODE_FILE) && unlink(MODE_FILE) == 0)
+    {
+        (void)printf("[build] removed %s\n", MODE_FILE);
+    }
+
+    if (file_exists(COMPDB_OUT) && unlink(COMPDB_OUT) == 0)
+    {
+        (void)printf("[build] removed %s\n", COMPDB_OUT);
+    }
+
+    if (file_exists(BUILD_DIR) && rmdir(BUILD_DIR) == 0)
+    {
+        (void)printf("[build] removed %s/\n", BUILD_DIR);
+    }
+}
+
+static void print_help(void)
+{
+    (void)printf(
+        "Usage: ./build [command]\n\n"
+        "Commands:\n"
+        "  debug     Build with ASan + UBSan and debug symbols (default)\n"
+        "  fast      Build with -O1 and debug symbols (no sanitizers)\n"
+        "  release   Build optimized binary with -O3 and -DNDEBUG\n"
+        "  rebuild   Force full rebuild (optional: debug|fast|release)\n"
+        "  run       Build debug binary and run it (forwards extra args)\n"
+        "  check     Syntax-check every .c file standalone\n"
+        "  fmt       Format build.c and all src/ files with clang-format\n"
+        "  compdb    Regenerate compile_commands.json for clangd\n"
+        "  clean     Remove build artifacts and compile_commands.json\n"
+    );
+}
+
+// === entry point ===
+
+int main(int argc, char **argv)
+{
+    rebuild_self(argv);
+
+    const char *subcmd = argc > 1 ? argv[1] : "debug";
+
+    if (strcmp(subcmd, "debug") == 0)
+    {
+        return build_unity(MODE_DEBUG, false) ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "fast") == 0)
+    {
+        return build_unity(MODE_FAST, false) ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "release") == 0)
+    {
+        return build_unity(MODE_RELEASE, false) ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "rebuild") == 0)
+    {
+        BuildMode   mode     = MODE_DEBUG;
+        const char *mode_arg = argc > 2 ? argv[2] : "debug";
+
+        if (strcmp(mode_arg, "fast") == 0)
+        {
+            mode = MODE_FAST;
+        }
+        else if (strcmp(mode_arg, "release") == 0)
+        {
+            mode = MODE_RELEASE;
+        }
+        else if (strcmp(mode_arg, "debug") != 0)
+        {
+            die("unknown mode for rebuild: '%s'", mode_arg);
+        }
+
+        return build_unity(mode, true) ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "run") == 0)
+    {
+        if (!build_unity(MODE_DEBUG, false))
+        {
+            return 1;
+        }
+
+        Cmd run_cmd = {};
+        cmd_push(&run_cmd, OUT_BIN);
+        for (int i = 2; i < argc; i++)
+        {
+            cmd_push(&run_cmd, argv[i]);
+        }
+
+        return cmd_run(&run_cmd) ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "check") == 0)
+    {
+        return check_standalone_units() ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "fmt") == 0)
+    {
+        return format_sources() ? 0 : 1;
+    }
+
+    if (strcmp(subcmd, "compdb") == 0)
+    {
+        generate_compdb(MODE_DEBUG);
+        (void)printf("[build] wrote %s\n", COMPDB_OUT);
+        return 0;
+    }
+
+    if (strcmp(subcmd, "clean") == 0)
+    {
+        clean_outputs();
+        return 0;
+    }
+
+    if (strcmp(subcmd, "help") == 0 || strcmp(subcmd, "--help") == 0)
+    {
+        print_help();
+        return 0;
+    }
+
+    (void)fprintf(stderr, "[build] unknown command: '%s'\n", subcmd);
+    print_help();
+    return 1;
+}

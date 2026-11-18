@@ -1,0 +1,34 @@
+# === build runner & outputs ===
+/build
+/build.exe
+/build.tmp
+/out/
+
+# === clangd & lsp ===
+/compile_commands.json
+/.cache/
+
+# === compiled objects & binaries ===
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+*.dSYM/
+
+# === debug & crash dumps ===
+*.log
+core
+vgcore.*
+
+# === editor & os ===
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+

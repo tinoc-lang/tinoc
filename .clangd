@@ -1,0 +1,11 @@
+CompileFlags:
+  Remove: [-std=c++*, -std=c1*, -std=c9*]
+  Add: [-xc-header, -std=c23, -Wall, -Wextra, -Wpedantic, -Wshadow, -Wconversion, -Wsign-conversion]
+
+---
+If:
+  PathMatch: .*\.c$
+CompileFlags:
+  Remove: [-xc-header]
+  Add: [-xc, -std=c23]
+
