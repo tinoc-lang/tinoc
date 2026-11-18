@@ -661,9 +661,15 @@ static int cmd_run_tinoc(int argc, char **argv)
         return 1;
     }
 
+    int start_idx = 2;
+    if (start_idx < argc && strcmp(argv[start_idx], "--") == 0)
+    {
+        start_idx++;
+    }
+
     Cmd run_cmd = {};
     cmd_push(&run_cmd, OUT_BIN);
-    for (int i = 2; i < argc; i++)
+    for (int i = start_idx; i < argc; i++)
     {
         cmd_push(&run_cmd, argv[i]);
     }

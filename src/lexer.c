@@ -1,0 +1,94 @@
+#ifndef TINOC_UNITY_BUILD
+#include "lexer.h"
+#endif
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+NORETURN void error(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vfprintf(stderr, fmt, ap);
+    (void)fprintf(stderr, "\n");
+    va_end(ap);
+    exit(1);
+}
+
+bool equal(const Token *tok, const char *op)
+{
+    return memcmp(tok->loc, op, (usize)tok->len) == 0 && op[tok->len] == '\0';
+}
+
+Token *skip(Token *tok, const char *s)
+{
+    if (!equal(tok, s))
+    {
+        error("expected '%s', got '%.*s'", s, tok->len, tok->loc);
+    }
+    return tok->next;
+}
+
+int get_number(const Token *tok)
+{
+    if (tok->kind != TK_NUM)
+    {
+        error("expected a number, got '%.*s'", tok->len, tok->loc);
+    }
+    return tok->val;
+}
+
+static Token *new_token(TokenKind kind, const char *start, const char *end)
+{
+    Token *tok = (Token *)calloc(1, sizeof(Token));
+    if (tok == nullptr)
+    {
+        error("out of memory");
+    }
+    tok->kind = kind;
+    tok->loc  = start;
+    tok->len  = (int)(end - start);
+    return tok;
+}
+
+Token *lexme(const char *p)
+{
+    Token  head = {};
+    Token *cur  = &head;
+
+    while (*p != '\0')
+    {
+        if (isspace((unsigned char)*p))
+        {
+            p++;
+            continue;
+        }
+
+        if (isdigit((unsigned char)*p))
+        {
+            const char *q       = p;
+            char       *end_ptr = nullptr;
+            long        val     = strtol(p, &end_ptr, 10);
+            p                   = end_ptr;
+
+            cur = cur->next = new_token(TK_NUM, q, p);
+            cur->val        = (int)val;
+            continue;
+        }
+
+        if (*p == '+' || *p == '-')
+        {
+            cur = cur->next = new_token(TK_PUNCT, p, p + 1);
+            p++;
+            continue;
+        }
+
+        error("invalid token: '%c'", *p);
+    }
+
+    cur->next = new_token(TK_EOF, p, p);
+    return head.next;
+}
