@@ -20,6 +20,7 @@
 *.out
 *.dSYM/
 *.pch
+*.s
 
 # === debug & crash dumps ===
 *.log
