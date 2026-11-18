@@ -27,6 +27,10 @@ static const char *const MODE_FILE  = "out/.last_mode";
 static const char *const UNITY_FILE = "src/unity.c";
 static const char *const COMPDB_OUT = "compile_commands.json";
 
+static const char *const LINK_LIBS[] = {
+    "-lm",
+};
+
 typedef enum
 {
     MODE_DEBUG,
@@ -189,6 +193,37 @@ static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
                 cmd_push(cmd, "-DNDEBUG");
                 break;
             }
+    }
+}
+
+static void cmd_push_link_flags(Cmd *cmd)
+{
+    size_t lib_count = sizeof(LINK_LIBS) / sizeof(LINK_LIBS[0]);
+    for (size_t i = 0; i < lib_count; i++)
+    {
+        cmd_push(cmd, LINK_LIBS[i]);
+    }
+
+    const char *env_ldflags = getenv("LDFLAGS");
+    if (env_ldflags == nullptr || env_ldflags[0] == '\0')
+    {
+        return;
+    }
+
+    static char ldflags_buf[1024] = {};
+    size_t      len               = strlen(env_ldflags);
+    if (len >= sizeof(ldflags_buf))
+    {
+        die("LDFLAGS environment variable too long");
+    }
+
+    memcpy(ldflags_buf, env_ldflags, len + 1);
+
+    char *tok = strtok(ldflags_buf, " \t\r\n");
+    while (tok != nullptr)
+    {
+        cmd_push(cmd, tok);
+        tok = strtok(nullptr, " \t\r\n");
     }
 }
 
@@ -546,6 +581,7 @@ static bool build_unity(BuildMode mode, bool force)
     cmd_push(&cmd, UNITY_FILE);
     cmd_push(&cmd, "-o");
     cmd_push(&cmd, OUT_BIN);
+    cmd_push_link_flags(&cmd);
 
     if (!cmd_run(&cmd))
     {
