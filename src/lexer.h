@@ -24,6 +24,13 @@ struct Token
 NORETURN [[gnu::format(printf, 1, 2)]]
 void error(const char *fmt, ...);
 
+// Reports an error location and exit.
+static void verror_at(char *loc, char *fmt, va_list ap);
+
+static void error_at(char *loc, char *fmt, ...);
+
+static void error_tok(Token *tok, char *fmt, ...);
+
 // Consumes the current token if it matches `op`.
 bool equal(const Token *tok, const char *op);
 
