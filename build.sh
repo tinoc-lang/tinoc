@@ -22,7 +22,7 @@ fi
 
 if [ "$force_bootstrap" -eq 1 ] || [ ! -x "$BIN" ] || [ "$SRC" -nt "$BIN" ]; then
     printf "[build.sh] compiling %s -> %s\n" "$SRC" "$BIN"
-    "$CC" -std=c23 -O1 -Wall -Wextra "$SRC" -o "$BIN"
+    "$CC" -std=c23 -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra "$SRC" -o "$BIN"
 fi
 
 if [ "$force_bootstrap" -eq 1 ] && [ "$#" -eq 0 ]; then

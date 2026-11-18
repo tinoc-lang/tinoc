@@ -1,5 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
-
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -49,6 +47,12 @@ typedef struct
     char   paths[MAX_SRC_FILES][MAX_PATH_LEN];
     size_t count;
 } FileList;
+
+typedef struct
+{
+    const char *name;
+    int (*fn)(int argc, char **argv);
+} Subcommand;
 
 // === helpers ===
 
@@ -120,34 +124,6 @@ static void ensure_dir(const char *path)
     die("failed to create directory '%s': %s", path, strerror(errno));
 }
 
-// === command execution ===
-
-static void cmd_push(Cmd *cmd, const char *arg)
-{
-    if (cmd->count + 1 >= MAX_CMD_ARGS)
-    {
-        die("command argument limit exceeded");
-    }
-
-    cmd->items[cmd->count++] = arg;
-    cmd->items[cmd->count]   = nullptr;
-}
-
-static void cmd_push_common_flags(Cmd *cmd)
-{
-    cmd_push(cmd, "-std=c23");
-    cmd_push(cmd, "-Isrc");
-    cmd_push(cmd, "-Wall");
-    cmd_push(cmd, "-Wextra");
-    cmd_push(cmd, "-Wpedantic");
-    cmd_push(cmd, "-Wshadow");
-    cmd_push(cmd, "-Wconversion");
-    cmd_push(cmd, "-Wsign-conversion");
-    cmd_push(cmd, "-Wundef");
-    cmd_push(cmd, "-Wdouble-promotion");
-    cmd_push(cmd, "-Wformat=2");
-}
-
 static const char *mode_name(BuildMode mode)
 {
     switch (mode)
@@ -167,6 +143,48 @@ static const char *mode_name(BuildMode mode)
     }
 
     return "debug";
+}
+
+// === command execution ===
+
+static void cmd_push(Cmd *cmd, const char *arg)
+{
+    if (cmd->count + 1 >= MAX_CMD_ARGS)
+    {
+        die("command argument limit exceeded");
+    }
+
+    cmd->items[cmd->count++] = arg;
+    cmd->items[cmd->count]   = nullptr;
+}
+
+static void cmd_push_common_flags(Cmd *cmd)
+{
+    cmd_push(cmd, "-std=c23");
+    cmd_push(cmd, "-D_POSIX_C_SOURCE=200809L");
+    cmd_push(cmd, "-Isrc");
+
+    const char *prefix = getenv("PREFIX");
+    if (prefix != nullptr && prefix[0] != '\0')
+    {
+        static char sys_inc[MAX_PATH_LEN] = {};
+        int written = snprintf(sys_inc, sizeof(sys_inc), "%s/include", prefix);
+        if (written > 0 && (size_t)written < sizeof(sys_inc))
+        {
+            cmd_push(cmd, "-isystem");
+            cmd_push(cmd, sys_inc);
+        }
+    }
+
+    cmd_push(cmd, "-Wall");
+    cmd_push(cmd, "-Wextra");
+    cmd_push(cmd, "-Wpedantic");
+    cmd_push(cmd, "-Wshadow");
+    cmd_push(cmd, "-Wconversion");
+    cmd_push(cmd, "-Wsign-conversion");
+    cmd_push(cmd, "-Wundef");
+    cmd_push(cmd, "-Wdouble-promotion");
+    cmd_push(cmd, "-Wformat=2");
 }
 
 static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
@@ -399,42 +417,7 @@ static void generate_compdb(BuildMode mode)
     (void)fclose(fp);
 }
 
-// === build actions ===
-
-static void rebuild_self(char **argv)
-{
-    const char *bin_path = argv[0];
-    if (!file_exists(bin_path) || !is_newer_than("build.c", bin_path))
-    {
-        return;
-    }
-
-    (void)printf("[build] build.c changed, rebuilding...\n");
-
-    const char *tmp_bin = "build.tmp";
-    Cmd         cmd     = {};
-    cmd_push(&cmd, CC);
-    cmd_push_common_flags(&cmd);
-    cmd_push(&cmd, "-O1");
-    cmd_push(&cmd, "build.c");
-    cmd_push(&cmd, "-o");
-    cmd_push(&cmd, tmp_bin);
-
-    if (!cmd_run(&cmd))
-    {
-        (void)unlink(tmp_bin);
-        die("failed to rebuild build.c");
-    }
-
-    if (rename(tmp_bin, bin_path) != 0)
-    {
-        (void)unlink(tmp_bin);
-        die("failed to replace '%s': %s", bin_path, strerror(errno));
-    }
-
-    execv(bin_path, argv);
-    die("failed to restart '%s': %s", bin_path, strerror(errno));
-}
+// === whole-build cache ===
 
 static bool any_source_newer(const char *dir_path, const char *target_path)
 {
@@ -553,6 +536,43 @@ static bool is_build_up_to_date(BuildMode mode)
     return true;
 }
 
+// === build actions ===
+
+static void rebuild_self(char **argv)
+{
+    const char *bin_path = argv[0];
+    if (!file_exists(bin_path) || !is_newer_than("build.c", bin_path))
+    {
+        return;
+    }
+
+    (void)printf("[build] build.c changed, rebuilding...\n");
+
+    const char *tmp_bin = "build.tmp";
+    Cmd         cmd     = {};
+    cmd_push(&cmd, CC);
+    cmd_push_common_flags(&cmd);
+    cmd_push(&cmd, "-O1");
+    cmd_push(&cmd, "build.c");
+    cmd_push(&cmd, "-o");
+    cmd_push(&cmd, tmp_bin);
+
+    if (!cmd_run(&cmd))
+    {
+        (void)unlink(tmp_bin);
+        die("failed to rebuild build.c");
+    }
+
+    if (rename(tmp_bin, bin_path) != 0)
+    {
+        (void)unlink(tmp_bin);
+        die("failed to replace '%s': %s", bin_path, strerror(errno));
+    }
+
+    execv(bin_path, argv);
+    die("failed to restart '%s': %s", bin_path, strerror(errno));
+}
+
 static bool build_unity(BuildMode mode, bool force)
 {
     if (!file_exists(UNITY_FILE))
@@ -592,8 +612,70 @@ static bool build_unity(BuildMode mode, bool force)
     return true;
 }
 
-static bool check_standalone_units(void)
+static int cmd_debug(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
+    return build_unity(MODE_DEBUG, false) ? 0 : 1;
+}
+
+static int cmd_fast(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return build_unity(MODE_FAST, false) ? 0 : 1;
+}
+
+static int cmd_release(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    return build_unity(MODE_RELEASE, false) ? 0 : 1;
+}
+
+static int cmd_rebuild(int argc, char **argv)
+{
+    BuildMode   mode     = MODE_DEBUG;
+    const char *mode_arg = argc > 2 ? argv[2] : "debug";
+
+    if (strcmp(mode_arg, "fast") == 0)
+    {
+        mode = MODE_FAST;
+    }
+    else if (strcmp(mode_arg, "release") == 0)
+    {
+        mode = MODE_RELEASE;
+    }
+    else if (strcmp(mode_arg, "debug") != 0)
+    {
+        die("unknown mode for rebuild: '%s'", mode_arg);
+    }
+
+    return build_unity(mode, true) ? 0 : 1;
+}
+
+static int cmd_run_tinoc(int argc, char **argv)
+{
+    if (!build_unity(MODE_DEBUG, false))
+    {
+        return 1;
+    }
+
+    Cmd run_cmd = {};
+    cmd_push(&run_cmd, OUT_BIN);
+    for (int i = 2; i < argc; i++)
+    {
+        cmd_push(&run_cmd, argv[i]);
+    }
+
+    return cmd_run(&run_cmd) ? 0 : 1;
+}
+
+static int cmd_check(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
     FileList c_files = {};
     collect_files("src", ".c", &c_files);
 
@@ -621,11 +703,14 @@ static bool check_standalone_units(void)
     }
 
     (void)printf("[build] checked %zu standalone unit(s)\n", checked);
-    return all_ok;
+    return all_ok ? 0 : 1;
 }
 
-static bool format_sources(void)
+static int cmd_fmt(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
+
     FileList c_files = {};
     FileList h_files = {};
     collect_files("src", ".c", &c_files);
@@ -646,11 +731,48 @@ static bool format_sources(void)
         cmd_push(&cmd, c_files.paths[i]);
     }
 
-    return cmd_run(&cmd);
+    return cmd_run(&cmd) ? 0 : 1;
 }
 
-static void clean_outputs(void)
+static int cmd_tidy(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
+
+    generate_compdb(MODE_DEBUG);
+
+    FileList c_files = {};
+    collect_files("src", ".c", &c_files);
+
+    Cmd cmd = {};
+    cmd_push(&cmd, "clang-tidy");
+    cmd_push(&cmd, "-p");
+    cmd_push(&cmd, ".");
+    cmd_push(&cmd, "build.c");
+
+    for (size_t i = 0; i < c_files.count; i++)
+    {
+        cmd_push(&cmd, c_files.paths[i]);
+    }
+
+    return cmd_run(&cmd) ? 0 : 1;
+}
+
+static int cmd_compdb(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    generate_compdb(MODE_DEBUG);
+    (void)printf("[build] wrote %s\n", COMPDB_OUT);
+    return 0;
+}
+
+static int cmd_clean(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
     if (file_exists(OUT_BIN) && unlink(OUT_BIN) == 0)
     {
         (void)printf("[build] removed %s\n", OUT_BIN);
@@ -670,10 +792,15 @@ static void clean_outputs(void)
     {
         (void)printf("[build] removed %s/\n", BUILD_DIR);
     }
+
+    return 0;
 }
 
-static void print_help(void)
+static int cmd_help(int argc, char **argv)
 {
+    (void)argc;
+    (void)argv;
+
     (void)printf(
         "Usage: ./build [command]\n\n"
         "Commands:\n"
@@ -684,102 +811,40 @@ static void print_help(void)
         "  run       Build debug binary and run it (forwards extra args)\n"
         "  check     Syntax-check every .c file standalone\n"
         "  fmt       Format build.c and all src/ files with clang-format\n"
+        "  tidy      Run clang-tidy with compile_commands.json\n"
         "  compdb    Regenerate compile_commands.json for clangd\n"
         "  clean     Remove build artifacts and compile_commands.json\n"
     );
+    return 0;
 }
 
 // === entry point ===
+
+static const Subcommand SUBCOMMANDS[] = {
+    { "debug", cmd_debug },     { "fast", cmd_fast },
+    { "release", cmd_release }, { "rebuild", cmd_rebuild },
+    { "run", cmd_run_tinoc },   { "check", cmd_check },
+    { "fmt", cmd_fmt },         { "tidy", cmd_tidy },
+    { "compdb", cmd_compdb },   { "clean", cmd_clean },
+    { "help", cmd_help },       { "--help", cmd_help },
+};
 
 int main(int argc, char **argv)
 {
     rebuild_self(argv);
 
     const char *subcmd = argc > 1 ? argv[1] : "debug";
+    size_t      count  = sizeof(SUBCOMMANDS) / sizeof(SUBCOMMANDS[0]);
 
-    if (strcmp(subcmd, "debug") == 0)
+    for (size_t i = 0; i < count; i++)
     {
-        return build_unity(MODE_DEBUG, false) ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "fast") == 0)
-    {
-        return build_unity(MODE_FAST, false) ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "release") == 0)
-    {
-        return build_unity(MODE_RELEASE, false) ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "rebuild") == 0)
-    {
-        BuildMode   mode     = MODE_DEBUG;
-        const char *mode_arg = argc > 2 ? argv[2] : "debug";
-
-        if (strcmp(mode_arg, "fast") == 0)
+        if (strcmp(subcmd, SUBCOMMANDS[i].name) == 0)
         {
-            mode = MODE_FAST;
+            return SUBCOMMANDS[i].fn(argc, argv);
         }
-        else if (strcmp(mode_arg, "release") == 0)
-        {
-            mode = MODE_RELEASE;
-        }
-        else if (strcmp(mode_arg, "debug") != 0)
-        {
-            die("unknown mode for rebuild: '%s'", mode_arg);
-        }
-
-        return build_unity(mode, true) ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "run") == 0)
-    {
-        if (!build_unity(MODE_DEBUG, false))
-        {
-            return 1;
-        }
-
-        Cmd run_cmd = {};
-        cmd_push(&run_cmd, OUT_BIN);
-        for (int i = 2; i < argc; i++)
-        {
-            cmd_push(&run_cmd, argv[i]);
-        }
-
-        return cmd_run(&run_cmd) ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "check") == 0)
-    {
-        return check_standalone_units() ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "fmt") == 0)
-    {
-        return format_sources() ? 0 : 1;
-    }
-
-    if (strcmp(subcmd, "compdb") == 0)
-    {
-        generate_compdb(MODE_DEBUG);
-        (void)printf("[build] wrote %s\n", COMPDB_OUT);
-        return 0;
-    }
-
-    if (strcmp(subcmd, "clean") == 0)
-    {
-        clean_outputs();
-        return 0;
-    }
-
-    if (strcmp(subcmd, "help") == 0 || strcmp(subcmd, "--help") == 0)
-    {
-        print_help();
-        return 0;
     }
 
     (void)fprintf(stderr, "[build] unknown command: '%s'\n", subcmd);
-    print_help();
+    (void)cmd_help(argc, argv);
     return 1;
 }
