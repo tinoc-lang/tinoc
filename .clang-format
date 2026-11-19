@@ -1,0 +1,75 @@
+# Custom Style: Aegis-80 (1A, 2B, 3B, 4A, 5B, 6B, 7C, 8A + C23: 1B, 2B, 3A, 4C, 5B, 6A)
+BasedOnStyle: LLVM
+Standard: Latest
+
+# --- 1A: 4-Space Indentation & Layout ---
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ContinuationIndentWidth: 4
+AccessModifierOffset: -4
+ConstructorInitializerIndentWidth: 4
+IndentPPDirectives: None
+ReflowComments: true
+
+# --- 2B: Allman Braces (New Line Everywhere) ---
+BreakBeforeBraces: Allman
+SeparateDefinitionBlocks: Always
+EmptyLineBeforeAccessModifier: LogicalBlock
+FixNamespaceComments: true
+
+# --- 3B: Mandatory Braces & Controlled Single-Line Rules ---
+InsertBraces: true
+AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortLoopsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Empty
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+
+# --- 4A: West const & Variable-Attached Pointers/References ---
+PointerAlignment: Right
+ReferenceAlignment: Pointer
+QualifierAlignment: Left
+SpaceAroundPointerQualifiers: Default
+SpaceBeforeCpp11BracedList: false
+SpaceBeforeParens: ControlStatements
+SpaceAfterTemplateKeyword: true
+
+# --- 5B: Strict 80-Column Limit ---
+ColumnLimit: 80
+
+# --- 6B: One Parameter/Argument Per Line, Block-Indented ---
+BinPackParameters: false
+BinPackArguments: false
+AllowAllParametersOfDeclarationOnNextLine: false
+AllowAllArgumentsOnNextLine: false
+AlignAfterOpenBracket: BlockIndent
+BreakConstructorInitializers: BeforeColon
+
+# --- 7C: Full Vertical Table Alignment ---
+AlignConsecutiveMacros: Consecutive
+AlignConsecutiveDeclarations: Consecutive
+AlignConsecutiveAssignments: Consecutive
+AlignConsecutiveBitFields: Consecutive
+AlignTrailingComments: true
+AlignOperands: Align
+
+# --- 8A + 5B: Indented Braced switch Cases & Safe Include Ordering ---
+IndentCaseLabels: true
+IndentCaseBlocks: true
+SortIncludes: CaseSensitive
+IncludeBlocks: Preserve
+SortUsingDeclarations: LexicographicNumeric
+
+# --- 9: C23 Attributes, Initializers, Macros & Literals ---
+BreakAfterAttributes: Always
+AttributeMacros: [NODISCARD, MAYBE_UNUSED, FALLTHROUGH, NORETURN]
+Cpp11BracedListStyle: false
+SpacesInContainerLiterals: true
+SpaceInEmptyBlock: false
+AlignEscapedNewlines: DontAlign
+IntegerLiteralSeparator:
+  Binary: 0
+  Decimal: 0
+  Hex: 0
