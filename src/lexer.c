@@ -1,5 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
 #include "lexer.h"
+#include "term.h"
 #endif
 
 #include <ctype.h>
@@ -7,13 +8,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static const char *current_input = nullptr;
 
 NORETURN void error(const char *fmt, ...)
 {
+    bool    c = term_has_color(STDERR_FILENO);
     va_list ap;
     va_start(ap, fmt);
+    (void)fprintf(
+        stderr,
+        "%s%serror:%s ",
+        term_code(c, ANSI_BOLD),
+        term_code(c, ANSI_RED),
+        term_code(c, ANSI_RESET)
+    );
     (void)vfprintf(stderr, fmt, ap);
     (void)fprintf(stderr, "\n");
     va_end(ap);
@@ -23,13 +33,38 @@ NORETURN void error(const char *fmt, ...)
 NORETURN [[gnu::format(printf, 2, 0)]]
 static void verror_at(const char *loc, const char *fmt, va_list ap)
 {
+    bool c = term_has_color(STDERR_FILENO);
+
     if (current_input != nullptr && loc >= current_input)
     {
         int pos = (int)(loc - current_input);
-        (void)fprintf(stderr, "%s\n", current_input);
-        (void)fprintf(stderr, "%*s^ ", pos, "");
+        (void)fprintf(
+            stderr,
+            "  %s│%s %s\n",
+            term_code(c, ANSI_DIM),
+            term_code(c, ANSI_RESET),
+            current_input
+        );
+        (void)fprintf(
+            stderr,
+            "  %s│%s %*s%s%s^%s ",
+            term_code(c, ANSI_DIM),
+            term_code(c, ANSI_RESET),
+            pos,
+            "",
+            term_code(c, ANSI_BOLD),
+            term_code(c, ANSI_GREEN),
+            term_code(c, ANSI_RESET)
+        );
     }
 
+    (void)fprintf(
+        stderr,
+        "%s%serror:%s ",
+        term_code(c, ANSI_BOLD),
+        term_code(c, ANSI_RED),
+        term_code(c, ANSI_RESET)
+    );
     (void)vfprintf(stderr, fmt, ap);
     (void)fprintf(stderr, "\n");
     va_end(ap);

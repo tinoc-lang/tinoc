@@ -1,0 +1,38 @@
+#pragma once
+
+#include "types.h"
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+// === minimal ansi sequences ===
+
+#define ANSI_RESET  "\033[0m"
+#define ANSI_BOLD   "\033[1m"
+#define ANSI_DIM    "\033[2m"
+#define ANSI_RED    "\033[31m"
+#define ANSI_GREEN  "\033[32m"
+#define ANSI_YELLOW "\033[33m"
+#define ANSI_CYAN   "\033[36m"
+
+NODISCARD static inline bool term_has_color(int fd)
+{
+    const char *no_color = getenv("NO_COLOR");
+    if (no_color != nullptr && no_color[0] != '\0')
+    {
+        return false;
+    }
+
+    const char *term = getenv("TERM");
+    if (term != nullptr && strcmp(term, "dumb") == 0)
+    {
+        return false;
+    }
+
+    return isatty(fd) != 0;
+}
+
+NODISCARD static inline const char *term_code(bool enabled, const char *code)
+{
+    return enabled ? code : "";
+}

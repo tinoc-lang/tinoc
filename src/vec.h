@@ -86,35 +86,35 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_reserve(v_ptr, arena, min_cap) \
     do \
     { \
-        typeof(v_ptr) vec_v_   = (v_ptr); \
-        usize         vec_min_ = (usize)(min_cap); \
-        if (vec_min_ > vec_v_->cap) \
+        typeof(v_ptr) vec_res_v_   = (v_ptr); \
+        usize         vec_res_min_ = (usize)(min_cap); \
+        if (vec_res_min_ > vec_res_v_->cap) \
         { \
-            usize vec_new_cap_ = \
-                vec_v_->cap == 0 ? VEC_INITIAL_CAP : vec_v_->cap; \
-            while (vec_new_cap_ < vec_min_) \
+            usize vec_res_cap_ = \
+                vec_res_v_->cap == 0 ? VEC_INITIAL_CAP : vec_res_v_->cap; \
+            while (vec_res_cap_ < vec_res_min_) \
             { \
-                vec_new_cap_ *= 2; \
+                vec_res_cap_ *= 2; \
             } \
-            vec_v_->items = (typeof(vec_v_->items))vec_grow_impl( \
+            vec_res_v_->items = (typeof(vec_res_v_->items))vec_grow_impl( \
                 (arena), \
-                vec_v_->items, \
-                vec_v_->cap, \
-                vec_new_cap_, \
-                sizeof(*vec_v_->items), \
-                alignof(typeof_unqual(*vec_v_->items)) \
+                vec_res_v_->items, \
+                vec_res_v_->cap, \
+                vec_res_cap_, \
+                sizeof(*vec_res_v_->items), \
+                alignof(typeof_unqual(*vec_res_v_->items)) \
             ); \
-            vec_v_->cap = vec_new_cap_; \
+            vec_res_v_->cap = vec_res_cap_; \
         } \
     } while (0)
 
 #define vec_resize(v_ptr, arena, new_len) \
     do \
     { \
-        typeof(v_ptr) vec_v_   = (v_ptr); \
-        usize         vec_len_ = (usize)(new_len); \
-        vec_reserve(vec_v_, (arena), vec_len_); \
-        vec_v_->len = vec_len_; \
+        typeof(v_ptr) vec_rsz_v_   = (v_ptr); \
+        usize         vec_rsz_len_ = (usize)(new_len); \
+        vec_reserve(vec_rsz_v_, (arena), vec_rsz_len_); \
+        vec_rsz_v_->len = vec_rsz_len_; \
     } while (0)
 
 #define vec_clear(v_ptr) \
@@ -126,12 +126,12 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_free(v_ptr, arena) \
     do \
     { \
-        typeof(v_ptr) vec_v_ = (v_ptr); \
+        typeof(v_ptr) vec_free_v_ = (v_ptr); \
         if ((arena) == nullptr) \
         { \
-            free(vec_v_->items); \
+            free(vec_free_v_->items); \
         } \
-        *vec_v_ = (typeof_unqual(*vec_v_)){}; \
+        *vec_free_v_ = (typeof_unqual(*vec_free_v_)){}; \
     } while (0)
 
 // === insertion & removal ===
@@ -139,38 +139,39 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_push(v_ptr, arena, val) \
     do \
     { \
-        typeof(v_ptr) vec_v_ = (v_ptr); \
-        if (vec_v_->len >= vec_v_->cap) \
+        typeof(v_ptr) vec_push_v_ = (v_ptr); \
+        if (vec_push_v_->len >= vec_push_v_->cap) \
         { \
-            usize vec_new_cap_ = \
-                vec_v_->cap == 0 ? VEC_INITIAL_CAP : vec_v_->cap * 2; \
-            vec_v_->items = (typeof(vec_v_->items))vec_grow_impl( \
+            usize vec_push_cap_ = vec_push_v_->cap == 0 \
+                                      ? VEC_INITIAL_CAP \
+                                      : vec_push_v_->cap * 2; \
+            vec_push_v_->items  = (typeof(vec_push_v_->items))vec_grow_impl( \
                 (arena), \
-                vec_v_->items, \
-                vec_v_->cap, \
-                vec_new_cap_, \
-                sizeof(*vec_v_->items), \
-                alignof(typeof_unqual(*vec_v_->items)) \
+                vec_push_v_->items, \
+                vec_push_v_->cap, \
+                vec_push_cap_, \
+                sizeof(*vec_push_v_->items), \
+                alignof(typeof_unqual(*vec_push_v_->items)) \
             ); \
-            vec_v_->cap = vec_new_cap_; \
+            vec_push_v_->cap = vec_push_cap_; \
         } \
-        vec_v_->items[vec_v_->len++] = (val); \
+        vec_push_v_->items[vec_push_v_->len++] = (val); \
     } while (0)
 
 #define vec_extend(v_ptr, arena, src_ptr, count) \
     do \
     { \
-        typeof(v_ptr) vec_v_     = (v_ptr); \
-        usize         vec_count_ = (usize)(count); \
-        if (vec_count_ > 0) \
+        typeof(v_ptr) vec_ext_v_   = (v_ptr); \
+        usize         vec_ext_cnt_ = (usize)(count); \
+        if (vec_ext_cnt_ > 0) \
         { \
-            vec_reserve(vec_v_, (arena), vec_v_->len + vec_count_); \
+            vec_reserve(vec_ext_v_, (arena), vec_ext_v_->len + vec_ext_cnt_); \
             memcpy( \
-                vec_v_->items + vec_v_->len, \
+                vec_ext_v_->items + vec_ext_v_->len, \
                 (src_ptr), \
-                vec_count_ * sizeof(*vec_v_->items) \
+                vec_ext_cnt_ * sizeof(*vec_ext_v_->items) \
             ); \
-            vec_v_->len += vec_count_; \
+            vec_ext_v_->len += vec_ext_cnt_; \
         } \
     } while (0)
 
@@ -183,28 +184,29 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_swap_remove(v_ptr, idx) \
     do \
     { \
-        typeof(v_ptr) vec_v_   = (v_ptr); \
-        usize         vec_idx_ = (usize)(idx); \
-        vec_v_->len--; \
-        if (vec_idx_ != vec_v_->len) \
+        typeof(v_ptr) vec_swp_v_   = (v_ptr); \
+        usize         vec_swp_idx_ = (usize)(idx); \
+        vec_swp_v_->len--; \
+        if (vec_swp_idx_ != vec_swp_v_->len) \
         { \
-            vec_v_->items[vec_idx_] = vec_v_->items[vec_v_->len]; \
+            vec_swp_v_->items[vec_swp_idx_] = \
+                vec_swp_v_->items[vec_swp_v_->len]; \
         } \
     } while (0)
 
 #define vec_ordered_remove(v_ptr, idx) \
     do \
     { \
-        typeof(v_ptr) vec_v_   = (v_ptr); \
-        usize         vec_idx_ = (usize)(idx); \
-        usize         vec_rem_ = vec_v_->len - vec_idx_ - 1; \
-        if (vec_rem_ > 0) \
+        typeof(v_ptr) vec_ord_v_   = (v_ptr); \
+        usize         vec_ord_idx_ = (usize)(idx); \
+        usize         vec_ord_rem_ = vec_ord_v_->len - vec_ord_idx_ - 1; \
+        if (vec_ord_rem_ > 0) \
         { \
             memmove( \
-                vec_v_->items + vec_idx_, \
-                vec_v_->items + vec_idx_ + 1, \
-                vec_rem_ * sizeof(*vec_v_->items) \
+                vec_ord_v_->items + vec_ord_idx_, \
+                vec_ord_v_->items + vec_ord_idx_ + 1, \
+                vec_ord_rem_ * sizeof(*vec_ord_v_->items) \
             ); \
         } \
-        vec_v_->len--; \
+        vec_ord_v_->len--; \
     } while (0)

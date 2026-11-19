@@ -21,8 +21,10 @@ constexpr size_t MAX_PATH_LEN  = 512;
 static const char *const CC         = "clang";
 static const char *const BUILD_DIR  = "out";
 static const char *const OUT_BIN    = "out/tinoc";
+static const char *const TEST_BIN   = "out/test_core";
 static const char *const MODE_FILE  = "out/.last_mode";
 static const char *const UNITY_FILE = "src/unity.c";
+static const char *const TEST_FILE  = "tests/test_core.c";
 static const char *const COMPDB_OUT = "compile_commands.json";
 
 static const char *const LINK_LIBS[] = {
@@ -56,12 +58,36 @@ typedef struct
 
 // === helpers ===
 
+static bool use_color(int fd)
+{
+    const char *no_color = getenv("NO_COLOR");
+    if (no_color != nullptr && no_color[0] != '\0')
+    {
+        return false;
+    }
+
+    return isatty(fd) != 0;
+}
+
+static const char *clr(bool enabled, const char *code)
+{
+    return enabled ? code : "";
+}
+
 [[noreturn]]
 static void die(const char *fmt, ...)
 {
+    bool    c = use_color(STDERR_FILENO);
     va_list args;
     va_start(args, fmt);
-    (void)fprintf(stderr, "[build] error: ");
+    (void)fprintf(
+        stderr,
+        "%s[build]%s %serror:%s ",
+        clr(c, "\033[36m"),
+        clr(c, "\033[0m"),
+        clr(c, "\033[1;31m"),
+        clr(c, "\033[0m")
+    );
     (void)vfprintf(stderr, fmt, args);
     (void)fprintf(stderr, "\n");
     va_end(args);
@@ -237,22 +263,29 @@ static void cmd_push_link_flags(Cmd *cmd)
 
     memcpy(ldflags_buf, env_ldflags, len + 1);
 
-    char *tok = strtok(ldflags_buf, " \t\r\n");
+    char *saveptr = nullptr;
+    char *tok     = strtok_r(ldflags_buf, " \t\r\n", &saveptr);
     while (tok != nullptr)
     {
         cmd_push(cmd, tok);
-        tok = strtok(nullptr, " \t\r\n");
+        tok = strtok_r(nullptr, " \t\r\n", &saveptr);
     }
 }
 
 static bool cmd_run(const Cmd *cmd)
 {
-    (void)printf("[build]");
+    bool c = use_color(STDOUT_FILENO);
+    (void)printf(
+        "%s[build]%s%s",
+        clr(c, "\033[36m"),
+        clr(c, "\033[0m"),
+        clr(c, "\033[2m")
+    );
     for (size_t i = 0; i < cmd->count; i++)
     {
         (void)printf(" %s", cmd->items[i]);
     }
-    (void)printf("\n");
+    (void)printf("%s\n", clr(c, "\033[0m"));
     (void)fflush(stdout);
 
     pid_t pid = fork();
@@ -411,6 +444,11 @@ static void generate_compdb(BuildMode mode)
         write_compdb_entry(fp, cwd, c_files.paths[i], mode, &first);
     }
 
+    if (file_exists(TEST_FILE))
+    {
+        write_compdb_entry(fp, cwd, TEST_FILE, MODE_DEBUG, &first);
+    }
+
     write_compdb_entry(fp, cwd, "build.c", MODE_FAST, &first);
 
     (void)fprintf(fp, "\n]\n");
@@ -546,7 +584,14 @@ static void rebuild_self(char **argv)
         return;
     }
 
-    (void)printf("[build] build.c changed, rebuilding...\n");
+    bool c = use_color(STDOUT_FILENO);
+    (void)printf(
+        "%s[build]%s %s▸%s build.c changed, rebuilding...\n",
+        clr(c, "\033[36m"),
+        clr(c, "\033[0m"),
+        clr(c, "\033[33m"),
+        clr(c, "\033[0m")
+    );
 
     const char *tmp_bin = "build.tmp";
     Cmd         cmd     = {};
@@ -588,7 +633,16 @@ static bool build_unity(BuildMode mode, bool force)
         {
             generate_compdb(mode);
         }
-        (void)printf("[build] up to date (%s)\n", mode_name(mode));
+        bool c = use_color(STDOUT_FILENO);
+        (void)printf(
+            "%s[build]%s %s✓%s up to date (%s)\n",
+            clr(c, "\033[36m"),
+            clr(c, "\033[0m"),
+            clr(c, "\033[32m"),
+            clr(c, "\033[0m"),
+            mode_name(mode)
+        );
+
         return true;
     }
 
@@ -712,6 +766,38 @@ static int cmd_check(int argc, char **argv)
     return all_ok ? 0 : 1;
 }
 
+static int cmd_test(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    if (!file_exists(TEST_FILE))
+    {
+        die("missing '%s'", TEST_FILE);
+    }
+
+    ensure_dir(BUILD_DIR);
+    generate_compdb(MODE_DEBUG);
+
+    Cmd build_cmd = {};
+    cmd_push(&build_cmd, CC);
+    cmd_push_common_flags(&build_cmd);
+    cmd_push_mode_flags(&build_cmd, MODE_DEBUG);
+    cmd_push(&build_cmd, TEST_FILE);
+    cmd_push(&build_cmd, "-o");
+    cmd_push(&build_cmd, TEST_BIN);
+    cmd_push_link_flags(&build_cmd);
+
+    if (!cmd_run(&build_cmd))
+    {
+        return 1;
+    }
+
+    Cmd run_cmd = {};
+    cmd_push(&run_cmd, TEST_BIN);
+    return cmd_run(&run_cmd) ? 0 : 1;
+}
+
 static int cmd_fmt(int argc, char **argv)
 {
     (void)argc;
@@ -726,6 +812,11 @@ static int cmd_fmt(int argc, char **argv)
     cmd_push(&cmd, "clang-format");
     cmd_push(&cmd, "-i");
     cmd_push(&cmd, "build.c");
+
+    if (file_exists(TEST_FILE))
+    {
+        cmd_push(&cmd, TEST_FILE);
+    }
 
     for (size_t i = 0; i < h_files.count; i++)
     {
@@ -756,6 +847,11 @@ static int cmd_tidy(int argc, char **argv)
     cmd_push(&cmd, ".");
     cmd_push(&cmd, "build.c");
 
+    if (file_exists(TEST_FILE))
+    {
+        cmd_push(&cmd, TEST_FILE);
+    }
+
     for (size_t i = 0; i < c_files.count; i++)
     {
         cmd_push(&cmd, c_files.paths[i]);
@@ -782,6 +878,11 @@ static int cmd_clean(int argc, char **argv)
     if (file_exists(OUT_BIN) && unlink(OUT_BIN) == 0)
     {
         (void)printf("[build] removed %s\n", OUT_BIN);
+    }
+
+    if (file_exists(TEST_BIN) && unlink(TEST_BIN) == 0)
+    {
+        (void)printf("[build] removed %s\n", TEST_BIN);
     }
 
     if (file_exists(MODE_FILE) && unlink(MODE_FILE) == 0)
@@ -815,6 +916,7 @@ static int cmd_help(int argc, char **argv)
         "  release   Build optimized binary with -O3 and -DNDEBUG\n"
         "  rebuild   Force full rebuild (optional: debug|fast|release)\n"
         "  run       Build debug binary and run it (forwards extra args)\n"
+        "  test      Build and run core data-structure tests\n"
         "  check     Syntax-check every .c file standalone\n"
         "  fmt       Format build.c and all src/ files with clang-format\n"
         "  tidy      Run clang-tidy with compile_commands.json\n"
@@ -829,10 +931,11 @@ static int cmd_help(int argc, char **argv)
 static const Subcommand SUBCOMMANDS[] = {
     { "debug", cmd_debug },     { "fast", cmd_fast },
     { "release", cmd_release }, { "rebuild", cmd_rebuild },
-    { "run", cmd_run_tinoc },   { "check", cmd_check },
-    { "fmt", cmd_fmt },         { "tidy", cmd_tidy },
-    { "compdb", cmd_compdb },   { "clean", cmd_clean },
-    { "help", cmd_help },       { "--help", cmd_help },
+    { "run", cmd_run_tinoc },   { "test", cmd_test },
+    { "check", cmd_check },     { "fmt", cmd_fmt },
+    { "tidy", cmd_tidy },       { "compdb", cmd_compdb },
+    { "clean", cmd_clean },     { "help", cmd_help },
+    { "--help", cmd_help },
 };
 
 int main(int argc, char **argv)
