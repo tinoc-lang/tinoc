@@ -1,0 +1,210 @@
+#pragma once
+
+#include "arena.h"
+#include "types.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// === constants & type constructors ===
+
+constexpr usize VEC_INITIAL_CAP = 8;
+
+#define Vec(T) \
+    struct \
+    { \
+        T    *items; \
+        usize len; \
+        usize cap; \
+    }
+
+typedef Vec(u8) ByteVec;
+typedef Vec(u32) U32Vec;
+typedef Vec(i32) I32Vec;
+typedef Vec(usize) UsizeVec;
+typedef Vec(Str) StrVec;
+
+// === internal growth helper ===
+
+NODISCARD static inline void *vec_grow_impl(
+    Arena *arena,
+    void  *old_ptr,
+    usize  old_cap,
+    usize  new_cap,
+    usize  elem_size,
+    usize  elem_align
+)
+{
+    if (elem_size > 0 && new_cap > USIZE_MAX_VAL / elem_size)
+    {
+        (void)fprintf(stderr, "Vec error: capacity overflow\n");
+        abort();
+    }
+
+    usize old_bytes = old_cap * elem_size;
+    usize new_bytes = new_cap * elem_size;
+
+    if (arena != nullptr)
+    {
+        return arena_realloc_aligned(
+            arena,
+            old_ptr,
+            old_bytes,
+            new_bytes,
+            elem_align
+        );
+    }
+
+    void *new_ptr = realloc(old_ptr, new_bytes);
+    if (new_ptr == nullptr && new_bytes > 0)
+    {
+        (void)fprintf(
+            stderr,
+            "Vec OOM: failed to reallocate %zu bytes\n",
+            new_bytes
+        );
+        abort();
+    }
+
+    if (new_bytes > old_bytes)
+    {
+        memset((byte *)new_ptr + old_bytes, 0, new_bytes - old_bytes);
+    }
+
+    return new_ptr;
+}
+
+// === queries ===
+
+#define vec_is_empty(v) ((v).len == 0)
+#define vec_bytes(v)    ((v).len * sizeof(*(v).items))
+#define vec_last(v)     ((v).items[(v).len - 1])
+#define vec_last_ptr(v) ((v).len > 0 ? &(v).items[(v).len - 1] : nullptr)
+
+// === capacity & lifecycle ===
+
+#define vec_reserve(v_ptr, arena, min_cap) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_   = (v_ptr); \
+        usize         vec_min_ = (usize)(min_cap); \
+        if (vec_min_ > vec_v_->cap) \
+        { \
+            usize vec_new_cap_ = \
+                vec_v_->cap == 0 ? VEC_INITIAL_CAP : vec_v_->cap; \
+            while (vec_new_cap_ < vec_min_) \
+            { \
+                vec_new_cap_ *= 2; \
+            } \
+            vec_v_->items = (typeof(vec_v_->items))vec_grow_impl( \
+                (arena), \
+                vec_v_->items, \
+                vec_v_->cap, \
+                vec_new_cap_, \
+                sizeof(*vec_v_->items), \
+                alignof(typeof_unqual(*vec_v_->items)) \
+            ); \
+            vec_v_->cap = vec_new_cap_; \
+        } \
+    } while (0)
+
+#define vec_resize(v_ptr, arena, new_len) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_   = (v_ptr); \
+        usize         vec_len_ = (usize)(new_len); \
+        vec_reserve(vec_v_, (arena), vec_len_); \
+        vec_v_->len = vec_len_; \
+    } while (0)
+
+#define vec_clear(v_ptr) \
+    do \
+    { \
+        (v_ptr)->len = 0; \
+    } while (0)
+
+#define vec_free(v_ptr, arena) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_ = (v_ptr); \
+        if ((arena) == nullptr) \
+        { \
+            free(vec_v_->items); \
+        } \
+        *vec_v_ = (typeof_unqual(*vec_v_)){}; \
+    } while (0)
+
+// === insertion & removal ===
+
+#define vec_push(v_ptr, arena, val) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_ = (v_ptr); \
+        if (vec_v_->len >= vec_v_->cap) \
+        { \
+            usize vec_new_cap_ = \
+                vec_v_->cap == 0 ? VEC_INITIAL_CAP : vec_v_->cap * 2; \
+            vec_v_->items = (typeof(vec_v_->items))vec_grow_impl( \
+                (arena), \
+                vec_v_->items, \
+                vec_v_->cap, \
+                vec_new_cap_, \
+                sizeof(*vec_v_->items), \
+                alignof(typeof_unqual(*vec_v_->items)) \
+            ); \
+            vec_v_->cap = vec_new_cap_; \
+        } \
+        vec_v_->items[vec_v_->len++] = (val); \
+    } while (0)
+
+#define vec_extend(v_ptr, arena, src_ptr, count) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_     = (v_ptr); \
+        usize         vec_count_ = (usize)(count); \
+        if (vec_count_ > 0) \
+        { \
+            vec_reserve(vec_v_, (arena), vec_v_->len + vec_count_); \
+            memcpy( \
+                vec_v_->items + vec_v_->len, \
+                (src_ptr), \
+                vec_count_ * sizeof(*vec_v_->items) \
+            ); \
+            vec_v_->len += vec_count_; \
+        } \
+    } while (0)
+
+#define vec_pop(v_ptr) \
+    do \
+    { \
+        (v_ptr)->len--; \
+    } while (0)
+
+#define vec_swap_remove(v_ptr, idx) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_   = (v_ptr); \
+        usize         vec_idx_ = (usize)(idx); \
+        vec_v_->len--; \
+        if (vec_idx_ != vec_v_->len) \
+        { \
+            vec_v_->items[vec_idx_] = vec_v_->items[vec_v_->len]; \
+        } \
+    } while (0)
+
+#define vec_ordered_remove(v_ptr, idx) \
+    do \
+    { \
+        typeof(v_ptr) vec_v_   = (v_ptr); \
+        usize         vec_idx_ = (usize)(idx); \
+        usize         vec_rem_ = vec_v_->len - vec_idx_ - 1; \
+        if (vec_rem_ > 0) \
+        { \
+            memmove( \
+                vec_v_->items + vec_idx_, \
+                vec_v_->items + vec_idx_ + 1, \
+                vec_rem_ * sizeof(*vec_v_->items) \
+            ); \
+        } \
+        vec_v_->len--; \
+    } while (0)
