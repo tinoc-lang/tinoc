@@ -1,0 +1,746 @@
+#ifndef TINOC_UNITY_BUILD
+#include "diag.h"
+#include "term.h"
+#endif
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static const char *diag_path   = "<input>";
+static const char *diag_source = nullptr;
+
+void diag_set_source(const char *path, const char *source)
+{
+    diag_path   = (path != nullptr && path[0] != '\0') ? path : "<input>";
+    diag_source = source;
+}
+
+Span span_make(const char *loc, u32 len)
+{
+    return (Span){ .loc = loc, .len = len };
+}
+
+Span span_join(Span start, Span end)
+{
+    if (start.loc == nullptr)
+    {
+        return end;
+    }
+    if (end.loc == nullptr || end.loc < start.loc)
+    {
+        return start;
+    }
+
+    u32 total = (u32)(end.loc - start.loc) + end.len;
+    return (Span){ .loc = start.loc, .len = total };
+}
+
+static const char *stage_name(DiagStage stage)
+{
+    switch (stage)
+    {
+        case DIAG_LEX:
+            return "LEX";
+        case DIAG_PARSE:
+            return "PARSE";
+        case DIAG_SEMA:
+            return "SEMA";
+        case DIAG_TYPE:
+            return "TYPE";
+        case DIAG_CODEGEN:
+            return "CODEGEN";
+    }
+    return "ERROR";
+}
+
+static u32 digit_count(u32 n)
+{
+    u32 d = 1;
+    while (n >= 10)
+    {
+        n /= 10;
+        d++;
+    }
+    return d;
+}
+
+static void print_spaces(u32 count)
+{
+    for (u32 i = 0; i < count; i++)
+    {
+        (void)fputc(' ', stderr);
+    }
+}
+
+static void print_repeat(const char *glyph, u32 count)
+{
+    for (u32 i = 0; i < count; i++)
+    {
+        (void)fputs(glyph, stderr);
+    }
+}
+
+static void print_rail_bar(u32 gutter_w, const char *dim, const char *reset)
+{
+    print_spaces(gutter_w + 1);
+    (void)fprintf(stderr, "%s│%s ", dim, reset);
+}
+
+static bool has_valid_span(Span sp, const char *src, const char *src_end)
+{
+    return src != nullptr && sp.loc != nullptr && sp.loc >= src &&
+           sp.loc <= src_end;
+}
+
+static u32 locate_line(
+    const char  *src,
+    const char  *target,
+    const char **out_start,
+    const char **out_end
+)
+{
+    const char *ls = target;
+    while (ls > src && ls[-1] != '\n')
+    {
+        ls--;
+    }
+
+    const char *le = target;
+    while (*le != '\0' && *le != '\n')
+    {
+        le++;
+    }
+    if (le > ls && le[-1] == '\r')
+    {
+        le--;
+    }
+
+    u32 line_num = 1;
+    for (const char *p = src; p < ls; p++)
+    {
+        if (*p == '\n')
+        {
+            line_num++;
+        }
+    }
+
+    *out_start = ls;
+    *out_end   = le;
+    return line_num;
+}
+
+static bool find_line_bounds(
+    const char  *src,
+    u32          target_line,
+    const char **out_start,
+    const char **out_end
+)
+{
+    u32         cur = 1;
+    const char *p   = src;
+
+    while (*p != '\0' && cur < target_line)
+    {
+        if (*p == '\n')
+        {
+            cur++;
+        }
+        p++;
+    }
+
+    if (cur != target_line)
+    {
+        return false;
+    }
+
+    const char *le = p;
+    while (*le != '\0' && *le != '\n')
+    {
+        le++;
+    }
+    if (le > p && le[-1] == '\r')
+    {
+        le--;
+    }
+
+    *out_start = p;
+    *out_end   = le;
+    return true;
+}
+
+static u32 count_total_lines(const char *src)
+{
+    u32 lines = 1;
+    for (const char *p = src; *p != '\0'; p++)
+    {
+        if (*p == '\n')
+        {
+            lines++;
+        }
+    }
+    return lines;
+}
+
+static u32 byte_to_vis_col(
+    const char *line_start,
+    const char *line_end,
+    const char *target
+)
+{
+    if (target <= line_start)
+    {
+        return 0;
+    }
+    if (target > line_end)
+    {
+        target = line_end;
+    }
+
+    u32 col = 0;
+    for (const char *p = line_start; p < target; p++)
+    {
+        if (*p == '\t')
+        {
+            col += 4 - (col % 4);
+        }
+        else if (((unsigned char)*p & 0xC0) != 0x80)
+        {
+            col += 1;
+        }
+    }
+    return col;
+}
+
+static void span_vis_range(
+    Span        sp,
+    const char *line_start,
+    const char *line_end,
+    u32        *out_col,
+    u32        *out_len
+)
+{
+    const char *s = sp.loc < line_start ? line_start : sp.loc;
+    const char *e = sp.loc + sp.len;
+    if (e > line_end)
+    {
+        e = line_end;
+    }
+
+    u32 c0 = byte_to_vis_col(line_start, line_end, s);
+    u32 c1 = byte_to_vis_col(line_start, line_end, e);
+
+    *out_col = c0;
+    *out_len = (c1 > c0) ? (c1 - c0) : 1;
+}
+
+static void print_expanded_line(const char *line_start, const char *line_end)
+{
+    u32 col = 0;
+    for (const char *p = line_start; p < line_end; p++)
+    {
+        if (*p == '\t')
+        {
+            u32 pad = 4 - (col % 4);
+            print_spaces(pad);
+            col += pad;
+        }
+        else
+        {
+            (void)fputc(*p, stderr);
+            if (((unsigned char)*p & 0xC0) != 0x80)
+            {
+                col += 1;
+            }
+        }
+    }
+}
+
+static void render_line_annotations(
+    const Diag *diag,
+    u32         gutter_w,
+    bool        has_pri,
+    u32         pri_col,
+    u32         pri_len,
+    bool        has_sec,
+    u32         sec_col,
+    u32         sec_len,
+    const char *bold,
+    const char *red,
+    const char *cyan,
+    const char *dim,
+    const char *reset
+)
+{
+    if (!has_pri && !has_sec)
+    {
+        return;
+    }
+
+    if (has_pri && !has_sec)
+    {
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(pri_col);
+        (void)fputs(bold, stderr);
+        (void)fputs(red, stderr);
+        print_repeat("^", pri_len);
+        if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
+        {
+            (void)fprintf(stderr, " %s", diag->primary_msg);
+        }
+        (void)fputs(reset, stderr);
+        (void)fputc('\n', stderr);
+        return;
+    }
+
+    if (has_sec && !has_pri)
+    {
+        u32 sec_mid = sec_col + (sec_len - 1) / 2;
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(sec_col);
+        (void)fputs(cyan, stderr);
+
+        if (diag->secondary_msg != nullptr && diag->secondary_msg[0] != '\0')
+        {
+            u32 left  = sec_mid - sec_col;
+            u32 right = (sec_col + sec_len) - (sec_mid + 1);
+            print_repeat("─", left);
+            (void)fputs("┬", stderr);
+            print_repeat("─", right);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+
+            print_rail_bar(gutter_w, dim, reset);
+            print_spaces(sec_mid);
+            (void)fputs(cyan, stderr);
+            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+        }
+        else
+        {
+            print_repeat("─", sec_len);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+        }
+        return;
+    }
+
+    // Both primary and secondary spans appear on the same line
+    u32  sec_mid = sec_col + (sec_len - 1) / 2;
+    bool has_smsg =
+        diag->secondary_msg != nullptr && diag->secondary_msg[0] != '\0';
+    bool has_pmsg =
+        diag->primary_msg != nullptr && diag->primary_msg[0] != '\0';
+
+    if (sec_col + sec_len <= pri_col)
+    {
+        u32 gap = pri_col - (sec_col + sec_len);
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(sec_col);
+        (void)fputs(cyan, stderr);
+        if (has_smsg)
+        {
+            u32 left  = sec_mid - sec_col;
+            u32 right = (sec_col + sec_len) - (sec_mid + 1);
+            print_repeat("─", left);
+            (void)fputs("┬", stderr);
+            print_repeat("─", right);
+        }
+        else
+        {
+            print_repeat("─", sec_len);
+        }
+        (void)fputs(reset, stderr);
+
+        print_spaces(gap);
+        (void)fputs(bold, stderr);
+        (void)fputs(red, stderr);
+        print_repeat("^", pri_len);
+        if (has_pmsg)
+        {
+            (void)fprintf(stderr, " %s", diag->primary_msg);
+        }
+        (void)fputs(reset, stderr);
+        (void)fputc('\n', stderr);
+
+        if (has_smsg)
+        {
+            print_rail_bar(gutter_w, dim, reset);
+            print_spaces(sec_mid);
+            (void)fputs(cyan, stderr);
+            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+        }
+        return;
+    }
+
+    if (pri_col + pri_len <= sec_col)
+    {
+        u32 gap = sec_col - (pri_col + pri_len);
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(pri_col);
+        (void)fputs(bold, stderr);
+        (void)fputs(red, stderr);
+        print_repeat("^", pri_len);
+        (void)fputs(reset, stderr);
+
+        print_spaces(gap);
+        (void)fputs(cyan, stderr);
+        if (has_smsg)
+        {
+            u32 left  = sec_mid - sec_col;
+            u32 right = (sec_col + sec_len) - (sec_mid + 1);
+            print_repeat("─", left);
+            (void)fputs("┬", stderr);
+            print_repeat("─", right);
+        }
+        else
+        {
+            print_repeat("─", sec_len);
+        }
+        (void)fputs(reset, stderr);
+
+        if (has_pmsg)
+        {
+            (void)fputs(bold, stderr);
+            (void)fputs(red, stderr);
+            (void)fprintf(stderr, " %s", diag->primary_msg);
+            (void)fputs(reset, stderr);
+        }
+        (void)fputc('\n', stderr);
+
+        if (has_smsg)
+        {
+            print_rail_bar(gutter_w, dim, reset);
+            print_spaces(sec_mid);
+            (void)fputs(cyan, stderr);
+            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+        }
+        return;
+    }
+
+    // Overlapping spans fallback
+    print_rail_bar(gutter_w, dim, reset);
+    print_spaces(pri_col);
+    (void)fputs(bold, stderr);
+    (void)fputs(red, stderr);
+    print_repeat("^", pri_len);
+    if (has_pmsg)
+    {
+        (void)fprintf(stderr, " %s", diag->primary_msg);
+    }
+    (void)fputs(reset, stderr);
+    (void)fputc('\n', stderr);
+
+    if (has_smsg)
+    {
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(sec_col);
+        (void)fputs(cyan, stderr);
+        (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+        (void)fputs(reset, stderr);
+        (void)fputc('\n', stderr);
+    }
+}
+
+static void render_footer(
+    const Diag *diag,
+    u32         gutter_w,
+    u32         default_fix_line,
+    const char *bold,
+    const char *red,
+    const char *green,
+    const char *cyan,
+    const char *dim,
+    const char *reset
+)
+{
+    bool has_found = diag->found != nullptr && diag->found[0] != '\0';
+    bool has_exp   = diag->expected != nullptr && diag->expected[0] != '\0';
+    bool has_note  = diag->note != nullptr && diag->note[0] != '\0';
+    bool has_fix   = diag->fix_text != nullptr && diag->fix_text[0] != '\0';
+
+    u32 total = (u32)has_found + (u32)has_exp + (u32)has_note + (u32)has_fix;
+    if (total == 0)
+    {
+        print_spaces(gutter_w + 1);
+        (void)fprintf(stderr, "%s╰─%s\n", dim, reset);
+        return;
+    }
+
+    print_spaces(gutter_w + 1);
+    (void)fprintf(stderr, "%s│%s\n", dim, reset);
+
+    u32 idx = 0;
+
+    if (has_found)
+    {
+        bool        last = (++idx == total);
+        const char *arm  = last ? "╰─" : "├─";
+        print_spaces(gutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s%s%s %sfound:%s    %s%s%s\n",
+            dim,
+            arm,
+            reset,
+            bold,
+            reset,
+            red,
+            diag->found,
+            reset
+        );
+    }
+
+    if (has_exp)
+    {
+        bool        last = (++idx == total);
+        const char *arm  = last ? "╰─" : "├─";
+        print_spaces(gutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s%s%s %sexpected:%s %s%s%s\n",
+            dim,
+            arm,
+            reset,
+            bold,
+            reset,
+            green,
+            diag->expected,
+            reset
+        );
+    }
+
+    if (has_note)
+    {
+        bool        last = (++idx == total);
+        const char *arm  = last ? "╰─" : "├─";
+        print_spaces(gutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s%s%s %snote:%s     %s\n",
+            dim,
+            arm,
+            reset,
+            cyan,
+            reset,
+            diag->note
+        );
+    }
+
+    if (has_fix)
+    {
+        bool        last = (++idx == total);
+        const char *arm  = last ? "╰─" : "├─";
+        u32         fl = diag->fix_line > 0 ? diag->fix_line : default_fix_line;
+
+        print_spaces(gutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s%s%s %s%sfix:%s\n",
+            dim,
+            arm,
+            reset,
+            bold,
+            green,
+            reset
+        );
+
+        print_spaces(gutter_w + 4);
+        (void)fprintf(
+            stderr,
+            "%s%*u │%s %s%s%s\n",
+            dim,
+            (int)gutter_w,
+            fl,
+            reset,
+            green,
+            diag->fix_text,
+            reset
+        );
+    }
+}
+
+NORETURN void diag_emit(const Diag *diag)
+{
+    bool        c     = term_has_color(STDERR_FILENO);
+    const char *bold  = term_code(c, ANSI_BOLD);
+    const char *red   = term_code(c, ANSI_RED);
+    const char *green = term_code(c, ANSI_GREEN);
+    const char *dim   = term_code(c, ANSI_DIM);
+    const char *reset = term_code(c, ANSI_RESET);
+    const char *cyan  = c ? "\x1b[36m" : "";
+
+    const char *title =
+        (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
+            ? diag->primary_msg
+            : "compilation failed";
+
+    (void)fprintf(
+        stderr,
+        "%s%serror[%s]%s%s: %s%s\n",
+        bold,
+        red,
+        stage_name(diag->stage),
+        reset,
+        bold,
+        title,
+        reset
+    );
+
+    const char *src     = diag_source;
+    const char *src_end = (src != nullptr) ? (src + strlen(src)) : nullptr;
+
+    bool pri_ok = has_valid_span(diag->primary, src, src_end);
+    bool sec_ok = diag->secondary.len > 0 &&
+                  has_valid_span(diag->secondary, src, src_end);
+
+    if (!pri_ok && !sec_ok)
+    {
+        render_footer(diag, 1, 1, bold, red, green, cyan, dim, reset);
+        exit(1);
+    }
+
+    Span active_pri = pri_ok ? diag->primary : diag->secondary;
+
+    const char *pri_ls   = nullptr;
+    const char *pri_le   = nullptr;
+    u32         pri_line = locate_line(src, active_pri.loc, &pri_ls, &pri_le);
+    u32         pri_col  = 0;
+    u32         pri_len  = 1;
+    span_vis_range(active_pri, pri_ls, pri_le, &pri_col, &pri_len);
+
+    const char *sec_ls   = nullptr;
+    const char *sec_le   = nullptr;
+    u32         sec_line = pri_line;
+    u32         sec_col  = 0;
+    u32         sec_len  = 0;
+
+    if (sec_ok)
+    {
+        sec_line = locate_line(src, diag->secondary.loc, &sec_ls, &sec_le);
+        span_vis_range(diag->secondary, sec_ls, sec_le, &sec_col, &sec_len);
+    }
+
+    u32 total_lines = count_total_lines(src);
+    u32 first_line  = (sec_ok && sec_line < pri_line) ? sec_line : pri_line;
+    u32 last_line   = (sec_ok && sec_line > pri_line) ? sec_line : pri_line;
+
+    u32 ctx_start = (first_line > 1) ? (first_line - 1) : 1;
+    u32 ctx_end   = (last_line < total_lines) ? (last_line + 1) : total_lines;
+
+    u32 max_line = ctx_end;
+    if (diag->fix_line > max_line)
+    {
+        max_line = diag->fix_line;
+    }
+    u32 gutter_w = digit_count(max_line);
+
+    print_spaces(gutter_w + 1);
+    (void)fprintf(
+        stderr,
+        "%s╭─[%s %s%s:%u:%u%s %s]%s\n",
+        dim,
+        reset,
+        bold,
+        diag_path,
+        pri_line,
+        pri_col + 1,
+        reset,
+        dim,
+        reset
+    );
+
+    print_spaces(gutter_w + 1);
+    (void)fprintf(stderr, "%s│%s\n", dim, reset);
+
+    bool elide_gap = (last_line - first_line) > 8;
+
+    for (u32 ln = ctx_start; ln <= ctx_end; ln++)
+    {
+        if (elide_gap && ln == first_line + 2)
+        {
+            print_spaces(gutter_w + 1);
+            (void)fprintf(stderr, "%s┆%s\n", dim, reset);
+            ln = last_line - 2;
+            continue;
+        }
+
+        const char *ls = nullptr;
+        const char *le = nullptr;
+        if (!find_line_bounds(src, ln, &ls, &le))
+        {
+            continue;
+        }
+
+        bool is_pri_line = pri_ok && (ln == pri_line);
+        bool is_sec_line = sec_ok && (ln == sec_line);
+
+        (void)fprintf(
+            stderr,
+            "%s%*u │%s ",
+            (is_pri_line || is_sec_line) ? bold : dim,
+            (int)gutter_w,
+            ln,
+            reset
+        );
+        print_expanded_line(ls, le);
+        (void)fputc('\n', stderr);
+
+        render_line_annotations(
+            diag,
+            gutter_w,
+            is_pri_line,
+            pri_col,
+            pri_len,
+            is_sec_line,
+            sec_col,
+            sec_len,
+            bold,
+            red,
+            cyan,
+            dim,
+            reset
+        );
+    }
+
+    render_footer(diag, gutter_w, pri_line, bold, red, green, cyan, dim, reset);
+    exit(1);
+}
+
+NORETURN void diag_error(DiagStage stage, Span span, const char *fmt, ...)
+{
+    char    buf[512] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    Diag d = {
+        .stage       = stage,
+        .primary     = span,
+        .primary_msg = buf,
+    };
+    diag_emit(&d);
+}
+
+NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
+{
+    char    buf[512] = {};
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    Diag d = {
+        .stage       = stage,
+        .primary_msg = buf,
+    };
+    diag_emit(&d);
+}

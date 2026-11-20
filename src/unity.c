@@ -12,12 +12,14 @@
 // === compiler headers ===
 
 #include "codegen.h"
+#include "diag.h"
 #include "lexer.h"
 #include "parser.h"
 
 // === compiler modules ===
 
 #include "codegen.c"
+#include "diag.c"
 #include "lexer.c"
 #include "main.c"
 #include "parser.c"

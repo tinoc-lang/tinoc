@@ -1,5 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
 #include "codegen.h"
+#include "diag.h"
 #include "lexer.h"
 #include "str.h"
 #endif
@@ -227,7 +228,11 @@ static void gen_expr(StrBuilder *sb, const Node *node)
             }
     }
 
-    error("invalid expression node kind: %d", (int)node->kind);
+    diag_fatal(
+        DIAG_CODEGEN,
+        "invalid expression node kind: %d",
+        (int)node->kind
+    );
 }
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
@@ -263,7 +268,11 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             }
     }
 
-    error("invalid statement node kind: %d", (int)node->kind);
+    diag_fatal(
+        DIAG_CODEGEN,
+        "invalid statement node kind: %d",
+        (int)node->kind
+    );
 }
 
 static void gen_proc(StrBuilder *sb, const Proc *fn)

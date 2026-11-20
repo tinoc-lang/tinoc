@@ -1,4 +1,5 @@
 #ifndef TINOC_UNITY_BUILD
+#include "diag.h"
 #include "parser.h"
 #include "str.h"
 #endif
@@ -74,16 +75,73 @@ static Str tok_str(const Token *tok)
     return (Str){ .ptr = tok->loc, .len = (usize)tok->len };
 }
 
+static Token *expect_punct(Token *tok, const char *op)
+{
+    if (!equal(tok, op))
+    {
+        char found_buf[64] = {};
+        if (tok->kind == TK_EOF)
+        {
+            (void)snprintf(found_buf, sizeof(found_buf), "end of file");
+        }
+        else
+        {
+            (void)snprintf(
+                found_buf,
+                sizeof(found_buf),
+                "'%.*s'",
+                tok->len,
+                tok->loc
+            );
+        }
+
+        char exp_buf[32] = {};
+        (void)snprintf(exp_buf, sizeof(exp_buf), "'%s'", op);
+
+        char msg_buf[64] = {};
+        (void)snprintf(msg_buf, sizeof(msg_buf), "expected '%s'", op);
+
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .primary     = tok_span(tok),
+            .primary_msg = msg_buf,
+            .found       = found_buf,
+            .expected    = exp_buf,
+        };
+        diag_emit(&d);
+    }
+
+    return tok->next;
+}
+
 static Str consume_ident(Token **rest, Token *tok)
 {
     if (tok->kind != TK_IDENT)
     {
-        error_tok(
-            tok,
-            "expected an identifier, got '%.*s'",
-            tok->len,
-            tok->loc
-        );
+        char found_buf[64] = {};
+        if (tok->kind == TK_EOF)
+        {
+            (void)snprintf(found_buf, sizeof(found_buf), "end of file");
+        }
+        else
+        {
+            (void)snprintf(
+                found_buf,
+                sizeof(found_buf),
+                "'%.*s'",
+                tok->len,
+                tok->loc
+            );
+        }
+
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .primary     = tok_span(tok),
+            .primary_msg = "expected an identifier",
+            .found       = found_buf,
+            .expected    = "identifier",
+        };
+        diag_emit(&d);
     }
 
     Str name = tok_str(tok);
@@ -119,14 +177,44 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "return"))
     {
-        Node *node = new_node(arena, ND_RETURN);
-        node->lhs  = expr(arena, &tok, tok->next);
-        *rest      = skip(tok, ";");
+        Span  ret_sp = tok_span(tok);
+        Node *node   = new_node(arena, ND_RETURN);
+        node->lhs    = expr(arena, &tok, tok->next);
+        if (!equal(tok, ";"))
+        {
+            char found_buf[64] = {};
+            if (tok->kind == TK_EOF)
+            {
+                (void)snprintf(found_buf, sizeof(found_buf), "end of file");
+            }
+            else
+            {
+                (void)snprintf(
+                    found_buf,
+                    sizeof(found_buf),
+                    "'%.*s'",
+                    tok->len,
+                    tok->loc
+                );
+            }
+
+            Diag d = {
+                .stage         = DIAG_PARSE,
+                .primary       = tok_span(tok),
+                .primary_msg   = "expected ';' after return expression",
+                .secondary     = ret_sp,
+                .secondary_msg = "while parsing this 'return' statement",
+                .found         = found_buf,
+                .expected      = "';'",
+            };
+            diag_emit(&d);
+        }
+        *rest = tok->next;
         return node;
     }
 
     Node *node = new_unary(arena, ND_EXPR_STMT, expr(arena, &tok, tok));
-    *rest      = skip(tok, ";");
+    *rest      = expect_punct(tok, ";");
     return node;
 }
 
@@ -484,26 +572,45 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
         return node;
     }
 
-    error_tok(tok, "expected an expression");
+    char found_buf[64] = {};
+    if (tok->kind == TK_EOF)
+    {
+        (void)snprintf(found_buf, sizeof(found_buf), "end of file");
+    }
+    else
+    {
+        (
+            void
+        )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
+    }
+
+    Diag d = {
+        .stage       = DIAG_PARSE,
+        .primary     = tok_span(tok),
+        .primary_msg = "expected an expression",
+        .found       = found_buf,
+        .expected    = "literal, identifier, or '('",
+    };
+    diag_emit(&d);
 }
 
 // proc_def = "proc" ident "(" ")" (":" ident)? compound_stmt
 static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
 {
-    Token *proc_tok = tok;
-    tok             = skip(tok, "proc");
+    Span proc_sp = tok_span(tok);
+    tok          = expect_punct(tok, "proc");
 
     Proc *fn = arena_push_array(arena, Proc, 1);
     fn->name = consume_ident(&tok, tok);
 
-    tok = skip(tok, "(");
-    tok = skip(tok, ")");
+    tok = expect_punct(tok, "(");
+    tok = expect_punct(tok, ")");
 
-    Token *ret_tok = proc_tok;
+    Span ret_sp = proc_sp;
     if (equal(tok, ":"))
     {
         tok          = tok->next;
-        ret_tok      = tok;
+        ret_sp       = tok_span(tok);
         fn->ret_type = consume_ident(&tok, tok);
     }
     else
@@ -514,7 +621,26 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     if (str_eq_cstr(fn->name, "main") && !str_eq_cstr(fn->ret_type, "c_int") &&
         !str_eq_cstr(fn->ret_type, "i32"))
     {
-        error_tok(ret_tok, "'main' must return 'c_int' or 'i32' in p1");
+        char found_buf[64] = {};
+        (void)snprintf(
+            found_buf,
+            sizeof(found_buf),
+            "'%.*s'",
+            (int)fn->ret_type.len,
+            fn->ret_type.ptr
+        );
+
+        Diag d = {
+            .stage         = DIAG_PARSE,
+            .primary       = ret_sp,
+            .primary_msg   = "invalid return type for 'main' in p1",
+            .secondary     = proc_sp,
+            .secondary_msg = "in entry point procedure 'main'",
+            .found         = found_buf,
+            .expected      = "'c_int' or 'i32'",
+            .fix_text      = "proc main(): c_int",
+        };
+        diag_emit(&d);
     }
 
     fn->body = compound_stmt(arena, &tok, tok);

@@ -1,9 +1,9 @@
 #ifndef TINOC_UNITY_BUILD
 #include "arena.h"
 #include "codegen.h"
+#include "diag.h"
 #include "lexer.h"
 #include "parser.h"
-#include "types.h"
 #endif
 
 #include <errno.h>
@@ -70,6 +70,10 @@ int main(int argc, char **argv)
     {
         source = read_file(&arena, argv[1]);
     }
+
+    const char *diag_file =
+        (argc >= 3 && strcmp(argv[1], "-e") == 0) ? "<eval>" : argv[1];
+    diag_set_source(diag_file, source);
 
     Token *tok   = lexme(&arena, source);
     Proc  *procs = parse(&arena, tok);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena.h"
+#include "diag.h"
 #include "types.h"
 
 typedef enum
@@ -38,6 +39,8 @@ void error_tok(const Token *tok, const char *fmt, ...);
 NODISCARD bool equal(const Token *tok, const char *op);
 
 Token *skip(Token *tok, const char *op);
+
+NODISCARD Span tok_span(const Token *tok);
 
 NODISCARD i64 get_number(const Token *tok);
 

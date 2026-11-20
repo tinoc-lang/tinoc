@@ -1,137 +1,51 @@
 #ifndef TINOC_UNITY_BUILD
+#include "diag.h"
 #include "lexer.h"
 #include "str.h"
-#include "term.h"
 #endif
 
 #include <ctype.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
-static const char *current_input = nullptr;
+Span tok_span(const Token *tok)
+{
+    return span_make(tok->loc, (u32)tok->len);
+}
 
 NORETURN void error(const char *fmt, ...)
 {
-    bool    c = term_has_color(STDERR_FILENO);
+    char    buf[512] = {};
     va_list ap;
     va_start(ap, fmt);
-    (void)fprintf(
-        stderr,
-        "%s%serror:%s ",
-        term_code(c, ANSI_BOLD),
-        term_code(c, ANSI_RED),
-        term_code(c, ANSI_RESET)
-    );
-    (void)vfprintf(stderr, fmt, ap);
-    (void)fprintf(stderr, "\n");
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
-    exit(1);
-}
 
-NORETURN [[gnu::format(printf, 2, 0)]]
-static void verror_at(const char *loc, const char *fmt, va_list ap)
-{
-    bool c = term_has_color(STDERR_FILENO);
-
-    if (current_input != nullptr && loc >= current_input)
-    {
-        const char *line_start = loc;
-        while (line_start > current_input && line_start[-1] != '\n')
-        {
-            line_start--;
-        }
-
-        const char *line_end = loc;
-        while (*line_end != '\0' && *line_end != '\n')
-        {
-            line_end++;
-        }
-
-        u32 line_num = 1;
-        for (const char *scan = current_input; scan < line_start; scan++)
-        {
-            if (*scan == '\n')
-            {
-                line_num++;
-            }
-        }
-
-        int col      = (int)(loc - line_start);
-        int line_len = (int)(line_end - line_start);
-
-        char num_buf[16] = {};
-        int  gutter_w    = snprintf(num_buf, sizeof(num_buf), "%u", line_num);
-
-        (void)fprintf(
-            stderr,
-            "%s%serror:%s %s%u:%d:%s ",
-            term_code(c, ANSI_BOLD),
-            term_code(c, ANSI_RED),
-            term_code(c, ANSI_RESET),
-            term_code(c, ANSI_BOLD),
-            line_num,
-            col + 1,
-            term_code(c, ANSI_RESET)
-        );
-        (void)vfprintf(stderr, fmt, ap);
-        (void)fprintf(stderr, "\n");
-
-        (void)fprintf(
-            stderr,
-            "  %s%*u │%s %.*s\n",
-            term_code(c, ANSI_DIM),
-            gutter_w,
-            line_num,
-            term_code(c, ANSI_RESET),
-            line_len,
-            line_start
-        );
-        (void)fprintf(
-            stderr,
-            "  %s%*s │%s %*s%s%s^%s\n",
-            term_code(c, ANSI_DIM),
-            gutter_w,
-            "",
-            term_code(c, ANSI_RESET),
-            col,
-            "",
-            term_code(c, ANSI_BOLD),
-            term_code(c, ANSI_GREEN),
-            term_code(c, ANSI_RESET)
-        );
-        va_end(ap);
-        exit(1);
-    }
-
-    (void)fprintf(
-        stderr,
-        "%s%serror:%s ",
-        term_code(c, ANSI_BOLD),
-        term_code(c, ANSI_RED),
-        term_code(c, ANSI_RESET)
-    );
-    (void)vfprintf(stderr, fmt, ap);
-    (void)fprintf(stderr, "\n");
-    va_end(ap);
-    exit(1);
+    diag_fatal(DIAG_LEX, "%s", buf);
 }
 
 NORETURN void error_at(const char *loc, const char *fmt, ...)
 {
+    char    buf[512] = {};
     va_list ap;
     va_start(ap, fmt);
-    verror_at(loc, fmt, ap);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    diag_error(DIAG_LEX, span_make(loc, 1), "%s", buf);
 }
 
 NORETURN void error_tok(const Token *tok, const char *fmt, ...)
 {
+    char    buf[512] = {};
     va_list ap;
     va_start(ap, fmt);
-    verror_at(tok->loc, fmt, ap);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    diag_error(DIAG_LEX, tok_span(tok), "%s", buf);
 }
 
 bool equal(const Token *tok, const char *op)
@@ -378,8 +292,6 @@ new_token(Arena *arena, TokenKind kind, const char *start, const char *end)
 
 Token *lexme(Arena *arena, const char *p)
 {
-    current_input = p;
-
     Token  head = {};
     Token *cur  = &head;
 
@@ -411,7 +323,13 @@ Token *lexme(Arena *arena, const char *p)
             }
             if (*p == '\0')
             {
-                error_at(start, "unclosed block comment");
+                Diag d = {
+                    .stage       = DIAG_LEX,
+                    .primary     = span_make(start, 2),
+                    .primary_msg = "unclosed block comment",
+                    .expected    = "'*/' before end of file",
+                };
+                diag_emit(&d);
             }
             p += 2;
             continue;
@@ -484,8 +402,15 @@ Token *lexme(Arena *arena, const char *p)
 
             if (*p != '"')
             {
-                error_at(start, "unclosed string literal");
+                Diag d = {
+                    .stage       = DIAG_LEX,
+                    .primary     = span_make(start, (u32)(p - start)),
+                    .primary_msg = "unclosed string literal",
+                    .expected    = "closing '\"'",
+                };
+                diag_emit(&d);
             }
+
             p++;
 
             cur = cur->next = new_token(arena, TK_STR, start, p);
