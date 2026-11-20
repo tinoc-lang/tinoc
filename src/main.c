@@ -72,8 +72,8 @@ int main(int argc, char **argv)
     }
 
     Token *tok   = lexme(&arena, source);
-    Node  *ast   = parse(&arena, tok);
-    Str    c_src = codegen(&arena, ast);
+    Proc  *procs = parse(&arena, tok);
+    Str    c_src = codegen(&arena, procs);
 
     (void)fwrite(c_src.ptr, 1, c_src.len, stdout);
 

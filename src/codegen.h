@@ -4,5 +4,5 @@
 #include "parser.h"
 #include "types.h"
 
-// Emits a complete C source program for `root` into `arena`.
-Str codegen(Arena *arena, const Node *root);
+// Emits a complete C source program for `procs` into `arena`.
+Str codegen(Arena *arena, const Proc *procs);

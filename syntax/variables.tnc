@@ -1,6 +1,9 @@
+proc main(): c_int
+{
 let x = 123;
 mut y = 'A';
 const Z = "Hello";
 y = 'B';
 
 // for now no types
+}
