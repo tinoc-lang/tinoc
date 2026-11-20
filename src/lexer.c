@@ -108,20 +108,17 @@ int get_number(const Token *tok)
     return tok->val;
 }
 
-static Token *new_token(TokenKind kind, const char *start, const char *end)
+static Token *
+new_token(Arena *arena, TokenKind kind, const char *start, const char *end)
 {
-    Token *tok = (Token *)calloc(1, sizeof(Token));
-    if (tok == nullptr)
-    {
-        error("out of memory");
-    }
-    tok->kind = kind;
-    tok->loc  = start;
-    tok->len  = (int)(end - start);
+    Token *tok = arena_push_array(arena, Token, 1);
+    tok->kind  = kind;
+    tok->loc   = start;
+    tok->len   = (int)(end - start);
     return tok;
 }
 
-Token *lexme(const char *p)
+Token *lexme(Arena *arena, const char *p)
 {
     current_input = p;
 
@@ -143,14 +140,14 @@ Token *lexme(const char *p)
             long        val     = strtol(p, &end_ptr, 10);
             p                   = end_ptr;
 
-            cur = cur->next = new_token(TK_NUM, q, p);
+            cur = cur->next = new_token(arena, TK_NUM, q, p);
             cur->val        = (int)val;
             continue;
         }
 
-        if (*p == '+' || *p == '-')
+        if (strchr("+-*/()", *p) != nullptr)
         {
-            cur = cur->next = new_token(TK_PUNCT, p, p + 1);
+            cur = cur->next = new_token(arena, TK_PUNCT, p, p + 1);
             p++;
             continue;
         }
@@ -158,6 +155,6 @@ Token *lexme(const char *p)
         error_at(p, "invalid token: '%c'", *p);
     }
 
-    cur->next = new_token(TK_EOF, p, p);
+    cur->next = new_token(arena, TK_EOF, p, p);
     return head.next;
 }

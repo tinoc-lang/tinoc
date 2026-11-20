@@ -1,6 +1,8 @@
 #ifndef TINOC_UNITY_BUILD
 #include "arena.h"
+#include "codegen.h"
 #include "lexer.h"
+#include "parser.h"
 #include "types.h"
 #endif
 
@@ -69,31 +71,11 @@ int main(int argc, char **argv)
         source = read_file(&arena, argv[1]);
     }
 
-    Token *tok = lexme(source);
+    Token *tok   = lexme(&arena, source);
+    Node  *ast   = parse(&arena, tok);
+    Str    c_src = codegen(&arena, ast);
 
-    (void)printf("int main(void)\n");
-    (void)printf("{\n");
-    (void)printf("\tint sum = %d", get_number(tok));
-    tok = tok->next;
-
-    while (tok->kind != TK_EOF)
-    {
-        if (equal(tok, "+"))
-        {
-            tok = skip(tok, "+");
-            (void)printf(" + %d", get_number(tok));
-            tok = tok->next;
-            continue;
-        }
-
-        tok = skip(tok, "-");
-        (void)printf(" - %d", get_number(tok));
-        tok = tok->next;
-    }
-
-    (void)printf(";\n");
-    (void)printf("\treturn sum;\n");
-    (void)printf("}\n");
+    (void)fwrite(c_src.ptr, 1, c_src.len, stdout);
 
     arena_destroy(&arena);
     return 0;

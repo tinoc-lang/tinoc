@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arena.h"
 #include "types.h"
 
 typedef enum
@@ -41,5 +42,5 @@ Token *skip(Token *tok, const char *s);
 // Ensures that the current token is TK_NUM and returns its value.
 int get_number(const Token *tok);
 
-// Tokenizes `p` and returns a linked list of tokens.
-Token *lexme(const char *p);
+// Tokenizes `p` into `arena` and returns a linked list of tokens.
+Token *lexme(Arena *arena, const char *p);
