@@ -41,51 +41,75 @@ typedef enum
     ND_BOOL, // Boolean literal (true / false)
     ND_NULL, // nullptr
 
+    // Postfix
+    ND_FIELD, // expr.ident
+    ND_CALL,  // expr(arg1, arg2, ...)
+
     // Names & storage
     ND_IDENT,    // Variable / identifier reference
     ND_VAR_DECL, // let / mut / const declaration
-    ND_ASSIGN,   // Assignment statement (for now)
+    ND_ASSIGN,   // Assignment statement
 
-    // Statements
-    ND_RETURN,    // return stmt
+    // Statements & control flow
+    ND_RETURN,    // return expr? ;
     ND_EXPR_STMT, // Expression stmt
     ND_BLOCK,     // { ... }
+    ND_IF,        // if cond { ... } else ...
+    ND_WHILE,     // while cond { ... }
+    ND_BREAK,     // break;
+    ND_CONTINUE,  // continue;
 } NodeKind;
 
 typedef struct Node Node;
 
 struct Node
 {
-    NodeKind kind;     // Node kind
-    Node    *next;     // Next statement in block
-    Node    *lhs;      // Left-hand side (or target for assign)
-    Node    *rhs;      // Right-hand side
-    Node    *body;     // Statement list if kind == ND_BLOCK
-    Node    *init;     // Initializer expression for ND_VAR_DECL
+    NodeKind kind;        // Node kind
+    Node    *next;        // Next statement in block or next arg in call
+    Node    *lhs;         // Left-hand side / target / callee / object
+    Node    *rhs;         // Right-hand side
+    Node    *body;        // Statement list (ND_BLOCK) or loop body (ND_WHILE)
+    Node    *init;        // Initializer expression for ND_VAR_DECL
+    Node    *args;        // Argument list for ND_CALL
+    Node    *cond;        // Condition expression for ND_IF / ND_WHILE
+    Node    *then_branch; // Then block for ND_IF
+    Node    *else_branch; // Optional else block or chained ND_IF
 
-    i64  val;          // Value if kind == ND_NUM or ND_CHAR
-    Str  str;          // Value if kind == ND_STR
-    Str  name;         // Identifier name (ND_IDENT / ND_VAR_DECL)
-    Str  annot_type;   // Explicit type annotation (empty if inferred)
+    i64 val;        // Value if kind == ND_NUM or ND_CHAR
+    Str str;        // Value if kind == ND_STR
+    Str name;       // Identifier / field name (ND_IDENT, ND_VAR_DECL, ND_FIELD)
+    Str annot_type; // Explicit type annotation (empty if inferred)
 
-    bool bool_val;     // Value if kind == ND_BOOL
-    bool is_mut;       // true for `mut` declarations
-    bool is_const;     // true for `const` declarations
+    bool bool_val; // Value if kind == ND_BOOL
+    bool is_mut;   // true for `mut` declarations
+    bool is_const; // true for `const` declarations
 
-    Type *ty;          // Resolved type (filled by semantic analysis)
-    Span  span;        // Source span for diagnostics
+    Type *ty;   // Resolved type (filled by semantic analysis)
+    Span  span; // Source span for diagnostics
+};
+
+typedef struct Param Param;
+
+struct Param
+{
+    Param *next;
+    Str    name;
+    Str    type_name;
+    Type  *ty;
+    Span   span;
 };
 
 typedef struct Proc Proc;
 
 struct Proc
 {
-    Proc *next;     // Next procedure in translation unit
-    Str   name;     // Procedure name
-    Str   ret_type; // Return type name (as written)
-    Type *ret_ty;   // Resolved return type (filled by sema)
-    Node *body;     // ND_BLOCK body
-    Span  span;     // Source span of the procedure
+    Proc  *next;     // Next procedure in translation unit
+    Str    name;     // Procedure name
+    Param *params;   // Parameter list
+    Str    ret_type; // Return type name (as written)
+    Type  *ret_ty;   // Resolved return type (filled by sema)
+    Node  *body;     // ND_BLOCK body
+    Span   span;     // Source span of the procedure
 };
 
 // Parses a token stream into a list of procedures allocated in `arena`.
