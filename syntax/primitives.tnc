@@ -1,0 +1,28 @@
+proc main(): c_int
+{
+    const A: i8 = -10;
+    const B: i16 = 300;
+    let c: i32 = 1000;
+    let d: i64 = 9000000000;
+    let e: isize = -42;
+
+    let f: u8 = 255;
+    let g: u16 = 65000;
+    let h: u32 = 4000000000;
+    let k: u64 = 100;
+    let m: usize = 5;
+
+    const PI: f64 = 3.14159;
+    mut ratio: f32 = 2.0;
+    ratio = ratio + 0.5;
+
+    let name: str = "Tinoc";
+    mut cname: c_str = "Tinoc";
+    let empty: c_str = nullptr;
+
+    if name == "Tinoc" and name.len == m and cname != empty and ratio > 2.0
+    {
+        return 0;
+    }
+    return 1;
+}

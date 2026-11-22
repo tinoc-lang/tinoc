@@ -6,6 +6,9 @@
 #include "type.h"
 #endif
 
+#include <stdio.h>
+#include <string.h>
+
 static Str map_c_type_from_ty(const Type *ty)
 {
     if (ty == nullptr)
@@ -21,18 +24,34 @@ static Str map_c_type_from_ty(const Type *ty)
             return STR_LIT("bool");
         case TY_CHAR:
             return STR_LIT("char");
+        case TY_I8:
+            return STR_LIT("int8_t");
+        case TY_I16:
+            return STR_LIT("int16_t");
         case TY_I32:
             return STR_LIT("int32_t");
         case TY_I64:
             return STR_LIT("int64_t");
+        case TY_ISIZE:
+            return STR_LIT("ptrdiff_t");
+        case TY_U8:
+            return STR_LIT("uint8_t");
+        case TY_U16:
+            return STR_LIT("uint16_t");
         case TY_U32:
             return STR_LIT("uint32_t");
         case TY_U64:
             return STR_LIT("uint64_t");
         case TY_USIZE:
             return STR_LIT("size_t");
+        case TY_F32:
+            return STR_LIT("float");
+        case TY_F64:
+            return STR_LIT("double");
         case TY_STR:
             return STR_LIT("str_t");
+        case TY_CSTR:
+            return STR_LIT("const char *");
         case TY_NULL:
             return STR_LIT("void *");
         default:
@@ -166,7 +185,8 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
             {
                 if (node->ty != nullptr)
                 {
-                    if (node->ty->kind == TY_U32)
+                    if (node->ty->kind == TY_U8 || node->ty->kind == TY_U16 ||
+                        node->ty->kind == TY_U32)
                     {
                         sb_append_fmt(
                             sb,
@@ -184,7 +204,7 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                         );
                         return;
                     }
-                    if (node->ty->kind == TY_I64)
+                    if (node->ty->kind == TY_I64 || node->ty->kind == TY_ISIZE)
                     {
                         sb_append_fmt(sb, "%lldLL", (long long)node->val);
                         return;
@@ -201,6 +221,22 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                 }
                 return;
             }
+        case ND_FLOAT:
+            {
+                char buf[64] = {};
+                (void)snprintf(buf, sizeof(buf), "%.17g", node->fval);
+                sb_append_cstr(sb, buf);
+                if (strchr(buf, '.') == nullptr &&
+                    strchr(buf, 'e') == nullptr && strchr(buf, 'E') == nullptr)
+                {
+                    sb_append_cstr(sb, ".0");
+                }
+                if (node->ty != nullptr && node->ty->kind == TY_F32)
+                {
+                    sb_append_char(sb, 'f');
+                }
+                return;
+            }
         case ND_CHAR:
             {
                 gen_char_lit(sb, (u8)node->val);
@@ -208,7 +244,12 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
             }
         case ND_STR:
             {
-                sb_append_cstr(sb, "(str_t){ .ptr = ");
+                if (node->ty != nullptr && node->ty->kind == TY_CSTR)
+                {
+                    sb_append_escaped_cstr(sb, node->str);
+                    return;
+                }
+                sb_append_cstr(sb, "(str_t){ .ptr = (const uint8_t *)");
                 sb_append_escaped_cstr(sb, node->str);
                 sb_append_fmt(sb, ", .len = %zu }", (size_t)node->str.len);
                 return;
@@ -393,11 +434,18 @@ static bool type_supports_c23_constexpr(const Type *ty)
     {
         case TY_BOOL:
         case TY_CHAR:
+        case TY_I8:
+        case TY_I16:
         case TY_I32:
         case TY_I64:
+        case TY_ISIZE:
+        case TY_U8:
+        case TY_U16:
         case TY_U32:
         case TY_U64:
         case TY_USIZE:
+        case TY_F32:
+        case TY_F64:
         case TY_NULL:
             return true;
         default:
@@ -413,8 +461,9 @@ static void gen_var_decl_head(
     bool        is_mut
 )
 {
-    bool is_ptr = ty != nullptr && ty->kind == TY_NULL;
-    Str  c_ty   = map_c_type_from_ty(ty);
+    bool is_ptr = ty != nullptr && (ty->kind == TY_NULL || ty->kind == TY_CSTR);
+
+    Str c_ty = map_c_type_from_ty(ty);
 
     if (is_const && type_supports_c23_constexpr(ty))
     {
@@ -477,7 +526,21 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 sb_append_cstr(sb, " = ");
                 if (node->init != nullptr)
                 {
-                    gen_expr_top(sb, node->init);
+                    if (node->ty != nullptr && node->ty->kind == TY_STR &&
+                        node->init->kind == ND_STR)
+                    {
+                        sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
+                        sb_append_escaped_cstr(sb, node->init->str);
+                        sb_append_fmt(
+                            sb,
+                            ", .len = %zu }",
+                            (size_t)node->init->str.len
+                        );
+                    }
+                    else
+                    {
+                        gen_expr_top(sb, node->init);
+                    }
                 }
                 else
                 {
@@ -668,7 +731,7 @@ Str codegen(Arena *arena, const Proc *procs)
     sb_append_cstr(&sb, "#include <stdint.h>\n");
     sb_append_cstr(&sb, "#include <string.h>\n\n");
     sb_append_cstr(&sb, "typedef struct {\n");
-    sb_append_cstr(&sb, "    const char *ptr;\n");
+    sb_append_cstr(&sb, "    const uint8_t *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
     sb_append_cstr(&sb, "} str_t;\n\n");
     sb_append_cstr(&sb, "static inline bool tinoc_str_eq(str_t a, str_t b)\n");
