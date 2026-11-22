@@ -3,19 +3,25 @@
 #include "type.h"
 #endif
 
-#include <string.h>
-
 // === singleton definitions ===
 
 Type ty_void  = { .kind = TY_VOID };
 Type ty_bool  = { .kind = TY_BOOL };
 Type ty_char  = { .kind = TY_CHAR };
+Type ty_i8    = { .kind = TY_I8 };
+Type ty_i16   = { .kind = TY_I16 };
 Type ty_i32   = { .kind = TY_I32 };
 Type ty_i64   = { .kind = TY_I64 };
+Type ty_isize = { .kind = TY_ISIZE };
+Type ty_u8    = { .kind = TY_U8 };
+Type ty_u16   = { .kind = TY_U16 };
 Type ty_u32   = { .kind = TY_U32 };
 Type ty_u64   = { .kind = TY_U64 };
 Type ty_usize = { .kind = TY_USIZE };
+Type ty_f32   = { .kind = TY_F32 };
+Type ty_f64   = { .kind = TY_F64 };
 Type ty_str   = { .kind = TY_STR };
+Type ty_cstr  = { .kind = TY_CSTR };
 Type ty_null  = { .kind = TY_NULL };
 Type ty_error = { .kind = TY_ERROR };
 
@@ -34,18 +40,34 @@ const char *ty_name(const Type *ty)
             return "bool";
         case TY_CHAR:
             return "char";
+        case TY_I8:
+            return "i8";
+        case TY_I16:
+            return "i16";
         case TY_I32:
             return "i32";
         case TY_I64:
             return "i64";
+        case TY_ISIZE:
+            return "isize";
+        case TY_U8:
+            return "u8";
+        case TY_U16:
+            return "u16";
         case TY_U32:
             return "u32";
         case TY_U64:
             return "u64";
         case TY_USIZE:
             return "usize";
+        case TY_F32:
+            return "f32";
+        case TY_F64:
+            return "f64";
         case TY_STR:
             return "str";
+        case TY_CSTR:
+            return "c_str";
         case TY_NULL:
             return "nullptr";
         case TY_ERROR:
@@ -69,6 +91,14 @@ Type *ty_from_name(Str name)
     {
         return &ty_char;
     }
+    if (str_eq_cstr(name, "i8"))
+    {
+        return &ty_i8;
+    }
+    if (str_eq_cstr(name, "i16"))
+    {
+        return &ty_i16;
+    }
     if (str_eq_cstr(name, "i32") || str_eq_cstr(name, "c_int"))
     {
         return &ty_i32;
@@ -76,6 +106,18 @@ Type *ty_from_name(Str name)
     if (str_eq_cstr(name, "i64"))
     {
         return &ty_i64;
+    }
+    if (str_eq_cstr(name, "isize"))
+    {
+        return &ty_isize;
+    }
+    if (str_eq_cstr(name, "u8"))
+    {
+        return &ty_u8;
+    }
+    if (str_eq_cstr(name, "u16"))
+    {
+        return &ty_u16;
     }
     if (str_eq_cstr(name, "u32"))
     {
@@ -89,9 +131,21 @@ Type *ty_from_name(Str name)
     {
         return &ty_usize;
     }
+    if (str_eq_cstr(name, "f32"))
+    {
+        return &ty_f32;
+    }
+    if (str_eq_cstr(name, "f64"))
+    {
+        return &ty_f64;
+    }
     if (str_eq_cstr(name, "str"))
     {
         return &ty_str;
+    }
+    if (str_eq_cstr(name, "c_str"))
+    {
+        return &ty_cstr;
     }
 
     return nullptr;
