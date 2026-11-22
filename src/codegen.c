@@ -146,12 +146,51 @@ static const char *binary_op_str(NodeKind kind)
     }
 }
 
+static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens);
+
 static void gen_expr(StrBuilder *sb, const Node *node)
+{
+    gen_expr_opt(sb, node, true);
+}
+
+static void gen_expr_top(StrBuilder *sb, const Node *node)
+{
+    gen_expr_opt(sb, node, false);
+}
+
+static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
 {
     switch (node->kind)
     {
         case ND_NUM:
             {
+                if (node->ty != nullptr)
+                {
+                    if (node->ty->kind == TY_U32)
+                    {
+                        sb_append_fmt(
+                            sb,
+                            "%lluU",
+                            (unsigned long long)(u64)node->val
+                        );
+                        return;
+                    }
+                    if (node->ty->kind == TY_U64 || node->ty->kind == TY_USIZE)
+                    {
+                        sb_append_fmt(
+                            sb,
+                            "%lluULL",
+                            (unsigned long long)(u64)node->val
+                        );
+                        return;
+                    }
+                    if (node->ty->kind == TY_I64)
+                    {
+                        sb_append_fmt(sb, "%lldLL", (long long)node->val);
+                        return;
+                    }
+                }
+
                 if (node->val >= 0 && node->val <= 2147483647LL)
                 {
                     sb_append_fmt(sb, "%lld", (long long)node->val);
@@ -191,23 +230,82 @@ static void gen_expr(StrBuilder *sb, const Node *node)
             }
         case ND_NEG:
             {
-                sb_append_cstr(sb, "(-");
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '-');
                 gen_expr(sb, node->lhs);
-                sb_append_char(sb, ')');
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
                 return;
             }
         case ND_NOT:
             {
-                sb_append_cstr(sb, "(!");
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '!');
                 gen_expr(sb, node->lhs);
-                sb_append_char(sb, ')');
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
                 return;
             }
         case ND_BITNOT:
             {
-                sb_append_cstr(sb, "(~");
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '~');
                 gen_expr(sb, node->lhs);
-                sb_append_char(sb, ')');
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
+                return;
+            }
+        case ND_EQ:
+        case ND_NE:
+            {
+                if (node->lhs->ty != nullptr && node->lhs->ty->kind == TY_STR)
+                {
+                    if (node->kind == ND_NE)
+                    {
+                        if (parens)
+                        {
+                            sb_append_char(sb, '(');
+                        }
+                        sb_append_char(sb, '!');
+                    }
+                    sb_append_cstr(sb, "tinoc_str_eq(");
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ", ");
+                    gen_expr_top(sb, node->rhs);
+                    sb_append_char(sb, ')');
+                    if (node->kind == ND_NE && parens)
+                    {
+                        sb_append_char(sb, ')');
+                    }
+                    return;
+                }
+                const char *op = binary_op_str(node->kind);
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                gen_expr(sb, node->lhs);
+                sb_append_cstr(sb, op);
+                gen_expr(sb, node->rhs);
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
                 return;
             }
         case ND_ADD:
@@ -224,17 +322,21 @@ static void gen_expr(StrBuilder *sb, const Node *node)
         case ND_LE:
         case ND_GT:
         case ND_GE:
-        case ND_EQ:
-        case ND_NE:
         case ND_LOGAND:
         case ND_LOGOR:
             {
                 const char *op = binary_op_str(node->kind);
-                sb_append_char(sb, '(');
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
                 gen_expr(sb, node->lhs);
                 sb_append_cstr(sb, op);
                 gen_expr(sb, node->rhs);
-                sb_append_char(sb, ')');
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
                 return;
             }
         case ND_FIELD:
@@ -254,7 +356,7 @@ static void gen_expr(StrBuilder *sb, const Node *node)
                     {
                         sb_append_cstr(sb, ", ");
                     }
-                    gen_expr(sb, a);
+                    gen_expr_top(sb, a);
                 }
                 sb_append_char(sb, ')');
                 return;
@@ -375,7 +477,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 sb_append_cstr(sb, " = ");
                 if (node->init != nullptr)
                 {
-                    gen_expr(sb, node->init);
+                    gen_expr_top(sb, node->init);
                 }
                 else
                 {
@@ -389,12 +491,12 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 sb_append_indent(sb, indent);
                 if (node->lhs != nullptr)
                 {
-                    gen_expr(sb, node->lhs);
+                    gen_expr_top(sb, node->lhs);
                 }
                 sb_append_cstr(sb, " = ");
                 if (node->rhs != nullptr)
                 {
-                    gen_expr(sb, node->rhs);
+                    gen_expr_top(sb, node->rhs);
                 }
                 sb_append_cstr(sb, ";\n");
                 return;
@@ -405,7 +507,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 if (node->lhs != nullptr)
                 {
                     sb_append_cstr(sb, "return ");
-                    gen_expr(sb, node->lhs);
+                    gen_expr_top(sb, node->lhs);
                     sb_append_cstr(sb, ";\n");
                 }
                 else
@@ -417,7 +519,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
         case ND_EXPR_STMT:
             {
                 sb_append_indent(sb, indent);
-                gen_expr(sb, node->lhs);
+                gen_expr_top(sb, node->lhs);
                 sb_append_cstr(sb, ";\n");
                 return;
             }
@@ -434,7 +536,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             {
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "if (");
-                gen_expr(sb, node->cond);
+                gen_expr_top(sb, node->cond);
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
@@ -449,7 +551,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                     {
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "else if (");
-                        gen_expr(sb, cur_else->cond);
+                        gen_expr_top(sb, cur_else->cond);
                         sb_append_cstr(sb, ")\n");
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "{\n");
@@ -476,7 +578,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             {
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "while (");
-                gen_expr(sb, node->cond);
+                gen_expr_top(sb, node->cond);
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
@@ -563,11 +665,20 @@ Str codegen(Arena *arena, const Proc *procs)
     StrBuilder sb = sb_init(arena);
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
     sb_append_cstr(&sb, "#include <stddef.h>\n");
-    sb_append_cstr(&sb, "#include <stdint.h>\n\n");
+    sb_append_cstr(&sb, "#include <stdint.h>\n");
+    sb_append_cstr(&sb, "#include <string.h>\n\n");
     sb_append_cstr(&sb, "typedef struct {\n");
     sb_append_cstr(&sb, "    const char *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
     sb_append_cstr(&sb, "} str_t;\n\n");
+    sb_append_cstr(&sb, "static inline bool tinoc_str_eq(str_t a, str_t b)\n");
+    sb_append_cstr(&sb, "{\n");
+    sb_append_cstr(
+        &sb,
+        "    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, "
+        "a.len) == 0);\n"
+    );
+    sb_append_cstr(&sb, "}\n\n");
 
     // Forward declarations for non-main procedures
     bool has_protos = false;

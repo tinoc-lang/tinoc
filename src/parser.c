@@ -173,10 +173,12 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
     tok = tok->next;
 
     Node *node     = new_node(arena, ND_VAR_DECL);
-    node->span     = start_sp;
     node->is_mut   = is_mut;
     node->is_const = is_const;
-    node->name     = consume_ident(&tok, tok);
+
+    Token *name_tok = tok;
+    node->name      = consume_ident(&tok, tok);
+    node->span      = span_join(start_sp, tok_span(name_tok));
 
     if (equal(tok, ":"))
     {
@@ -212,9 +214,10 @@ static Node *assign_stmt(Arena *arena, Token **rest, Token *tok)
     node->lhs->name = tok_str(tok);
     node->lhs->span = tok_span(tok);
 
-    tok       = tok->next;
-    tok       = expect_punct(tok, "=");
-    node->rhs = expr(arena, &tok, tok);
+    tok        = tok->next;
+    tok        = expect_punct(tok, "=");
+    node->rhs  = expr(arena, &tok, tok);
+    node->span = span_join(node->lhs->span, node->rhs->span);
 
     if (!equal(tok, ";"))
     {

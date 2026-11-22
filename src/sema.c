@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// === symbol table & context ===
+// === symbol table & analysis context ===
 
 typedef struct Symbol Symbol;
 
@@ -34,11 +34,12 @@ struct Scope
 typedef struct
 {
     Arena *arena;
-    StrMap procs; // name -> Proc*
-    Proc  *cur_proc;
-    u32    loop_depth;
+    StrMap procs;      // name -> Proc*
+    Proc  *cur_proc;   // Procedure currently being analyzed
+    u32    loop_depth; // Active enclosing loop count for break/continue
 } SemaCtx;
 
+// Creates a new lexical scope chained to `parent` (nullptr for proc root).
 static Scope scope_create(Arena *arena, Scope *parent)
 {
     return (Scope){
@@ -48,11 +49,13 @@ static Scope scope_create(Arena *arena, Scope *parent)
     };
 }
 
+// Looks up a symbol in `scope` only (used to detect same-scope redeclaration).
 static Symbol *scope_lookup_local(Scope *scope, Str name)
 {
     return (Symbol *)strmap_get_ptr(&scope->symbols, name);
 }
 
+// Walks lexical scopes from innermost to outermost looking for `name`.
 static Symbol *scope_lookup(Scope *scope, Str name)
 {
     for (Scope *s = scope; s != nullptr; s = s->parent)
@@ -66,6 +69,8 @@ static Symbol *scope_lookup(Scope *scope, Str name)
     return nullptr;
 }
 
+// Inserts `sym` into `scope`, emitting a diagnostic with secondary span on
+// collision.
 static void scope_define_or_error(Scope *scope, Symbol *sym)
 {
     Symbol *existing = scope_lookup_local(scope, sym->name);
@@ -87,6 +92,7 @@ static void scope_define_or_error(Scope *scope, Symbol *sym)
 
 // === type checking helpers ===
 
+// Returns true if integer literal `val` fits cleanly within target type `ty`.
 static bool int_fits_in_type(i64 val, const Type *ty)
 {
     if (ty == nullptr)
@@ -112,6 +118,7 @@ static bool int_fits_in_type(i64 val, const Type *ty)
     }
 }
 
+// Assigns the default type to a literal node (fitting ints default to i32).
 static Type *infer_literal_type(const Node *node)
 {
     switch (node->kind)
@@ -131,6 +138,28 @@ static Type *infer_literal_type(const Node *node)
     }
 }
 
+// If one operand of a binary op is an integer literal and the other is a typed
+// integer, adopt the typed operand's type when the literal fits. This avoids
+// unnecessary promotion and prevents C -Wsign-compare warnings.
+static void
+adopt_int_literal_type(Node *lhs_node, Type **lhs, Node *rhs_node, Type **rhs)
+{
+    if (lhs_node->kind == ND_NUM && rhs_node->kind != ND_NUM &&
+        int_fits_in_type(lhs_node->val, *rhs))
+    {
+        *lhs         = *rhs;
+        lhs_node->ty = *rhs;
+    }
+    else if (rhs_node->kind == ND_NUM && lhs_node->kind != ND_NUM &&
+             int_fits_in_type(rhs_node->val, *lhs))
+    {
+        *rhs         = *lhs;
+        rhs_node->ty = *lhs;
+    }
+}
+
+// Verifies that `node` can be evaluated at compile time for a `const` binding.
+// String equality is excluded because codegen lowers it to a runtime helper.
 static bool is_const_expr(Scope *scope, const Node *node)
 {
     if (node == nullptr)
@@ -158,6 +187,16 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_BITNOT:
             return is_const_expr(scope, node->lhs);
 
+        case ND_EQ:
+        case ND_NE:
+            if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+                node->lhs->ty->kind == TY_STR)
+            {
+                return false;
+            }
+            return is_const_expr(scope, node->lhs) &&
+                   is_const_expr(scope, node->rhs);
+
         case ND_ADD:
         case ND_SUB:
         case ND_MUL:
@@ -168,8 +207,6 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_BITAND:
         case ND_BITXOR:
         case ND_BITOR:
-        case ND_EQ:
-        case ND_NE:
         case ND_LT:
         case ND_LE:
         case ND_GT:
@@ -184,7 +221,10 @@ static bool is_const_expr(Scope *scope, const Node *node)
     }
 }
 
-static Type *resolve_type_name(Str name, Span span, const char *msg)
+// Resolves a type name from source. When `allow_void` is false, `void` is
+// rejected (variables and parameters cannot have void type).
+static Type *
+resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
 {
     Type *ty = ty_from_name(name);
     if (ty == nullptr)
@@ -203,15 +243,38 @@ static Type *resolve_type_name(Str name, Span span, const char *msg)
             .primary_msg = msg,
             .found       = found_buf,
             .expected =
-                "void, i32, i64, u32, u64, usize, bool, char, str, c_int",
+                allow_void
+                    ? "void, i32, i64, u32, u64, usize, bool, char, str, c_int"
+                    : "i32, i64, u32, u64, usize, bool, char, str, c_int",
         };
         diag_emit(&d);
     }
+
+    if (!allow_void && ty->kind == TY_VOID)
+    {
+        Diag d = {
+            .stage       = DIAG_TYPE,
+            .primary     = span,
+            .primary_msg = "'void' is not a valid value type",
+            .found       = "void",
+            .expected    = "a concrete value type",
+        };
+        diag_emit(&d);
+    }
+
     return ty;
 }
 
-static void
-check_init_type(Span span, Type *expected, Node *init, const char *msg)
+// Checks that `init` matches `expected`, updating literal node types on fit
+// so codegen emits matching C integer suffixes.
+static void check_init_type(
+    Span        span,
+    Span        sec_span,
+    const char *sec_msg,
+    Type       *expected,
+    Node       *init,
+    const char *msg
+)
 {
     if (init == nullptr || expected == nullptr)
     {
@@ -232,6 +295,7 @@ check_init_type(Span span, Type *expected, Node *init, const char *msg)
     if (init->kind == ND_NUM && ty_is_integer(expected) &&
         int_fits_in_type(init->val, expected))
     {
+        init->ty = expected;
         return;
     }
 
@@ -242,16 +306,51 @@ check_init_type(Span span, Type *expected, Node *init, const char *msg)
     }
 
     Diag d = {
-        .stage       = DIAG_TYPE,
-        .primary     = span,
-        .primary_msg = msg,
-        .found       = ty_name(actual),
-        .expected    = ty_name(expected),
+        .stage         = DIAG_TYPE,
+        .primary       = span,
+        .primary_msg   = msg,
+        .secondary     = sec_span,
+        .secondary_msg = sec_msg,
+        .found         = ty_name(actual),
+        .expected      = ty_name(expected),
     };
     diag_emit(&d);
 }
 
-// === analysis ===
+// Conservatively checks whether all control-flow paths through `node` return.
+static bool stmt_always_returns(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+
+    switch (node->kind)
+    {
+        case ND_RETURN:
+            return true;
+
+        case ND_BLOCK:
+            for (const Node *s = node->body; s != nullptr; s = s->next)
+            {
+                if (stmt_always_returns(s))
+                {
+                    return true;
+                }
+            }
+            return false;
+
+        case ND_IF:
+            return node->else_branch != nullptr &&
+                   stmt_always_returns(node->then_branch) &&
+                   stmt_always_returns(node->else_branch);
+
+        default:
+            return false;
+    }
+}
+
+// === expression & statement analysis ===
 
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
 static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
@@ -355,6 +454,8 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     analyze_expr(ctx, scope, a);
                     check_init_type(
                         a->span,
+                        p->span,
+                        "parameter declared here",
                         p->ty,
                         a,
                         "argument type mismatch"
@@ -400,6 +501,22 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                     node->ty = &ty_bool;
                 }
+                else if (node->kind == ND_NEG)
+                {
+                    if (!ty_is_signed(inner))
+                    {
+                        Diag d = {
+                            .stage   = DIAG_TYPE,
+                            .primary = node->span,
+                            .primary_msg =
+                                "unary '-' requires a signed integer operand",
+                            .found    = ty_name(inner),
+                            .expected = "i32, i64, or char",
+                        };
+                        diag_emit(&d);
+                    }
+                    node->ty = inner;
+                }
                 else
                 {
                     if (!ty_is_integer(inner))
@@ -408,7 +525,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                             .stage   = DIAG_TYPE,
                             .primary = node->span,
                             .primary_msg =
-                                "unary operator requires integer operand",
+                                "bitwise not requires integer operand",
                             .found = ty_name(inner),
                         };
                         diag_emit(&d);
@@ -445,19 +562,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
-                if (node->lhs->kind == ND_NUM && node->rhs->kind != ND_NUM &&
-                    int_fits_in_type(node->lhs->val, rhs))
-                {
-                    lhs           = rhs;
-                    node->lhs->ty = rhs;
-                }
-                else if (node->rhs->kind == ND_NUM &&
-                         node->lhs->kind != ND_NUM &&
-                         int_fits_in_type(node->rhs->val, lhs))
-                {
-                    rhs           = lhs;
-                    node->rhs->ty = lhs;
-                }
+                adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
 
                 if (lhs->kind == TY_USIZE || rhs->kind == TY_USIZE)
                 {
@@ -484,6 +589,41 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_EQ:
         case ND_NE:
+            {
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+
+                if (lhs->kind == TY_VOID || rhs->kind == TY_VOID)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot compare 'void' values",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (ty_is_integer(lhs) && ty_is_integer(rhs))
+                {
+                    adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+                }
+                else if (!ty_eq(lhs, rhs))
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "equality operands must have compatible types",
+                        .found    = ty_name(lhs),
+                        .expected = ty_name(rhs),
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = &ty_bool;
+                return node->ty;
+            }
+
         case ND_LT:
         case ND_LE:
         case ND_GT:
@@ -492,19 +632,21 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 Type *lhs = analyze_expr(ctx, scope, node->lhs);
                 Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
-                if (!ty_eq(lhs, rhs) &&
-                    !(ty_is_integer(lhs) && ty_is_integer(rhs)))
+                if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
                 {
                     Diag d = {
                         .stage   = DIAG_TYPE,
                         .primary = node->span,
                         .primary_msg =
-                            "comparison operands must have compatible types",
-                        .found    = ty_name(lhs),
-                        .expected = ty_name(rhs),
+                            "ordered comparison requires integer operands",
+                        .found =
+                            !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
+                        .expected = "i32, i64, u32, u64, usize, or char",
                     };
                     diag_emit(&d);
                 }
+
+                adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
 
                 node->ty = &ty_bool;
                 return node->ty;
@@ -591,13 +733,26 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     ty = resolve_type_name(
                         node->annot_type,
                         node->span,
-                        "unknown type name"
+                        "unknown type name",
+                        false
                     );
                 }
 
                 if (node->init != nullptr)
                 {
                     Type *init_ty = analyze_expr(ctx, scope, node->init);
+
+                    if (init_ty->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->init->span,
+                            .primary_msg = "cannot initialize a variable with "
+                                           "a 'void' expression",
+                            .found       = "void",
+                        };
+                        diag_emit(&d);
+                    }
 
                     if (node->is_const && !is_const_expr(scope, node->init))
                     {
@@ -615,16 +770,13 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     if (ty == nullptr)
                     {
                         ty = init_ty;
-                        if (node->init->kind == ND_NUM &&
-                            int_fits_in_type(node->init->val, &ty_i32))
-                        {
-                            ty = &ty_i32;
-                        }
                     }
                     else
                     {
                         check_init_type(
+                            node->init->span,
                             node->span,
+                            "variable declared here",
                             ty,
                             node->init,
                             "type mismatch in initializer"
@@ -698,7 +850,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                 analyze_expr(ctx, scope, node->rhs);
                 check_init_type(
-                    node->span,
+                    node->rhs->span,
+                    sym->span,
+                    "variable declared here",
                     sym->ty,
                     node->rhs,
                     "type mismatch in assignment"
@@ -745,6 +899,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                     check_init_type(
                         node->lhs->span,
+                        ctx->cur_proc->span,
+                        "procedure declared here",
                         ret_ty,
                         node->lhs,
                         "return type mismatch"
@@ -811,6 +967,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
     }
 }
 
+// Pass 1: registers every procedure signature so calls work regardless of
+// order.
 static void register_proc(SemaCtx *ctx, Proc *fn)
 {
     Proc *existing = (Proc *)strmap_get_ptr(&ctx->procs, fn->name);
@@ -826,25 +984,45 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
         diag_emit(&d);
     }
 
+    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = fn->params->span,
+            .primary_msg = "'main' cannot take parameters yet",
+            .fix_text    = "proc main(): c_int",
+        };
+        diag_emit(&d);
+    }
+
     if (fn->ret_type.len == 0)
     {
         fn->ret_ty = &ty_void;
     }
     else
     {
-        fn->ret_ty =
-            resolve_type_name(fn->ret_type, fn->span, "unknown return type");
+        fn->ret_ty = resolve_type_name(
+            fn->ret_type,
+            fn->span,
+            "unknown return type",
+            true
+        );
     }
 
     for (Param *p = fn->params; p != nullptr; p = p->next)
     {
-        p->ty =
-            resolve_type_name(p->type_name, p->span, "unknown parameter type");
+        p->ty = resolve_type_name(
+            p->type_name,
+            p->span,
+            "unknown parameter type",
+            false
+        );
     }
 
     strmap_put_ptr(&ctx->procs, fn->name, fn);
 }
 
+// Pass 2: binds parameters and type-checks the procedure body.
 static void analyze_proc(SemaCtx *ctx, Proc *fn)
 {
     ctx->cur_proc   = fn;
@@ -868,6 +1046,17 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
     if (fn->body != nullptr)
     {
         analyze_block_stmts(ctx, &scope, fn->body);
+    }
+
+    if (fn->ret_ty->kind != TY_VOID && !stmt_always_returns(fn->body))
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = fn->span,
+            .primary_msg = "not all control paths return a value",
+            .expected    = ty_name(fn->ret_ty),
+        };
+        diag_emit(&d);
     }
 }
 
