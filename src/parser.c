@@ -18,6 +18,7 @@ static Node *shift(Arena *arena, Token **rest, Token *tok);
 static Node *add(Arena *arena, Token **rest, Token *tok);
 static Node *mul(Arena *arena, Token **rest, Token *tok);
 static Node *unary(Arena *arena, Token **rest, Token *tok);
+static Node *postfix(Arena *arena, Token **rest, Token *tok);
 static Node *primary(Arena *arena, Token **rest, Token *tok);
 
 static Node *new_node(Arena *arena, NodeKind kind)
@@ -31,6 +32,10 @@ static Node *new_unary(Arena *arena, NodeKind kind, Node *lhs)
 {
     Node *node = new_node(arena, kind);
     node->lhs  = lhs;
+    if (lhs != nullptr)
+    {
+        node->span = lhs->span;
+    }
     return node;
 }
 
@@ -39,6 +44,10 @@ static Node *new_binary(Arena *arena, NodeKind kind, Node *lhs, Node *rhs)
     Node *node = new_node(arena, kind);
     node->lhs  = lhs;
     node->rhs  = rhs;
+    if (lhs != nullptr && rhs != nullptr)
+    {
+        node->span = span_join(lhs->span, rhs->span);
+    }
     return node;
 }
 
@@ -171,10 +180,10 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
 
     if (equal(tok, ":"))
     {
-        tok = tok->next;
-        Token *type_tok = tok;
+        tok              = tok->next;
+        Token *type_tok  = tok;
         node->annot_type = consume_ident(&tok, tok);
-        node->span = span_join(node->span, tok_span(type_tok));
+        node->span       = span_join(node->span, tok_span(type_tok));
     }
 
     tok        = expect_punct(tok, "=");
@@ -197,14 +206,14 @@ static Node *assign_stmt(Arena *arena, Token **rest, Token *tok)
         error_tok(tok, "expected identifier on left-hand side of assignment");
     }
 
-    Node *node  = new_node(arena, ND_ASSIGN);
-    node->span  = tok_span(tok);
-    node->lhs   = new_node(arena, ND_IDENT);
+    Node *node      = new_node(arena, ND_ASSIGN);
+    node->span      = tok_span(tok);
+    node->lhs       = new_node(arena, ND_IDENT);
     node->lhs->name = tok_str(tok);
     node->lhs->span = tok_span(tok);
 
-    tok = tok->next;
-    tok = expect_punct(tok, "=");
+    tok       = tok->next;
+    tok       = expect_punct(tok, "=");
     node->rhs = expr(arena, &tok, tok);
 
     if (!equal(tok, ";"))
@@ -239,18 +248,106 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     return node;
 }
 
-// stmt = "return" expr ";"
+// if_stmt = "if" expr compound_stmt ("else" (if_stmt | compound_stmt))?
+static Node *if_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "if");
+
+    Node *node        = new_node(arena, ND_IF);
+    node->span        = start_sp;
+    node->cond        = expr(arena, &tok, tok);
+    node->then_branch = compound_stmt(arena, &tok, tok);
+
+    if (equal(tok, "else"))
+    {
+        tok = tok->next;
+        if (equal(tok, "if"))
+        {
+            node->else_branch = if_stmt(arena, &tok, tok);
+        }
+        else
+        {
+            node->else_branch = compound_stmt(arena, &tok, tok);
+        }
+    }
+
+    *rest = tok;
+    return node;
+}
+
+// while_stmt = "while" expr compound_stmt
+static Node *while_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "while");
+
+    Node *node = new_node(arena, ND_WHILE);
+    node->span = start_sp;
+    node->cond = expr(arena, &tok, tok);
+    node->body = compound_stmt(arena, &tok, tok);
+
+    *rest = tok;
+    return node;
+}
+
+// stmt = "{" stmt* "}"
+//      | "if" expr compound_stmt ("else" (if_stmt | compound_stmt))?
+//      | "while" expr compound_stmt
+//      | "break" ";"
+//      | "continue" ";"
+//      | "return" expr? ";"
 //      | ("let" | "mut" | "const") ident (":" ident)? "=" expr ";"
 //      | ident "=" expr ";"
 //      | expr ";"
 static Node *stmt(Arena *arena, Token **rest, Token *tok)
 {
+    if (equal(tok, "{"))
+    {
+        return compound_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "if"))
+    {
+        return if_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "while"))
+    {
+        return while_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "break"))
+    {
+        Node *node = new_node(arena, ND_BREAK);
+        node->span = tok_span(tok);
+        *rest      = expect_punct(tok->next, ";");
+        return node;
+    }
+
+    if (equal(tok, "continue"))
+    {
+        Node *node = new_node(arena, ND_CONTINUE);
+        node->span = tok_span(tok);
+        *rest      = expect_punct(tok->next, ";");
+        return node;
+    }
+
     if (equal(tok, "return"))
     {
         Span  ret_sp = tok_span(tok);
         Node *node   = new_node(arena, ND_RETURN);
         node->span   = ret_sp;
-        node->lhs    = expr(arena, &tok, tok->next);
+        tok          = tok->next;
+
+        if (equal(tok, ";"))
+        {
+            node->lhs = nullptr;
+            *rest     = tok->next;
+            return node;
+        }
+
+        node->lhs = expr(arena, &tok, tok);
         if (!equal(tok, ";"))
         {
             char found_buf[64] = {};
@@ -576,7 +673,7 @@ static Node *mul(Arena *arena, Token **rest, Token *tok)
     }
 }
 
-// unary = ("+" | "-" | "!" | "~") unary | primary
+// unary = ("+" | "-" | "!" | "~") unary | postfix
 static Node *unary(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "+"))
@@ -586,23 +683,90 @@ static Node *unary(Arena *arena, Token **rest, Token *tok)
 
     if (equal(tok, "-"))
     {
-        return new_unary(arena, ND_NEG, unary(arena, rest, tok->next));
+        Span  sp   = tok_span(tok);
+        Node *node = new_unary(arena, ND_NEG, unary(arena, rest, tok->next));
+        node->span = span_join(sp, node->lhs->span);
+        return node;
     }
 
     if (equal(tok, "!"))
     {
-        return new_unary(arena, ND_NOT, unary(arena, rest, tok->next));
+        Span  sp   = tok_span(tok);
+        Node *node = new_unary(arena, ND_NOT, unary(arena, rest, tok->next));
+        node->span = span_join(sp, node->lhs->span);
+        return node;
     }
 
     if (equal(tok, "~"))
     {
-        return new_unary(arena, ND_BITNOT, unary(arena, rest, tok->next));
+        Span  sp   = tok_span(tok);
+        Node *node = new_unary(arena, ND_BITNOT, unary(arena, rest, tok->next));
+        node->span = span_join(sp, node->lhs->span);
+        return node;
     }
 
-    return primary(arena, rest, tok);
+    return postfix(arena, rest, tok);
 }
 
-// primary = "(" expr ")" | num | char | str | "true" | "false" | "nullptr" | ident
+// postfix = primary ("." ident | "(" (expr ("," expr)*)? ")")*
+static Node *postfix(Arena *arena, Token **rest, Token *tok)
+{
+    Node *node = primary(arena, &tok, tok);
+
+    for (;;)
+    {
+        if (equal(tok, "."))
+        {
+            tok             = tok->next;
+            Token *fld_tok  = tok;
+            Str    fld_name = consume_ident(&tok, tok);
+
+            Node *fld = new_node(arena, ND_FIELD);
+            fld->lhs  = node;
+            fld->name = fld_name;
+            fld->span = span_join(node->span, tok_span(fld_tok));
+            node      = fld;
+            continue;
+        }
+
+        if (equal(tok, "("))
+        {
+            tok = tok->next;
+
+            Node  head = {};
+            Node *cur  = &head;
+
+            if (!equal(tok, ")"))
+            {
+                for (;;)
+                {
+                    cur = cur->next = expr(arena, &tok, tok);
+                    if (!equal(tok, ","))
+                    {
+                        break;
+                    }
+                    tok = tok->next;
+                }
+            }
+
+            Span close_sp = tok_span(tok);
+            tok           = expect_punct(tok, ")");
+
+            Node *call = new_node(arena, ND_CALL);
+            call->lhs  = node;
+            call->args = head.next;
+            call->span = span_join(node->span, close_sp);
+            node       = call;
+            continue;
+        }
+
+        *rest = tok;
+        return node;
+    }
+}
+
+// primary = "(" expr ")" | num | char | str | "true" | "false" | "nullptr" |
+// ident
 static Node *primary(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "("))
@@ -662,10 +826,10 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
     if (tok->kind == TK_IDENT)
     {
-        Node *node  = new_node(arena, ND_IDENT);
-        node->name  = tok_str(tok);
-        node->span  = tok_span(tok);
-        *rest       = tok->next;
+        Node *node = new_node(arena, ND_IDENT);
+        node->name = tok_str(tok);
+        node->span = tok_span(tok);
+        *rest      = tok->next;
         return node;
     }
 
@@ -676,7 +840,9 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
     }
     else
     {
-        (void)snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
+        (
+            void
+        )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
     }
 
     Diag d = {
@@ -700,7 +866,36 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     fn->span = proc_sp;
 
     tok = expect_punct(tok, "(");
-    tok = expect_punct(tok, ")");
+
+    Param  phead = {};
+    Param *pcur  = &phead;
+
+    if (!equal(tok, ")"))
+    {
+        for (;;)
+        {
+            Span psp    = tok_span(tok);
+            Str  pnm    = consume_ident(&tok, tok);
+            tok         = expect_punct(tok, ":");
+            Token *ttok = tok;
+            Str    ptnm = consume_ident(&tok, tok);
+
+            Param *p     = arena_push_array(arena, Param, 1);
+            p->name      = pnm;
+            p->type_name = ptnm;
+            p->span      = span_join(psp, tok_span(ttok));
+            pcur = pcur->next = p;
+
+            if (!equal(tok, ","))
+            {
+                break;
+            }
+            tok = tok->next;
+        }
+    }
+
+    tok        = expect_punct(tok, ")");
+    fn->params = phead.next;
 
     Span ret_sp = proc_sp;
     if (equal(tok, ":"))
