@@ -58,6 +58,13 @@ static Node *new_num(Arena *arena, i64 val)
     return node;
 }
 
+static Node *new_float(Arena *arena, double fval)
+{
+    Node *node = new_node(arena, ND_FLOAT);
+    node->fval = fval;
+    return node;
+}
+
 static Node *new_char(Arena *arena, i64 val)
 {
     Node *node = new_node(arena, ND_CHAR);
@@ -782,6 +789,14 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
     if (tok->kind == TK_NUM)
     {
         Node *node = new_num(arena, tok->val);
+        node->span = tok_span(tok);
+        *rest      = tok->next;
+        return node;
+    }
+
+    if (tok->kind == TK_FLOAT)
+    {
+        Node *node = new_float(arena, tok->fval);
         node->span = tok_span(tok);
         *rest      = tok->next;
         return node;

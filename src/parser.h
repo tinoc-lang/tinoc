@@ -35,11 +35,12 @@ typedef enum
     ND_BITNOT, // ~x
 
     // Literals
-    ND_NUM,  // Integer literal
-    ND_CHAR, // Character literal
-    ND_STR,  // String literal
-    ND_BOOL, // Boolean literal (true / false)
-    ND_NULL, // nullptr
+    ND_NUM,   // Integer literal
+    ND_FLOAT, // Floating-point literal
+    ND_CHAR,  // Character literal
+    ND_STR,   // String literal
+    ND_BOOL,  // Boolean literal (true / false)
+    ND_NULL,  // nullptr
 
     // Postfix
     ND_FIELD, // expr.ident
@@ -75,10 +76,11 @@ struct Node
     Node    *then_branch; // Then block for ND_IF
     Node    *else_branch; // Optional else block or chained ND_IF
 
-    i64 val;        // Value if kind == ND_NUM or ND_CHAR
-    Str str;        // Value if kind == ND_STR
-    Str name;       // Identifier / field name (ND_IDENT, ND_VAR_DECL, ND_FIELD)
-    Str annot_type; // Explicit type annotation (empty if inferred)
+    i64    val;  // Value if kind == ND_NUM or ND_CHAR
+    double fval; // Value if kind == ND_FLOAT
+    Str    str;  // Value if kind == ND_STR
+    Str    name; // Identifier / field name (ND_IDENT, ND_VAR_DECL, ND_FIELD)
+    Str    annot_type; // Explicit type annotation (empty if inferred)
 
     bool bool_val; // Value if kind == ND_BOOL
     bool is_mut;   // true for `mut` declarations
