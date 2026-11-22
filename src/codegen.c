@@ -348,6 +348,16 @@ static void gen_var_decl_head(
     }
 }
 
+static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent);
+
+static void gen_block_body(StrBuilder *sb, const Node *block, u32 indent)
+{
+    for (const Node *s = block->body; s != nullptr; s = s->next)
+    {
+        gen_stmt(sb, s, indent);
+    }
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
 {
     switch (node->kind)
@@ -355,7 +365,6 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
         case ND_VAR_DECL:
             {
                 sb_append_indent(sb, indent);
-
                 gen_var_decl_head(
                     sb,
                     node->ty,
@@ -363,7 +372,6 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                     node->is_const,
                     node->is_mut
                 );
-
                 sb_append_cstr(sb, " = ");
                 if (node->init != nullptr)
                 {
@@ -373,7 +381,6 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 {
                     sb_append_cstr(sb, "{0}");
                 }
-
                 sb_append_cstr(sb, ";\n");
                 return;
             }
@@ -395,9 +402,16 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
         case ND_RETURN:
             {
                 sb_append_indent(sb, indent);
-                sb_append_cstr(sb, "return ");
-                gen_expr(sb, node->lhs);
-                sb_append_cstr(sb, ";\n");
+                if (node->lhs != nullptr)
+                {
+                    sb_append_cstr(sb, "return ");
+                    gen_expr(sb, node->lhs);
+                    sb_append_cstr(sb, ";\n");
+                }
+                else
+                {
+                    sb_append_cstr(sb, "return;\n");
+                }
                 return;
             }
         case ND_EXPR_STMT:
@@ -409,10 +423,78 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             }
         case ND_BLOCK:
             {
-                for (const Node *s = node->body; s != nullptr; s = s->next)
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                gen_block_body(sb, node, indent + 1);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                return;
+            }
+        case ND_IF:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "if (");
+                gen_expr(sb, node->cond);
+                sb_append_cstr(sb, ")\n");
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                gen_block_body(sb, node->then_branch, indent + 1);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+
+                const Node *cur_else = node->else_branch;
+                while (cur_else != nullptr)
                 {
-                    gen_stmt(sb, s, indent);
+                    if (cur_else->kind == ND_IF)
+                    {
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "else if (");
+                        gen_expr(sb, cur_else->cond);
+                        sb_append_cstr(sb, ")\n");
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "{\n");
+                        gen_block_body(sb, cur_else->then_branch, indent + 1);
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "}\n");
+                        cur_else = cur_else->else_branch;
+                    }
+                    else
+                    {
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "else\n");
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "{\n");
+                        gen_block_body(sb, cur_else, indent + 1);
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "}\n");
+                        break;
+                    }
                 }
+                return;
+            }
+        case ND_WHILE:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "while (");
+                gen_expr(sb, node->cond);
+                sb_append_cstr(sb, ")\n");
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                gen_block_body(sb, node->body, indent + 1);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                return;
+            }
+        case ND_BREAK:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "break;\n");
+                return;
+            }
+        case ND_CONTINUE:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "continue;\n");
                 return;
             }
         default:
@@ -428,7 +510,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
     );
 }
 
-static void gen_proc(StrBuilder *sb, const Proc *fn)
+static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
     Str c_ret;
     if (str_eq_cstr(fn->name, "main"))
@@ -447,8 +529,32 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     sb_append_str(sb, c_ret);
     sb_append_char(sb, ' ');
     sb_append_str(sb, fn->name);
-    sb_append_cstr(sb, "(void)\n{\n");
-    gen_stmt(sb, fn->body, 1);
+    sb_append_char(sb, '(');
+
+    if (fn->params == nullptr)
+    {
+        sb_append_cstr(sb, "void");
+    }
+    else
+    {
+        for (const Param *p = fn->params; p != nullptr; p = p->next)
+        {
+            if (p != fn->params)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            gen_var_decl_head(sb, p->ty, p->name, false, false);
+        }
+    }
+
+    sb_append_char(sb, ')');
+}
+
+static void gen_proc(StrBuilder *sb, const Proc *fn)
+{
+    gen_proc_sig(sb, fn);
+    sb_append_cstr(sb, "\n{\n");
+    gen_block_body(sb, fn->body, 1);
     sb_append_cstr(sb, "}\n");
 }
 
@@ -462,6 +568,22 @@ Str codegen(Arena *arena, const Proc *procs)
     sb_append_cstr(&sb, "    const char *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
     sb_append_cstr(&sb, "} str_t;\n\n");
+
+    // Forward declarations for non-main procedures
+    bool has_protos = false;
+    for (const Proc *fn = procs; fn != nullptr; fn = fn->next)
+    {
+        if (!str_eq_cstr(fn->name, "main"))
+        {
+            gen_proc_sig(&sb, fn);
+            sb_append_cstr(&sb, ";\n");
+            has_protos = true;
+        }
+    }
+    if (has_protos)
+    {
+        sb_append_char(&sb, '\n');
+    }
 
     for (const Proc *fn = procs; fn != nullptr; fn = fn->next)
     {
