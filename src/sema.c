@@ -117,7 +117,7 @@ static Type *infer_literal_type(const Node *node)
     switch (node->kind)
     {
         case ND_NUM:
-            return &ty_i64;
+            return int_fits_in_type(node->val, &ty_i32) ? &ty_i32 : &ty_i64;
         case ND_CHAR:
             return &ty_char;
         case ND_STR:
@@ -443,6 +443,20 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                             !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
                     };
                     diag_emit(&d);
+                }
+
+                if (node->lhs->kind == ND_NUM && node->rhs->kind != ND_NUM &&
+                    int_fits_in_type(node->lhs->val, rhs))
+                {
+                    lhs           = rhs;
+                    node->lhs->ty = rhs;
+                }
+                else if (node->rhs->kind == ND_NUM &&
+                         node->lhs->kind != ND_NUM &&
+                         int_fits_in_type(node->rhs->val, lhs))
+                {
+                    rhs           = lhs;
+                    node->rhs->ty = lhs;
                 }
 
                 if (lhs->kind == TY_USIZE || rhs->kind == TY_USIZE)

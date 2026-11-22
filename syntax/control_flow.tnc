@@ -1,0 +1,31 @@
+proc add(a: i32, b: i32): i32
+{
+    return a + b;
+}
+
+proc main(): c_int
+{
+    const MSG: str = "Hello";
+    let n: usize = MSG.len;
+
+    mut total: i32 = 0;
+    mut i: i32 = 0;
+    while i < 5
+    {
+        i = i + 1;
+        if i == 3
+        {
+            continue;
+        }
+        total = add(total, i);
+    }
+
+    if n == 5
+    {
+        return total;
+    }
+    else
+    {
+        return 0;
+    }
+}
