@@ -252,17 +252,56 @@ static void gen_expr(StrBuilder *sb, const Node *node)
     );
 }
 
-static void
-gen_var_decl_head(StrBuilder *sb, const Type *ty, Str name, bool is_const)
+static bool type_supports_c23_constexpr(const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return false;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_BOOL:
+        case TY_CHAR:
+        case TY_I32:
+        case TY_I64:
+        case TY_U32:
+        case TY_U64:
+        case TY_NULL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void gen_var_decl_head(
+    StrBuilder *sb,
+    const Type *ty,
+    Str         name,
+    bool        is_const,
+    bool        is_mut
+)
 {
     bool is_ptr = ty != nullptr && ty->kind == TY_NULL;
+    Str  c_ty   = map_c_type_from_ty(ty);
 
-    Str c_ty = map_c_type_from_ty(ty);
+    if (is_const && type_supports_c23_constexpr(ty))
+    {
+        sb_append_cstr(sb, "constexpr ");
+        sb_append_str(sb, c_ty);
+        if (!is_ptr)
+        {
+            sb_append_char(sb, ' ');
+        }
+        sb_append_str(sb, name);
+        return;
+    }
 
+    bool emit_const = is_const || !is_mut;
     if (is_ptr)
     {
         sb_append_str(sb, c_ty);
-        if (is_const)
+        if (emit_const)
         {
             sb_append_cstr(sb, "const ");
         }
@@ -270,7 +309,7 @@ gen_var_decl_head(StrBuilder *sb, const Type *ty, Str name, bool is_const)
     }
     else
     {
-        if (is_const)
+        if (emit_const)
         {
             sb_append_cstr(sb, "const ");
         }
@@ -288,8 +327,14 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             {
                 sb_append_indent(sb, indent);
 
-                bool is_const = node->is_const || !node->is_mut;
-                gen_var_decl_head(sb, node->ty, node->name, is_const);
+                gen_var_decl_head(
+                    sb,
+                    node->ty,
+                    node->name,
+                    node->is_const,
+                    node->is_mut
+                );
+
                 sb_append_cstr(sb, " = ");
                 if (node->init != nullptr)
                 {

@@ -4,7 +4,9 @@ proc main(): c_int
     mut y: char = 'A';
     const Z: str = "Hello";
 
+    const LIMIT = 100;
     y = 'B';
+    mut hero: bool = false;
 
     let sum = x + 10;
     return sum;
