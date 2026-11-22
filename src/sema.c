@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// === symbol table ===
+// === symbol table & context ===
 
 typedef struct Symbol Symbol;
 
@@ -22,54 +22,70 @@ struct Symbol
     Span  span;
 };
 
+typedef struct Scope Scope;
+
+struct Scope
+{
+    Scope *parent;
+    Arena *arena;
+    StrMap symbols; // name -> Symbol*
+};
+
 typedef struct
 {
     Arena *arena;
-    StrMap symbols; // name -> Symbol*
-} Scope;
+    StrMap procs; // name -> Proc*
+    Proc  *cur_proc;
+    u32    loop_depth;
+} SemaCtx;
 
-static Scope scope_create(Arena *arena)
+static Scope scope_create(Arena *arena, Scope *parent)
 {
     return (Scope){
+        .parent  = parent,
         .arena   = arena,
         .symbols = strmap_init(arena),
     };
 }
 
-static bool scope_define(Scope *scope, Symbol *sym)
-{
-    if (strmap_has(&scope->symbols, sym->name))
-    {
-        return false;
-    }
-
-    strmap_put_ptr(&scope->symbols, sym->name, sym);
-    return true;
-}
-
-static Symbol *scope_lookup(Scope *scope, Str name)
+static Symbol *scope_lookup_local(Scope *scope, Str name)
 {
     return (Symbol *)strmap_get_ptr(&scope->symbols, name);
 }
 
+static Symbol *scope_lookup(Scope *scope, Str name)
+{
+    for (Scope *s = scope; s != nullptr; s = s->parent)
+    {
+        Symbol *sym = (Symbol *)strmap_get_ptr(&s->symbols, name);
+        if (sym != nullptr)
+        {
+            return sym;
+        }
+    }
+    return nullptr;
+}
+
+static void scope_define_or_error(Scope *scope, Symbol *sym)
+{
+    Symbol *existing = scope_lookup_local(scope, sym->name);
+    if (existing != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = sym->span,
+            .primary_msg   = "redeclaration of variable",
+            .secondary     = existing->span,
+            .secondary_msg = "previously declared here",
+            .expected      = "a unique name in this scope",
+        };
+        diag_emit(&d);
+    }
+
+    strmap_put_ptr(&scope->symbols, sym->name, sym);
+}
+
 // === type checking helpers ===
-
-// static bool types_compatible(const Type *expected, const Type *actual)
-// {
-//     if (expected == nullptr || actual == nullptr)
-//     {
-//         return false;
-//     }
-
-//     if (ty_eq(expected, actual))
-//     {
-//         return true;
-//     }
-
-//     // Allow integer literal (i64) to initialize smaller integer types
-//     // when the value fits. This is handled specially in check_init.
-//     return false;
-// }
 
 static bool int_fits_in_type(i64 val, const Type *ty)
 {
@@ -87,6 +103,7 @@ static bool int_fits_in_type(i64 val, const Type *ty)
         case TY_I64:
             return true;
         case TY_U64:
+        case TY_USIZE:
             return val >= 0;
         case TY_CHAR:
             return val >= 0 && val <= 255;
@@ -114,13 +131,132 @@ static Type *infer_literal_type(const Node *node)
     }
 }
 
+static bool is_const_expr(Scope *scope, const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+
+    switch (node->kind)
+    {
+        case ND_NUM:
+        case ND_CHAR:
+        case ND_STR:
+        case ND_BOOL:
+        case ND_NULL:
+            return true;
+
+        case ND_IDENT:
+            {
+                Symbol *sym = scope_lookup(scope, node->name);
+                return sym != nullptr && sym->is_const;
+            }
+
+        case ND_NEG:
+        case ND_NOT:
+        case ND_BITNOT:
+            return is_const_expr(scope, node->lhs);
+
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_SHL:
+        case ND_SHR:
+        case ND_BITAND:
+        case ND_BITXOR:
+        case ND_BITOR:
+        case ND_EQ:
+        case ND_NE:
+        case ND_LT:
+        case ND_LE:
+        case ND_GT:
+        case ND_GE:
+        case ND_LOGAND:
+        case ND_LOGOR:
+            return is_const_expr(scope, node->lhs) &&
+                   is_const_expr(scope, node->rhs);
+
+        default:
+            return false;
+    }
+}
+
+static Type *resolve_type_name(Str name, Span span, const char *msg)
+{
+    Type *ty = ty_from_name(name);
+    if (ty == nullptr)
+    {
+        char  found_buf[64] = {};
+        usize copy_len =
+            name.len < sizeof(found_buf) - 1 ? name.len : sizeof(found_buf) - 1;
+        if (name.ptr != nullptr && copy_len > 0)
+        {
+            memcpy(found_buf, name.ptr, copy_len);
+        }
+
+        Diag d = {
+            .stage       = DIAG_TYPE,
+            .primary     = span,
+            .primary_msg = msg,
+            .found       = found_buf,
+            .expected =
+                "void, i32, i64, u32, u64, usize, bool, char, str, c_int",
+        };
+        diag_emit(&d);
+    }
+    return ty;
+}
+
+static void
+check_init_type(Span span, Type *expected, Node *init, const char *msg)
+{
+    if (init == nullptr || expected == nullptr)
+    {
+        return;
+    }
+
+    Type *actual = init->ty;
+    if (actual == nullptr)
+    {
+        actual = &ty_error;
+    }
+
+    if (ty_eq(expected, actual))
+    {
+        return;
+    }
+
+    if (init->kind == ND_NUM && ty_is_integer(expected) &&
+        int_fits_in_type(init->val, expected))
+    {
+        return;
+    }
+
+    if (init->kind == ND_CHAR && ty_is_integer(expected) &&
+        int_fits_in_type(init->val, expected))
+    {
+        return;
+    }
+
+    Diag d = {
+        .stage       = DIAG_TYPE,
+        .primary     = span,
+        .primary_msg = msg,
+        .found       = ty_name(actual),
+        .expected    = ty_name(expected),
+    };
+    diag_emit(&d);
+}
+
 // === analysis ===
 
-static Type *analyze_expr(Scope *scope, Node *node);
+static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
+static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
 
-static void analyze_stmt(Scope *scope, Node *node);
-
-static Type *analyze_expr(Scope *scope, Node *node)
+static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 {
     if (node == nullptr)
     {
@@ -157,11 +293,98 @@ static Type *analyze_expr(Scope *scope, Node *node)
                 return node->ty;
             }
 
+        case ND_FIELD:
+            {
+                Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
+
+                if (obj_ty->kind == TY_STR)
+                {
+                    if (str_eq_cstr(node->name, "len"))
+                    {
+                        node->ty = &ty_usize;
+                        return node->ty;
+                    }
+
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "unknown field on 'str'",
+                        .expected    = "'len'",
+                    };
+                    diag_emit(&d);
+                }
+
+                Diag d = {
+                    .stage       = DIAG_TYPE,
+                    .primary     = node->span,
+                    .primary_msg = "field access is not supported on this type",
+                    .found       = ty_name(obj_ty),
+                };
+                diag_emit(&d);
+            }
+
+        case ND_CALL:
+            {
+                if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "call target must be a procedure name",
+                    };
+                    diag_emit(&d);
+                }
+
+                Proc *callee =
+                    (Proc *)strmap_get_ptr(&ctx->procs, node->lhs->name);
+                if (callee == nullptr)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->lhs->span,
+                        .primary_msg = "call to undeclared procedure",
+                    };
+                    diag_emit(&d);
+                }
+
+                Param *p = callee->params;
+                Node  *a = node->args;
+
+                while (p != nullptr && a != nullptr)
+                {
+                    analyze_expr(ctx, scope, a);
+                    check_init_type(
+                        a->span,
+                        p->ty,
+                        a,
+                        "argument type mismatch"
+                    );
+                    p = p->next;
+                    a = a->next;
+                }
+
+                if (p != nullptr || a != nullptr)
+                {
+                    Diag d = {
+                        .stage   = DIAG_SEMA,
+                        .primary = node->span,
+                        .primary_msg =
+                            "wrong number of arguments in procedure call",
+                        .secondary     = callee->span,
+                        .secondary_msg = "procedure defined here",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = callee->ret_ty;
+                return node->ty;
+            }
+
         case ND_NEG:
         case ND_NOT:
         case ND_BITNOT:
             {
-                Type *inner = analyze_expr(scope, node->lhs);
+                Type *inner = analyze_expr(ctx, scope, node->lhs);
                 if (node->kind == ND_NOT)
                 {
                     if (!ty_eq(inner, &ty_bool) && !ty_is_integer(inner))
@@ -206,8 +429,8 @@ static Type *analyze_expr(Scope *scope, Node *node)
         case ND_BITXOR:
         case ND_BITOR:
             {
-                Type *lhs = analyze_expr(scope, node->lhs);
-                Type *rhs = analyze_expr(scope, node->rhs);
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
                 if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
                 {
@@ -216,16 +439,32 @@ static Type *analyze_expr(Scope *scope, Node *node)
                         .primary     = node->span,
                         .primary_msg = "arithmetic/bitwise operator requires "
                                        "integer operands",
-                        .found       = ty_name(lhs),
+                        .found =
+                            !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
                     };
                     diag_emit(&d);
                 }
 
-                // Simple promotion: prefer the wider / signed type for now
-                node->ty =
-                    (lhs->kind == TY_I64 || rhs->kind == TY_I64)   ? &ty_i64
-                    : (lhs->kind == TY_U64 || rhs->kind == TY_U64) ? &ty_u64
-                                                                   : &ty_i32;
+                if (lhs->kind == TY_USIZE || rhs->kind == TY_USIZE)
+                {
+                    node->ty = &ty_usize;
+                }
+                else if (lhs->kind == TY_I64 || rhs->kind == TY_I64)
+                {
+                    node->ty = &ty_i64;
+                }
+                else if (lhs->kind == TY_U64 || rhs->kind == TY_U64)
+                {
+                    node->ty = &ty_u64;
+                }
+                else if (lhs->kind == TY_U32 || rhs->kind == TY_U32)
+                {
+                    node->ty = &ty_u32;
+                }
+                else
+                {
+                    node->ty = &ty_i32;
+                }
                 return node->ty;
             }
 
@@ -236,8 +475,8 @@ static Type *analyze_expr(Scope *scope, Node *node)
         case ND_GT:
         case ND_GE:
             {
-                Type *lhs = analyze_expr(scope, node->lhs);
-                Type *rhs = analyze_expr(scope, node->rhs);
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
                 if (!ty_eq(lhs, rhs) &&
                     !(ty_is_integer(lhs) && ty_is_integer(rhs)))
@@ -260,8 +499,8 @@ static Type *analyze_expr(Scope *scope, Node *node)
         case ND_LOGAND:
         case ND_LOGOR:
             {
-                Type *lhs = analyze_expr(scope, node->lhs);
-                Type *rhs = analyze_expr(scope, node->rhs);
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
                 if ((!ty_eq(lhs, &ty_bool) && !ty_is_integer(lhs)) ||
                     (!ty_eq(rhs, &ty_bool) && !ty_is_integer(rhs)))
@@ -287,50 +526,40 @@ static Type *analyze_expr(Scope *scope, Node *node)
     }
 }
 
-static void check_init_type(Span span, Type *expected, Node *init)
+static void
+check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name)
 {
-    if (init == nullptr || expected == nullptr)
+    Type *cond_ty = analyze_expr(ctx, scope, cond);
+    if (!ty_eq(cond_ty, &ty_bool) && !ty_is_integer(cond_ty))
     {
-        return;
-    }
+        char msg_buf[64] = {};
+        (void)snprintf(
+            msg_buf,
+            sizeof(msg_buf),
+            "'%s' condition must be bool or integer",
+            stmt_name
+        );
 
-    Type *actual = init->ty;
-    if (actual == nullptr)
-    {
-        actual = &ty_error;
+        Diag d = {
+            .stage       = DIAG_TYPE,
+            .primary     = cond->span,
+            .primary_msg = msg_buf,
+            .found       = ty_name(cond_ty),
+            .expected    = "bool",
+        };
+        diag_emit(&d);
     }
-
-    if (ty_eq(expected, actual))
-    {
-        return;
-    }
-
-    // Special case: integer literal can initialize a smaller integer type
-    // if the value fits.
-    if (init->kind == ND_NUM && ty_is_integer(expected) &&
-        int_fits_in_type(init->val, expected))
-    {
-        return;
-    }
-
-    // Char literal into integer types is also fine if it fits
-    if (init->kind == ND_CHAR && ty_is_integer(expected) &&
-        int_fits_in_type(init->val, expected))
-    {
-        return;
-    }
-
-    Diag d = {
-        .stage       = DIAG_TYPE,
-        .primary     = span,
-        .primary_msg = "type mismatch in initializer",
-        .found       = ty_name(actual),
-        .expected    = ty_name(expected),
-    };
-    diag_emit(&d);
 }
 
-static void analyze_stmt(Scope *scope, Node *node)
+static void analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block)
+{
+    for (Node *s = block->body; s != nullptr; s = s->next)
+    {
+        analyze_stmt(ctx, scope, s);
+    }
+}
+
+static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 {
     if (node == nullptr)
     {
@@ -345,40 +574,33 @@ static void analyze_stmt(Scope *scope, Node *node)
 
                 if (node->annot_type.len > 0)
                 {
-                    ty = ty_from_name(node->annot_type);
-                    if (ty == nullptr)
-                    {
-                        char  found_buf[64] = {};
-                        usize copy_len =
-                            node->annot_type.len < sizeof(found_buf) - 1
-                                ? node->annot_type.len
-                                : sizeof(found_buf) - 1;
-                        if (node->annot_type.ptr != nullptr && copy_len > 0)
-                        {
-                            memcpy(found_buf, node->annot_type.ptr, copy_len);
-                        }
-
-                        Diag d = {
-                            .stage       = DIAG_TYPE,
-                            .primary     = node->span,
-                            .primary_msg = "unknown type name",
-                            .found       = found_buf,
-                            .expected =
-                                "i32, i64, u32, u64, bool, char, str, c_int",
-                        };
-                        diag_emit(&d);
-                    }
+                    ty = resolve_type_name(
+                        node->annot_type,
+                        node->span,
+                        "unknown type name"
+                    );
                 }
 
                 if (node->init != nullptr)
                 {
-                    Type *init_ty = analyze_expr(scope, node->init);
+                    Type *init_ty = analyze_expr(ctx, scope, node->init);
+
+                    if (node->is_const && !is_const_expr(scope, node->init))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->init->span,
+                            .primary_msg = "'const' requires a compile-time "
+                                           "constant initializer",
+                            .note        = "use 'let' for runtime-initialized "
+                                           "immutable bindings",
+                        };
+                        diag_emit(&d);
+                    }
+
                     if (ty == nullptr)
                     {
-                        // Infer from initializer
                         ty = init_ty;
-                        // Prefer i32 for small integer literals when no
-                        // annotation
                         if (node->init->kind == ND_NUM &&
                             int_fits_in_type(node->init->val, &ty_i32))
                         {
@@ -387,7 +609,12 @@ static void analyze_stmt(Scope *scope, Node *node)
                     }
                     else
                     {
-                        check_init_type(node->span, ty, node->init);
+                        check_init_type(
+                            node->span,
+                            ty,
+                            node->init,
+                            "type mismatch in initializer"
+                        );
                     }
                 }
                 else
@@ -417,16 +644,7 @@ static void analyze_stmt(Scope *scope, Node *node)
                            .span     = node->span,
                 };
 
-                if (!scope_define(scope, sym))
-                {
-                    Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->span,
-                        .primary_msg = "redeclaration of variable",
-                        .expected    = "a unique name in this scope",
-                    };
-                    diag_emit(&d);
-                }
+                scope_define_or_error(scope, sym);
                 break;
             }
 
@@ -454,16 +672,23 @@ static void analyze_stmt(Scope *scope, Node *node)
                 if (!sym->is_mut)
                 {
                     Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->lhs->span,
-                        .primary_msg = "cannot assign to immutable variable",
+                        .stage         = DIAG_SEMA,
+                        .primary       = node->lhs->span,
+                        .primary_msg   = "cannot assign to immutable variable",
+                        .secondary     = sym->span,
+                        .secondary_msg = "declared immutable here",
                         .note = "use 'mut' to declare a mutable variable",
                     };
                     diag_emit(&d);
                 }
 
-                analyze_expr(scope, node->rhs);
-                check_init_type(node->span, sym->ty, node->rhs);
+                analyze_expr(ctx, scope, node->rhs);
+                check_init_type(
+                    node->span,
+                    sym->ty,
+                    node->rhs,
+                    "type mismatch in assignment"
+                );
 
                 node->ty = sym->ty;
                 break;
@@ -471,9 +696,45 @@ static void analyze_stmt(Scope *scope, Node *node)
 
         case ND_RETURN:
             {
-                if (node->lhs != nullptr)
+                Type *ret_ty = ctx->cur_proc->ret_ty;
+
+                if (node->lhs == nullptr)
                 {
-                    analyze_expr(scope, node->lhs);
+                    if (ret_ty->kind != TY_VOID)
+                    {
+                        Diag d = {
+                            .stage   = DIAG_TYPE,
+                            .primary = node->span,
+                            .primary_msg =
+                                "non-void procedure must return a value",
+                            .secondary     = ctx->cur_proc->span,
+                            .secondary_msg = "procedure declared here",
+                            .expected      = ty_name(ret_ty),
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else
+                {
+                    analyze_expr(ctx, scope, node->lhs);
+                    if (ret_ty->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage   = DIAG_TYPE,
+                            .primary = node->lhs->span,
+                            .primary_msg =
+                                "void procedure cannot return a value",
+                            .secondary     = ctx->cur_proc->span,
+                            .secondary_msg = "procedure declared here",
+                        };
+                        diag_emit(&d);
+                    }
+                    check_init_type(
+                        node->lhs->span,
+                        ret_ty,
+                        node->lhs,
+                        "return type mismatch"
+                    );
                 }
                 break;
             }
@@ -482,16 +743,51 @@ static void analyze_stmt(Scope *scope, Node *node)
             {
                 if (node->lhs != nullptr)
                 {
-                    analyze_expr(scope, node->lhs);
+                    analyze_expr(ctx, scope, node->lhs);
                 }
                 break;
             }
 
         case ND_BLOCK:
             {
-                for (Node *s = node->body; s != nullptr; s = s->next)
+                Scope child = scope_create(ctx->arena, scope);
+                analyze_block_stmts(ctx, &child, node);
+                break;
+            }
+
+        case ND_IF:
+            {
+                check_condition(ctx, scope, node->cond, "if");
+                analyze_stmt(ctx, scope, node->then_branch);
+                if (node->else_branch != nullptr)
                 {
-                    analyze_stmt(scope, s);
+                    analyze_stmt(ctx, scope, node->else_branch);
+                }
+                break;
+            }
+
+        case ND_WHILE:
+            {
+                check_condition(ctx, scope, node->cond, "while");
+                ctx->loop_depth++;
+                analyze_stmt(ctx, scope, node->body);
+                ctx->loop_depth--;
+                break;
+            }
+
+        case ND_BREAK:
+        case ND_CONTINUE:
+            {
+                if (ctx->loop_depth == 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = node->kind == ND_BREAK
+                                           ? "'break' outside of loop"
+                                           : "'continue' outside of loop",
+                    };
+                    diag_emit(&d);
                 }
                 break;
             }
@@ -501,53 +797,82 @@ static void analyze_stmt(Scope *scope, Node *node)
     }
 }
 
-static void analyze_proc(Arena *arena, Proc *fn)
+static void register_proc(SemaCtx *ctx, Proc *fn)
 {
-    // Resolve return type
+    Proc *existing = (Proc *)strmap_get_ptr(&ctx->procs, fn->name);
+    if (existing != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = fn->span,
+            .primary_msg   = "duplicate procedure definition",
+            .secondary     = existing->span,
+            .secondary_msg = "previously defined here",
+        };
+        diag_emit(&d);
+    }
+
     if (fn->ret_type.len == 0)
     {
         fn->ret_ty = &ty_void;
     }
     else
     {
-        fn->ret_ty = ty_from_name(fn->ret_type);
-        if (fn->ret_ty == nullptr)
-        {
-            char  found_buf[64] = {};
-            usize copy_len      = fn->ret_type.len < sizeof(found_buf) - 1
-                                      ? fn->ret_type.len
-                                      : sizeof(found_buf) - 1;
-            if (fn->ret_type.ptr != nullptr && copy_len > 0)
-            {
-                memcpy(found_buf, fn->ret_type.ptr, copy_len);
-            }
-
-            Diag d = {
-                .stage       = DIAG_TYPE,
-                .primary     = fn->span,
-                .primary_msg = "unknown return type",
-                .found       = found_buf,
-                .expected    = "void, i32, i64, c_int, bool, ...",
-            };
-            diag_emit(&d);
-        }
+        fn->ret_ty =
+            resolve_type_name(fn->ret_type, fn->span, "unknown return type");
     }
 
-    Scope scope = scope_create(arena);
+    for (Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        p->ty =
+            resolve_type_name(p->type_name, p->span, "unknown parameter type");
+    }
+
+    strmap_put_ptr(&ctx->procs, fn->name, fn);
+}
+
+static void analyze_proc(SemaCtx *ctx, Proc *fn)
+{
+    ctx->cur_proc   = fn;
+    ctx->loop_depth = 0;
+
+    Scope scope = scope_create(ctx->arena, nullptr);
+
+    for (Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        Symbol *sym = arena_push(ctx->arena, Symbol);
+        *sym        = (Symbol){
+                   .name     = p->name,
+                   .ty       = p->ty,
+                   .is_mut   = false,
+                   .is_const = false,
+                   .span     = p->span,
+        };
+        scope_define_or_error(&scope, sym);
+    }
 
     if (fn->body != nullptr)
     {
-        analyze_stmt(&scope, fn->body);
+        analyze_block_stmts(ctx, &scope, fn->body);
     }
-
-    // TODO: check that all return paths match ret_ty (basic check for now)
-    // A full control-flow analysis can be added later.
 }
 
 void sema_analyze(Arena *arena, Proc *procs)
 {
+    SemaCtx ctx = {
+        .arena      = arena,
+        .procs      = strmap_init(arena),
+        .cur_proc   = nullptr,
+        .loop_depth = 0,
+    };
+
     for (Proc *fn = procs; fn != nullptr; fn = fn->next)
     {
-        analyze_proc(arena, fn);
+        register_proc(&ctx, fn);
+    }
+
+    for (Proc *fn = procs; fn != nullptr; fn = fn->next)
+    {
+        analyze_proc(&ctx, fn);
     }
 }
