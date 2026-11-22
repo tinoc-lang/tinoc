@@ -114,5 +114,11 @@ struct Proc
     Span   span;     // Source span of the procedure
 };
 
-// Parses a token stream into a list of procedures allocated in `arena`.
-Proc *parse(Arena *arena, Token *tok);
+typedef struct
+{
+    Node *globals; // Top-level `const` and `mut` declarations (ND_VAR_DECL)
+    Proc *procs;   // Top-level procedure definitions
+} Program;
+
+// Parses a token stream into a Program (globals + procedures) in `arena`.
+Program parse(Arena *arena, Token *tok);

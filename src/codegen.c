@@ -524,44 +524,39 @@ static void gen_block_body(StrBuilder *sb, const Node *block, u32 indent)
     }
 }
 
+static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
+{
+    sb_append_indent(sb, indent);
+    gen_var_decl_head(sb, node->ty, node->name, node->is_const, node->is_mut);
+    sb_append_cstr(sb, " = ");
+    if (node->init != nullptr)
+    {
+        if (node->ty != nullptr && node->ty->kind == TY_STR &&
+            node->init->kind == ND_STR)
+        {
+            sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
+            sb_append_escaped_cstr(sb, node->init->str);
+            sb_append_fmt(sb, ", .len = %zu }", (size_t)node->init->str.len);
+        }
+        else
+        {
+            gen_expr_top(sb, node->init);
+        }
+    }
+    else
+    {
+        sb_append_cstr(sb, "{0}");
+    }
+    sb_append_cstr(sb, ";\n");
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
 {
     switch (node->kind)
     {
         case ND_VAR_DECL:
             {
-                sb_append_indent(sb, indent);
-                gen_var_decl_head(
-                    sb,
-                    node->ty,
-                    node->name,
-                    node->is_const,
-                    node->is_mut
-                );
-                sb_append_cstr(sb, " = ");
-                if (node->init != nullptr)
-                {
-                    if (node->ty != nullptr && node->ty->kind == TY_STR &&
-                        node->init->kind == ND_STR)
-                    {
-                        sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
-                        sb_append_escaped_cstr(sb, node->init->str);
-                        sb_append_fmt(
-                            sb,
-                            ", .len = %zu }",
-                            (size_t)node->init->str.len
-                        );
-                    }
-                    else
-                    {
-                        gen_expr_top(sb, node->init);
-                    }
-                }
-                else
-                {
-                    sb_append_cstr(sb, "{0}");
-                }
-                sb_append_cstr(sb, ";\n");
+                gen_var_decl(sb, node, indent);
                 return;
             }
         case ND_ASSIGN:
@@ -738,7 +733,7 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     sb_append_cstr(sb, "}\n");
 }
 
-Str codegen(Arena *arena, const Proc *procs)
+Str codegen(Arena *arena, const Program *prog)
 {
     StrBuilder sb = sb_init(arena);
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
@@ -758,9 +753,19 @@ Str codegen(Arena *arena, const Proc *procs)
     );
     sb_append_cstr(&sb, "}\n\n");
 
+    // Top-level globals (already topologically sorted by sema)
+    if (prog->globals != nullptr)
+    {
+        for (const Node *g = prog->globals; g != nullptr; g = g->next)
+        {
+            gen_var_decl(&sb, g, 0);
+        }
+        sb_append_char(&sb, '\n');
+    }
+
     // Forward declarations for non-main procedures
     bool has_protos = false;
-    for (const Proc *fn = procs; fn != nullptr; fn = fn->next)
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         if (!str_eq_cstr(fn->name, "main"))
         {
@@ -774,9 +779,9 @@ Str codegen(Arena *arena, const Proc *procs)
         sb_append_char(&sb, '\n');
     }
 
-    for (const Proc *fn = procs; fn != nullptr; fn = fn->next)
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
-        if (fn != procs)
+        if (fn != prog->procs)
         {
             sb_append_char(&sb, '\n');
         }

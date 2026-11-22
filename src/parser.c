@@ -957,15 +957,59 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     return fn;
 }
 
-Proc *parse(Arena *arena, Token *tok)
+Program parse(Arena *arena, Token *tok)
 {
-    Proc  head = {};
-    Proc *cur  = &head;
+    Node  ghead = {};
+    Node *gcur  = &ghead;
+
+    Proc  phead = {};
+    Proc *pcur  = &phead;
 
     while (tok->kind != TK_EOF)
     {
-        cur = cur->next = proc_def(arena, &tok, tok);
+        if (equal(tok, "proc"))
+        {
+            pcur = pcur->next = proc_def(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(tok, "const") || equal(tok, "mut"))
+        {
+            gcur = gcur->next = var_decl(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(tok, "let"))
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .primary     = tok_span(tok),
+                .primary_msg = "'let' is only allowed inside procedures",
+                .found       = "'let'",
+                .expected    = "'const', 'mut', or 'proc'",
+                .note = "use 'const' for compile-time globals or 'mut' for "
+                        "mutable globals",
+            };
+            diag_emit(&d);
+        }
+
+        char found_buf[64] = {};
+        (
+            void
+        )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
+
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .primary     = tok_span(tok),
+            .primary_msg = "expected a top-level declaration",
+            .found       = found_buf,
+            .expected    = "'proc', 'const', or 'mut'",
+        };
+        diag_emit(&d);
     }
 
-    return head.next;
+    return (Program){
+        .globals = ghead.next,
+        .procs   = phead.next,
+    };
 }

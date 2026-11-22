@@ -12,15 +12,33 @@
 
 // === symbol table & analysis context ===
 
-typedef struct Symbol Symbol;
+typedef enum
+{
+    RES_UNVISITED = 0,
+    RES_VISITING,
+    RES_RESOLVED,
+} ResolveState;
+
+typedef struct GlobalEntry GlobalEntry;
+typedef struct Symbol      Symbol;
 
 struct Symbol
 {
-    Str   name;
-    Type *ty;
-    bool  is_mut;
-    bool  is_const;
-    Span  span;
+    Str          name;
+    Type        *ty;
+    bool         is_mut;
+    bool         is_const;
+    Span         span;
+    GlobalEntry *global_entry; // Non-null for top-level globals
+};
+
+struct GlobalEntry
+{
+    GlobalEntry
+           *next; // Original registration list (safe to iterate during DFS)
+    Node   *decl; // ND_VAR_DECL AST node
+    Symbol *sym;  // Bound symbol in global_scope
+    ResolveState state; // 3-state DFS marker for cycle detection
 };
 
 typedef struct Scope Scope;
@@ -35,9 +53,13 @@ struct Scope
 typedef struct
 {
     Arena *arena;
-    StrMap procs;      // name -> Proc*
-    Proc  *cur_proc;   // Procedure currently being analyzed
-    u32    loop_depth; // Active enclosing loop count for break/continue
+    Scope *global_scope; // Root scope holding all top-level globals
+    StrMap procs;        // name -> Proc*
+    Proc
+        *cur_proc; // Procedure currently being analyzed (nullptr at file scope)
+    u32  loop_depth;     // Active enclosing loop count for break/continue
+    Node *resolved_head; // Topologically sorted globals head
+    Node *resolved_tail; // Topologically sorted globals tail
 } SemaCtx;
 
 // Creates a new lexical scope chained to `parent` (nullptr for proc root).
@@ -320,9 +342,10 @@ static Type *promote_int_type(Type *lhs, Type *rhs)
     return ty_is_unsigned(lhs) ? lhs : rhs;
 }
 
-// Verifies that `node` can be evaluated at compile time for a `const` binding.
-// String equality is excluded because codegen lowers it to a runtime helper.
-static bool is_const_expr(Scope *scope, const Node *node)
+// Verifies that `node` can be evaluated at compile time.
+// When `file_scope` is true, references to non-scalar `const` globals (`str`,
+// `c_str`) are rejected because C23 emits them as `const`, not `constexpr`.
+static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
 {
     if (node == nullptr)
     {
@@ -342,13 +365,21 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
-                return sym != nullptr && sym->is_const;
+                if (sym == nullptr || !sym->is_const)
+                {
+                    return false;
+                }
+                if (file_scope && sym->ty != nullptr &&
+                    (sym->ty->kind == TY_STR || sym->ty->kind == TY_CSTR))
+                {
+                    return false;
+                }
+                return true;
             }
-
         case ND_NEG:
         case ND_NOT:
         case ND_BITNOT:
-            return is_const_expr(scope, node->lhs);
+            return is_const_expr(scope, node->lhs, file_scope);
 
         case ND_EQ:
         case ND_NE:
@@ -357,8 +388,8 @@ static bool is_const_expr(Scope *scope, const Node *node)
             {
                 return false;
             }
-            return is_const_expr(scope, node->lhs) &&
-                   is_const_expr(scope, node->rhs);
+            return is_const_expr(scope, node->lhs, file_scope) &&
+                   is_const_expr(scope, node->rhs, file_scope);
 
         case ND_ADD:
         case ND_SUB:
@@ -376,8 +407,8 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_GE:
         case ND_LOGAND:
         case ND_LOGOR:
-            return is_const_expr(scope, node->lhs) &&
-                   is_const_expr(scope, node->rhs);
+            return is_const_expr(scope, node->lhs, file_scope) &&
+                   is_const_expr(scope, node->rhs, file_scope);
 
         default:
             return false;
@@ -532,6 +563,7 @@ static bool stmt_always_returns(const Node *node)
 
 // === expression & statement analysis ===
 
+static void  resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span);
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
 static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
 
@@ -567,6 +599,12 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         .expected    = "a previously declared variable",
                     };
                     diag_emit(&d);
+                }
+
+                if (sym->global_entry != nullptr &&
+                    sym->global_entry->state != RES_RESOLVED)
+                {
+                    resolve_global(ctx, sym->global_entry, node->span);
                 }
 
                 node->ty = sym->ty;
@@ -987,7 +1025,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         diag_emit(&d);
                     }
 
-                    if (node->is_const && !is_const_expr(scope, node->init))
+                    if (node->is_const &&
+                        !is_const_expr(scope, node->init, false))
                     {
                         Diag d = {
                             .stage       = DIAG_SEMA,
@@ -1200,10 +1239,166 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
     }
 }
 
-// Pass 1: registers every procedure signature so calls work regardless of
+// Resolves a single top-level global via 3-state DFS, detecting cycles and
+// appending each resolved declaration in post-order for valid C emission.
+static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
+{
+    if (entry->state == RES_RESOLVED)
+    {
+        return;
+    }
+
+    if (entry->state == RES_VISITING)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = ref_span,
+            .primary_msg   = "cyclic dependency in global initializer",
+            .secondary     = entry->decl->span,
+            .secondary_msg = "dependency cycle starts here",
+        };
+        diag_emit(&d);
+    }
+
+    entry->state = RES_VISITING;
+
+    Node *decl = entry->decl;
+    Type *ty   = nullptr;
+
+    if (decl->annot_type.len > 0)
+    {
+        ty = resolve_type_name(
+            decl->annot_type,
+            decl->span,
+            "unknown type name",
+            false
+        );
+    }
+
+    if (decl->init == nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = decl->span,
+            .primary_msg = "top-level declaration requires an initializer",
+        };
+        diag_emit(&d);
+    }
+
+    Type *init_ty = analyze_expr(ctx, ctx->global_scope, decl->init);
+
+    if (init_ty->kind == TY_VOID)
+    {
+        Diag d = {
+            .stage   = DIAG_TYPE,
+            .primary = decl->init->span,
+            .primary_msg =
+                "cannot initialize a global with a 'void' expression",
+            .found = "void",
+        };
+        diag_emit(&d);
+    }
+
+    if (!is_const_expr(ctx->global_scope, decl->init, true))
+    {
+        Diag d = {
+            .stage   = DIAG_SEMA,
+            .primary = decl->init->span,
+            .primary_msg =
+                "top-level initializer must be a compile-time constant",
+            .note = "top-level 'const' and 'mut' cannot depend on 'mut' "
+                    "globals, procedure calls, or non-scalar globals",
+        };
+        diag_emit(&d);
+    }
+
+    if (ty == nullptr)
+    {
+        ty = init_ty;
+    }
+    else
+    {
+        check_init_type(
+            decl->init->span,
+            decl->span,
+            "global declared here",
+            ty,
+            decl->init,
+            "type mismatch in global initializer"
+        );
+    }
+
+    decl->ty       = ty;
+    entry->sym->ty = ty;
+    entry->state   = RES_RESOLVED;
+
+    // Append in post-order so dependencies are always emitted before
+    // dependents.
+    decl->next = nullptr;
+    if (ctx->resolved_tail == nullptr)
+    {
+        ctx->resolved_head = decl;
+        ctx->resolved_tail = decl;
+    }
+    else
+    {
+        ctx->resolved_tail->next = decl;
+        ctx->resolved_tail       = decl;
+    }
+}
+
+// Pass 1a: registers all top-level globals in global_scope before resolution.
+static GlobalEntry *register_globals(SemaCtx *ctx, Node *globals)
+{
+    GlobalEntry  head = {};
+    GlobalEntry *cur  = &head;
+
+    for (Node *decl = globals; decl != nullptr; decl = decl->next)
+    {
+        Symbol *sym = arena_push(ctx->arena, Symbol);
+        *sym        = (Symbol){
+                   .name         = decl->name,
+                   .ty           = nullptr,
+                   .is_mut       = decl->is_mut,
+                   .is_const     = decl->is_const,
+                   .span         = decl->span,
+                   .global_entry = nullptr,
+        };
+
+        scope_define_or_error(ctx->global_scope, sym);
+
+        GlobalEntry *entry = arena_push(ctx->arena, GlobalEntry);
+        *entry             = (GlobalEntry){
+                        .next  = nullptr,
+                        .decl  = decl,
+                        .sym   = sym,
+                        .state = RES_UNVISITED,
+        };
+
+        sym->global_entry = entry;
+        cur = cur->next = entry;
+    }
+
+    return head.next;
+}
+
+// Pass 1b: registers every procedure signature so calls work regardless of
 // order.
 static void register_proc(SemaCtx *ctx, Proc *fn)
 {
+    Symbol *global_clash = scope_lookup_local(ctx->global_scope, fn->name);
+    if (global_clash != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = fn->span,
+            .primary_msg   = "procedure name conflicts with a global variable",
+            .secondary     = global_clash->span,
+            .secondary_msg = "global declared here",
+        };
+        diag_emit(&d);
+    }
+
     Proc *existing = (Proc *)strmap_get_ptr(&ctx->procs, fn->name);
     if (existing != nullptr)
     {
@@ -1255,23 +1450,24 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
     strmap_put_ptr(&ctx->procs, fn->name, fn);
 }
 
-// Pass 2: binds parameters and type-checks the procedure body.
+// Pass 3: binds parameters and type-checks the procedure body.
 static void analyze_proc(SemaCtx *ctx, Proc *fn)
 {
     ctx->cur_proc   = fn;
     ctx->loop_depth = 0;
 
-    Scope scope = scope_create(ctx->arena, nullptr);
+    Scope scope = scope_create(ctx->arena, ctx->global_scope);
 
     for (Param *p = fn->params; p != nullptr; p = p->next)
     {
         Symbol *sym = arena_push(ctx->arena, Symbol);
         *sym        = (Symbol){
-                   .name     = p->name,
-                   .ty       = p->ty,
-                   .is_mut   = false,
-                   .is_const = false,
-                   .span     = p->span,
+                   .name         = p->name,
+                   .ty           = p->ty,
+                   .is_mut       = false,
+                   .is_const     = false,
+                   .span         = p->span,
+                   .global_entry = nullptr,
         };
         scope_define_or_error(&scope, sym);
     }
@@ -1293,21 +1489,36 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
     }
 }
 
-void sema_analyze(Arena *arena, Proc *procs)
+void sema_analyze(Arena *arena, Program *prog)
 {
+    Scope global_scope = scope_create(arena, nullptr);
+
     SemaCtx ctx = {
-        .arena      = arena,
-        .procs      = strmap_init(arena),
-        .cur_proc   = nullptr,
-        .loop_depth = 0,
+        .arena         = arena,
+        .global_scope  = &global_scope,
+        .procs         = strmap_init(arena),
+        .cur_proc      = nullptr,
+        .loop_depth    = 0,
+        .resolved_head = nullptr,
+        .resolved_tail = nullptr,
     };
 
-    for (Proc *fn = procs; fn != nullptr; fn = fn->next)
+    // Pass 1: register all top-level globals and procedures.
+    GlobalEntry *entries = register_globals(&ctx, prog->globals);
+    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         register_proc(&ctx, fn);
     }
 
-    for (Proc *fn = procs; fn != nullptr; fn = fn->next)
+    // Pass 2: resolve globals with cycle detection and topological sorting.
+    for (GlobalEntry *e = entries; e != nullptr; e = e->next)
+    {
+        resolve_global(&ctx, e, e->decl->span);
+    }
+    prog->globals = ctx.resolved_head;
+
+    // Pass 3: analyze all procedure bodies with globals in scope.
+    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         analyze_proc(&ctx, fn);
     }

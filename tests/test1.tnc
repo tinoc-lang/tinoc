@@ -1,0 +1,15 @@
+mut counter: i32 = A;
+const A: i32 = B + 1;
+
+proc main(): c_int
+{
+    counter = counter + 1;
+    if VERSION == "0.0.1"
+    {
+        return counter;
+    }
+    return 0;
+}
+
+const B: i32 = 10;
+const VERSION: str = "0.0.1";

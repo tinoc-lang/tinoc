@@ -76,10 +76,10 @@ int main(int argc, char **argv)
         (argc >= 3 && strcmp(argv[1], "-e") == 0) ? "<eval>" : argv[1];
     diag_set_source(diag_file, source);
 
-    Token *tok   = lexme(&arena, source);
-    Proc  *procs = parse(&arena, tok);
-    sema_analyze(&arena, procs);
-    Str    c_src = codegen(&arena, procs);
+    Token  *tok  = lexme(&arena, source);
+    Program prog = parse(&arena, tok);
+    sema_analyze(&arena, &prog);
+    Str c_src = codegen(&arena, &prog);
 
     (void)fwrite(c_src.ptr, 1, c_src.len, stdout);
 
