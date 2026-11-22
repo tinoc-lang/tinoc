@@ -29,6 +29,8 @@ static Str map_c_type_from_ty(const Type *ty)
             return STR_LIT("uint32_t");
         case TY_U64:
             return STR_LIT("uint64_t");
+        case TY_USIZE:
+            return STR_LIT("size_t");
         case TY_STR:
             return STR_LIT("str_t");
         case TY_NULL:
@@ -267,6 +269,7 @@ static bool type_supports_c23_constexpr(const Type *ty)
         case TY_I64:
         case TY_U32:
         case TY_U64:
+        case TY_USIZE:
         case TY_NULL:
             return true;
         default:
