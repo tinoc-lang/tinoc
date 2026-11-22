@@ -84,8 +84,8 @@ static bool is_ident_cont(char ch)
 static bool is_keyword(const Token *tok)
 {
     static const char *const KEYWORDS[] = {
-        "proc", "return", "true", "false", "and", "or", "nullptr",
-        "let", "mut", "const",
+        "proc", "return", "true", "false", "and",   "or",    "nullptr",  "let",
+        "mut",  "const",  "if",   "else",  "while", "break", "continue",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
