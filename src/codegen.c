@@ -237,11 +237,37 @@ static void gen_expr(StrBuilder *sb, const Node *node)
                 sb_append_char(sb, ')');
                 return;
             }
+        case ND_FIELD:
+            {
+                gen_expr(sb, node->lhs);
+                sb_append_char(sb, '.');
+                sb_append_str(sb, node->name);
+                return;
+            }
+        case ND_CALL:
+            {
+                gen_expr(sb, node->lhs);
+                sb_append_char(sb, '(');
+                for (const Node *a = node->args; a != nullptr; a = a->next)
+                {
+                    if (a != node->args)
+                    {
+                        sb_append_cstr(sb, ", ");
+                    }
+                    gen_expr(sb, a);
+                }
+                sb_append_char(sb, ')');
+                return;
+            }
         case ND_VAR_DECL:
         case ND_ASSIGN:
         case ND_RETURN:
         case ND_EXPR_STMT:
         case ND_BLOCK:
+        case ND_IF:
+        case ND_WHILE:
+        case ND_BREAK:
+        case ND_CONTINUE:
             {
                 break;
             }
