@@ -93,48 +93,130 @@ static void scope_define_or_error(Scope *scope, Symbol *sym)
 
 // === type checking helpers ===
 
-// Returns true if integer literal `val` fits cleanly within target type `ty`.
-static bool int_fits_in_type(i64 val, const Type *ty)
+// Checks whether an integer literal with unsigned magnitude `mag` and optional
+// unary minus `is_neg` fits cleanly within target integer type `ty`.
+static bool int_lit_fits_in_type(u64 mag, bool is_neg, const Type *ty)
 {
     if (ty == nullptr)
     {
         return false;
     }
 
+    if (is_neg)
+    {
+        if (mag == 0)
+        {
+            return ty_is_integer(ty);
+        }
+
+        switch (ty->kind)
+        {
+            case TY_I8:
+                return mag <= 128ULL;
+            case TY_I16:
+                return mag <= 32768ULL;
+            case TY_I32:
+                return mag <= 2147483648ULL;
+            case TY_I64:
+            case TY_ISIZE:
+                return mag <= 9223372036854775808ULL;
+            default:
+                return false;
+        }
+    }
+
     switch (ty->kind)
     {
         case TY_I8:
-            return val >= INT8_MIN && val <= INT8_MAX;
+            return mag <= (u64)INT8_MAX;
         case TY_I16:
-            return val >= INT16_MIN && val <= INT16_MAX;
+            return mag <= (u64)INT16_MAX;
         case TY_I32:
-            return val >= INT32_MIN && val <= INT32_MAX;
+            return mag <= (u64)INT32_MAX;
         case TY_I64:
         case TY_ISIZE:
-            return true;
+            return mag <= (u64)INT64_MAX;
         case TY_U8:
         case TY_CHAR:
-            return val >= 0 && val <= UINT8_MAX;
+            return mag <= (u64)UINT8_MAX;
         case TY_U16:
-            return val >= 0 && val <= UINT16_MAX;
+            return mag <= (u64)UINT16_MAX;
         case TY_U32:
-            return val >= 0 && val <= (i64)UINT32_MAX;
+            return mag <= (u64)UINT32_MAX;
         case TY_U64:
         case TY_USIZE:
-            return val >= 0;
+            return true;
         default:
             return false;
     }
 }
 
-// Assigns the default type to a literal node (fitting ints -> i32, floats ->
+// Extracts unsigned magnitude and sign if `node` is `ND_NUM` or
+// `ND_NEG(ND_NUM)`.
+static bool as_int_literal(const Node *node, u64 *out_mag, bool *out_neg)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    if (node->kind == ND_NUM)
+    {
+        *out_mag = (u64)node->val;
+        *out_neg = false;
+        return true;
+    }
+    if (node->kind == ND_NEG && node->lhs != nullptr &&
+        node->lhs->kind == ND_NUM)
+    {
+        *out_mag = (u64)node->lhs->val;
+        *out_neg = true;
+        return true;
+    }
+    return false;
+}
+
+// Returns true if `node` is `ND_FLOAT` or `ND_NEG(ND_FLOAT)`.
+static bool is_float_literal(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    return node->kind == ND_FLOAT ||
+           (node->kind == ND_NEG && node->lhs != nullptr &&
+            node->lhs->kind == ND_FLOAT);
+}
+
+// Sets the resolved type on a literal (and its inner node if wrapped in ND_NEG)
+// so codegen emits matching C suffixes (e.g. `-2.5f`, `-42LL`).
+static void set_literal_type(Node *node, Type *ty)
+{
+    node->ty = ty;
+    if (node->kind == ND_NEG && node->lhs != nullptr)
+    {
+        node->lhs->ty = ty;
+    }
+}
+
+// Assigns the default type to a literal node (i32 -> i64 -> u64; floats ->
 // f64).
 static Type *infer_literal_type(const Node *node)
 {
     switch (node->kind)
     {
         case ND_NUM:
-            return int_fits_in_type(node->val, &ty_i32) ? &ty_i32 : &ty_i64;
+            {
+                u64 mag = (u64)node->val;
+                if (mag <= (u64)INT32_MAX)
+                {
+                    return &ty_i32;
+                }
+                if (mag <= (u64)INT64_MAX)
+                {
+                    return &ty_i64;
+                }
+                return &ty_u64;
+            }
         case ND_FLOAT:
             return &ty_f64;
         case ND_CHAR:
@@ -150,8 +232,8 @@ static Type *infer_literal_type(const Node *node)
     }
 }
 
-// Lets an untyped numeric literal adopt the sibling operand's matching numeric
-// type when safe (e.g. `u8_var + 1` stays `u8`, `f32_var + 0.5` stays `f32`).
+// Lets an untyped numeric literal (including `-literal`) adopt the sibling
+// operand's matching numeric type when safe.
 static void adopt_numeric_literal_type(
     Node  *lhs_node,
     Type **lhs,
@@ -159,29 +241,36 @@ static void adopt_numeric_literal_type(
     Type **rhs
 )
 {
-    if (lhs_node->kind == ND_NUM && rhs_node->kind != ND_NUM &&
-        int_fits_in_type(lhs_node->val, *rhs))
+    u64  lmag = 0;
+    bool lneg = false;
+    u64  rmag = 0;
+    bool rneg = false;
+
+    bool lhs_is_int   = as_int_literal(lhs_node, &lmag, &lneg);
+    bool rhs_is_int   = as_int_literal(rhs_node, &rmag, &rneg);
+    bool lhs_is_float = is_float_literal(lhs_node);
+    bool rhs_is_float = is_float_literal(rhs_node);
+
+    if (lhs_is_int && !rhs_is_int && int_lit_fits_in_type(lmag, lneg, *rhs))
     {
-        *lhs         = *rhs;
-        lhs_node->ty = *rhs;
+        *lhs = *rhs;
+        set_literal_type(lhs_node, *rhs);
     }
-    else if (rhs_node->kind == ND_NUM && lhs_node->kind != ND_NUM &&
-             int_fits_in_type(rhs_node->val, *lhs))
+    else if (rhs_is_int && !lhs_is_int &&
+             int_lit_fits_in_type(rmag, rneg, *lhs))
     {
-        *rhs         = *lhs;
-        rhs_node->ty = *lhs;
+        *rhs = *lhs;
+        set_literal_type(rhs_node, *lhs);
     }
-    else if (lhs_node->kind == ND_FLOAT && rhs_node->kind != ND_FLOAT &&
-             ty_is_float(*rhs))
+    else if (lhs_is_float && !rhs_is_float && ty_is_float(*rhs))
     {
-        *lhs         = *rhs;
-        lhs_node->ty = *rhs;
+        *lhs = *rhs;
+        set_literal_type(lhs_node, *rhs);
     }
-    else if (rhs_node->kind == ND_FLOAT && lhs_node->kind != ND_FLOAT &&
-             ty_is_float(*lhs))
+    else if (rhs_is_float && !lhs_is_float && ty_is_float(*lhs))
     {
-        *rhs         = *lhs;
-        rhs_node->ty = *lhs;
+        *rhs = *lhs;
+        set_literal_type(rhs_node, *lhs);
     }
 }
 
@@ -367,21 +456,23 @@ static void check_init_type(
         return;
     }
 
-    if (init->kind == ND_NUM && ty_is_integer(expected) &&
-        int_fits_in_type(init->val, expected))
+    u64  mag    = 0;
+    bool is_neg = false;
+    if (as_int_literal(init, &mag, &is_neg) && ty_is_integer(expected) &&
+        int_lit_fits_in_type(mag, is_neg, expected))
     {
-        init->ty = expected;
+        set_literal_type(init, expected);
         return;
     }
 
-    if (init->kind == ND_FLOAT && ty_is_float(expected))
+    if (is_float_literal(init) && ty_is_float(expected))
     {
-        init->ty = expected;
+        set_literal_type(init, expected);
         return;
     }
 
     if (init->kind == ND_CHAR && ty_is_integer(expected) &&
-        int_fits_in_type(init->val, expected))
+        int_lit_fits_in_type((u64)init->val, false, expected))
     {
         return;
     }
@@ -593,6 +684,30 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else if (node->kind == ND_NEG)
                 {
+                    if (node->lhs->kind == ND_NUM)
+                    {
+                        u64 mag = (u64)node->lhs->val;
+                        if (mag <= 2147483648ULL)
+                        {
+                            set_literal_type(node, &ty_i32);
+                        }
+                        else if (mag <= 9223372036854775808ULL)
+                        {
+                            set_literal_type(node, &ty_i64);
+                        }
+                        else
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "negated integer literal "
+                                               "overflows signed 64-bit range",
+                            };
+                            diag_emit(&d);
+                        }
+                        return node->ty;
+                    }
+
                     if (!ty_is_signed(inner) && !ty_is_float(inner))
                     {
                         Diag d = {

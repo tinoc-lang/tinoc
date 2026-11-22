@@ -26,3 +26,5 @@ proc main(): c_int
     }
     return 1;
 }
+
+const VERSION: str = "0.0.1";

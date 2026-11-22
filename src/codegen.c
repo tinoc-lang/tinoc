@@ -271,6 +271,21 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
             }
         case ND_NEG:
             {
+                if (node->lhs->kind == ND_NUM)
+                {
+                    u64 mag = (u64)node->lhs->val;
+                    if (mag == 9223372036854775808ULL)
+                    {
+                        sb_append_cstr(sb, "(-9223372036854775807LL - 1)");
+                        return;
+                    }
+                    if (mag == 2147483648ULL && node->ty != nullptr &&
+                        node->ty->kind == TY_I32)
+                    {
+                        sb_append_cstr(sb, "(-2147483647 - 1)");
+                        return;
+                    }
+                }
                 if (parens)
                 {
                     sb_append_char(sb, '(');
