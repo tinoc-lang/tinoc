@@ -85,6 +85,7 @@ static bool is_keyword(const Token *tok)
 {
     static const char *const KEYWORDS[] = {
         "proc", "return", "true", "false", "and", "or", "nullptr",
+        "let", "mut", "const",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);

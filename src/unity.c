@@ -6,6 +6,7 @@
 #include "map.h"
 #include "str.h"
 #include "term.h"
+#include "type.h"
 #include "types.h"
 #include "vec.h"
 
@@ -15,6 +16,7 @@
 #include "diag.h"
 #include "lexer.h"
 #include "parser.h"
+#include "sema.h"
 
 // === compiler modules ===
 
@@ -23,3 +25,5 @@
 #include "lexer.c"
 #include "main.c"
 #include "parser.c"
+#include "sema.c"
+#include "type.c"

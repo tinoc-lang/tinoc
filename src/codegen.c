@@ -3,40 +3,48 @@
 #include "diag.h"
 #include "lexer.h"
 #include "str.h"
+#include "type.h"
 #endif
 
-static Str map_c_type(Str tinoc_type)
+static Str map_c_type_from_ty(const Type *ty)
 {
-    if (str_eq_cstr(tinoc_type, "c_int") || str_eq_cstr(tinoc_type, "i32"))
+    if (ty == nullptr)
     {
         return STR_LIT("int");
     }
 
-    if (str_eq_cstr(tinoc_type, "i64"))
+    switch (ty->kind)
     {
-        return STR_LIT("long long");
+        case TY_VOID:
+            return STR_LIT("void");
+        case TY_BOOL:
+            return STR_LIT("bool");
+        case TY_CHAR:
+            return STR_LIT("char");
+        case TY_I32:
+            return STR_LIT("int32_t");
+        case TY_I64:
+            return STR_LIT("int64_t");
+        case TY_U32:
+            return STR_LIT("uint32_t");
+        case TY_U64:
+            return STR_LIT("uint64_t");
+        case TY_STR:
+            return STR_LIT("str_t");
+        case TY_NULL:
+            return STR_LIT("void *");
+        default:
+            return STR_LIT("int");
     }
+}
 
-    if (str_eq_cstr(tinoc_type, "u8"))
+static Str map_c_type(Str tinoc_type)
+{
+    Type *ty = ty_from_name(tinoc_type);
+    if (ty != nullptr)
     {
-        return STR_LIT("unsigned char");
+        return map_c_type_from_ty(ty);
     }
-
-    if (str_eq_cstr(tinoc_type, "u32"))
-    {
-        return STR_LIT("unsigned int");
-    }
-
-    if (str_eq_cstr(tinoc_type, "u64"))
-    {
-        return STR_LIT("unsigned long long");
-    }
-
-    if (str_eq_cstr(tinoc_type, "bool"))
-    {
-        return STR_LIT("_Bool");
-    }
-
     return tinoc_type;
 }
 
@@ -159,7 +167,9 @@ static void gen_expr(StrBuilder *sb, const Node *node)
             }
         case ND_STR:
             {
+                sb_append_cstr(sb, "(str_t){ .ptr = ");
                 sb_append_escaped_cstr(sb, node->str);
+                sb_append_fmt(sb, ", .len = %zu }", (size_t)node->str.len);
                 return;
             }
         case ND_BOOL:
@@ -170,6 +180,11 @@ static void gen_expr(StrBuilder *sb, const Node *node)
         case ND_NULL:
             {
                 sb_append_cstr(sb, "nullptr");
+                return;
+            }
+        case ND_IDENT:
+            {
+                sb_append_str(sb, node->name);
                 return;
             }
         case ND_NEG:
@@ -220,6 +235,8 @@ static void gen_expr(StrBuilder *sb, const Node *node)
                 sb_append_char(sb, ')');
                 return;
             }
+        case ND_VAR_DECL:
+        case ND_ASSIGN:
         case ND_RETURN:
         case ND_EXPR_STMT:
         case ND_BLOCK:
@@ -235,10 +252,72 @@ static void gen_expr(StrBuilder *sb, const Node *node)
     );
 }
 
+static void
+gen_var_decl_head(StrBuilder *sb, const Type *ty, Str name, bool is_const)
+{
+    bool is_ptr = ty != nullptr && ty->kind == TY_NULL;
+
+    Str c_ty = map_c_type_from_ty(ty);
+
+    if (is_ptr)
+    {
+        sb_append_str(sb, c_ty);
+        if (is_const)
+        {
+            sb_append_cstr(sb, "const ");
+        }
+        sb_append_str(sb, name);
+    }
+    else
+    {
+        if (is_const)
+        {
+            sb_append_cstr(sb, "const ");
+        }
+        sb_append_str(sb, c_ty);
+        sb_append_char(sb, ' ');
+        sb_append_str(sb, name);
+    }
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
 {
     switch (node->kind)
     {
+        case ND_VAR_DECL:
+            {
+                sb_append_indent(sb, indent);
+
+                bool is_const = node->is_const || !node->is_mut;
+                gen_var_decl_head(sb, node->ty, node->name, is_const);
+                sb_append_cstr(sb, " = ");
+                if (node->init != nullptr)
+                {
+                    gen_expr(sb, node->init);
+                }
+                else
+                {
+                    sb_append_cstr(sb, "{0}");
+                }
+
+                sb_append_cstr(sb, ";\n");
+                return;
+            }
+        case ND_ASSIGN:
+            {
+                sb_append_indent(sb, indent);
+                if (node->lhs != nullptr)
+                {
+                    gen_expr(sb, node->lhs);
+                }
+                sb_append_cstr(sb, " = ");
+                if (node->rhs != nullptr)
+                {
+                    gen_expr(sb, node->rhs);
+                }
+                sb_append_cstr(sb, ";\n");
+                return;
+            }
         case ND_RETURN:
             {
                 sb_append_indent(sb, indent);
@@ -277,8 +356,19 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
 
 static void gen_proc(StrBuilder *sb, const Proc *fn)
 {
-    Str c_ret = str_eq_cstr(fn->name, "main") ? STR_LIT("int")
-                                              : map_c_type(fn->ret_type);
+    Str c_ret;
+    if (str_eq_cstr(fn->name, "main"))
+    {
+        c_ret = STR_LIT("int");
+    }
+    else if (fn->ret_ty != nullptr)
+    {
+        c_ret = map_c_type_from_ty(fn->ret_ty);
+    }
+    else
+    {
+        c_ret = map_c_type(fn->ret_type);
+    }
 
     sb_append_str(sb, c_ret);
     sb_append_char(sb, ' ');
@@ -291,6 +381,13 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
 Str codegen(Arena *arena, const Proc *procs)
 {
     StrBuilder sb = sb_init(arena);
+    sb_append_cstr(&sb, "#include <stdbool.h>\n");
+    sb_append_cstr(&sb, "#include <stddef.h>\n");
+    sb_append_cstr(&sb, "#include <stdint.h>\n\n");
+    sb_append_cstr(&sb, "typedef struct {\n");
+    sb_append_cstr(&sb, "    const char *ptr;\n");
+    sb_append_cstr(&sb, "    size_t len;\n");
+    sb_append_cstr(&sb, "} str_t;\n\n");
 
     for (const Proc *fn = procs; fn != nullptr; fn = fn->next)
     {

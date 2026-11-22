@@ -1,9 +1,11 @@
 proc main(): c_int
 {
-let x = 123;
-mut y = 'A';
-const Z = "Hello";
-y = 'B';
+    let x: i32 = 123;
+    mut y: char = 'A';
+    const Z: str = "Hello";
 
-// for now no types
+    y = 'B';
+
+    let sum = x + 10;
+    return sum;
 }

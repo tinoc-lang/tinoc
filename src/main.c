@@ -4,6 +4,7 @@
 #include "diag.h"
 #include "lexer.h"
 #include "parser.h"
+#include "sema.h"
 #endif
 
 #include <errno.h>
@@ -77,6 +78,7 @@ int main(int argc, char **argv)
 
     Token *tok   = lexme(&arena, source);
     Proc  *procs = parse(&arena, tok);
+    sema_analyze(&arena, procs);
     Str    c_src = codegen(&arena, procs);
 
     (void)fwrite(c_src.ptr, 1, c_src.len, stdout);
