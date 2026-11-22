@@ -10,6 +10,7 @@ typedef enum
     TK_PUNCT,   // Punctuators
     TK_KEYWORD, // Reserved keywords
     TK_NUM,     // Integer literals
+    TK_FLOAT,   // Floating-point literals
     TK_CHAR,    // Character literals
     TK_STR,     // String literals
     TK_EOF,     // End-of-file markers
@@ -22,6 +23,7 @@ struct Token
     TokenKind   kind; // Token kind
     Token      *next; // Next token
     i64         val;  // Integer or character value
+    double      fval; // Floating-point value (TK_FLOAT)
     Str         str;  // Decoded string value (TK_STR)
     const char *loc;  // Token location in source
     int         len;  // Token length in source

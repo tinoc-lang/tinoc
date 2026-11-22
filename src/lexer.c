@@ -8,6 +8,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 Span tok_span(const Token *tok)
@@ -201,6 +202,164 @@ static i64 read_int_literal(const char **rest, const char *start)
     return (i64)val;
 }
 
+// Parses a base-10 floating-point literal (e.g. 3.14, 1_000.5, 1e-5).
+// Strips `_` separators into a stack buffer before calling `strtod`.
+static double read_float_literal(const char **rest, const char *start)
+{
+    const char *p          = start;
+    char        buf[128]   = {};
+    usize       len        = 0;
+    bool        prev_under = false;
+
+    // Integer part
+    while (isdigit((unsigned char)*p) || *p == '_')
+    {
+        if (*p == '_')
+        {
+            if (prev_under)
+            {
+                error_at(p, "invalid '_' separator in float literal");
+            }
+            prev_under = true;
+            p++;
+            continue;
+        }
+        if (len + 1 >= sizeof(buf))
+        {
+            error_at(start, "float literal is too long");
+        }
+        buf[len++] = *p++;
+        prev_under = false;
+    }
+    if (prev_under)
+    {
+        error_at(p - 1, "trailing '_' before decimal point");
+    }
+
+    // Fractional part
+    if (*p == '.')
+    {
+        if (len + 1 >= sizeof(buf))
+        {
+            error_at(start, "float literal is too long");
+        }
+        buf[len++] = *p++;
+
+        usize frac_digits = 0;
+        prev_under        = false;
+        while (isdigit((unsigned char)*p) || *p == '_')
+        {
+            if (*p == '_')
+            {
+                if (frac_digits == 0 || prev_under)
+                {
+                    error_at(p, "invalid '_' separator in float literal");
+                }
+                prev_under = true;
+                p++;
+                continue;
+            }
+            if (len + 1 >= sizeof(buf))
+            {
+                error_at(start, "float literal is too long");
+            }
+            buf[len++] = *p++;
+            frac_digits++;
+            prev_under = false;
+        }
+        if (prev_under)
+        {
+            error_at(p - 1, "trailing '_' in float literal");
+        }
+    }
+
+    // Optional exponent part
+    if (*p == 'e' || *p == 'E')
+    {
+        if (len + 1 >= sizeof(buf))
+        {
+            error_at(start, "float literal is too long");
+        }
+        buf[len++] = *p++;
+
+        if (*p == '+' || *p == '-')
+        {
+            if (len + 1 >= sizeof(buf))
+            {
+                error_at(start, "float literal is too long");
+            }
+            buf[len++] = *p++;
+        }
+
+        usize exp_digits = 0;
+        prev_under       = false;
+        while (isdigit((unsigned char)*p) || *p == '_')
+        {
+            if (*p == '_')
+            {
+                if (exp_digits == 0 || prev_under)
+                {
+                    error_at(p, "invalid '_' separator in float exponent");
+                }
+                prev_under = true;
+                p++;
+                continue;
+            }
+            if (len + 1 >= sizeof(buf))
+            {
+                error_at(start, "float literal is too long");
+            }
+            buf[len++] = *p++;
+            exp_digits++;
+            prev_under = false;
+        }
+        if (exp_digits == 0)
+        {
+            error_at(p, "expected digits in float exponent");
+        }
+        if (prev_under)
+        {
+            error_at(p - 1, "trailing '_' in float exponent");
+        }
+    }
+
+    if (isalpha((unsigned char)*p) || *p == '_')
+    {
+        error_at(p, "invalid suffix '%c' on float literal", *p);
+    }
+
+    char  *end = nullptr;
+    double val = strtod(buf, &end);
+    if (end != buf + len)
+    {
+        error_at(start, "invalid floating-point literal");
+    }
+
+    *rest = p;
+    return val;
+}
+
+// Peeks ahead from a decimal digit to determine whether the token is a float.
+static bool is_float_ahead(const char *p)
+{
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X' || p[1] == 'b' ||
+                        p[1] == 'B' || p[1] == 'o' || p[1] == 'O'))
+    {
+        return false;
+    }
+
+    while (isdigit((unsigned char)*p) || *p == '_')
+    {
+        p++;
+    }
+
+    if (*p == '.' && isdigit((unsigned char)p[1]))
+    {
+        return true;
+    }
+    return *p == 'e' || *p == 'E';
+}
+
 static char read_escaped_char(const char **rest, const char *p)
 {
     switch (*p)
@@ -339,9 +498,18 @@ Token *lexme(Arena *arena, const char *p)
         if (isdigit((unsigned char)*p))
         {
             const char *start = p;
-            i64         val   = read_int_literal(&p, start);
-            cur = cur->next = new_token(arena, TK_NUM, start, p);
-            cur->val        = val;
+            if (is_float_ahead(start))
+            {
+                double fval = read_float_literal(&p, start);
+                cur = cur->next = new_token(arena, TK_FLOAT, start, p);
+                cur->fval       = fval;
+            }
+            else
+            {
+                i64 val = read_int_literal(&p, start);
+                cur = cur->next = new_token(arena, TK_NUM, start, p);
+                cur->val        = val;
+            }
             continue;
         }
 
