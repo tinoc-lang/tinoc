@@ -6,6 +6,7 @@
 #include "type.h"
 #endif
 
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -102,29 +103,40 @@ static bool int_fits_in_type(i64 val, const Type *ty)
 
     switch (ty->kind)
     {
+        case TY_I8:
+            return val >= INT8_MIN && val <= INT8_MAX;
+        case TY_I16:
+            return val >= INT16_MIN && val <= INT16_MAX;
         case TY_I32:
-            return val >= I32_MIN_VAL && val <= I32_MAX_VAL;
-        case TY_U32:
-            return val >= 0 && val <= (i64)U32_MAX_VAL;
+            return val >= INT32_MIN && val <= INT32_MAX;
         case TY_I64:
+        case TY_ISIZE:
             return true;
+        case TY_U8:
+        case TY_CHAR:
+            return val >= 0 && val <= UINT8_MAX;
+        case TY_U16:
+            return val >= 0 && val <= UINT16_MAX;
+        case TY_U32:
+            return val >= 0 && val <= (i64)UINT32_MAX;
         case TY_U64:
         case TY_USIZE:
             return val >= 0;
-        case TY_CHAR:
-            return val >= 0 && val <= 255;
         default:
             return false;
     }
 }
 
-// Assigns the default type to a literal node (fitting ints default to i32).
+// Assigns the default type to a literal node (fitting ints -> i32, floats ->
+// f64).
 static Type *infer_literal_type(const Node *node)
 {
     switch (node->kind)
     {
         case ND_NUM:
             return int_fits_in_type(node->val, &ty_i32) ? &ty_i32 : &ty_i64;
+        case ND_FLOAT:
+            return &ty_f64;
         case ND_CHAR:
             return &ty_char;
         case ND_STR:
@@ -138,11 +150,14 @@ static Type *infer_literal_type(const Node *node)
     }
 }
 
-// If one operand of a binary op is an integer literal and the other is a typed
-// integer, adopt the typed operand's type when the literal fits. This avoids
-// unnecessary promotion and prevents C -Wsign-compare warnings.
-static void
-adopt_int_literal_type(Node *lhs_node, Type **lhs, Node *rhs_node, Type **rhs)
+// Lets an untyped numeric literal adopt the sibling operand's matching numeric
+// type when safe (e.g. `u8_var + 1` stays `u8`, `f32_var + 0.5` stays `f32`).
+static void adopt_numeric_literal_type(
+    Node  *lhs_node,
+    Type **lhs,
+    Node  *rhs_node,
+    Type **rhs
+)
 {
     if (lhs_node->kind == ND_NUM && rhs_node->kind != ND_NUM &&
         int_fits_in_type(lhs_node->val, *rhs))
@@ -156,6 +171,64 @@ adopt_int_literal_type(Node *lhs_node, Type **lhs, Node *rhs_node, Type **rhs)
         *rhs         = *lhs;
         rhs_node->ty = *lhs;
     }
+    else if (lhs_node->kind == ND_FLOAT && rhs_node->kind != ND_FLOAT &&
+             ty_is_float(*rhs))
+    {
+        *lhs         = *rhs;
+        lhs_node->ty = *rhs;
+    }
+    else if (rhs_node->kind == ND_FLOAT && lhs_node->kind != ND_FLOAT &&
+             ty_is_float(*lhs))
+    {
+        *rhs         = *lhs;
+        rhs_node->ty = *lhs;
+    }
+}
+
+// Computes the result type of an integer binary operation (widening to the
+// larger rank; preferring the wider or unsigned type when mixed).
+static int int_rank(const Type *ty)
+{
+    switch (ty->kind)
+    {
+        case TY_CHAR:
+        case TY_I8:
+        case TY_U8:
+            return 1;
+        case TY_I16:
+        case TY_U16:
+            return 2;
+        case TY_I32:
+        case TY_U32:
+            return 3;
+        case TY_I64:
+        case TY_U64:
+            return 4;
+        case TY_ISIZE:
+        case TY_USIZE:
+            return 5;
+        default:
+            return 0;
+    }
+}
+
+static Type *promote_int_type(Type *lhs, Type *rhs)
+{
+    if (ty_eq(lhs, rhs))
+    {
+        return lhs;
+    }
+    int rl = int_rank(lhs);
+    int rr = int_rank(rhs);
+    if (rl > rr)
+    {
+        return lhs;
+    }
+    if (rr > rl)
+    {
+        return rhs;
+    }
+    return ty_is_unsigned(lhs) ? lhs : rhs;
 }
 
 // Verifies that `node` can be evaluated at compile time for a `const` binding.
@@ -170,6 +243,7 @@ static bool is_const_expr(Scope *scope, const Node *node)
     switch (node->kind)
     {
         case ND_NUM:
+        case ND_FLOAT:
         case ND_CHAR:
         case ND_STR:
         case ND_BOOL:
@@ -242,10 +316,11 @@ resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
             .primary     = span,
             .primary_msg = msg,
             .found       = found_buf,
-            .expected =
-                allow_void
-                    ? "void, i32, i64, u32, u64, usize, bool, char, str, c_int"
-                    : "i32, i64, u32, u64, usize, bool, char, str, c_int",
+            .expected    = allow_void ? "void, bool, char, i8..i64, isize, "
+                                        "u8..u64, usize, f32, f64, str, c_str"
+                                      : "bool, char, i8..i64, isize, u8..u64, "
+                                        "usize, f32, f64, str, c_str",
+
         };
         diag_emit(&d);
     }
@@ -299,9 +374,23 @@ static void check_init_type(
         return;
     }
 
+    if (init->kind == ND_FLOAT && ty_is_float(expected))
+    {
+        init->ty = expected;
+        return;
+    }
+
     if (init->kind == ND_CHAR && ty_is_integer(expected) &&
         int_fits_in_type(init->val, expected))
     {
+        return;
+    }
+
+    // String literals and nullptr coerce zero-cost to c_str.
+    if (expected->kind == TY_CSTR &&
+        (init->kind == ND_STR || init->kind == ND_NULL))
+    {
+        init->ty = expected;
         return;
     }
 
@@ -365,6 +454,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
     switch (node->kind)
     {
         case ND_NUM:
+        case ND_FLOAT:
         case ND_CHAR:
         case ND_STR:
         case ND_BOOL:
@@ -503,15 +593,15 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else if (node->kind == ND_NEG)
                 {
-                    if (!ty_is_signed(inner))
+                    if (!ty_is_signed(inner) && !ty_is_float(inner))
                     {
                         Diag d = {
                             .stage   = DIAG_TYPE,
                             .primary = node->span,
                             .primary_msg =
-                                "unary '-' requires a signed integer operand",
+                                "unary '-' requires a signed numeric operand",
                             .found    = ty_name(inner),
-                            .expected = "i32, i64, or char",
+                            .expected = "i8..i64, isize, f32, or f64",
                         };
                         diag_emit(&d);
                     }
@@ -539,6 +629,41 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_SUB:
         case ND_MUL:
         case ND_DIV:
+            {
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+
+                bool both_int   = ty_is_integer(lhs) && ty_is_integer(rhs);
+                bool both_float = ty_is_float(lhs) && ty_is_float(rhs);
+
+                if (!both_int && !both_float)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "arithmetic operator requires matching "
+                                       "integer or float operands",
+                        .found       = ty_name(lhs),
+                        .expected    = ty_name(rhs),
+                    };
+                    diag_emit(&d);
+                }
+
+                adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+
+                if (both_float)
+                {
+                    node->ty = (lhs->kind == TY_F64 || rhs->kind == TY_F64)
+                                   ? &ty_f64
+                                   : &ty_f32;
+                }
+                else
+                {
+                    node->ty = promote_int_type(lhs, rhs);
+                }
+                return node->ty;
+            }
+
         case ND_MOD:
         case ND_SHL:
         case ND_SHR:
@@ -552,38 +677,18 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
                 {
                     Diag d = {
-                        .stage       = DIAG_TYPE,
-                        .primary     = node->span,
-                        .primary_msg = "arithmetic/bitwise operator requires "
-                                       "integer operands",
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "modulo/bitwise operator requires integer operands",
                         .found =
                             !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
                     };
                     diag_emit(&d);
                 }
 
-                adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
-
-                if (lhs->kind == TY_USIZE || rhs->kind == TY_USIZE)
-                {
-                    node->ty = &ty_usize;
-                }
-                else if (lhs->kind == TY_I64 || rhs->kind == TY_I64)
-                {
-                    node->ty = &ty_i64;
-                }
-                else if (lhs->kind == TY_U64 || rhs->kind == TY_U64)
-                {
-                    node->ty = &ty_u64;
-                }
-                else if (lhs->kind == TY_U32 || rhs->kind == TY_U32)
-                {
-                    node->ty = &ty_u32;
-                }
-                else
-                {
-                    node->ty = &ty_i32;
-                }
+                adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+                node->ty = promote_int_type(lhs, rhs);
                 return node->ty;
             }
 
@@ -603,11 +708,22 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
-                if (ty_is_integer(lhs) && ty_is_integer(rhs))
+                bool both_int   = ty_is_integer(lhs) && ty_is_integer(rhs);
+                bool both_float = ty_is_float(lhs) && ty_is_float(rhs);
+                bool cstr_null =
+                    (lhs->kind == TY_CSTR && rhs->kind == TY_NULL) ||
+                    (lhs->kind == TY_NULL && rhs->kind == TY_CSTR);
+
+                if (both_int || both_float)
                 {
-                    adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+                    adopt_numeric_literal_type(
+                        node->lhs,
+                        &lhs,
+                        node->rhs,
+                        &rhs
+                    );
                 }
-                else if (!ty_eq(lhs, rhs))
+                else if (!ty_eq(lhs, rhs) && !cstr_null)
                 {
                     Diag d = {
                         .stage   = DIAG_TYPE,
@@ -632,21 +748,23 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 Type *lhs = analyze_expr(ctx, scope, node->lhs);
                 Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
-                if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
+                bool both_int   = ty_is_integer(lhs) && ty_is_integer(rhs);
+                bool both_float = ty_is_float(lhs) && ty_is_float(rhs);
+
+                if (!both_int && !both_float)
                 {
                     Diag d = {
-                        .stage   = DIAG_TYPE,
-                        .primary = node->span,
-                        .primary_msg =
-                            "ordered comparison requires integer operands",
-                        .found =
-                            !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
-                        .expected = "i32, i64, u32, u64, usize, or char",
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "ordered comparison requires matching "
+                                       "integer or float operands",
+                        .found       = ty_name(lhs),
+                        .expected    = ty_name(rhs),
                     };
                     diag_emit(&d);
                 }
 
-                adopt_int_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+                adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
 
                 node->ty = &ty_bool;
                 return node->ty;
