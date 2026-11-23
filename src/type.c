@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "str.h"
 #include "type.h"
+#include "str.h"
 #endif
 
 // === singleton definitions ===

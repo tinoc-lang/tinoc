@@ -200,6 +200,20 @@ static void cmd_push_common_flags(Cmd *cmd)
             cmd_push(cmd, "-isystem");
             cmd_push(cmd, sys_inc);
         }
+
+        static char arch_inc[MAX_PATH_LEN] = {};
+        int         awritten               = snprintf(
+            arch_inc,
+            sizeof(arch_inc),
+            "%s/include/aarch64-linux-android",
+            prefix
+        );
+        if (awritten > 0 && (size_t)awritten < sizeof(arch_inc) &&
+            file_exists(arch_inc))
+        {
+            cmd_push(cmd, "-isystem");
+            cmd_push(cmd, arch_inc);
+        }
     }
 
     cmd_push(cmd, "-Wall");
@@ -296,7 +310,8 @@ static bool cmd_run(const Cmd *cmd)
 
     if (pid == 0)
     {
-        execvp(cmd->items[0], (char *const *)(void *)cmd->items);
+        execvp(cmd->items[0], (char *const *)cmd->items);
+
         (void)fprintf(
             stderr,
             "[build] execvp failed for '%s': %s\n",
@@ -854,6 +869,10 @@ static int cmd_tidy(int argc, char **argv)
 
     for (size_t i = 0; i < c_files.count; i++)
     {
+        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        {
+            continue;
+        }
         cmd_push(&cmd, c_files.paths[i]);
     }
 

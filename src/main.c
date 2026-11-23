@@ -31,7 +31,11 @@ static char *read_file(Arena *arena, const char *path)
         (void)fclose(fp);
         error("failed to get size of '%s'", path);
     }
-    rewind(fp);
+    if (fseek(fp, 0, SEEK_SET) != 0)
+    {
+        (void)fclose(fp);
+        error("failed to seek file '%s'", path);
+    }
 
     usize size = (usize)file_size;
     char *buf  = arena_push_array(arena, char, size + 1);

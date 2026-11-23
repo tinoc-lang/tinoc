@@ -84,7 +84,7 @@ typedef struct
 static void test_types_and_math(void)
 {
     TEST_ASSERT(kb(4) == 4096);
-    TEST_ASSERT(mb(2) == 2 * 1024 * 1024);
+    TEST_ASSERT(mb(2) == (usize)2 * 1024 * 1024);
 
     TEST_ASSERT(is_power_of_two(1));
     TEST_ASSERT(is_power_of_two(64));

@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
+#include "sema.h"
 #include "diag.h"
 #include "map.h"
-#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -273,23 +273,19 @@ static void adopt_numeric_literal_type(
     bool lhs_is_float = is_float_literal(lhs_node);
     bool rhs_is_float = is_float_literal(rhs_node);
 
-    if (lhs_is_int && !rhs_is_int && int_lit_fits_in_type(lmag, lneg, *rhs))
+    bool lhs_adopts =
+        (lhs_is_int && !rhs_is_int && int_lit_fits_in_type(lmag, lneg, *rhs)) ||
+        (lhs_is_float && !rhs_is_float && ty_is_float(*rhs));
+    bool rhs_adopts =
+        (rhs_is_int && !lhs_is_int && int_lit_fits_in_type(rmag, rneg, *lhs)) ||
+        (rhs_is_float && !lhs_is_float && ty_is_float(*lhs));
+
+    if (lhs_adopts)
     {
         *lhs = *rhs;
         set_literal_type(lhs_node, *rhs);
     }
-    else if (rhs_is_int && !lhs_is_int &&
-             int_lit_fits_in_type(rmag, rneg, *lhs))
-    {
-        *rhs = *lhs;
-        set_literal_type(rhs_node, *lhs);
-    }
-    else if (lhs_is_float && !rhs_is_float && ty_is_float(*rhs))
-    {
-        *lhs = *rhs;
-        set_literal_type(lhs_node, *rhs);
-    }
-    else if (rhs_is_float && !lhs_is_float && ty_is_float(*lhs))
+    else if (rhs_adopts)
     {
         *rhs = *lhs;
         set_literal_type(rhs_node, *lhs);

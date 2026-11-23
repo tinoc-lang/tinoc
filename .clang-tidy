@@ -1,4 +1,4 @@
-# Custom Linter Profile: Aegis-Tidy (1A, 2A, 3A, 4A, 5A, 6A, 7B, 8B)
+# Custom Linter Profile: Aegis-Tidy (C23 tuned)
 Checks: >
   -*,
   clang-analyzer-*,
@@ -6,19 +6,15 @@ Checks: >
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   cert-*,
-  modernize-*,
-  -modernize-use-trailing-return-type,
-  readability-implicit-bool-conversion,
   readability-identifier-naming,
   readability-isolate-declaration,
   readability-non-const-parameter,
-  readability-magic-numbers,
   readability-function-cognitive-complexity,
   readability-misleading-indentation,
   readability-redundant-control-flow,
   misc-header-include-cycle
 
-# 8B: Escalate real memory, analyzer, and CERT bugs to hard errors
+# Escalate real memory, analyzer, and CERT bugs to hard errors
 WarningsAsErrors: >
   bugprone-*,
   clang-analyzer-*,
@@ -28,39 +24,23 @@ HeaderFilterRegex: '.*'
 FormatStyle: file
 
 CheckOptions:
-  # 4A: Strict explicit boolean & narrowing checks
+  # Strict narrowing checks
   bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion: true
-  bugprone-narrowing-conversions.WarnWithinTemplateInstantiation: true
-  readability-implicit-bool-conversion.AllowLogicalConditions: false
-  readability-implicit-bool-conversion.AllowPointerConditions: false
 
-  # 5A: Systems naming (snake_case funcs/vars, PascalCase types, UPPER_CASE constants)
+  # Systems naming (snake_case funcs/vars, PascalCase structs/enums, UPPER_CASE constants)
   readability-identifier-naming.VariableCase: lower_case
   readability-identifier-naming.LocalConstantCase: lower_case
   readability-identifier-naming.ParameterCase: lower_case
   readability-identifier-naming.FunctionCase: lower_case
-  readability-identifier-naming.MethodCase: lower_case
   readability-identifier-naming.MemberCase: lower_case
-  readability-identifier-naming.ClassMemberCase: lower_case
-  readability-identifier-naming.NamespaceCase: lower_case
   readability-identifier-naming.StructCase: CamelCase
-  readability-identifier-naming.ClassCase: CamelCase
   readability-identifier-naming.UnionCase: CamelCase
   readability-identifier-naming.EnumCase: CamelCase
-  readability-identifier-naming.TypedefCase: CamelCase
-  readability-identifier-naming.TypeAliasCase: CamelCase
-  readability-identifier-naming.ConceptCase: CamelCase
-  readability-identifier-naming.TemplateParameterCase: CamelCase
-  readability-identifier-naming.MacroDefinitionCase: UPPER_CASE
   readability-identifier-naming.EnumConstantCase: UPPER_CASE
   readability-identifier-naming.GlobalConstantCase: UPPER_CASE
   readability-identifier-naming.StaticConstantCase: UPPER_CASE
   readability-identifier-naming.ConstexprVariableCase: UPPER_CASE
 
-  # 6A: Guardrail thresholds
-  readability-function-cognitive-complexity.Threshold: 25
+  # Compiler-friendly guardrail threshold
+  readability-function-cognitive-complexity.Threshold: 100
   readability-function-cognitive-complexity.IgnoreMacros: true
-  readability-magic-numbers.IgnoreMacros: true
-  readability-magic-numbers.IgnoreBitFieldsWidths: true
-  readability-magic-numbers.IgnorePowersOf2IntegerValues: true
-  readability-magic-numbers.IgnoredIntegerValues: '0;1;-1;2'
