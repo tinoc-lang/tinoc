@@ -410,6 +410,33 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
             return is_const_expr(scope, node->lhs, file_scope) &&
                    is_const_expr(scope, node->rhs, file_scope);
 
+        case ND_BUILTIN:
+            switch (node->builtin)
+            {
+                case BLT_SIZE_OF:
+                case BLT_ALIGN_OF:
+                    return true;
+                case BLT_CAST:
+                case BLT_ABS:
+                    return is_const_expr(scope, node->args, file_scope);
+                case BLT_MIN:
+                case BLT_MAX:
+                    return is_const_expr(scope, node->args, file_scope) &&
+                           is_const_expr(scope, node->args->next, file_scope);
+                case BLT_CLAMP:
+                    return is_const_expr(scope, node->args, file_scope) &&
+                           is_const_expr(scope, node->args->next, file_scope) &&
+                           is_const_expr(
+                               scope,
+                               node->args->next->next,
+                               file_scope
+                           );
+                case BLT_BIT_CAST:
+                case BLT_ASSERT:
+                    return false;
+            }
+            return false;
+
         default:
             return false;
     }
@@ -566,6 +593,235 @@ static bool stmt_always_returns(const Node *node)
 static void  resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span);
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
 static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
+static void
+check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name);
+
+static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
+{
+    switch (node->builtin)
+    {
+        case BLT_SIZE_OF:
+        case BLT_ALIGN_OF:
+            {
+                node->target_ty = resolve_type_name(
+                    node->annot_type,
+                    node->span,
+                    "unknown type name",
+                    false
+                );
+                node->ty = &ty_usize;
+                return node->ty;
+            }
+
+        case BLT_CAST:
+            {
+                Type *dst = resolve_type_name(
+                    node->annot_type,
+                    node->span,
+                    "unknown cast target type",
+                    false
+                );
+                Type *src = analyze_expr(ctx, scope, node->args);
+
+                bool ok = (src->kind != TY_VOID) &&
+                          (ty_eq(src, dst) ||
+                           (ty_is_numeric(src) && ty_is_numeric(dst)) ||
+                           (src->kind == TY_BOOL && ty_is_integer(dst)) ||
+                           (ty_is_integer(src) && dst->kind == TY_BOOL));
+
+                if (!ok)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "invalid type cast",
+                        .found       = ty_name(src),
+                        .expected    = ty_name(dst),
+                    };
+                    diag_emit(&d);
+                }
+
+                node->target_ty = dst;
+                node->ty        = dst;
+                return node->ty;
+            }
+
+        case BLT_BIT_CAST:
+            {
+                Type *dst = resolve_type_name(
+                    node->annot_type,
+                    node->span,
+                    "unknown bit_cast target type",
+                    false
+                );
+                Type *src = analyze_expr(ctx, scope, node->args);
+
+                if (!ty_is_scalar(src) || !ty_is_scalar(dst))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@bit_cast requires scalar numeric or "
+                                       "bool types",
+                        .found =
+                            !ty_is_scalar(src) ? ty_name(src) : ty_name(dst),
+                    };
+                    diag_emit(&d);
+                }
+
+                usize src_sz = ty_size(src);
+                usize dst_sz = ty_size(dst);
+                if (src_sz == 0 || src_sz != dst_sz)
+                {
+                    char found_buf[64] = {};
+                    char exp_buf[64]   = {};
+                    (void)snprintf(
+                        found_buf,
+                        sizeof(found_buf),
+                        "%s (%zu bytes)",
+                        ty_name(src),
+                        src_sz
+                    );
+                    (void)snprintf(
+                        exp_buf,
+                        sizeof(exp_buf),
+                        "%s (%zu bytes)",
+                        ty_name(dst),
+                        dst_sz
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@bit_cast requires source and target "
+                                       "types of equal size",
+                        .found       = found_buf,
+                        .expected    = exp_buf,
+                    };
+                    diag_emit(&d);
+                }
+
+                node->target_ty = dst;
+                node->ty        = dst;
+                return node->ty;
+            }
+
+        case BLT_MIN:
+        case BLT_MAX:
+            {
+                Node *a  = node->args;
+                Node *b  = a->next;
+                Type *ta = analyze_expr(ctx, scope, a);
+                Type *tb = analyze_expr(ctx, scope, b);
+
+                bool both_int   = ty_is_integer(ta) && ty_is_integer(tb);
+                bool both_float = ty_is_float(ta) && ty_is_float(tb);
+
+                if (!both_int && !both_float)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@min/@max require matching integer or "
+                                       "float arguments",
+                        .found       = ty_name(ta),
+                        .expected    = ty_name(tb),
+                    };
+                    diag_emit(&d);
+                }
+
+                adopt_numeric_literal_type(a, &ta, b, &tb);
+
+                if (both_float)
+                {
+                    node->ty = (ta->kind == TY_F64 || tb->kind == TY_F64)
+                                   ? &ty_f64
+                                   : &ty_f32;
+                }
+                else
+                {
+                    node->ty = promote_int_type(ta, tb);
+                }
+                return node->ty;
+            }
+
+        case BLT_CLAMP:
+            {
+                Node *x  = node->args;
+                Node *lo = x->next;
+                Node *hi = lo->next;
+                Type *tx = analyze_expr(ctx, scope, x);
+                Type *tl = analyze_expr(ctx, scope, lo);
+                Type *th = analyze_expr(ctx, scope, hi);
+
+                bool all_int =
+                    ty_is_integer(tx) && ty_is_integer(tl) && ty_is_integer(th);
+                bool all_float =
+                    ty_is_float(tx) && ty_is_float(tl) && ty_is_float(th);
+
+                if (!all_int && !all_float)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@clamp requires matching integer or "
+                                       "float arguments",
+                        .found       = ty_name(tx),
+                        .expected    = "all integers or all floats",
+                    };
+                    diag_emit(&d);
+                }
+
+                adopt_numeric_literal_type(x, &tx, lo, &tl);
+                adopt_numeric_literal_type(x, &tx, hi, &th);
+                adopt_numeric_literal_type(lo, &tl, hi, &th);
+
+                if (all_float)
+                {
+                    node->ty = (tx->kind == TY_F64 || tl->kind == TY_F64 ||
+                                th->kind == TY_F64)
+                                   ? &ty_f64
+                                   : &ty_f32;
+                }
+                else
+                {
+                    node->ty = promote_int_type(promote_int_type(tx, tl), th);
+                }
+                return node->ty;
+            }
+
+        case BLT_ABS:
+            {
+                Node *x  = node->args;
+                Type *tx = analyze_expr(ctx, scope, x);
+
+                if (!ty_is_signed(tx) && !ty_is_float(tx))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@abs requires a signed integer or "
+                                       "float operand",
+                        .found       = ty_name(tx),
+                        .expected    = "i8..i64, isize, f32, or f64",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = tx;
+                return node->ty;
+            }
+
+        case BLT_ASSERT:
+            {
+                check_condition(ctx, scope, node->args, "@assert");
+                node->ty = &ty_void;
+                return node->ty;
+            }
+    }
+
+    node->ty = &ty_error;
+    return node->ty;
+}
 
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 {
@@ -699,6 +955,9 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 node->ty = callee->ret_ty;
                 return node->ty;
             }
+
+        case ND_BUILTIN:
+            return analyze_builtin(ctx, scope, node);
 
         case ND_NEG:
         case ND_NOT:

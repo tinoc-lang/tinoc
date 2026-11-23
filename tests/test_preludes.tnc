@@ -1,0 +1,71 @@
+const SIZE_I64: usize = @size_of(i64);
+const ALIGN_I32: usize = @align_of(i32);
+const CONST_MIN: i32 = @min(42, 17);
+const CONST_MAX: i32 = @max(42, 17);
+const CONST_CLAMP: i32 = @clamp(150, 0, 100);
+const CONST_ABS: i32 = @abs(-99);
+const CONST_CAST: f64 = @cast(f64, 5);
+
+mut eval_count: i32 = 0;
+
+proc bump(x: i32): i32
+{
+    eval_count += 1;
+    return x;
+}
+
+proc main(): c_int
+{
+    // Compile-time prelude checks
+    @assert(SIZE_I64 == 8);
+    @assert(ALIGN_I32 == 4);
+    @assert(CONST_MIN == 17);
+    @assert(CONST_MAX == 42);
+    @assert(CONST_CLAMP == 100);
+    @assert(CONST_ABS == 99);
+    @assert(CONST_CAST == 5.0);
+
+    // @cast: numeric, bool, str.len
+    let name: str = "Tinoc";
+    let n: i32 = @cast(i32, name.len);
+    @assert(n == 5);
+
+    let f: f32 = 3.75;
+    let truncated: i32 = @cast(i32, f);
+    @assert(truncated == 3);
+
+    let flag_int: i32 = @cast(i32, true);
+    let back_bool: bool = @cast(bool, flag_int);
+    @assert(flag_int == 1 and back_bool);
+
+    // @bit_cast: IEEE-754 1.0f == 0x3F800000
+    let one_f: f32 = 1.0;
+    let bits: u32 = @bit_cast(u32, one_f);
+    @assert(bits == 0x3F800000);
+    let roundtrip: f32 = @bit_cast(f32, bits);
+    @assert(roundtrip == 1.0);
+
+    // @size_of & @align_of at runtime
+    @assert(@size_of(u8) == 1);
+    @assert(@size_of(f32) == 4);
+    @assert(@align_of(u64) == 8);
+
+    // @min, @max, @clamp, @abs with procedural type inference
+    let a: u8 = 10;
+    @assert(@min(a, 25) == 10);
+    @assert(@max(a, 25) == 25);
+    @assert(@clamp(a, 15, 30) == 15);
+
+    let neg: i32 = -42;
+    @assert(@abs(neg) == 42);
+    let neg_f: f32 = -2.5;
+    @assert(@abs(neg_f) == 2.5);
+
+    // Verify no double evaluation at runtime
+    let m: i32 = @min(bump(10), bump(20));
+    @assert(m == 10);
+    @assert(eval_count == 2);
+
+    return 0;
+}
+

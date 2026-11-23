@@ -445,7 +445,7 @@ static int read_punct_len(const char *p)
         }
     }
 
-    if (strchr("+-*/%&|^~!<>(){}[]:;,.=", *p) != nullptr)
+    if (strchr("+-*/%&|^~!<>(){}[]:;,.=@", *p) != nullptr)
     {
         return 1;
     }

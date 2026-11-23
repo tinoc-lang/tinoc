@@ -788,10 +788,106 @@ static Node *postfix(Arena *arena, Token **rest, Token *tok)
     }
 }
 
-// primary = "(" expr ")" | num | char | str | "true" | "false" | "nullptr" |
-// ident
+// builtin_expr = "@" ident "(" (type ("," expr)* | expr ("," expr)*) ")"
+static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
+{
+    static const struct
+    {
+        const char *name;
+        BuiltinKind kind;
+        bool        has_type_arg;
+        u32         expr_args;
+    } BUILTINS[] = {
+        { "cast", BLT_CAST, true, 1 },
+        { "bit_cast", BLT_BIT_CAST, true, 1 },
+        { "size_of", BLT_SIZE_OF, true, 0 },
+        { "align_of", BLT_ALIGN_OF, true, 0 },
+        { "min", BLT_MIN, false, 2 },
+        { "max", BLT_MAX, false, 2 },
+        { "clamp", BLT_CLAMP, false, 3 },
+        { "abs", BLT_ABS, false, 1 },
+        { "assert", BLT_ASSERT, false, 1 },
+    };
+
+    Span start_sp   = tok_span(tok);
+    tok             = tok->next; // consume '@'
+    Token *name_tok = tok;
+    Str    name     = consume_ident(&tok, tok);
+
+    usize match_idx = sizeof(BUILTINS) / sizeof(BUILTINS[0]);
+    for (usize i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)
+    {
+        if (str_eq_cstr(name, BUILTINS[i].name))
+        {
+            match_idx = i;
+            break;
+        }
+    }
+
+    if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
+    {
+        char found_buf[64] = {};
+        (void)snprintf(
+            found_buf,
+            sizeof(found_buf),
+            "@%.*s",
+            name_tok->len,
+            name_tok->loc
+        );
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .primary     = span_join(start_sp, tok_span(name_tok)),
+            .primary_msg = "unknown prelude builtin",
+            .found       = found_buf,
+            .expected    = "@cast, @bit_cast, @size_of, @align_of, @min, "
+                           "@max, @clamp, @abs, or @assert",
+        };
+        diag_emit(&d);
+    }
+
+    tok = expect_punct(tok, "(");
+
+    Node *node    = new_node(arena, ND_BUILTIN);
+    node->builtin = BUILTINS[match_idx].kind;
+
+    if (BUILTINS[match_idx].has_type_arg)
+    {
+        node->annot_type = consume_ident(&tok, tok);
+        if (BUILTINS[match_idx].expr_args > 0)
+        {
+            tok = expect_punct(tok, ",");
+        }
+    }
+
+    Node  head = {};
+    Node *cur  = &head;
+    for (u32 i = 0; i < BUILTINS[match_idx].expr_args; i++)
+    {
+        if (i > 0)
+        {
+            tok = expect_punct(tok, ",");
+        }
+        cur = cur->next = expr(arena, &tok, tok);
+    }
+
+    Span end_sp = tok_span(tok);
+    tok         = expect_punct(tok, ")");
+
+    node->args = head.next;
+    node->span = span_join(start_sp, end_sp);
+    *rest      = tok;
+    return node;
+}
+
+// primary = "@" builtin | "(" expr ")" | num | char | str | "true" | "false" |
+// "nullptr" | ident
 static Node *primary(Arena *arena, Token **rest, Token *tok)
 {
+    if (equal(tok, "@"))
+    {
+        return builtin_expr(arena, rest, tok);
+    }
+
     if (equal(tok, "("))
     {
         Node *node = expr(arena, &tok, tok->next);

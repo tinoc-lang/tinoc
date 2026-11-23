@@ -100,6 +100,7 @@ printf "\n%stinoc%s %s▸%s integration test suite\n" "$C_BOLD" "$C_RESET" "$C_C
 printf "%s\n" "$RULE"
 run_pass_test "tests/test1.tnc" 12
 run_pass_test "tests/test_compound_assign.tnc" 0
+run_pass_test "tests/test_preludes.tnc" 0
 run_pass_test "syntax/main_proc.tnc" 0
 run_pass_test "syntax/primitives.tnc" 0
 run_pass_test "syntax/variables.tnc" 133
@@ -111,6 +112,11 @@ run_fail_test "non_lvalue_assign" "proc main(): c_int { 1 += 2; return 0; }"
 run_fail_test "float_mod_assign" "proc main(): c_int { mut f: f32 = 1.5; f %= 0.5; return 0; }"
 run_fail_test "float_bit_assign" "proc main(): c_int { mut f: f64 = 1.0; f |= 1.0; return 0; }"
 run_fail_test "char_unary_neg" "proc main(): c_int { let c: char = 'A'; let n = -c; return 0; }"
+run_fail_test "unknown_prelude" "proc main(): c_int { let x = @nope(1); return 0; }"
+run_fail_test "bitcast_size_err" "proc main(): c_int { let f: f32 = 1.0; let x = @bit_cast(u64, f); return 0; }"
+run_fail_test "abs_unsigned_err" "proc main(): c_int { let u: u32 = 5; let x = @abs(u); return 0; }"
+run_fail_test "cast_void_err" "proc main(): c_int { let x = @cast(void, 1); return 0; }"
+run_fail_test "size_of_void_err" "proc main(): c_int { let x = @size_of(void); return 0; }"
 
 total=$((passed + failed))
 printf "%s\n" "$RULE"

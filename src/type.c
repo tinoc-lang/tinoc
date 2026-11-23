@@ -25,6 +25,89 @@ Type ty_cstr  = { .kind = TY_CSTR };
 Type ty_null  = { .kind = TY_NULL };
 Type ty_error = { .kind = TY_ERROR };
 
+usize ty_size(const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return 0;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_BOOL:
+            return sizeof(bool);
+        case TY_CHAR:
+            return sizeof(char);
+        case TY_I8:
+        case TY_U8:
+            return 1;
+        case TY_I16:
+        case TY_U16:
+            return 2;
+        case TY_I32:
+        case TY_U32:
+        case TY_F32:
+            return 4;
+        case TY_I64:
+        case TY_U64:
+        case TY_F64:
+            return 8;
+        case TY_ISIZE:
+            return sizeof(isize);
+        case TY_USIZE:
+            return sizeof(usize);
+        case TY_CSTR:
+            return sizeof(const char *);
+        default:
+            return 0;
+    }
+}
+
+Type *ty_from_kind(TypeKind kind)
+{
+    switch (kind)
+    {
+        case TY_VOID:
+            return &ty_void;
+        case TY_BOOL:
+            return &ty_bool;
+        case TY_CHAR:
+            return &ty_char;
+        case TY_I8:
+            return &ty_i8;
+        case TY_I16:
+            return &ty_i16;
+        case TY_I32:
+            return &ty_i32;
+        case TY_I64:
+            return &ty_i64;
+        case TY_ISIZE:
+            return &ty_isize;
+        case TY_U8:
+            return &ty_u8;
+        case TY_U16:
+            return &ty_u16;
+        case TY_U32:
+            return &ty_u32;
+        case TY_U64:
+            return &ty_u64;
+        case TY_USIZE:
+            return &ty_usize;
+        case TY_F32:
+            return &ty_f32;
+        case TY_F64:
+            return &ty_f64;
+        case TY_STR:
+            return &ty_str;
+        case TY_CSTR:
+            return &ty_cstr;
+        case TY_NULL:
+            return &ty_null;
+        default:
+            return nullptr;
+    }
+}
+
 const char *ty_name(const Type *ty)
 {
     if (ty == nullptr)

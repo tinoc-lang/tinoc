@@ -195,19 +195,21 @@ static const char *assign_op_str(AssignOp op)
     return " = ";
 }
 
-static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens);
+static void
+gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const);
 
 static void gen_expr(StrBuilder *sb, const Node *node)
 {
-    gen_expr_opt(sb, node, true);
+    gen_expr_opt(sb, node, true, false);
 }
 
 static void gen_expr_top(StrBuilder *sb, const Node *node)
 {
-    gen_expr_opt(sb, node, false);
+    gen_expr_opt(sb, node, false, false);
 }
 
-static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
+static void
+gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
     switch (node->kind)
     {
@@ -321,7 +323,7 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                     sb_append_char(sb, '(');
                 }
                 sb_append_char(sb, '-');
-                gen_expr(sb, node->lhs);
+                gen_expr_opt(sb, node->lhs, true, in_const);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -335,7 +337,7 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                     sb_append_char(sb, '(');
                 }
                 sb_append_char(sb, '!');
-                gen_expr(sb, node->lhs);
+                gen_expr_opt(sb, node->lhs, true, in_const);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -349,7 +351,7 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                     sb_append_char(sb, '(');
                 }
                 sb_append_char(sb, '~');
-                gen_expr(sb, node->lhs);
+                gen_expr_opt(sb, node->lhs, true, in_const);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -385,9 +387,9 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                 {
                     sb_append_char(sb, '(');
                 }
-                gen_expr(sb, node->lhs);
+                gen_expr_opt(sb, node->lhs, true, in_const);
                 sb_append_cstr(sb, op);
-                gen_expr(sb, node->rhs);
+                gen_expr_opt(sb, node->rhs, true, in_const);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -416,9 +418,9 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                 {
                     sb_append_char(sb, '(');
                 }
-                gen_expr(sb, node->lhs);
+                gen_expr_opt(sb, node->lhs, true, in_const);
                 sb_append_cstr(sb, op);
-                gen_expr(sb, node->rhs);
+                gen_expr_opt(sb, node->rhs, true, in_const);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -445,6 +447,184 @@ static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens)
                     gen_expr_top(sb, a);
                 }
                 sb_append_char(sb, ')');
+                return;
+            }
+        case ND_BUILTIN:
+            {
+                switch (node->builtin)
+                {
+                    case BLT_CAST:
+                        {
+                            Str dst_c = map_c_type_from_ty(node->target_ty);
+                            if (parens)
+                            {
+                                sb_append_char(sb, '(');
+                            }
+                            sb_append_char(sb, '(');
+                            sb_append_str(sb, dst_c);
+                            sb_append_cstr(sb, ")(");
+                            gen_expr_opt(sb, node->args, false, in_const);
+                            sb_append_char(sb, ')');
+                            if (parens)
+                            {
+                                sb_append_char(sb, ')');
+                            }
+                            return;
+                        }
+                    case BLT_BIT_CAST:
+                        {
+                            const Node *arg   = node->args;
+                            Str         src_c = map_c_type_from_ty(arg->ty);
+                            Str dst_c = map_c_type_from_ty(node->target_ty);
+                            sb_append_cstr(sb, "((union { ");
+                            sb_append_str(sb, src_c);
+                            sb_append_cstr(sb, " s; ");
+                            sb_append_str(sb, dst_c);
+                            sb_append_cstr(sb, " d; }){ .s = ");
+                            gen_expr_opt(sb, arg, false, in_const);
+                            sb_append_cstr(sb, " }).d");
+                            return;
+                        }
+                    case BLT_SIZE_OF:
+                        {
+                            sb_append_cstr(sb, "sizeof(");
+                            sb_append_str(
+                                sb,
+                                map_c_type_from_ty(node->target_ty)
+                            );
+                            sb_append_char(sb, ')');
+                            return;
+                        }
+                    case BLT_ALIGN_OF:
+                        {
+                            sb_append_cstr(sb, "alignof(");
+                            sb_append_str(
+                                sb,
+                                map_c_type_from_ty(node->target_ty)
+                            );
+                            sb_append_char(sb, ')');
+                            return;
+                        }
+                    case BLT_MIN:
+                    case BLT_MAX:
+                        {
+                            const Node *a = node->args;
+                            const Node *b = a->next;
+                            if (in_const)
+                            {
+                                const char *cmp =
+                                    node->builtin == BLT_MIN ? " < " : " > ";
+                                sb_append_char(sb, '(');
+                                gen_expr_opt(sb, a, true, true);
+                                sb_append_cstr(sb, cmp);
+                                gen_expr_opt(sb, b, true, true);
+                                sb_append_cstr(sb, " ? ");
+                                gen_expr_opt(sb, a, true, true);
+                                sb_append_cstr(sb, " : ");
+                                gen_expr_opt(sb, b, true, true);
+                                sb_append_char(sb, ')');
+                            }
+                            else
+                            {
+                                sb_append_fmt(
+                                    sb,
+                                    "tinoc_%s_%s(",
+                                    node->builtin == BLT_MIN ? "min" : "max",
+                                    ty_name(node->ty)
+                                );
+                                gen_expr_top(sb, a);
+                                sb_append_cstr(sb, ", ");
+                                gen_expr_top(sb, b);
+                                sb_append_char(sb, ')');
+                            }
+                            return;
+                        }
+                    case BLT_CLAMP:
+                        {
+                            const Node *x  = node->args;
+                            const Node *lo = x->next;
+                            const Node *hi = lo->next;
+                            if (in_const)
+                            {
+                                sb_append_char(sb, '(');
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, " < ");
+                                gen_expr_opt(sb, lo, true, true);
+                                sb_append_cstr(sb, " ? ");
+                                gen_expr_opt(sb, lo, true, true);
+                                sb_append_cstr(sb, " : (");
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, " > ");
+                                gen_expr_opt(sb, hi, true, true);
+                                sb_append_cstr(sb, " ? ");
+                                gen_expr_opt(sb, hi, true, true);
+                                sb_append_cstr(sb, " : ");
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, "))");
+                            }
+                            else
+                            {
+                                sb_append_fmt(
+                                    sb,
+                                    "tinoc_clamp_%s(",
+                                    ty_name(node->ty)
+                                );
+                                gen_expr_top(sb, x);
+                                sb_append_cstr(sb, ", ");
+                                gen_expr_top(sb, lo);
+                                sb_append_cstr(sb, ", ");
+                                gen_expr_top(sb, hi);
+                                sb_append_char(sb, ')');
+                            }
+                            return;
+                        }
+                    case BLT_ABS:
+                        {
+                            const Node *x = node->args;
+                            if (in_const)
+                            {
+                                Str c_ty = map_c_type_from_ty(node->ty);
+                                sb_append_cstr(sb, "((");
+                                sb_append_str(sb, c_ty);
+                                sb_append_cstr(sb, ")(");
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, " < (");
+                                sb_append_str(sb, c_ty);
+                                sb_append_cstr(sb, ")0 ? -");
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, " : ");
+                                gen_expr_opt(sb, x, true, true);
+                                sb_append_cstr(sb, "))");
+                            }
+                            else
+                            {
+                                sb_append_fmt(
+                                    sb,
+                                    "tinoc_abs_%s(",
+                                    ty_name(node->ty)
+                                );
+                                gen_expr_top(sb, x);
+                                sb_append_char(sb, ')');
+                            }
+                            return;
+                        }
+                    case BLT_ASSERT:
+                        {
+                            const Node *cond = node->args;
+                            Str         msg  = cond->span.loc != nullptr
+                                                   ? str_from_parts(
+                                                cond->span.loc,
+                                                cond->span.len
+                                            )
+                                                   : STR_LIT("assertion");
+                            sb_append_cstr(sb, "tinoc_assert(");
+                            gen_expr_top(sb, cond);
+                            sb_append_cstr(sb, ", ");
+                            sb_append_escaped_cstr(sb, msg);
+                            sb_append_char(sb, ')');
+                            return;
+                        }
+                }
                 return;
             }
         case ND_VAR_DECL:
@@ -570,7 +750,10 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
         }
         else
         {
-            gen_expr_top(sb, node->init);
+            bool use_const =
+                indent == 0 ||
+                (node->is_const && type_supports_c23_constexpr(node->ty));
+            gen_expr_opt(sb, node->init, false, use_const);
         }
     }
     else
@@ -757,12 +940,176 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     sb_append_cstr(sb, "}\n");
 }
 
+enum
+{
+    HLP_MIN   = 1U << 0,
+    HLP_MAX   = 1U << 1,
+    HLP_CLAMP = 1U << 2,
+    HLP_ABS   = 1U << 3,
+};
+
+typedef struct
+{
+    u32  math_mask[TY_COUNT];
+    bool need_assert;
+} RuntimeNeeds;
+
+static void
+scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
+{
+    if (node == nullptr)
+    {
+        return;
+    }
+
+    if (node->kind == ND_VAR_DECL)
+    {
+        bool use_const = in_const || (node->is_const &&
+                                      type_supports_c23_constexpr(node->ty));
+        scan_runtime_needs(node->init, needs, use_const);
+        return;
+    }
+
+    if (node->kind == ND_BUILTIN && !in_const && node->ty != nullptr)
+    {
+        switch (node->builtin)
+        {
+            case BLT_MIN:
+                needs->math_mask[node->ty->kind] |= HLP_MIN;
+                break;
+            case BLT_MAX:
+                needs->math_mask[node->ty->kind] |= HLP_MAX;
+                break;
+            case BLT_CLAMP:
+                needs->math_mask[node->ty->kind] |= HLP_CLAMP;
+                break;
+            case BLT_ABS:
+                needs->math_mask[node->ty->kind] |= HLP_ABS;
+                break;
+            case BLT_ASSERT:
+                needs->need_assert = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    scan_runtime_needs(node->lhs, needs, in_const);
+    scan_runtime_needs(node->rhs, needs, in_const);
+    scan_runtime_needs(node->cond, needs, in_const);
+    scan_runtime_needs(node->then_branch, needs, in_const);
+    scan_runtime_needs(node->else_branch, needs, in_const);
+
+    for (const Node *a = node->args; a != nullptr; a = a->next)
+    {
+        scan_runtime_needs(a, needs, in_const);
+    }
+    for (const Node *s = node->body; s != nullptr; s = s->next)
+    {
+        scan_runtime_needs(s, needs, in_const);
+    }
+}
+
+static void emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs)
+{
+    if (needs->need_assert)
+    {
+        sb_append_cstr(
+            sb,
+            "static inline void tinoc_assert(bool cond, const char *msg)\n"
+            "{\n"
+            "    if (!cond)\n"
+            "    {\n"
+            "        (void)fprintf(stderr, \"assertion failed: %s\\n\", msg);\n"
+            "        abort();\n"
+            "    }\n"
+            "}\n\n"
+        );
+    }
+
+    for (usize k = 0; k < (usize)TY_COUNT; k++)
+    {
+        u32 mask = needs->math_mask[k];
+        if (mask == 0)
+        {
+            continue;
+        }
+
+        const Type *ty   = ty_from_kind((TypeKind)k);
+        const char *tnm  = ty_name(ty);
+        Str         c_ty = map_c_type_from_ty(ty);
+
+        if ((mask & HLP_MIN) != 0)
+        {
+            sb_append_fmt(
+                sb,
+                "static inline " STR_FMT " tinoc_min_%s(" STR_FMT " a, " STR_FMT
+                " b) { return a < b ? a : b; }\n",
+                STR_ARG(c_ty),
+                tnm,
+                STR_ARG(c_ty),
+                STR_ARG(c_ty)
+            );
+        }
+        if ((mask & HLP_MAX) != 0)
+        {
+            sb_append_fmt(
+                sb,
+                "static inline " STR_FMT " tinoc_max_%s(" STR_FMT " a, " STR_FMT
+                " b) { return a > b ? a : b; }\n",
+                STR_ARG(c_ty),
+                tnm,
+                STR_ARG(c_ty),
+                STR_ARG(c_ty)
+            );
+        }
+        if ((mask & HLP_CLAMP) != 0)
+        {
+            sb_append_fmt(
+                sb,
+                "static inline " STR_FMT " tinoc_clamp_%s(" STR_FMT
+                " x, " STR_FMT " lo, " STR_FMT
+                " hi) { return x < lo ? lo : (x > hi ? hi : x); }\n",
+                STR_ARG(c_ty),
+                tnm,
+                STR_ARG(c_ty),
+                STR_ARG(c_ty),
+                STR_ARG(c_ty)
+            );
+        }
+        if ((mask & HLP_ABS) != 0)
+        {
+            sb_append_fmt(
+                sb,
+                "static inline " STR_FMT " tinoc_abs_%s(" STR_FMT
+                " x) { return (" STR_FMT ")(x < (" STR_FMT ")0 ? -x : x); }\n",
+                STR_ARG(c_ty),
+                tnm,
+                STR_ARG(c_ty),
+                STR_ARG(c_ty),
+                STR_ARG(c_ty)
+            );
+        }
+    }
+}
+
 Str codegen(Arena *arena, const Program *prog)
 {
+    RuntimeNeeds needs = {};
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        scan_runtime_needs(fn->body, &needs, false);
+    }
+
     StrBuilder sb = sb_init(arena);
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
     sb_append_cstr(&sb, "#include <stddef.h>\n");
     sb_append_cstr(&sb, "#include <stdint.h>\n");
+    if (needs.need_assert)
+    {
+        sb_append_cstr(&sb, "#include <stdio.h>\n");
+        sb_append_cstr(&sb, "#include <stdlib.h>\n");
+    }
     sb_append_cstr(&sb, "#include <string.h>\n\n");
     sb_append_cstr(&sb, "typedef struct {\n");
     sb_append_cstr(&sb, "    const uint8_t *ptr;\n");
@@ -772,7 +1119,6 @@ Str codegen(Arena *arena, const Program *prog)
         &sb,
         "[[maybe_unused]] static inline bool tinoc_str_eq(str_t a, str_t b)\n"
     );
-
     sb_append_cstr(&sb, "{\n");
     sb_append_cstr(
         &sb,
@@ -780,6 +1126,23 @@ Str codegen(Arena *arena, const Program *prog)
         "a.len) == 0);\n"
     );
     sb_append_cstr(&sb, "}\n\n");
+
+    emit_runtime_helpers(&sb, &needs);
+    if (needs.need_assert)
+    {
+        // already ends with blank line
+    }
+    else
+    {
+        for (usize k = 0; k < (usize)TY_COUNT; k++)
+        {
+            if (needs.math_mask[k] != 0)
+            {
+                sb_append_char(&sb, '\n');
+                break;
+            }
+        }
+    }
 
     // Top-level globals (already topologically sorted by sema)
     if (prog->globals != nullptr)

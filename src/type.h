@@ -158,6 +158,13 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     return a->kind == b->kind;
 }
 
+NODISCARD static inline bool ty_is_scalar(const Type *ty)
+{
+    return ty != nullptr && (ty_is_numeric(ty) || ty->kind == TY_BOOL);
+}
+
+NODISCARD usize       ty_size(const Type *ty);
+NODISCARD Type       *ty_from_kind(TypeKind kind);
 NODISCARD const char *ty_name(const Type *ty);
 
 // Resolves a Tinoc type name (e.g. "i32", "f64", "str", "c_str") to a Type*.

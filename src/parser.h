@@ -42,9 +42,10 @@ typedef enum
     ND_BOOL,  // Boolean literal (true / false)
     ND_NULL,  // nullptr
 
-    // Postfix
-    ND_FIELD, // expr.ident
-    ND_CALL,  // expr(arg1, arg2, ...)
+    // Postfix & builtins
+    ND_FIELD,   // expr.ident
+    ND_CALL,    // expr(arg1, arg2, ...)
+    ND_BUILTIN, // @prelude(...)
 
     // Names & storage
     ND_IDENT,    // Variable / identifier reference
@@ -76,21 +77,35 @@ typedef enum
     ASSIGN_BITOR,     // |=
 } AssignOp;
 
+typedef enum
+{
+    BLT_CAST = 0, // @cast(T, expr)
+    BLT_BIT_CAST, // @bit_cast(T, expr)
+    BLT_SIZE_OF,  // @size_of(T)
+    BLT_ALIGN_OF, // @align_of(T)
+    BLT_MIN,      // @min(a, b)
+    BLT_MAX,      // @max(a, b)
+    BLT_CLAMP,    // @clamp(x, lo, hi)
+    BLT_ABS,      // @abs(x)
+    BLT_ASSERT,   // @assert(cond)
+} BuiltinKind;
+
 typedef struct Node Node;
 
 struct Node
 {
-    NodeKind kind;        // Node kind
-    AssignOp assign_op;   // Operator kind for ND_ASSIGN
-    Node    *next;        // Next statement in block or next arg in call
-    Node    *lhs;         // Left-hand side / target / callee / object
-    Node    *rhs;         // Right-hand side
-    Node    *body;        // Statement list (ND_BLOCK) or loop body (ND_WHILE)
-    Node    *init;        // Initializer expression for ND_VAR_DECL
-    Node    *args;        // Argument list for ND_CALL
-    Node    *cond;        // Condition expression for ND_IF / ND_WHILE
-    Node    *then_branch; // Then block for ND_IF
-    Node    *else_branch; // Optional else block or chained ND_IF
+    NodeKind    kind;      // Node kind
+    AssignOp    assign_op; // Operator kind for ND_ASSIGN
+    BuiltinKind builtin;   // Builtin kind for ND_BUILTIN
+    Node       *next;      // Next statement in block or next arg in call
+    Node       *lhs;       // Left-hand side / target / callee / object
+    Node       *rhs;       // Right-hand side
+    Node       *body;      // Statement list (ND_BLOCK) or loop body (ND_WHILE)
+    Node       *init;      // Initializer expression for ND_VAR_DECL
+    Node       *args;      // Argument list for ND_CALL
+    Node       *cond;      // Condition expression for ND_IF / ND_WHILE
+    Node       *then_branch; // Then block for ND_IF
+    Node       *else_branch; // Optional else block or chained ND_IF
 
     i64    val;  // Value if kind == ND_NUM or ND_CHAR
     double fval; // Value if kind == ND_FLOAT
@@ -102,8 +117,9 @@ struct Node
     bool is_mut;   // true for `mut` declarations
     bool is_const; // true for `const` declarations
 
-    Type *ty;   // Resolved type (filled by semantic analysis)
-    Span  span; // Source span for diagnostics
+    Type *ty;        // Resolved type (filled by semantic analysis)
+    Type *target_ty; // Explicit type argument (filled by sema for builtins)
+    Span  span;      // Source span for diagnostics
 };
 
 typedef struct Param Param;
