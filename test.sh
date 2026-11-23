@@ -1,22 +1,122 @@
-#!/bin/bash
-assert() {
-    expected="$1"
-    input="$2"
+#!/usr/bin/env sh
+set -eu
 
-    ./out/tinoc "$input" > tmp.s || exit
-    gcc -static -o tmp tmp.s
-    ./tmp
-    actual="$?"
+CC="${CC:-clang}"
+TINOC="./out/tinoc"
+TMP_DIR="./out/test_tmp"
 
-    if [ "$actual" = "$expected" ]; then
-        echo "$input => $actual"
+passed=0
+failed=0
+
+# Match build.c color handling (respects NO_COLOR and TTY)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    C_RESET="$(printf '\033[0m')"
+    C_BOLD="$(printf '\033[1m')"
+    C_DIM="$(printf '\033[2m')"
+    C_CYAN="$(printf '\033[36m')"
+    C_GREEN="$(printf '\033[32m')"
+    C_RED="$(printf '\033[1;31m')"
+    C_YELLOW="$(printf '\033[33m')"
+else
+    C_RESET=""
+    C_BOLD=""
+    C_DIM=""
+    C_CYAN=""
+    C_GREEN=""
+    C_RED=""
+    C_YELLOW=""
+fi
+
+RULE="${C_DIM}────────────────────────────────────────${C_RESET}"
+
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+mkdir -p "$TMP_DIR"
+
+printf "%s[test]%s %s▸%s building compiler...\n" "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
+./build.sh
+
+printf "%s[test]%s %s▸%s running core C unit tests...\n" "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
+./build.sh test
+
+compile_tnc() {
+    "$TINOC" "$1" > "$2"
+}
+
+run_pass_test() {
+    src="$1"
+    expected_code="$2"
+    name="$(basename "$src" .tnc)"
+    c_out="$TMP_DIR/${name}.c"
+    bin_out="$TMP_DIR/${name}"
+
+    if ! compile_tnc "$src" "$c_out" 2> "$TMP_DIR/${name}.err"; then
+        printf "  %s✗%s %-34s %s(tinoc compile error)%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$C_RESET"
+        cat "$TMP_DIR/${name}.err" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    if ! "$CC" -std=c23 -Wall -Wextra -Werror \
+        -Wno-unused-variable -Wno-unused-const-variable -Wno-unused-but-set-variable \
+        "$c_out" -o "$bin_out" 2> "$TMP_DIR/${name}.cc.err"; then
+        printf "  %s✗%s %-34s %s(C23 backend error)%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$C_RESET"
+        cat "$TMP_DIR/${name}.cc.err" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    set +e
+    "$bin_out"
+    actual_code=$?
+    set -e
+
+    if [ "$actual_code" -eq "$expected_code" ]; then
+        printf "  %s✓%s %-34s %sexit %d%s\n" "$C_GREEN" "$C_RESET" "$src" "$C_DIM" "$actual_code" "$C_RESET"
+        passed=$((passed + 1))
     else
-        echo "$input => $expected expected, but got $actual"
-        exit 1
+        printf "  %s✗%s %-34s %sexpected %d, got %d%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$expected_code" "$actual_code" "$C_RESET"
+        failed=$((failed + 1))
     fi
 }
 
-assert 0 0
-assert 42 42
+run_fail_test() {
+    name="$1"
+    code="$2"
 
-echo OK
+    if "$TINOC" -e "$code" > /dev/null 2>&1; then
+        printf "  %s✗%s %-34s %s(unexpectedly compiled)%s\n" "$C_RED" "$C_RESET" "neg:$name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    else
+        printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:$name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    fi
+}
+
+printf "\n%stinoc%s %s▸%s integration test suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+run_pass_test "tests/test1.tnc" 12
+run_pass_test "tests/test_compound_assign.tnc" 0
+run_pass_test "syntax/main_proc.tnc" 0
+run_pass_test "syntax/primitives.tnc" 0
+run_pass_test "syntax/variables.tnc" 133
+
+printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+run_fail_test "immutable_compound" "proc main(): c_int { let x: i32 = 1; x += 2; return x; }"
+run_fail_test "non_lvalue_assign" "proc main(): c_int { 1 += 2; return 0; }"
+run_fail_test "float_mod_assign" "proc main(): c_int { mut f: f32 = 1.5; f %= 0.5; return 0; }"
+run_fail_test "float_bit_assign" "proc main(): c_int { mut f: f64 = 1.0; f |= 1.0; return 0; }"
+run_fail_test "char_unary_neg" "proc main(): c_int { let c: char = 'A'; let n = -c; return 0; }"
+
+total=$((passed + failed))
+printf "%s\n" "$RULE"
+if [ "$failed" -eq 0 ]; then
+    printf "  %s%d/%d passed%s\n\n" "$C_GREEN" "$passed" "$total" "$C_RESET"
+else
+    printf "  %s%d passed, %d failed%s\n\n" "$C_RED" "$passed" "$failed" "$C_RESET"
+    exit 1
+fi

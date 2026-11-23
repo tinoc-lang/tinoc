@@ -1090,10 +1090,14 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
             {
                 if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
                 {
-                    diag_fatal(
-                        DIAG_SEMA,
-                        "internal: assignment target is not an identifier"
-                    );
+                    Diag d = {
+                        .stage = DIAG_SEMA,
+                        .primary =
+                            node->lhs != nullptr ? node->lhs->span : node->span,
+                        .primary_msg = "expression is not assignable",
+                        .expected    = "a mutable variable",
+                    };
+                    diag_emit(&d);
                 }
 
                 Symbol *sym = scope_lookup(scope, node->lhs->name);
@@ -1120,15 +1124,93 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
-                analyze_expr(ctx, scope, node->rhs);
-                check_init_type(
-                    node->rhs->span,
-                    sym->span,
-                    "variable declared here",
-                    sym->ty,
-                    node->rhs,
-                    "type mismatch in assignment"
-                );
+                node->lhs->ty = sym->ty;
+                Type *rhs_ty  = analyze_expr(ctx, scope, node->rhs);
+
+                switch (node->assign_op)
+                {
+                    case ASSIGN_PLAIN:
+                        check_init_type(
+                            node->rhs->span,
+                            sym->span,
+                            "variable declared here",
+                            sym->ty,
+                            node->rhs,
+                            "type mismatch in assignment"
+                        );
+                        break;
+
+                    case ASSIGN_ADD:
+                    case ASSIGN_SUB:
+                    case ASSIGN_MUL:
+                    case ASSIGN_DIV:
+                        if (!ty_is_numeric(sym->ty))
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "arithmetic compound assignment "
+                                               "requires a numeric target",
+                                .found       = ty_name(sym->ty),
+                                .expected    = "integer or float type",
+                            };
+                            diag_emit(&d);
+                        }
+                        check_init_type(
+                            node->rhs->span,
+                            sym->span,
+                            "variable declared here",
+                            sym->ty,
+                            node->rhs,
+                            "type mismatch in compound assignment"
+                        );
+                        break;
+
+                    case ASSIGN_MOD:
+                    case ASSIGN_BITAND:
+                    case ASSIGN_BITXOR:
+                    case ASSIGN_BITOR:
+                        if (!ty_is_integer(sym->ty))
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "modulo/bitwise compound "
+                                               "assignment requires an integer "
+                                               "target",
+                                .found       = ty_name(sym->ty),
+                                .expected    = "integer type",
+                            };
+                            diag_emit(&d);
+                        }
+                        check_init_type(
+                            node->rhs->span,
+                            sym->span,
+                            "variable declared here",
+                            sym->ty,
+                            node->rhs,
+                            "type mismatch in compound assignment"
+                        );
+                        break;
+
+                    case ASSIGN_SHL:
+                    case ASSIGN_SHR:
+                        if (!ty_is_integer(sym->ty) || !ty_is_integer(rhs_ty))
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "shift compound assignment "
+                                               "requires integer operands",
+                                .found       = !ty_is_integer(sym->ty)
+                                                   ? ty_name(sym->ty)
+                                                   : ty_name(rhs_ty),
+                                .expected    = "integer type",
+                            };
+                            diag_emit(&d);
+                        }
+                        break;
+                }
 
                 node->ty = sym->ty;
                 break;

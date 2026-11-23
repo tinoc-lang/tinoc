@@ -61,11 +61,27 @@ typedef enum
     ND_CONTINUE,  // continue;
 } NodeKind;
 
+typedef enum
+{
+    ASSIGN_PLAIN = 0, // =
+    ASSIGN_ADD,       // +=
+    ASSIGN_SUB,       // -=
+    ASSIGN_MUL,       // *=
+    ASSIGN_DIV,       // /=
+    ASSIGN_MOD,       // %=
+    ASSIGN_SHL,       // <<=
+    ASSIGN_SHR,       // >>=
+    ASSIGN_BITAND,    // &=
+    ASSIGN_BITXOR,    // ^=
+    ASSIGN_BITOR,     // |=
+} AssignOp;
+
 typedef struct Node Node;
 
 struct Node
 {
     NodeKind kind;        // Node kind
+    AssignOp assign_op;   // Operator kind for ND_ASSIGN
     Node    *next;        // Next statement in block or next arg in call
     Node    *lhs;         // Left-hand side / target / callee / object
     Node    *rhs;         // Right-hand side

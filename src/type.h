@@ -117,7 +117,6 @@ NODISCARD static inline bool ty_is_signed(const Type *ty)
 
     switch (ty->kind)
     {
-        case TY_CHAR:
         case TY_I8:
         case TY_I16:
         case TY_I32:
@@ -138,6 +137,7 @@ NODISCARD static inline bool ty_is_unsigned(const Type *ty)
 
     switch (ty->kind)
     {
+        case TY_CHAR:
         case TY_U8:
         case TY_U16:
         case TY_U32:

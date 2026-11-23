@@ -419,14 +419,27 @@ static char read_escaped_char(const char **rest, const char *p)
 
 static int read_punct_len(const char *p)
 {
-    static const char *const MULTI[] = {
-        "==", "!=", "<=", ">=", "<<", ">>", "=>", ".*",
+    static const char *const MULTI3[] = {
+        "<<=",
+        ">>=",
     };
 
-    size_t count = sizeof(MULTI) / sizeof(MULTI[0]);
-    for (size_t i = 0; i < count; i++)
+    for (usize i = 0; i < sizeof(MULTI3) / sizeof(MULTI3[0]); i++)
     {
-        if (strncmp(p, MULTI[i], 2) == 0)
+        if (strncmp(p, MULTI3[i], 3) == 0)
+        {
+            return 3;
+        }
+    }
+
+    static const char *const MULTI2[] = {
+        "==", "!=", "<=", ">=", "<<", ">>", "=>", ".*",
+        "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
+    };
+
+    for (usize i = 0; i < sizeof(MULTI2) / sizeof(MULTI2[0]); i++)
+    {
+        if (strncmp(p, MULTI2[i], 2) == 0)
         {
             return 2;
         }

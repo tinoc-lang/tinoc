@@ -165,6 +165,36 @@ static const char *binary_op_str(NodeKind kind)
     }
 }
 
+static const char *assign_op_str(AssignOp op)
+{
+    switch (op)
+    {
+        case ASSIGN_PLAIN:
+            return " = ";
+        case ASSIGN_ADD:
+            return " += ";
+        case ASSIGN_SUB:
+            return " -= ";
+        case ASSIGN_MUL:
+            return " *= ";
+        case ASSIGN_DIV:
+            return " /= ";
+        case ASSIGN_MOD:
+            return " %= ";
+        case ASSIGN_SHL:
+            return " <<= ";
+        case ASSIGN_SHR:
+            return " >>= ";
+        case ASSIGN_BITAND:
+            return " &= ";
+        case ASSIGN_BITXOR:
+            return " ^= ";
+        case ASSIGN_BITOR:
+            return " |= ";
+    }
+    return " = ";
+}
+
 static void gen_expr_opt(StrBuilder *sb, const Node *node, bool parens);
 
 static void gen_expr(StrBuilder *sb, const Node *node)
@@ -562,15 +592,9 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
         case ND_ASSIGN:
             {
                 sb_append_indent(sb, indent);
-                if (node->lhs != nullptr)
-                {
-                    gen_expr_top(sb, node->lhs);
-                }
-                sb_append_cstr(sb, " = ");
-                if (node->rhs != nullptr)
-                {
-                    gen_expr_top(sb, node->rhs);
-                }
+                gen_expr_top(sb, node->lhs);
+                sb_append_cstr(sb, assign_op_str(node->assign_op));
+                gen_expr_top(sb, node->rhs);
                 sb_append_cstr(sb, ";\n");
                 return;
             }
@@ -744,7 +768,11 @@ Str codegen(Arena *arena, const Program *prog)
     sb_append_cstr(&sb, "    const uint8_t *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
     sb_append_cstr(&sb, "} str_t;\n\n");
-    sb_append_cstr(&sb, "static inline bool tinoc_str_eq(str_t a, str_t b)\n");
+    sb_append_cstr(
+        &sb,
+        "[[maybe_unused]] static inline bool tinoc_str_eq(str_t a, str_t b)\n"
+    );
+
     sb_append_cstr(&sb, "{\n");
     sb_append_cstr(
         &sb,

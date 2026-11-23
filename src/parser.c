@@ -207,32 +207,36 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
     return node;
 }
 
-// assign_stmt = ident "=" expr ";"
-static Node *assign_stmt(Arena *arena, Token **rest, Token *tok)
+static bool match_assign_op(const Token *tok, AssignOp *out_op)
 {
-    if (tok->kind != TK_IDENT)
+    static const struct
     {
-        error_tok(tok, "expected identifier on left-hand side of assignment");
+        const char *text;
+        AssignOp    op;
+    } OPS[] = {
+        { "=", ASSIGN_PLAIN },   { "+=", ASSIGN_ADD },
+        { "-=", ASSIGN_SUB },    { "*=", ASSIGN_MUL },
+        { "/=", ASSIGN_DIV },    { "%=", ASSIGN_MOD },
+        { "<<=", ASSIGN_SHL },   { ">>=", ASSIGN_SHR },
+        { "&=", ASSIGN_BITAND }, { "^=", ASSIGN_BITXOR },
+        { "|=", ASSIGN_BITOR },
+    };
+
+    if (tok->kind != TK_PUNCT)
+    {
+        return false;
     }
 
-    Node *node      = new_node(arena, ND_ASSIGN);
-    node->span      = tok_span(tok);
-    node->lhs       = new_node(arena, ND_IDENT);
-    node->lhs->name = tok_str(tok);
-    node->lhs->span = tok_span(tok);
-
-    tok        = tok->next;
-    tok        = expect_punct(tok, "=");
-    node->rhs  = expr(arena, &tok, tok);
-    node->span = span_join(node->lhs->span, node->rhs->span);
-
-    if (!equal(tok, ";"))
+    for (usize i = 0; i < sizeof(OPS) / sizeof(OPS[0]); i++)
     {
-        error_tok(tok, "expected ';' after assignment");
+        if (equal(tok, OPS[i].text))
+        {
+            *out_op = OPS[i].op;
+            return true;
+        }
     }
 
-    *rest = tok->next;
-    return node;
+    return false;
 }
 
 // compound_stmt = "{" stmt* "}"
@@ -396,13 +400,22 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
         return var_decl(arena, rest, tok);
     }
 
-    // Lookahead for assignment: ident "=" ...
-    if (tok->kind == TK_IDENT && equal(tok->next, "="))
+    Node    *lhs = expr(arena, &tok, tok);
+    AssignOp op  = ASSIGN_PLAIN;
+    if (match_assign_op(tok, &op))
     {
-        return assign_stmt(arena, rest, tok);
+        tok             = tok->next;
+        Node *rhs       = expr(arena, &tok, tok);
+        Node *node      = new_node(arena, ND_ASSIGN);
+        node->assign_op = op;
+        node->lhs       = lhs;
+        node->rhs       = rhs;
+        node->span      = span_join(lhs->span, rhs->span);
+        *rest           = expect_punct(tok, ";");
+        return node;
     }
 
-    Node *node = new_unary(arena, ND_EXPR_STMT, expr(arena, &tok, tok));
+    Node *node = new_unary(arena, ND_EXPR_STMT, lhs);
     *rest      = expect_punct(tok, ";");
     return node;
 }
