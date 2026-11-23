@@ -3,6 +3,7 @@
 #include "term.h"
 #endif
 
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -456,6 +457,7 @@ static void render_footer(
     const char *bold,
     const char *red,
     const char *green,
+    const char *yellow,
     const char *cyan,
     const char *dim,
     const char *reset
@@ -464,9 +466,12 @@ static void render_footer(
     bool has_found = diag->found != nullptr && diag->found[0] != '\0';
     bool has_exp   = diag->expected != nullptr && diag->expected[0] != '\0';
     bool has_note  = diag->note != nullptr && diag->note[0] != '\0';
+    bool has_help  = diag->help != nullptr && diag->help[0] != '\0';
     bool has_fix   = diag->fix_text != nullptr && diag->fix_text[0] != '\0';
 
-    u32 total = (u32)has_found + (u32)has_exp + (u32)has_note + (u32)has_fix;
+    u32 total = (u32)has_found + (u32)has_exp + (u32)has_note + (u32)has_help +
+                (u32)has_fix;
+
     if (total == 0)
     {
         print_spaces(gutter_w + 1);
@@ -534,6 +539,24 @@ static void render_footer(
         );
     }
 
+    if (has_help)
+    {
+        bool        last = (++idx == total);
+        const char *arm  = last ? "╰─" : "├─";
+        print_spaces(gutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s%s%s %s%shelp:%s     %s\n",
+            dim,
+            arm,
+            reset,
+            bold,
+            yellow,
+            reset,
+            diag->help
+        );
+    }
+
     if (has_fix)
     {
         bool        last = (++idx == total);
@@ -569,18 +592,24 @@ static void render_footer(
 
 NORETURN void diag_emit(const Diag *diag)
 {
-    bool        c     = term_has_color(STDERR_FILENO);
-    const char *bold  = term_code(c, ANSI_BOLD);
-    const char *red   = term_code(c, ANSI_RED);
-    const char *green = term_code(c, ANSI_GREEN);
-    const char *dim   = term_code(c, ANSI_DIM);
-    const char *reset = term_code(c, ANSI_RESET);
-    const char *cyan  = c ? "\x1b[36m" : "";
+    bool        c      = term_has_color(STDERR_FILENO);
+    const char *bold   = term_code(c, ANSI_BOLD);
+    const char *red    = term_code(c, ANSI_RED);
+    const char *green  = term_code(c, ANSI_GREEN);
+    const char *yellow = term_code(c, ANSI_YELLOW);
+    const char *cyan   = term_code(c, ANSI_CYAN);
+    const char *dim    = term_code(c, ANSI_DIM);
+    const char *reset  = term_code(c, ANSI_RESET);
 
-    const char *title =
-        (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
-            ? diag->primary_msg
-            : "compilation failed";
+    const char *title = "compilation failed";
+    if (diag->title != nullptr && diag->title[0] != '\0')
+    {
+        title = diag->title;
+    }
+    else if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
+    {
+        title = diag->primary_msg;
+    }
 
     (void)fprintf(
         stderr,
@@ -603,7 +632,7 @@ NORETURN void diag_emit(const Diag *diag)
 
     if (!pri_ok && !sec_ok)
     {
-        render_footer(diag, 1, 1, bold, red, green, cyan, dim, reset);
+        render_footer(diag, 1, 1, bold, red, green, yellow, cyan, dim, reset);
         exit(1);
     }
 
@@ -635,11 +664,25 @@ NORETURN void diag_emit(const Diag *diag)
     u32 ctx_start = (first_line > 1) ? (first_line - 1) : 1;
     u32 ctx_end   = (last_line < total_lines) ? (last_line + 1) : total_lines;
 
+    u32 default_fix_line = pri_line;
+    if (diag->fix_line == 0 && diag->fix_span.len > 0 &&
+        has_valid_span(diag->fix_span, src, src_end))
+    {
+        const char *fls  = nullptr;
+        const char *fle  = nullptr;
+        default_fix_line = locate_line(src, diag->fix_span.loc, &fls, &fle);
+    }
+
     u32 max_line = ctx_end;
     if (diag->fix_line > max_line)
     {
         max_line = diag->fix_line;
     }
+    if (default_fix_line > max_line)
+    {
+        max_line = default_fix_line;
+    }
+
     u32 gutter_w = digit_count(max_line);
 
     print_spaces(gutter_w + 1);
@@ -710,7 +753,18 @@ NORETURN void diag_emit(const Diag *diag)
         );
     }
 
-    render_footer(diag, gutter_w, pri_line, bold, red, green, cyan, dim, reset);
+    render_footer(
+        diag,
+        gutter_w,
+        default_fix_line,
+        bold,
+        red,
+        green,
+        yellow,
+        cyan,
+        dim,
+        reset
+    );
     exit(1);
 }
 
@@ -743,4 +797,91 @@ NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
         .primary_msg = buf,
     };
     diag_emit(&d);
+}
+
+u32 diag_edit_distance(Str a, Str b, u32 max_dist)
+{
+    constexpr usize MAX_WORD = 64;
+    if (a.len == 0 || b.len == 0 || a.len > MAX_WORD || b.len > MAX_WORD)
+    {
+        return max_dist + 1;
+    }
+
+    usize diff = a.len > b.len ? a.len - b.len : b.len - a.len;
+    if (diff > (usize)max_dist)
+    {
+        return max_dist + 1;
+    }
+
+    u32 prev[MAX_WORD + 1] = {};
+    u32 curr[MAX_WORD + 1] = {};
+
+    for (usize j = 0; j <= b.len; j++)
+    {
+        prev[j] = (u32)j;
+    }
+
+    for (usize i = 1; i <= a.len; i++)
+    {
+        curr[0]     = (u32)i;
+        u32 row_min = curr[0];
+        int ca      = tolower((unsigned char)a.ptr[i - 1]);
+
+        for (usize j = 1; j <= b.len; j++)
+        {
+            int cb   = tolower((unsigned char)b.ptr[j - 1]);
+            u32 cost = (ca == cb) ? 0U : 1U;
+            u32 del  = prev[j] + 1U;
+            u32 ins  = curr[j - 1] + 1U;
+            u32 sub  = prev[j - 1] + cost;
+            u32 best = del < ins ? del : ins;
+            if (sub < best)
+            {
+                best = sub;
+            }
+            curr[j] = best;
+            if (best < row_min)
+            {
+                row_min = best;
+            }
+        }
+
+        if (row_min > max_dist)
+        {
+            return max_dist + 1;
+        }
+        memcpy(prev, curr, (b.len + 1) * sizeof(u32));
+    }
+
+    return prev[b.len];
+}
+
+const char *diag_find_closest_cstr(
+    Str                needle,
+    const char *const *candidates,
+    usize              count,
+    u32                max_dist
+)
+{
+    if (needle.len == 0 || needle.ptr == nullptr)
+    {
+        return nullptr;
+    }
+
+    u32         eff_max   = needle.len <= 2 ? 1U : max_dist;
+    const char *best      = nullptr;
+    u32         best_dist = eff_max + 1;
+
+    for (usize i = 0; i < count; i++)
+    {
+        Str cand = { .ptr = candidates[i], .len = strlen(candidates[i]) };
+        u32 d    = diag_edit_distance(needle, cand, eff_max);
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best      = candidates[i];
+        }
+    }
+
+    return best;
 }

@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
+#include "sema.h"
 #include "diag.h"
 #include "map.h"
-#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -28,6 +28,7 @@ struct Symbol
     Type        *ty;
     bool         is_mut;
     bool         is_const;
+    bool         is_param;
     Span         span;
     GlobalEntry *global_entry; // Non-null for top-level globals
 };
@@ -458,6 +459,287 @@ static void check_div_by_zero(const Node *node)
     }
 }
 
+static Str find_closest_in_map(const StrMap *map, Str needle, u32 max_dist)
+{
+    if (map == nullptr || map->cap == 0 || needle.len == 0)
+    {
+        return STR_EMPTY;
+    }
+
+    u32 eff_max   = needle.len <= 2 ? 1U : max_dist;
+    Str best      = STR_EMPTY;
+    u32 best_dist = eff_max + 1;
+
+    for (usize i = 0; i < map->cap; i++)
+    {
+        if (!map->slots[i].occupied)
+        {
+            continue;
+        }
+        u32 d = diag_edit_distance(needle, map->slots[i].key, eff_max);
+        if (d < best_dist)
+        {
+            best_dist = d;
+            best      = map->slots[i].key;
+        }
+    }
+    return best;
+}
+
+static Str find_closest_symbol(const Scope *scope, Str needle)
+{
+    u32 eff_max   = needle.len <= 2 ? 1U : 2U;
+    Str best      = STR_EMPTY;
+    u32 best_dist = eff_max + 1;
+
+    for (const Scope *s = scope; s != nullptr; s = s->parent)
+    {
+        for (usize i = 0; i < s->symbols.cap; i++)
+        {
+            if (!s->symbols.slots[i].occupied)
+            {
+                continue;
+            }
+            Str cand = s->symbols.slots[i].key;
+            u32 d    = diag_edit_distance(needle, cand, eff_max);
+            if (d < best_dist)
+            {
+                best_dist = d;
+                best      = cand;
+            }
+        }
+    }
+    return best;
+}
+
+NORETURN static void emit_undeclared_ident_err(
+    const SemaCtx *ctx,
+    const Scope   *scope,
+    Str            name,
+    Span           span,
+    bool           is_assign
+)
+{
+    char title_buf[96] = {};
+    char help_buf[96]  = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "%s '" STR_FMT "'",
+        is_assign ? "assignment to undeclared identifier"
+                  : "undeclared identifier",
+        STR_ARG(name)
+    );
+
+    const char *help = nullptr;
+    if (!is_assign && strmap_get_ptr(&ctx->procs, name) != nullptr)
+    {
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "did you mean to call '" STR_FMT "()'?",
+            STR_ARG(name)
+        );
+        help = help_buf;
+    }
+    else
+    {
+        Str closest = find_closest_symbol(scope, name);
+        if (closest.len > 0)
+        {
+            (void)snprintf(
+                help_buf,
+                sizeof(help_buf),
+                "did you mean '" STR_FMT "'?",
+                STR_ARG(closest)
+            );
+            help = help_buf;
+        }
+    }
+
+    Diag d = {
+        .stage       = DIAG_SEMA,
+        .title       = title_buf,
+        .primary     = span,
+        .primary_msg = "not found in this scope",
+        .help        = help,
+    };
+    diag_emit(&d);
+}
+
+NORETURN static void emit_immutable_assign_err(const Symbol *sym, Span lhs_span)
+{
+    char title_buf[96] = {};
+    char help_buf[128] = {};
+
+    if (sym->is_param)
+    {
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "cannot assign to immutable parameter '" STR_FMT "'",
+            STR_ARG(sym->name)
+        );
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "copy into a local mutable variable: 'mut " STR_FMT
+            "_mut = " STR_FMT ";'",
+            STR_ARG(sym->name),
+            STR_ARG(sym->name)
+        );
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .title         = title_buf,
+            .primary       = lhs_span,
+            .primary_msg   = "cannot mutate parameter",
+            .secondary     = sym->span,
+            .secondary_msg = "parameter declared here",
+            .note          = "procedure parameters are immutable in Tinoc",
+            .help          = help_buf,
+        };
+        diag_emit(&d);
+    }
+
+    if (sym->is_const)
+    {
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "cannot assign to constant '" STR_FMT "'",
+            STR_ARG(sym->name)
+        );
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .title         = title_buf,
+            .primary       = lhs_span,
+            .primary_msg   = "cannot mutate 'const' binding",
+            .secondary     = sym->span,
+            .secondary_msg = "constant declared here",
+            .note          = "'const' bindings are compile-time constants",
+            .help          = "use 'mut' if this value needs to change at "
+                             "runtime",
+        };
+        diag_emit(&d);
+    }
+
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "cannot assign to immutable variable '" STR_FMT "'",
+        STR_ARG(sym->name)
+    );
+    Diag d = {
+        .stage         = DIAG_SEMA,
+        .title         = title_buf,
+        .primary       = lhs_span,
+        .primary_msg   = "cannot reassign immutable binding",
+        .secondary     = sym->span,
+        .secondary_msg = "declared with 'let' here",
+        .help          = "declare with 'mut' instead of 'let' to allow "
+                         "reassignment",
+    };
+    diag_emit(&d);
+}
+
+NORETURN static void emit_call_arity_err(const Proc *callee, const Node *call)
+{
+    u32 exp_cnt = 0;
+    for (const Param *p = callee->params; p != nullptr; p = p->next)
+    {
+        exp_cnt++;
+    }
+    u32 got_cnt = 0;
+    for (const Node *a = call->args; a != nullptr; a = a->next)
+    {
+        got_cnt++;
+    }
+
+    char title_buf[96] = {};
+    char pri_buf[64]   = {};
+    char found_buf[48] = {};
+    char exp_buf[48]   = {};
+
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "wrong number of arguments in call to '" STR_FMT "'",
+        STR_ARG(callee->name)
+    );
+    (void)snprintf(
+        pri_buf,
+        sizeof(pri_buf),
+        "expected %u, found %u",
+        exp_cnt,
+        got_cnt
+    );
+    (void)snprintf(
+        found_buf,
+        sizeof(found_buf),
+        "%u %s",
+        got_cnt,
+        got_cnt == 1 ? "argument" : "arguments"
+    );
+    (void)snprintf(
+        exp_buf,
+        sizeof(exp_buf),
+        "%u %s",
+        exp_cnt,
+        exp_cnt == 1 ? "argument" : "arguments"
+    );
+
+    Diag d = {
+        .stage         = DIAG_SEMA,
+        .title         = title_buf,
+        .primary       = call->span,
+        .primary_msg   = pri_buf,
+        .secondary     = callee->span,
+        .secondary_msg = "procedure defined here",
+        .found         = found_buf,
+        .expected      = exp_buf,
+    };
+    diag_emit(&d);
+}
+
+static const char *suggest_type_alias(Str name)
+{
+    static const struct
+    {
+        const char *alias;
+        const char *hint;
+    } ALIASES[] = {
+        { "int", "use 'i32' (or 'c_int' for C interop) instead of 'int'" },
+        { "uint", "use 'u32' instead of 'uint'" },
+        { "short", "use 'i16' instead of 'short'" },
+        { "long", "use 'i64' instead of 'long'" },
+        { "float", "use 'f32' instead of 'float'" },
+        { "double", "use 'f64' instead of 'double'" },
+        { "string",
+          "use 'str' (or 'c_str' for C strings) instead of "
+          "'string'" },
+        { "boolean", "use 'bool' instead of 'boolean'" },
+        { "size_t", "use 'usize' instead of 'size_t'" },
+        { "ssize_t", "use 'isize' instead of 'ssize_t'" },
+        { "int8_t", "use 'i8' instead of 'int8_t'" },
+        { "int16_t", "use 'i16' instead of 'int16_t'" },
+        { "int32_t", "use 'i32' instead of 'int32_t'" },
+        { "int64_t", "use 'i64' instead of 'int64_t'" },
+        { "uint8_t", "use 'u8' instead of 'uint8_t'" },
+        { "uint16_t", "use 'u16' instead of 'uint16_t'" },
+        { "uint32_t", "use 'u32' instead of 'uint32_t'" },
+        { "uint64_t", "use 'u64' instead of 'uint64_t'" },
+    };
+
+    for (usize i = 0; i < sizeof(ALIASES) / sizeof(ALIASES[0]); i++)
+    {
+        if (str_eq_cstr(name, ALIASES[i].alias))
+        {
+            return ALIASES[i].hint;
+        }
+    }
+    return nullptr;
+}
+
 // Resolves a type name from source. When `allow_void` is false, `void` is
 // rejected (variables and parameters cannot have void type).
 static Type *
@@ -466,24 +748,49 @@ resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
     Type *ty = ty_from_name(name);
     if (ty == nullptr)
     {
-        char  found_buf[64] = {};
-        usize copy_len =
-            name.len < sizeof(found_buf) - 1 ? name.len : sizeof(found_buf) - 1;
-        if (name.ptr != nullptr && copy_len > 0)
+        static const char *const TYPE_NAMES[] = {
+            "void",  "bool",  "char", "i8",  "i16",   "i32",
+            "i64",   "isize", "u8",   "u16", "u32",   "u64",
+            "usize", "f32",   "f64",  "str", "c_str", "c_int",
+        };
+        char found_buf[64] = {};
+        char title_buf[96] = {};
+        char help_buf[96]  = {};
+        (void)snprintf(found_buf, sizeof(found_buf), STR_FMT, STR_ARG(name));
+        (void)snprintf(title_buf, sizeof(title_buf), "%s '%s'", msg, found_buf);
+
+        const char *help = suggest_type_alias(name);
+        if (help == nullptr)
         {
-            memcpy(found_buf, name.ptr, copy_len);
+            const char *closest = diag_find_closest_cstr(
+                name,
+                TYPE_NAMES,
+                sizeof(TYPE_NAMES) / sizeof(TYPE_NAMES[0]),
+                2
+            );
+            if (closest != nullptr)
+            {
+                (void)snprintf(
+                    help_buf,
+                    sizeof(help_buf),
+                    "did you mean '%s'?",
+                    closest
+                );
+                help = help_buf;
+            }
         }
 
         Diag d = {
             .stage       = DIAG_TYPE,
+            .title       = title_buf,
             .primary     = span,
-            .primary_msg = msg,
+            .primary_msg = "unknown type",
             .found       = found_buf,
             .expected    = allow_void ? "void, bool, char, i8..i64, isize, "
                                         "u8..u64, usize, f32, f64, str, c_str"
                                       : "bool, char, i8..i64, isize, u8..u64, "
                                         "usize, f32, f64, str, c_str",
-
+            .help        = help,
         };
         diag_emit(&d);
     }
@@ -559,14 +866,41 @@ static void check_init_type(
         return;
     }
 
+    char pri_buf[96]  = {};
+    char help_buf[96] = {};
+    (void)snprintf(
+        pri_buf,
+        sizeof(pri_buf),
+        "has type '%s', expected '%s'",
+        ty_name(actual),
+        ty_name(expected)
+    );
+
+    const char *help     = nullptr;
+    bool        can_cast = (ty_is_numeric(actual) && ty_is_numeric(expected)) ||
+                    (actual->kind == TY_BOOL && ty_is_integer(expected)) ||
+                    (ty_is_integer(actual) && expected->kind == TY_BOOL);
+    if (can_cast)
+    {
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "convert explicitly with '@cast(%s, ...)'",
+            ty_name(expected)
+        );
+        help = help_buf;
+    }
+
     Diag d = {
         .stage         = DIAG_TYPE,
+        .title         = msg,
         .primary       = span,
-        .primary_msg   = msg,
+        .primary_msg   = pri_buf,
         .secondary     = sec_span,
         .secondary_msg = sec_msg,
         .found         = ty_name(actual),
         .expected      = ty_name(expected),
+        .help          = help,
     };
     diag_emit(&d);
 }
@@ -619,10 +953,12 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_SIZE_OF:
         case BLT_ALIGN_OF:
             {
+                Span ty_sp =
+                    node->annot_span.len > 0 ? node->annot_span : node->span;
                 node->target_ty = resolve_type_name(
                     node->annot_type,
-                    node->span,
-                    "unknown type name",
+                    ty_sp,
+                    "unknown type",
                     false
                 );
                 node->ty = &ty_usize;
@@ -631,12 +967,15 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
 
         case BLT_CAST:
             {
+                Span ty_sp =
+                    node->annot_span.len > 0 ? node->annot_span : node->span;
                 Type *dst = resolve_type_name(
                     node->annot_type,
-                    node->span,
+                    ty_sp,
                     "unknown cast target type",
                     false
                 );
+
                 Type *src = analyze_expr(ctx, scope, node->args);
 
                 bool ok = (src->kind != TY_VOID) &&
@@ -864,13 +1203,13 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 Symbol *sym = scope_lookup(scope, node->name);
                 if (sym == nullptr)
                 {
-                    Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->span,
-                        .primary_msg = "undeclared identifier",
-                        .expected    = "a previously declared variable",
-                    };
-                    diag_emit(&d);
+                    emit_undeclared_ident_err(
+                        ctx,
+                        scope,
+                        node->name,
+                        node->span,
+                        false
+                    );
                 }
 
                 if (sym->global_entry != nullptr &&
@@ -895,11 +1234,20 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         return node->ty;
                     }
 
+                    char title_buf[96] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "unknown field '" STR_FMT "' on 'str'",
+                        STR_ARG(node->name)
+                    );
                     Diag d = {
                         .stage       = DIAG_TYPE,
+                        .title       = title_buf,
                         .primary     = node->span,
-                        .primary_msg = "unknown field on 'str'",
+                        .primary_msg = "no such field on 'str'",
                         .expected    = "'len'",
+                        .help = "'str' only has field 'len' (type usize)",
                     };
                     diag_emit(&d);
                 }
@@ -929,10 +1277,31 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     (Proc *)strmap_get_ptr(&ctx->procs, node->lhs->name);
                 if (callee == nullptr)
                 {
+                    char title_buf[96] = {};
+                    char help_buf[96]  = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "call to undeclared procedure '" STR_FMT "'",
+                        STR_ARG(node->lhs->name)
+                    );
+                    Str closest =
+                        find_closest_in_map(&ctx->procs, node->lhs->name, 2);
+                    if (closest.len > 0)
+                    {
+                        (void)snprintf(
+                            help_buf,
+                            sizeof(help_buf),
+                            "did you mean '" STR_FMT "()'?",
+                            STR_ARG(closest)
+                        );
+                    }
                     Diag d = {
                         .stage       = DIAG_SEMA,
+                        .title       = title_buf,
                         .primary     = node->lhs->span,
-                        .primary_msg = "call to undeclared procedure",
+                        .primary_msg = "procedure not found",
+                        .help        = closest.len > 0 ? help_buf : nullptr,
                     };
                     diag_emit(&d);
                 }
@@ -957,15 +1326,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
                 if (p != nullptr || a != nullptr)
                 {
-                    Diag d = {
-                        .stage   = DIAG_SEMA,
-                        .primary = node->span,
-                        .primary_msg =
-                            "wrong number of arguments in procedure call",
-                        .secondary     = callee->span,
-                        .secondary_msg = "procedure defined here",
-                    };
-                    diag_emit(&d);
+                    emit_call_arity_err(callee, node);
                 }
 
                 node->ty = callee->ret_ty;
@@ -1325,10 +1686,12 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                 if (node->annot_type.len > 0)
                 {
-                    ty = resolve_type_name(
+                    Span ty_sp = node->annot_span.len > 0 ? node->annot_span
+                                                          : node->span;
+                    ty         = resolve_type_name(
                         node->annot_type,
-                        node->span,
-                        "unknown type name",
+                        ty_sp,
+                        "unknown type",
                         false
                     );
                 }
@@ -1441,25 +1804,18 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 Symbol *sym = scope_lookup(scope, node->lhs->name);
                 if (sym == nullptr)
                 {
-                    Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->lhs->span,
-                        .primary_msg = "assignment to undeclared identifier",
-                    };
-                    diag_emit(&d);
+                    emit_undeclared_ident_err(
+                        ctx,
+                        scope,
+                        node->lhs->name,
+                        node->lhs->span,
+                        true
+                    );
                 }
 
                 if (!sym->is_mut)
                 {
-                    Diag d = {
-                        .stage         = DIAG_SEMA,
-                        .primary       = node->lhs->span,
-                        .primary_msg   = "cannot assign to immutable variable",
-                        .secondary     = sym->span,
-                        .secondary_msg = "declared immutable here",
-                        .note = "use 'mut' to declare a mutable variable",
-                    };
-                    diag_emit(&d);
+                    emit_immutable_assign_err(sym, node->lhs->span);
                 }
 
                 node->lhs->ty = sym->ty;
@@ -1687,12 +2043,8 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
 
     if (decl->annot_type.len > 0)
     {
-        ty = resolve_type_name(
-            decl->annot_type,
-            decl->span,
-            "unknown type name",
-            false
-        );
+        Span ty_sp = decl->annot_span.len > 0 ? decl->annot_span : decl->span;
+        ty = resolve_type_name(decl->annot_type, ty_sp, "unknown type", false);
     }
 
     if (decl->init == nullptr)
@@ -1899,6 +2251,7 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
                    .ty           = p->ty,
                    .is_mut       = false,
                    .is_const     = false,
+                   .is_param     = true,
                    .span         = p->span,
                    .global_entry = nullptr,
         };
@@ -1912,11 +2265,29 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
 
     if (fn->ret_ty->kind != TY_VOID && !stmt_always_returns(fn->body))
     {
+        char title_buf[96] = {};
+        char help_buf[96]  = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "not all control paths return a value in '" STR_FMT "'",
+            STR_ARG(fn->name)
+        );
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "add a 'return' statement returning '%s' at the end of '" STR_FMT
+            "'",
+            ty_name(fn->ret_ty),
+            STR_ARG(fn->name)
+        );
         Diag d = {
             .stage       = DIAG_SEMA,
+            .title       = title_buf,
             .primary     = fn->span,
-            .primary_msg = "not all control paths return a value",
+            .primary_msg = "procedure can reach end without returning",
             .expected    = ty_name(fn->ret_ty),
+            .help        = help_buf,
         };
         diag_emit(&d);
     }

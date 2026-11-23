@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "diag.h"
 #include "parser.h"
+#include "diag.h"
 #include "str.h"
 #endif
 
@@ -196,7 +196,8 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
         tok              = tok->next;
         Token *type_tok  = tok;
         node->annot_type = consume_ident(&tok, tok);
-        node->span       = span_join(node->span, tok_span(type_tok));
+        node->annot_span = tok_span(type_tok);
+        node->span       = span_join(node->span, node->annot_span);
     }
 
     tok        = expect_punct(tok, "=");
@@ -403,6 +404,21 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
         return var_decl(arena, rest, tok);
     }
 
+    if (tok->kind == TK_IDENT && equal(tok, "var") &&
+        tok->next->kind == TK_IDENT)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "'var' is not a Tinoc keyword",
+            .primary     = tok_span(tok),
+            .primary_msg = "unexpected 'var'",
+            .expected    = "'let', 'mut', or 'const'",
+            .help        = "use 'mut' for mutable variables or 'let' for "
+                           "immutable bindings",
+        };
+        diag_emit(&d);
+    }
+
     Node    *lhs = expr(arena, &tok, tok);
     AssignOp op  = ASSIGN_PLAIN;
     if (match_assign_op(tok, &op))
@@ -447,6 +463,20 @@ static Node *log_or(Arena *arena, Token **rest, Token *tok)
             continue;
         }
 
+        if (equal(tok, "||"))
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "invalid logical operator '||'",
+                .primary     = tok_span(tok),
+                .primary_msg = "use 'or' instead of '||'",
+                .found       = "'||'",
+                .expected    = "'or'",
+                .help        = "Tinoc uses keyword 'or' for logical OR",
+            };
+            diag_emit(&d);
+        }
+
         *rest = tok;
         return node;
     }
@@ -468,6 +498,20 @@ static Node *log_and(Arena *arena, Token **rest, Token *tok)
                 equality(arena, &tok, tok->next)
             );
             continue;
+        }
+
+        if (equal(tok, "&&"))
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "invalid logical operator '&&'",
+                .primary     = tok_span(tok),
+                .primary_msg = "use 'and' instead of '&&'",
+                .found       = "'&&'",
+                .expected    = "'and'",
+                .help        = "Tinoc uses keyword 'and' for logical AND",
+            };
+            diag_emit(&d);
         }
 
         *rest = tok;
@@ -832,7 +876,13 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
 
     if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
     {
+        static const char *const BLT_NAMES[] = {
+            "cast", "bit_cast", "size_of", "align_of", "min",
+            "max",  "clamp",    "abs",     "assert",
+        };
         char found_buf[64] = {};
+        char title_buf[96] = {};
+        char help_buf[96]  = {};
         (void)snprintf(
             found_buf,
             sizeof(found_buf),
@@ -840,13 +890,38 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
             name_tok->len,
             name_tok->loc
         );
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "unknown prelude builtin '%s'",
+            found_buf
+        );
+
+        const char *closest = diag_find_closest_cstr(
+            name,
+            BLT_NAMES,
+            sizeof(BLT_NAMES) / sizeof(BLT_NAMES[0]),
+            2
+        );
+        if (closest != nullptr)
+        {
+            (void)snprintf(
+                help_buf,
+                sizeof(help_buf),
+                "did you mean '@%s'?",
+                closest
+            );
+        }
+
         Diag d = {
             .stage       = DIAG_PARSE,
+            .title       = title_buf,
             .primary     = span_join(start_sp, tok_span(name_tok)),
-            .primary_msg = "unknown prelude builtin",
+            .primary_msg = "not a recognized prelude",
             .found       = found_buf,
             .expected    = "@cast, @bit_cast, @size_of, @align_of, @min, "
                            "@max, @clamp, @abs, or @assert",
+            .help        = closest != nullptr ? help_buf : nullptr,
         };
         diag_emit(&d);
     }
@@ -858,7 +933,9 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
 
     if (BUILTINS[match_idx].has_type_arg)
     {
+        Token *ty_tok    = tok;
         node->annot_type = consume_ident(&tok, tok);
+        node->annot_span = tok_span(ty_tok);
         if (BUILTINS[match_idx].expr_args > 0)
         {
             tok = expect_punct(tok, ",");
@@ -1109,16 +1186,32 @@ Program parse(Arena *arena, Token *tok)
         }
 
         char found_buf[64] = {};
+        char help_buf[96]  = {};
         (
             void
         )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
 
+        const char *help = nullptr;
+        if (equal(tok, "fn") || equal(tok, "func") || equal(tok, "function") ||
+            equal(tok, "def"))
+        {
+            (void)snprintf(
+                help_buf,
+                sizeof(help_buf),
+                "procedures in Tinoc use 'proc' instead of %s",
+                found_buf
+            );
+            help = help_buf;
+        }
+
         Diag d = {
             .stage       = DIAG_PARSE,
+            .title       = "expected a top-level declaration",
             .primary     = tok_span(tok),
-            .primary_msg = "expected a top-level declaration",
+            .primary_msg = "unexpected token at file scope",
             .found       = found_buf,
             .expected    = "'proc', 'const', or 'mut'",
+            .help        = help,
         };
         diag_emit(&d);
     }

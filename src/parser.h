@@ -118,9 +118,10 @@ struct Node
     bool is_mut;   // true for `mut` declarations
     bool is_const; // true for `const` declarations
 
-    Type *ty;        // Resolved type (filled by semantic analysis)
-    Type *target_ty; // Explicit type argument (filled by sema for builtins)
-    Span  span;      // Source span for diagnostics
+    Type *ty;         // Resolved type (filled by semantic analysis)
+    Type *target_ty;  // Explicit type argument (filled by sema for builtins)
+    Span  span;       // Source span for diagnostics
+    Span  annot_span; // Source span of explicit type annotation (if any)
 };
 
 typedef struct Param Param;

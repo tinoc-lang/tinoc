@@ -20,15 +20,18 @@ typedef struct
 typedef struct
 {
     DiagStage   stage;
-    Span        primary;       // Red ^^^^ span
+    const char *title;   // Optional header message (falls back to primary_msg)
+    Span        primary; // Red ^^^^ span
     const char *primary_msg;   // Inline label next to ^^^^
     Span        secondary;     // Optional cyan ───┬─ span (len == 0 if unused)
     const char *secondary_msg; // Label on ╰── connector
     const char *found;         // Optional "found:" text
     const char *expected;      // Optional "expected:" text
     const char *note;          // Optional "note:" text
-    u32         fix_line; // Optional 1-based line number (0 = primary line)
-    const char *fix_text; // Optional patched source line under "fix:"
+    const char *help;          // Optional "help:" actionable guidance
+    u32         fix_line;      // Optional 1-based line number (0 = auto)
+    Span        fix_span;      // Optional span to derive fix_line from
+    const char *fix_text;      // Optional patched source line under "fix:"
 } Diag;
 
 // Sets the active source file path and buffer for diagnostic rendering.
@@ -50,3 +53,14 @@ void diag_error(DiagStage stage, Span span, const char *fmt, ...);
 // Convenience location-less diagnostic emitter.
 NORETURN [[gnu::format(printf, 2, 3)]]
 void diag_fatal(DiagStage stage, const char *fmt, ...);
+
+// Case-insensitive Levenshtein distance (returns max_dist + 1 if exceeded).
+NODISCARD u32 diag_edit_distance(Str a, Str b, u32 max_dist);
+
+// Returns the closest C-string candidate within max_dist, or nullptr.
+NODISCARD const char *diag_find_closest_cstr(
+    Str                needle,
+    const char *const *candidates,
+    usize              count,
+    u32                max_dist
+);

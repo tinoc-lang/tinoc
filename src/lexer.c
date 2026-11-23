@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "diag.h"
 #include "lexer.h"
+#include "diag.h"
 #include "str.h"
 #endif
 
@@ -438,8 +438,8 @@ static int read_punct_len(const char *p)
     }
 
     static const char *const MULTI2[] = {
-        "==", "!=", "<=", ">=", "<<", ">>", "=>", ".*",
-        "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=",
+        "==", "!=", "<=", ">=", "<<", ">>", "=>", ".*", "+=",
+        "-=", "*=", "/=", "%=", "&=", "^=", "|=", "&&", "||",
     };
 
     for (usize i = 0; i < sizeof(MULTI2) / sizeof(MULTI2[0]); i++)

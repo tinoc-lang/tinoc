@@ -127,6 +127,37 @@ run_fail_test "div_by_zero_const" "const X: i32 = 1 / 0; proc main(): c_int { re
 run_fail_test "mod_by_zero_lit" "proc main(): c_int { let x: i32 = 5 % 0; return x; }"
 run_fail_test "shift_widens_rhs" "proc main(): c_int { let b: u8 = 1; let s: u64 = 2; let y: u64 = b << s; return 0; }"
 
+run_diag_test() {
+    name="$1"
+    code="$2"
+    needle="$3"
+    err_out="$TMP_DIR/diag_${name}.err"
+
+    if "$TINOC" -e "$code" > /dev/null 2> "$err_out"; then
+        printf "  %s✗%s %-34s %s(unexpectedly compiled)%s\n" "$C_RED" "$C_RESET" "diag:$name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+        return
+    fi
+
+    if grep -Fq "$needle" "$err_out"; then
+        printf "  %s✓%s %-34s %smatched hint%s\n" "$C_GREEN" "$C_RESET" "diag:$name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %smissing '%s'%s\n" "$C_RED" "$C_RESET" "diag:$name" "$C_DIM" "$needle" "$C_RESET"
+        cat "$err_out" >&2
+        failed=$((failed + 1))
+    fi
+}
+
+run_diag_test "typo_var" "proc main(): c_int { let counter: i32 = 1; return countr; }" "did you mean 'counter'?"
+run_diag_test "typo_proc" "proc helper(): i32 { return 1; } proc main(): c_int { return helpr(); }" "did you mean 'helper()'?"
+run_diag_test "typo_prelude" "proc main(): c_int { let n = @sizeof(i32); return 0; }" "did you mean '@size_of'?"
+run_diag_test "alias_int" "proc main(): c_int { let x: int = 1; return 0; }" "use 'i32'"
+run_diag_test "habit_and" "proc main(): c_int { if true && false { return 1; } return 0; }" "use 'and' instead of '&&'"
+run_diag_test "habit_fn" "fn main(): c_int { return 0; }" "use 'proc' instead of 'fn'"
+run_diag_test "mut_param" "proc f(a: i32): i32 { a = 2; return a; } proc main(): c_int { return f(1); }" "parameters are immutable"
+run_diag_test "cast_help" "proc main(): c_int { let n: usize = 5; let x: i32 = n; return x; }" "@cast(i32, ...)"
+
 total=$((passed + failed))
 printf "%s\n" "$RULE"
 if [ "$failed" -eq 0 ]; then
