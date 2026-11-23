@@ -101,6 +101,7 @@ printf "%s\n" "$RULE"
 run_pass_test "tests/test1.tnc" 12
 run_pass_test "tests/test_compound_assign.tnc" 0
 run_pass_test "tests/test_preludes.tnc" 0
+run_pass_test "tests/test_audit_fixes1.tnc" 0
 run_pass_test "syntax/main_proc.tnc" 0
 run_pass_test "syntax/primitives.tnc" 0
 run_pass_test "syntax/variables.tnc" 133
@@ -117,6 +118,14 @@ run_fail_test "bitcast_size_err" "proc main(): c_int { let f: f32 = 1.0; let x =
 run_fail_test "abs_unsigned_err" "proc main(): c_int { let u: u32 = 5; let x = @abs(u); return 0; }"
 run_fail_test "cast_void_err" "proc main(): c_int { let x = @cast(void, 1); return 0; }"
 run_fail_test "size_of_void_err" "proc main(): c_int { let x = @size_of(void); return 0; }"
+run_fail_test "local_const_cstr" "proc main(): c_int { const c: c_str = \"a\"; const b: bool = c == nullptr; return 0; }"
+run_fail_test "shadow_proc_local" "proc foo(): i32 { return 1; } proc main(): c_int { let foo: i32 = 2; return foo; }"
+run_fail_test "shadow_proc_param" "proc foo(): i32 { return 1; } proc bar(foo: i32): i32 { return foo; } proc main(): c_int { return bar(1); }"
+run_fail_test "unary_pos_str" "proc main(): c_int { let s = +\"hi\"; return 0; }"
+run_fail_test "unary_pos_lvalue" "proc main(): c_int { mut x: i32 = 1; +x = 2; return x; }"
+run_fail_test "div_by_zero_const" "const X: i32 = 1 / 0; proc main(): c_int { return X; }"
+run_fail_test "mod_by_zero_lit" "proc main(): c_int { let x: i32 = 5 % 0; return x; }"
+run_fail_test "shift_widens_rhs" "proc main(): c_int { let b: u8 = 1; let s: u64 = 2; let y: u64 = b << s; return 0; }"
 
 total=$((passed + failed))
 printf "%s\n" "$RULE"

@@ -9,6 +9,46 @@
 #include <stdio.h>
 #include <string.h>
 
+static bool is_c_keyword(Str name)
+{
+    static const char *const C_KEYWORDS[] = {
+        "alignas",       "alignof",  "auto",
+        "bool",          "break",    "case",
+        "char",          "const",    "constexpr",
+        "continue",      "default",  "do",
+        "double",        "else",     "enum",
+        "extern",        "false",    "float",
+        "for",           "goto",     "if",
+        "inline",        "int",      "long",
+        "nullptr",       "register", "restrict",
+        "return",        "short",    "signed",
+        "sizeof",        "static",   "static_assert",
+        "struct",        "switch",   "thread_local",
+        "true",          "typedef",  "typeof",
+        "typeof_unqual", "union",    "unsigned",
+        "void",          "volatile", "while",
+        "str_t",
+    };
+
+    for (usize i = 0; i < sizeof(C_KEYWORDS) / sizeof(C_KEYWORDS[0]); i++)
+    {
+        if (str_eq_cstr(name, C_KEYWORDS[i]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void gen_ident(StrBuilder *sb, Str name)
+{
+    if (is_c_keyword(name))
+    {
+        sb_append_cstr(sb, "tnc_kw_");
+    }
+    sb_append_str(sb, name);
+}
+
 static Str map_c_type_from_ty(const Type *ty)
 {
     if (ty == nullptr)
@@ -215,6 +255,11 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
     {
         case BLT_CAST:
             {
+                if (ty_eq(node->args->ty, node->target_ty))
+                {
+                    gen_expr_opt(sb, node->args, parens, in_const);
+                    return;
+                }
                 Str dst_c = map_c_type_from_ty(node->target_ty);
                 if (parens)
                 {
@@ -459,7 +504,21 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_IDENT:
             {
-                sb_append_str(sb, node->name);
+                gen_ident(sb, node->name);
+                return;
+            }
+        case ND_POS:
+            {
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '+');
+                gen_expr_opt(sb, node->lhs, true, in_const);
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
                 return;
             }
         case ND_NEG:
@@ -687,7 +746,7 @@ static void gen_var_decl_head(
         {
             sb_append_char(sb, ' ');
         }
-        sb_append_str(sb, name);
+        gen_ident(sb, name);
         return;
     }
 
@@ -699,7 +758,7 @@ static void gen_var_decl_head(
         {
             sb_append_cstr(sb, "const ");
         }
-        sb_append_str(sb, name);
+        gen_ident(sb, name);
     }
     else
     {
@@ -709,7 +768,7 @@ static void gen_var_decl_head(
         }
         sb_append_str(sb, c_ty);
         sb_append_char(sb, ' ');
-        sb_append_str(sb, name);
+        gen_ident(sb, name);
     }
 }
 
@@ -899,7 +958,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 
     sb_append_str(sb, c_ret);
     sb_append_char(sb, ' ');
-    sb_append_str(sb, fn->name);
+    gen_ident(sb, fn->name);
     sb_append_char(sb, '(');
 
     if (fn->params == nullptr)

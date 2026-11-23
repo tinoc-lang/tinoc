@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -174,7 +174,11 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
 
     if (!equal(tok, "let") && !is_mut && !is_const)
     {
-        error_tok(tok, "expected 'let', 'mut', or 'const'");
+        diag_error(
+            DIAG_PARSE,
+            tok_span(tok),
+            "expected 'let', 'mut', or 'const'"
+        );
     }
 
     tok = tok->next;
@@ -198,12 +202,7 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
     tok        = expect_punct(tok, "=");
     node->init = expr(arena, &tok, tok);
 
-    if (!equal(tok, ";"))
-    {
-        error_tok(tok, "expected ';' after variable declaration");
-    }
-
-    *rest = tok->next;
+    *rest = expect_punct(tok, ";");
     return node;
 }
 
@@ -242,7 +241,7 @@ static bool match_assign_op(const Token *tok, AssignOp *out_op)
 // compound_stmt = "{" stmt* "}"
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 {
-    tok = skip(tok, "{");
+    tok = expect_punct(tok, "{");
 
     Node  head = {};
     Node *cur  = &head;
@@ -251,7 +250,11 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     {
         if (tok->kind == TK_EOF)
         {
-            error_tok(tok, "expected '}' before end of file");
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '}' before end of file"
+            );
         }
         cur = cur->next = stmt(arena, &tok, tok);
     }
@@ -701,7 +704,10 @@ static Node *unary(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "+"))
     {
-        return unary(arena, rest, tok->next);
+        Span  sp   = tok_span(tok);
+        Node *node = new_unary(arena, ND_POS, unary(arena, rest, tok->next));
+        node->span = span_join(sp, node->lhs->span);
+        return node;
     }
 
     if (equal(tok, "-"))
@@ -891,7 +897,7 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
     if (equal(tok, "("))
     {
         Node *node = expr(arena, &tok, tok->next);
-        *rest      = skip(tok, ")");
+        *rest      = expect_punct(tok, ")");
         return node;
     }
 

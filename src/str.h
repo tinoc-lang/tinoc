@@ -402,7 +402,7 @@ static inline void sb_append_escaped_cstr(StrBuilder *sb, Str s)
                 {
                     if (c < 0x20 || c == 0x7F)
                     {
-                        sb_append_fmt(sb, "\\x%02x", (unsigned int)c);
+                        sb_append_fmt(sb, "\\%03o", (unsigned int)c);
                     }
                     else
                     {

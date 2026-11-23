@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "lexer.h"
 #include "diag.h"
+#include "lexer.h"
 #include "str.h"
 #endif
 
@@ -362,6 +362,11 @@ static bool is_float_ahead(const char *p)
 
 static char read_escaped_char(const char **rest, const char *p)
 {
+    if (*p == '\0')
+    {
+        error_at(p - 1, "unterminated escape sequence");
+    }
+
     switch (*p)
     {
         case 'n':

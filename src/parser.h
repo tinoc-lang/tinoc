@@ -30,6 +30,7 @@ typedef enum
     ND_LOGOR,  // or
 
     // Unary
+    ND_POS,    // +x
     ND_NEG,    // -x
     ND_NOT,    // !x
     ND_BITNOT, // ~x

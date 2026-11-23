@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
-#include "sema.h"
 #include "diag.h"
 #include "map.h"
+#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -173,8 +173,8 @@ static bool int_lit_fits_in_type(u64 mag, bool is_neg, const Type *ty)
     }
 }
 
-// Extracts unsigned magnitude and sign if `node` is `ND_NUM` or
-// `ND_NEG(ND_NUM)`.
+// Extracts unsigned magnitude and sign if `node` is `ND_NUM`, `ND_POS(ND_NUM)`,
+// or `ND_NEG(ND_NUM)`.
 static bool as_int_literal(const Node *node, u64 *out_mag, bool *out_neg)
 {
     if (node == nullptr)
@@ -187,17 +187,18 @@ static bool as_int_literal(const Node *node, u64 *out_mag, bool *out_neg)
         *out_neg = false;
         return true;
     }
-    if (node->kind == ND_NEG && node->lhs != nullptr &&
-        node->lhs->kind == ND_NUM)
+    if ((node->kind == ND_NEG || node->kind == ND_POS) &&
+        node->lhs != nullptr && node->lhs->kind == ND_NUM)
     {
         *out_mag = (u64)node->lhs->val;
-        *out_neg = true;
+        *out_neg = node->kind == ND_NEG;
         return true;
     }
     return false;
 }
 
-// Returns true if `node` is `ND_FLOAT` or `ND_NEG(ND_FLOAT)`.
+// Returns true if `node` is `ND_FLOAT`, `ND_POS(ND_FLOAT)`, or
+// `ND_NEG(ND_FLOAT)`.
 static bool is_float_literal(const Node *node)
 {
     if (node == nullptr)
@@ -205,16 +206,16 @@ static bool is_float_literal(const Node *node)
         return false;
     }
     return node->kind == ND_FLOAT ||
-           (node->kind == ND_NEG && node->lhs != nullptr &&
-            node->lhs->kind == ND_FLOAT);
+           ((node->kind == ND_NEG || node->kind == ND_POS) &&
+            node->lhs != nullptr && node->lhs->kind == ND_FLOAT);
 }
 
-// Sets the resolved type on a literal (and its inner node if wrapped in ND_NEG)
-// so codegen emits matching C suffixes (e.g. `-2.5f`, `-42LL`).
+// Sets the resolved type on a literal (and its inner node if wrapped in
+// ND_POS/ND_NEG) so codegen emits matching C suffixes (e.g. `-2.5f`, `-42LL`).
 static void set_literal_type(Node *node, Type *ty)
 {
     node->ty = ty;
-    if (node->kind == ND_NEG && node->lhs != nullptr)
+    if ((node->kind == ND_NEG || node->kind == ND_POS) && node->lhs != nullptr)
     {
         node->lhs->ty = ty;
     }
@@ -338,10 +339,10 @@ static Type *promote_int_type(Type *lhs, Type *rhs)
     return ty_is_unsigned(lhs) ? lhs : rhs;
 }
 
-// Verifies that `node` can be evaluated at compile time.
-// When `file_scope` is true, references to non-scalar `const` globals (`str`,
-// `c_str`) are rejected because C23 emits them as `const`, not `constexpr`.
-static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
+// Verifies that `node` can be evaluated at compile time in C23 `constexpr`.
+// References to non-scalar `const` bindings (`str`, `c_str`) are rejected
+// because C23 emits them as `const`, not `constexpr`.
+static bool is_const_expr(Scope *scope, const Node *node)
 {
     if (node == nullptr)
     {
@@ -365,17 +366,18 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
                 {
                     return false;
                 }
-                if (file_scope && sym->ty != nullptr &&
+                if (sym->ty != nullptr &&
                     (sym->ty->kind == TY_STR || sym->ty->kind == TY_CSTR))
                 {
                     return false;
                 }
                 return true;
             }
+        case ND_POS:
         case ND_NEG:
         case ND_NOT:
         case ND_BITNOT:
-            return is_const_expr(scope, node->lhs, file_scope);
+            return is_const_expr(scope, node->lhs);
 
         case ND_EQ:
         case ND_NE:
@@ -384,8 +386,8 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
             {
                 return false;
             }
-            return is_const_expr(scope, node->lhs, file_scope) &&
-                   is_const_expr(scope, node->rhs, file_scope);
+            return is_const_expr(scope, node->lhs) &&
+                   is_const_expr(scope, node->rhs);
 
         case ND_ADD:
         case ND_SUB:
@@ -403,8 +405,8 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
         case ND_GE:
         case ND_LOGAND:
         case ND_LOGOR:
-            return is_const_expr(scope, node->lhs, file_scope) &&
-                   is_const_expr(scope, node->rhs, file_scope);
+            return is_const_expr(scope, node->lhs) &&
+                   is_const_expr(scope, node->rhs);
 
         case ND_BUILTIN:
             switch (node->builtin)
@@ -414,19 +416,15 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
                     return true;
                 case BLT_CAST:
                 case BLT_ABS:
-                    return is_const_expr(scope, node->args, file_scope);
+                    return is_const_expr(scope, node->args);
                 case BLT_MIN:
                 case BLT_MAX:
-                    return is_const_expr(scope, node->args, file_scope) &&
-                           is_const_expr(scope, node->args->next, file_scope);
+                    return is_const_expr(scope, node->args) &&
+                           is_const_expr(scope, node->args->next);
                 case BLT_CLAMP:
-                    return is_const_expr(scope, node->args, file_scope) &&
-                           is_const_expr(scope, node->args->next, file_scope) &&
-                           is_const_expr(
-                               scope,
-                               node->args->next->next,
-                               file_scope
-                           );
+                    return is_const_expr(scope, node->args) &&
+                           is_const_expr(scope, node->args->next) &&
+                           is_const_expr(scope, node->args->next->next);
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
                     return false;
@@ -435,6 +433,28 @@ static bool is_const_expr(Scope *scope, const Node *node, bool file_scope)
 
         default:
             return false;
+    }
+}
+
+static void check_div_by_zero(const Node *node)
+{
+    u64  rmag = 0;
+    bool rneg = false;
+    bool is_zero =
+        (as_int_literal(node->rhs, &rmag, &rneg) && rmag == 0) ||
+        (node->rhs->kind == ND_FLOAT && node->rhs->fval == 0.0) ||
+        (node->rhs->kind == ND_NEG && node->rhs->lhs != nullptr &&
+         node->rhs->lhs->kind == ND_FLOAT && node->rhs->lhs->fval == 0.0);
+
+    if (is_zero)
+    {
+        Diag d = {
+            .stage   = DIAG_SEMA,
+            .primary = node->rhs->span,
+            .primary_msg =
+                node->kind == ND_MOD ? "modulo by zero" : "division by zero",
+        };
+        diag_emit(&d);
     }
 }
 
@@ -955,6 +975,24 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_BUILTIN:
             return analyze_builtin(ctx, scope, node);
 
+        case ND_POS:
+            {
+                Type *inner = analyze_expr(ctx, scope, node->lhs);
+                if (!ty_is_numeric(inner))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "unary '+' requires a numeric operand",
+                        .found       = ty_name(inner),
+                        .expected    = "integer or float type",
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = inner;
+                return node->ty;
+            }
+
         case ND_NEG:
         case ND_NOT:
         case ND_BITNOT:
@@ -1057,6 +1095,11 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
+                if (node->kind == ND_DIV)
+                {
+                    check_div_by_zero(node);
+                }
+
                 adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
 
                 if (both_float)
@@ -1072,9 +1115,30 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 return node->ty;
             }
 
-        case ND_MOD:
         case ND_SHL:
         case ND_SHR:
+            {
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+
+                if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "shift operator requires integer "
+                                       "operands",
+                        .found =
+                            !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = lhs;
+                return node->ty;
+            }
+
+        case ND_MOD:
         case ND_BITAND:
         case ND_BITXOR:
         case ND_BITOR:
@@ -1093,6 +1157,11 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                             !ty_is_integer(lhs) ? ty_name(lhs) : ty_name(rhs),
                     };
                     diag_emit(&d);
+                }
+
+                if (node->kind == ND_MOD)
+                {
+                    check_div_by_zero(node);
                 }
 
                 adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
@@ -1280,8 +1349,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         diag_emit(&d);
                     }
 
-                    if (node->is_const &&
-                        !is_const_expr(scope, node->init, false))
+                    if (node->is_const && !is_const_expr(scope, node->init))
                     {
                         Diag d = {
                             .stage       = DIAG_SEMA,
@@ -1336,6 +1404,21 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                            .is_const = node->is_const,
                            .span     = node->span,
                 };
+
+                Proc *proc_clash =
+                    (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                if (proc_clash != nullptr)
+                {
+                    Diag d = {
+                        .stage         = DIAG_SEMA,
+                        .primary       = node->span,
+                        .primary_msg   = "variable name conflicts with a "
+                                         "procedure",
+                        .secondary     = proc_clash->span,
+                        .secondary_msg = "procedure defined here",
+                    };
+                    diag_emit(&d);
+                }
 
                 scope_define_or_error(scope, sym);
                 break;
@@ -1636,7 +1719,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         diag_emit(&d);
     }
 
-    if (!is_const_expr(ctx->global_scope, decl->init, true))
+    if (!is_const_expr(ctx->global_scope, decl->init))
     {
         Diag d = {
             .stage   = DIAG_SEMA,
@@ -1797,6 +1880,19 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
 
     for (Param *p = fn->params; p != nullptr; p = p->next)
     {
+        Proc *proc_clash = (Proc *)strmap_get_ptr(&ctx->procs, p->name);
+        if (proc_clash != nullptr)
+        {
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .primary       = p->span,
+                .primary_msg   = "parameter name conflicts with a procedure",
+                .secondary     = proc_clash->span,
+                .secondary_msg = "procedure defined here",
+            };
+            diag_emit(&d);
+        }
+
         Symbol *sym = arena_push(ctx->arena, Symbol);
         *sym        = (Symbol){
                    .name         = p->name,

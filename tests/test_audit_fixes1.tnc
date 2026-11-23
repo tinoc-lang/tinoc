@@ -1,0 +1,33 @@
+proc int(struct: i32): i32
+{
+    let default: i32 = +struct;
+    return default + 1;
+}
+
+proc main(): c_int
+{
+    // Bug 1: same-type @cast on str (must not emit illegal C struct cast)
+    let s: str = @cast(str, "hello");
+    @assert(s == "hello");
+
+    // Bug 4: control-char escape followed by hex digits (octal escape safety)
+    let raw: str = "\0a\x01beef";
+    @assert(raw.len == 7);
+
+    // Bug 5: C23 keyword identifiers (int, struct, default, auto)
+    let auto: i32 = int(41);
+    @assert(auto == 42);
+
+    // Bug 6: unary '+' on numeric values
+    let pos_i: i32 = +10;
+    let pos_f: f32 = +2.5;
+    @assert(pos_i == 10 and pos_f == 2.5);
+
+    // Bug 7: shift result preserves LHS type rather than widening to RHS
+    let base: u8 = 3;
+    let shift_amt: u64 = 2;
+    let shifted: u8 = base << shift_amt;
+    @assert(shifted == 12);
+
+    return 0;
+}
