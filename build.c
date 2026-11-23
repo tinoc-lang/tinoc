@@ -853,9 +853,6 @@ static int cmd_tidy(int argc, char **argv)
 
     generate_compdb(MODE_DEBUG);
 
-    FileList c_files = {};
-    collect_files("src", ".c", &c_files);
-
     Cmd cmd = {};
     cmd_push(&cmd, "clang-tidy");
     cmd_push(&cmd, "-p");
@@ -867,13 +864,18 @@ static int cmd_tidy(int argc, char **argv)
         cmd_push(&cmd, TEST_FILE);
     }
 
-    for (size_t i = 0; i < c_files.count; i++)
+    if (file_exists(UNITY_FILE))
     {
-        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        cmd_push(&cmd, UNITY_FILE);
+    }
+    else
+    {
+        FileList c_files = {};
+        collect_files("src", ".c", &c_files);
+        for (size_t i = 0; i < c_files.count; i++)
         {
-            continue;
+            cmd_push(&cmd, c_files.paths[i]);
         }
-        cmd_push(&cmd, c_files.paths[i]);
     }
 
     return cmd_run(&cmd) ? 0 : 1;

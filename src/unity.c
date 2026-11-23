@@ -20,10 +20,10 @@
 
 // === compiler modules ===
 
-#include "codegen.c"
-#include "diag.c"
-#include "lexer.c"
-#include "main.c"
-#include "parser.c"
-#include "sema.c"
-#include "type.c"
+#include "codegen.c" // NOLINT(bugprone-suspicious-include)
+#include "diag.c"    // NOLINT(bugprone-suspicious-include)
+#include "lexer.c"   // NOLINT(bugprone-suspicious-include)
+#include "main.c"    // NOLINT(bugprone-suspicious-include)
+#include "parser.c"  // NOLINT(bugprone-suspicious-include)
+#include "sema.c"    // NOLINT(bugprone-suspicious-include)
+#include "type.c"    // NOLINT(bugprone-suspicious-include)
