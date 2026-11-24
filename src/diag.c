@@ -381,15 +381,21 @@ static void render_line_annotations(
 
     if (pri_col + pri_len <= sec_col)
     {
-        u32 gap = sec_col - (pri_col + pri_len);
+        // Emit primary on its own row so primary_msg stays attached to `^^^`.
         print_rail_bar(gutter_w, dim, reset);
         print_spaces(pri_col);
         (void)fputs(bold, stderr);
         (void)fputs(red, stderr);
         print_repeat("^", pri_len);
+        if (has_pmsg)
+        {
+            (void)fprintf(stderr, " %s", diag->primary_msg);
+        }
         (void)fputs(reset, stderr);
+        (void)fputc('\n', stderr);
 
-        print_spaces(gap);
+        print_rail_bar(gutter_w, dim, reset);
+        print_spaces(sec_col);
         (void)fputs(cyan, stderr);
         if (has_smsg)
         {
@@ -398,28 +404,19 @@ static void render_line_annotations(
             print_repeat("─", left);
             (void)fputs("┬", stderr);
             print_repeat("─", right);
-        }
-        else
-        {
-            print_repeat("─", sec_len);
-        }
-        (void)fputs(reset, stderr);
-
-        if (has_pmsg)
-        {
-            (void)fputs(bold, stderr);
-            (void)fputs(red, stderr);
-            (void)fprintf(stderr, " %s", diag->primary_msg);
             (void)fputs(reset, stderr);
-        }
-        (void)fputc('\n', stderr);
+            (void)fputc('\n', stderr);
 
-        if (has_smsg)
-        {
             print_rail_bar(gutter_w, dim, reset);
             print_spaces(sec_mid);
             (void)fputs(cyan, stderr);
             (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs(reset, stderr);
+            (void)fputc('\n', stderr);
+        }
+        else
+        {
+            print_repeat("─", sec_len);
             (void)fputs(reset, stderr);
             (void)fputc('\n', stderr);
         }

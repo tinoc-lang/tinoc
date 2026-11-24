@@ -135,6 +135,14 @@ run_fail_test "switch_break_no_loop" "proc main(): c_int { switch 1 { 1 => break
 run_fail_test "switch_non_const_case" "proc main(): c_int { let k: i32 = 1; switch 1 { k => return 1; else => return 0; } }"
 run_fail_test "switch_str_scrutinee" "proc main(): c_int { switch \"hi\" { else => return 0; } }"
 run_fail_test "loop_with_break_no_ret" "proc f(): i32 { loop { break; } } proc main(): c_int { return f(); }"
+run_fail_test "mixed_sign_lt" "proc main(): c_int { let a: i32 = -1; let b: u32 = 1; if a < b { return 1; } return 0; }"
+run_fail_test "mixed_sign_eq" "proc main(): c_int { let a: i32 = 1; let b: u32 = 1; if a == b { return 1; } return 0; }"
+run_fail_test "mixed_sign_min" "proc main(): c_int { let a: i32 = -1; let b: u32 = 5; let m = @min(a, b); return 0; }"
+run_fail_test "shift_neg_lit" "proc main(): c_int { let x: i32 = 1 << -1; return x; }"
+run_fail_test "shift_overflow_lit" "proc main(): c_int { mut b: u8 = 1; b <<= 8; return 0; }"
+run_fail_test "div_assign_zero" "proc main(): c_int { mut x: i32 = 5; x /= 0; return x; }"
+run_fail_test "mod_assign_zero" "proc main(): c_int { mut x: i32 = 5; x %= 0; return x; }"
+run_fail_test "bitcast_bool_err" "proc main(): c_int { let x: u8 = 2; let b = @bit_cast(bool, x); return 0; }"
 
 run_diag_test() {
     name="$1"

@@ -11,7 +11,7 @@
 
 static bool is_c_keyword(Str name)
 {
-    static const char *const C_KEYWORDS[] = {
+    static const char *const C_RESERVED[] = {
         "alignas",       "alignof",  "auto",
         "bool",          "break",    "case",
         "char",          "const",    "constexpr",
@@ -27,12 +27,26 @@ static bool is_c_keyword(Str name)
         "true",          "typedef",  "typeof",
         "typeof_unqual", "union",    "unsigned",
         "void",          "volatile", "while",
-        "str_t",
+        "str_t",         "size_t",   "ptrdiff_t",
+        "int8_t",        "int16_t",  "int32_t",
+        "int64_t",       "uint8_t",  "uint16_t",
+        "uint32_t",      "uint64_t", "FILE",
+        "NULL",          "stdin",    "stdout",
+        "stderr",        "fprintf",  "printf",
+        "abort",         "exit",     "memcmp",
+        "memcpy",        "memset",   "strlen",
     };
 
-    for (usize i = 0; i < sizeof(C_KEYWORDS) / sizeof(C_KEYWORDS[0]); i++)
+    if ((name.len >= 6 && memcmp(name.ptr, "tinoc_", 6) == 0) ||
+        (name.len >= 5 && memcmp(name.ptr, "_tnc_", 5) == 0) ||
+        (name.len >= 7 && memcmp(name.ptr, "tnc_kw_", 7) == 0))
     {
-        if (str_eq_cstr(name, C_KEYWORDS[i]))
+        return true;
+    }
+
+    for (usize i = 0; i < sizeof(C_RESERVED) / sizeof(C_RESERVED[0]); i++)
+    {
+        if (str_eq_cstr(name, C_RESERVED[i]))
         {
             return true;
         }
@@ -63,7 +77,7 @@ static Str map_c_type_from_ty(const Type *ty)
         case TY_BOOL:
             return STR_LIT("bool");
         case TY_CHAR:
-            return STR_LIT("char");
+            return STR_LIT("unsigned char");
         case TY_I8:
             return STR_LIT("int8_t");
         case TY_I16:

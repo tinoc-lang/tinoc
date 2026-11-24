@@ -332,7 +332,7 @@ static int int_rank(const Type *ty)
             return 4;
         case TY_ISIZE:
         case TY_USIZE:
-            return 5;
+            return sizeof(usize) >= 8 ? 4 : 3;
         default:
             return 0;
     }
@@ -454,23 +454,102 @@ static bool is_const_expr(Scope *scope, const Node *node)
     }
 }
 
-static void check_div_by_zero(const Node *node)
+// Rejects literal zero divisors (including `+0.0` and `-0.0`) for `/`, `%`,
+// `/=`, and `%=`.
+static void check_div_by_zero(const Node *rhs, bool is_mod)
 {
     u64  rmag = 0;
     bool rneg = false;
     bool is_zero =
-        (as_int_literal(node->rhs, &rmag, &rneg) && rmag == 0) ||
-        (node->rhs->kind == ND_FLOAT && node->rhs->fval == 0.0) ||
-        (node->rhs->kind == ND_NEG && node->rhs->lhs != nullptr &&
-         node->rhs->lhs->kind == ND_FLOAT && node->rhs->lhs->fval == 0.0);
+        (as_int_literal(rhs, &rmag, &rneg) && rmag == 0) ||
+        (rhs->kind == ND_FLOAT && rhs->fval == 0.0) ||
+        ((rhs->kind == ND_NEG || rhs->kind == ND_POS) && rhs->lhs != nullptr &&
+         rhs->lhs->kind == ND_FLOAT && rhs->lhs->fval == 0.0);
 
     if (is_zero)
     {
         Diag d = {
-            .stage   = DIAG_SEMA,
-            .primary = node->rhs->span,
-            .primary_msg =
-                node->kind == ND_MOD ? "modulo by zero" : "division by zero",
+            .stage       = DIAG_SEMA,
+            .primary     = rhs->span,
+            .primary_msg = is_mod ? "modulo by zero" : "division by zero",
+        };
+        diag_emit(&d);
+    }
+}
+
+// Rejects mixed signed/unsigned integer operands after literal adoption so C23
+// codegen never triggers `-Wsign-compare` or silent unsigned wraparound.
+static void check_int_sign_compat(
+    Span        span,
+    const Type *lhs,
+    const Type *rhs,
+    const char *msg
+)
+{
+    bool mixed = (ty_is_signed(lhs) && ty_is_unsigned(rhs)) ||
+                 (ty_is_unsigned(lhs) && ty_is_signed(rhs));
+    if (!mixed)
+    {
+        return;
+    }
+
+    char help_buf[96] = {};
+    (void)snprintf(
+        help_buf,
+        sizeof(help_buf),
+        "convert one operand explicitly with '@cast(%s, ...)'",
+        ty_name(lhs)
+    );
+
+    Diag d = {
+        .stage       = DIAG_TYPE,
+        .primary     = span,
+        .primary_msg = msg,
+        .found       = ty_name(rhs),
+        .expected    = ty_name(lhs),
+        .note = "signed and unsigned integers cannot be mixed implicitly",
+        .help = help_buf,
+    };
+    diag_emit(&d);
+}
+
+// Rejects negative or out-of-range literal shift counts for `<<`, `>>`,
+// `<<=`, and `>>=`.
+static void check_shift_count(const Type *lhs_ty, const Node *rhs)
+{
+    u64  mag    = 0;
+    bool is_neg = false;
+    if (!as_int_literal(rhs, &mag, &is_neg))
+    {
+        return;
+    }
+
+    if (is_neg && mag > 0)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = rhs->span,
+            .primary_msg = "shift count cannot be negative",
+        };
+        diag_emit(&d);
+    }
+
+    usize bits = ty_size(lhs_ty) * 8;
+    if (bits > 0 && mag >= (u64)bits)
+    {
+        char msg_buf[96] = {};
+        (void)snprintf(
+            msg_buf,
+            sizeof(msg_buf),
+            "shift count %llu is >= width of '%s' (%zu bits)",
+            (unsigned long long)mag,
+            ty_name(lhs_ty),
+            bits
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = rhs->span,
+            .primary_msg = msg_buf,
         };
         diag_emit(&d);
     }
@@ -1288,23 +1367,27 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
 
         case BLT_BIT_CAST:
             {
+                Span ty_sp =
+                    node->annot_span.len > 0 ? node->annot_span : node->span;
                 Type *dst = resolve_type_name(
                     node->annot_type,
-                    node->span,
+                    ty_sp,
                     "unknown bit_cast target type",
                     false
                 );
                 Type *src = analyze_expr(ctx, scope, node->args);
 
-                if (!ty_is_scalar(src) || !ty_is_scalar(dst))
+                if (!ty_is_numeric(src) || !ty_is_numeric(dst))
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->span,
-                        .primary_msg = "@bit_cast requires scalar numeric or "
-                                       "bool types",
+                        .primary_msg = "@bit_cast requires numeric types",
                         .found =
-                            !ty_is_scalar(src) ? ty_name(src) : ty_name(dst),
+                            !ty_is_numeric(src) ? ty_name(src) : ty_name(dst),
+                        .expected = "integer or float type",
+                        .help     = "use '@cast(...)' to convert to or from "
+                                    "'bool'",
                     };
                     diag_emit(&d);
                 }
@@ -1379,6 +1462,12 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else
                 {
+                    check_int_sign_compat(
+                        node->span,
+                        ta,
+                        tb,
+                        "@min/@max cannot mix signed and unsigned integers"
+                    );
                     node->ty = promote_int_type(ta, tb);
                 }
                 return node->ty;
@@ -1424,6 +1513,18 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else
                 {
+                    check_int_sign_compat(
+                        node->span,
+                        tx,
+                        tl,
+                        "@clamp cannot mix signed and unsigned integers"
+                    );
+                    check_int_sign_compat(
+                        node->span,
+                        tx,
+                        th,
+                        "@clamp cannot mix signed and unsigned integers"
+                    );
                     node->ty = promote_int_type(promote_int_type(tx, tl), th);
                 }
                 return node->ty;
@@ -1743,7 +1844,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
                 if (node->kind == ND_DIV)
                 {
-                    check_div_by_zero(node);
+                    check_div_by_zero(node->rhs, false);
                 }
 
                 adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
@@ -1780,6 +1881,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
+                check_shift_count(lhs, node->rhs);
                 node->ty = lhs;
                 return node->ty;
             }
@@ -1807,7 +1909,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
                 if (node->kind == ND_MOD)
                 {
-                    check_div_by_zero(node);
+                    check_div_by_zero(node->rhs, true);
                 }
 
                 adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
@@ -1845,6 +1947,15 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         node->rhs,
                         &rhs
                     );
+                    if (both_int)
+                    {
+                        check_int_sign_compat(
+                            node->span,
+                            lhs,
+                            rhs,
+                            "cannot compare signed and unsigned integers"
+                        );
+                    }
                 }
                 else if (!ty_eq(lhs, rhs) && !cstr_null)
                 {
@@ -1888,6 +1999,15 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 }
 
                 adopt_numeric_literal_type(node->lhs, &lhs, node->rhs, &rhs);
+                if (both_int)
+                {
+                    check_int_sign_compat(
+                        node->span,
+                        lhs,
+                        rhs,
+                        "cannot compare signed and unsigned integers"
+                    );
+                }
 
                 node->ty = &ty_bool;
                 return node->ty;
@@ -2136,6 +2256,10 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                             };
                             diag_emit(&d);
                         }
+                        if (node->assign_op == ASSIGN_DIV)
+                        {
+                            check_div_by_zero(node->rhs, false);
+                        }
                         check_init_type(
                             node->rhs->span,
                             sym->span,
@@ -2163,6 +2287,10 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                             };
                             diag_emit(&d);
                         }
+                        if (node->assign_op == ASSIGN_MOD)
+                        {
+                            check_div_by_zero(node->rhs, true);
+                        }
                         check_init_type(
                             node->rhs->span,
                             sym->span,
@@ -2189,6 +2317,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                             };
                             diag_emit(&d);
                         }
+                        check_shift_count(sym->ty, node->rhs);
                         break;
                 }
 
