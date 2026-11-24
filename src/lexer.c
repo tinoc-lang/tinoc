@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "lexer.h"
 #include "diag.h"
+#include "lexer.h"
 #include "str.h"
 #endif
 
@@ -85,8 +85,9 @@ static bool is_ident_cont(char ch)
 static bool is_keyword(const Token *tok)
 {
     static const char *const KEYWORDS[] = {
-        "proc", "return", "true", "false", "and",   "or",    "nullptr",  "let",
-        "mut",  "const",  "if",   "else",  "while", "break", "continue",
+        "proc",    "return", "true", "false",  "and",   "or",
+        "nullptr", "let",    "mut",  "const",  "if",    "else",
+        "while",   "loop",   "for",  "switch", "break", "continue",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
@@ -427,6 +428,7 @@ static int read_punct_len(const char *p)
     static const char *const MULTI3[] = {
         "<<=",
         ">>=",
+        "..=",
     };
 
     for (usize i = 0; i < sizeof(MULTI3) / sizeof(MULTI3[0]); i++)
@@ -438,8 +440,8 @@ static int read_punct_len(const char *p)
     }
 
     static const char *const MULTI2[] = {
-        "==", "!=", "<=", ">=", "<<", ">>", "=>", ".*", "+=",
-        "-=", "*=", "/=", "%=", "&=", "^=", "|=", "&&", "||",
+        "==", "!=", "<=", ">=", "<<", ">>", "=>", "->", "..", ".*",
+        "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "&&", "||",
     };
 
     for (usize i = 0; i < sizeof(MULTI2) / sizeof(MULTI2[0]); i++)

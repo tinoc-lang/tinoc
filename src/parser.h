@@ -59,6 +59,11 @@ typedef enum
     ND_BLOCK,     // { ... }
     ND_IF,        // if cond { ... } else ...
     ND_WHILE,     // while cond { ... }
+    ND_LOOP,      // loop { ... }
+    ND_FOR,       // for init; cond; step { ... }
+    ND_FOR_RANGE, // for lo..hi -> cap { ... } / for lo..=hi -> cap { ... }
+    ND_SWITCH,    // switch expr { arms... }
+    ND_CASE,      // val1, val2 => stmt / else => stmt
     ND_BREAK,     // break;
     ND_CONTINUE,  // continue;
 } NodeKind;
@@ -104,24 +109,32 @@ struct Node
     Node       *body;      // Statement list (ND_BLOCK) or loop body (ND_WHILE)
     Node       *init;      // Initializer expression for ND_VAR_DECL
     Node       *args;      // Argument list for ND_CALL
-    Node       *cond;      // Condition expression for ND_IF / ND_WHILE
-    Node       *then_branch; // Then block for ND_IF
-    Node       *else_branch; // Optional else block or chained ND_IF
+    Node       *cond; // Condition for ND_IF / ND_WHILE / ND_FOR; scrutinee for
+                      // ND_SWITCH
+    Node *step; // Step clause for 3-clause ND_FOR (ND_ASSIGN or ND_EXPR_STMT)
+    Node *then_branch; // Then block for ND_IF
+    Node *else_branch; // Optional else block or chained ND_IF
 
-    i64    val;  // Value if kind == ND_NUM or ND_CHAR
-    double fval; // Value if kind == ND_FLOAT
-    Str    str;  // Value if kind == ND_STR
-    Str    name; // Identifier / field name (ND_IDENT, ND_VAR_DECL, ND_FIELD)
+    i64    val;        // Value if kind == ND_NUM or ND_CHAR
+    double fval;       // Value if kind == ND_FLOAT
+    Str    str;        // Value if kind == ND_STR
+    Str    name;       // Identifier / field / range capture name
     Str    annot_type; // Explicit type annotation (empty if inferred)
 
-    bool bool_val; // Value if kind == ND_BOOL
-    bool is_mut;   // true for `mut` declarations
-    bool is_const; // true for `const` declarations
+    bool bool_val;     // Value if kind == ND_BOOL
+    bool is_mut;       // true for `mut` declarations
+    bool is_const;     // true for `const` declarations
+    bool is_inclusive; // true for `..=` in ND_FOR_RANGE
+    bool is_default;   // true for `else =>` arm in ND_CASE
+    bool has_break; // true if any `break;` targets this loop (filled by sema)
 
-    Type *ty;         // Resolved type (filled by semantic analysis)
-    Type *target_ty;  // Explicit type argument (filled by sema for builtins)
-    Span  span;       // Source span for diagnostics
-    Span  annot_span; // Source span of explicit type annotation (if any)
+    u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`
+                        // (filled by sema)
+
+    Type *ty;        // Resolved type (filled by semantic analysis)
+    Type *target_ty; // Explicit type argument (filled by sema for builtins)
+    Span  span;      // Source span for diagnostics
+    Span annot_span; // Source span of explicit type annotation or range capture
 };
 
 typedef struct Param Param;

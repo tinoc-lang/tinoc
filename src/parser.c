@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -242,7 +242,8 @@ static bool match_assign_op(const Token *tok, AssignOp *out_op)
 // compound_stmt = "{" stmt* "}"
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 {
-    tok = expect_punct(tok, "{");
+    Span open_sp = tok_span(tok);
+    tok          = expect_punct(tok, "{");
 
     Node  head = {};
     Node *cur  = &head;
@@ -262,6 +263,7 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 
     Node *node = new_node(arena, ND_BLOCK);
     node->body = head.next;
+    node->span = span_join(open_sp, tok_span(tok));
     *rest      = tok->next;
     return node;
 }
@@ -309,14 +311,208 @@ static Node *while_stmt(Arena *arena, Token **rest, Token *tok)
     return node;
 }
 
+// loop_stmt = "loop" compound_stmt
+static Node *loop_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "loop");
+
+    Node *node = new_node(arena, ND_LOOP);
+    node->span = start_sp;
+    node->body = compound_stmt(arena, &tok, tok);
+
+    *rest = tok;
+    return node;
+}
+
+// Parses an assignment or expression without consuming a trailing ';'.
+static Node *assign_or_expr(Arena *arena, Token **rest, Token *tok)
+{
+    Node    *lhs = expr(arena, &tok, tok);
+    AssignOp op  = ASSIGN_PLAIN;
+    if (match_assign_op(tok, &op))
+    {
+        tok             = tok->next;
+        Node *rhs       = expr(arena, &tok, tok);
+        Node *node      = new_node(arena, ND_ASSIGN);
+        node->assign_op = op;
+        node->lhs       = lhs;
+        node->rhs       = rhs;
+        node->span      = span_join(lhs->span, rhs->span);
+        *rest           = tok;
+        return node;
+    }
+
+    *rest = tok;
+    return new_unary(arena, ND_EXPR_STMT, lhs);
+}
+
+// for_stmt = "for" expr (".." | "..=") expr "->" ident compound_stmt
+//          | "for" (var_decl | assign_or_expr ";"? | ";") expr? ";"
+//            assign_or_expr? compound_stmt
+static Node *for_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "for");
+
+    Node *init_node = nullptr;
+
+    if (equal(tok, ";"))
+    {
+        tok = tok->next;
+    }
+    else if (equal(tok, "let") || equal(tok, "mut") || equal(tok, "const"))
+    {
+        init_node = var_decl(arena, &tok, tok);
+    }
+    else
+    {
+        Node *first = expr(arena, &tok, tok);
+
+        if (equal(tok, "..") || equal(tok, "..="))
+        {
+            bool is_inc = equal(tok, "..=");
+            tok         = tok->next;
+
+            Node *hi       = expr(arena, &tok, tok);
+            tok            = expect_punct(tok, "->");
+            Token *cap_tok = tok;
+            Str    cap     = consume_ident(&tok, tok);
+
+            Node *node         = new_node(arena, ND_FOR_RANGE);
+            node->lhs          = first;
+            node->rhs          = hi;
+            node->is_inclusive = is_inc;
+            node->name         = cap;
+            node->annot_span   = tok_span(cap_tok);
+            node->span         = span_join(start_sp, node->annot_span);
+            node->body         = compound_stmt(arena, &tok, tok);
+
+            *rest = tok;
+            return node;
+        }
+
+        AssignOp op = ASSIGN_PLAIN;
+        if (match_assign_op(tok, &op))
+        {
+            tok             = tok->next;
+            Node *rhs       = expr(arena, &tok, tok);
+            Node *asgn      = new_node(arena, ND_ASSIGN);
+            asgn->assign_op = op;
+            asgn->lhs       = first;
+            asgn->rhs       = rhs;
+            asgn->span      = span_join(first->span, rhs->span);
+            init_node       = asgn;
+        }
+        else
+        {
+            init_node = new_unary(arena, ND_EXPR_STMT, first);
+        }
+
+        tok = expect_punct(tok, ";");
+    }
+
+    Node *node = new_node(arena, ND_FOR);
+    node->span = start_sp;
+    node->init = init_node;
+
+    if (!equal(tok, ";"))
+    {
+        node->cond = expr(arena, &tok, tok);
+    }
+    tok = expect_punct(tok, ";");
+
+    if (!equal(tok, "{"))
+    {
+        node->step = assign_or_expr(arena, &tok, tok);
+    }
+
+    node->body = compound_stmt(arena, &tok, tok);
+    *rest      = tok;
+    return node;
+}
+
+// switch_stmt = "switch" expr "{" switch_arm* "}"
+// switch_arm  = ("else" | expr ("," expr)*) "=>" (compound_stmt | stmt)
+static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "switch");
+
+    Node *node = new_node(arena, ND_SWITCH);
+    node->span = start_sp;
+    node->cond = expr(arena, &tok, tok);
+
+    tok = expect_punct(tok, "{");
+
+    Node  head = {};
+    Node *cur  = &head;
+
+    while (!equal(tok, "}"))
+    {
+        if (tok->kind == TK_EOF)
+        {
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '}' before end of file"
+            );
+        }
+
+        Node *arm = new_node(arena, ND_CASE);
+        arm->span = tok_span(tok);
+
+        if (equal(tok, "else"))
+        {
+            arm->is_default = true;
+            tok             = tok->next;
+        }
+        else
+        {
+            Node  vhead = {};
+            Node *vcur  = &vhead;
+            for (;;)
+            {
+                vcur = vcur->next = expr(arena, &tok, tok);
+                if (!equal(tok, ","))
+                {
+                    break;
+                }
+                tok = tok->next;
+            }
+            arm->args = vhead.next;
+        }
+
+        tok = expect_punct(tok, "=>");
+
+        if (equal(tok, "{"))
+        {
+            arm->body = compound_stmt(arena, &tok, tok);
+        }
+        else
+        {
+            arm->body = stmt(arena, &tok, tok);
+        }
+
+        cur = cur->next = arm;
+    }
+
+    node->body = head.next;
+    *rest      = tok->next;
+    return node;
+}
+
 // stmt = "{" stmt* "}"
 //      | "if" expr compound_stmt ("else" (if_stmt | compound_stmt))?
 //      | "while" expr compound_stmt
+//      | "loop" compound_stmt
+//      | "for" ...
+//      | "switch" expr "{" switch_arm* "}"
 //      | "break" ";"
 //      | "continue" ";"
 //      | "return" expr? ";"
 //      | ("let" | "mut" | "const") ident (":" ident)? "=" expr ";"
-//      | ident "=" expr ";"
+//      | expr assign_op expr ";"
 //      | expr ";"
 static Node *stmt(Arena *arena, Token **rest, Token *tok)
 {
@@ -333,6 +529,21 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
     if (equal(tok, "while"))
     {
         return while_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "loop"))
+    {
+        return loop_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "for"))
+    {
+        return for_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "switch"))
+    {
+        return switch_stmt(arena, rest, tok);
     }
 
     if (equal(tok, "break"))

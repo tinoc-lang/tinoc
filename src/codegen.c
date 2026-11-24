@@ -682,6 +682,11 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_BLOCK:
         case ND_IF:
         case ND_WHILE:
+        case ND_LOOP:
+        case ND_FOR:
+        case ND_FOR_RANGE:
+        case ND_SWITCH:
+        case ND_CASE:
         case ND_BREAK:
         case ND_CONTINUE:
             {
@@ -772,19 +777,20 @@ static void gen_var_decl_head(
     }
 }
 
-static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent);
+static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
-static void gen_block_body(StrBuilder *sb, const Node *block, u32 indent)
+static void
+gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 {
     for (const Node *s = block->body; s != nullptr; s = s->next)
     {
-        gen_stmt(sb, s, indent);
+        gen_stmt(sb, s, indent, tmp_id);
     }
 }
 
-static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
+static void
+gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 {
-    sb_append_indent(sb, indent);
     gen_var_decl_head(sb, node->ty, node->name, node->is_const, node->is_mut);
     sb_append_cstr(sb, " = ");
     if (node->init != nullptr)
@@ -799,7 +805,7 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
         else
         {
             bool use_const =
-                indent == 0 ||
+                is_global ||
                 (node->is_const && type_supports_c23_constexpr(node->ty));
             gen_expr_opt(sb, node->init, false, use_const);
         }
@@ -808,10 +814,56 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
     {
         sb_append_cstr(sb, "{0}");
     }
+}
+
+static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
+{
+    sb_append_indent(sb, indent);
+    gen_var_decl_inline(sb, node, indent == 0);
     sb_append_cstr(sb, ";\n");
 }
 
-static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
+// Emits an inline `for` header clause (ND_VAR_DECL, ND_ASSIGN, or
+// ND_EXPR_STMT).
+static void gen_for_clause(StrBuilder *sb, const Node *node)
+{
+    if (node == nullptr)
+    {
+        return;
+    }
+
+    switch (node->kind)
+    {
+        case ND_VAR_DECL:
+            gen_var_decl_inline(sb, node, false);
+            break;
+        case ND_ASSIGN:
+            gen_expr_top(sb, node->lhs);
+            sb_append_cstr(sb, assign_op_str(node->assign_op));
+            gen_expr_top(sb, node->rhs);
+            break;
+        case ND_EXPR_STMT:
+            gen_expr_top(sb, node->lhs);
+            break;
+        default:
+            diag_fatal(
+                DIAG_CODEGEN,
+                "invalid for-clause node kind: %d",
+                (int)node->kind
+            );
+    }
+}
+
+static void gen_break_label(StrBuilder *sb, u32 label_id, u32 indent)
+{
+    if (label_id != 0)
+    {
+        sb_append_indent(sb, indent);
+        sb_append_fmt(sb, "tinoc_brk_%u:;\n", label_id);
+    }
+}
+
+static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 {
     switch (node->kind)
     {
@@ -855,7 +907,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
             {
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
-                gen_block_body(sb, node, indent + 1);
+                gen_block_body(sb, node, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
                 return;
@@ -868,7 +920,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
-                gen_block_body(sb, node->then_branch, indent + 1);
+                gen_block_body(sb, node->then_branch, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
 
@@ -883,7 +935,12 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                         sb_append_cstr(sb, ")\n");
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "{\n");
-                        gen_block_body(sb, cur_else->then_branch, indent + 1);
+                        gen_block_body(
+                            sb,
+                            cur_else->then_branch,
+                            indent + 1,
+                            tmp_id
+                        );
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "}\n");
                         cur_else = cur_else->else_branch;
@@ -894,7 +951,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                         sb_append_cstr(sb, "else\n");
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "{\n");
-                        gen_block_body(sb, cur_else, indent + 1);
+                        gen_block_body(sb, cur_else, indent + 1, tmp_id);
                         sb_append_indent(sb, indent);
                         sb_append_cstr(sb, "}\n");
                         break;
@@ -910,7 +967,199 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
-                gen_block_body(sb, node->body, indent + 1);
+                gen_block_body(sb, node->body, indent + 1, tmp_id);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                gen_break_label(sb, node->break_label_id, indent);
+                return;
+            }
+        case ND_LOOP:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "for (;;)\n");
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                gen_block_body(sb, node->body, indent + 1, tmp_id);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                gen_break_label(sb, node->break_label_id, indent);
+                return;
+            }
+        case ND_FOR:
+            {
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "for (");
+                gen_for_clause(sb, node->init);
+                sb_append_cstr(sb, ";");
+                if (node->cond != nullptr)
+                {
+                    sb_append_char(sb, ' ');
+                    gen_expr_top(sb, node->cond);
+                }
+                sb_append_cstr(sb, ";");
+                if (node->step != nullptr)
+                {
+                    sb_append_char(sb, ' ');
+                    gen_for_clause(sb, node->step);
+                }
+                sb_append_cstr(sb, ")\n");
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                gen_block_body(sb, node->body, indent + 1, tmp_id);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                gen_break_label(sb, node->break_label_id, indent);
+                return;
+            }
+        case ND_FOR_RANGE:
+            {
+                u32  id   = ++(*tmp_id);
+                Str  c_ty = map_c_type_from_ty(node->ty);
+                bool bind = !str_eq_cstr(node->name, "_");
+
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_fmt(
+                    sb,
+                    "const " STR_FMT " _tnc_lo_%u = ",
+                    STR_ARG(c_ty),
+                    id
+                );
+                gen_expr_top(sb, node->lhs);
+                sb_append_cstr(sb, ";\n");
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_fmt(
+                    sb,
+                    "const " STR_FMT " _tnc_hi_%u = ",
+                    STR_ARG(c_ty),
+                    id
+                );
+                gen_expr_top(sb, node->rhs);
+                sb_append_cstr(sb, ";\n");
+
+                if (node->is_inclusive)
+                {
+                    // Safe at type max (e.g. u8 0..=255, i32 INT32_MAX) and
+                    // across `continue;` without wraparound or signed overflow.
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_fmt(
+                        sb,
+                        "bool _tnc_run_%u = (_tnc_lo_%u <= _tnc_hi_%u);\n",
+                        id,
+                        id,
+                        id
+                    );
+
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_fmt(
+                        sb,
+                        "for (" STR_FMT
+                        " _tnc_it_%u = _tnc_lo_%u; _tnc_run_%u; "
+                        "_tnc_run_%u = (_tnc_it_%u < _tnc_hi_%u), "
+                        "_tnc_it_%u = _tnc_run_%u ? (" STR_FMT
+                        ")(_tnc_it_%u + 1) : _tnc_it_%u)\n",
+                        STR_ARG(c_ty),
+                        id,
+                        id,
+                        id,
+                        id,
+                        id,
+                        id,
+                        id,
+                        id,
+                        STR_ARG(c_ty),
+                        id,
+                        id
+                    );
+                }
+                else
+                {
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_fmt(
+                        sb,
+                        "for (" STR_FMT
+                        " _tnc_it_%u = _tnc_lo_%u; _tnc_it_%u < _tnc_hi_%u; "
+                        "_tnc_it_%u++)\n",
+                        STR_ARG(c_ty),
+                        id,
+                        id,
+                        id,
+                        id,
+                        id
+                    );
+                }
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_cstr(sb, "{\n");
+
+                if (bind)
+                {
+                    sb_append_indent(sb, indent + 2);
+                    sb_append_fmt(sb, "const " STR_FMT " ", STR_ARG(c_ty));
+                    gen_ident(sb, node->name);
+                    sb_append_fmt(sb, " = _tnc_it_%u;\n", id);
+                }
+
+                gen_block_body(sb, node->body, indent + 2, tmp_id);
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_cstr(sb, "}\n");
+
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                gen_break_label(sb, node->break_label_id, indent);
+                return;
+            }
+        case ND_SWITCH:
+            {
+                bool is_bool = node->ty != nullptr && node->ty->kind == TY_BOOL;
+
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, is_bool ? "switch ((int)(" : "switch (");
+                gen_expr_top(sb, node->cond);
+                sb_append_cstr(sb, is_bool ? "))\n" : ")\n");
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+
+                for (const Node *arm = node->body; arm != nullptr;
+                     arm             = arm->next)
+                {
+                    if (arm->is_default)
+                    {
+                        sb_append_indent(sb, indent + 1);
+                        sb_append_cstr(sb, "default:\n");
+                    }
+                    else
+                    {
+                        for (const Node *v = arm->args; v != nullptr;
+                             v             = v->next)
+                        {
+                            sb_append_indent(sb, indent + 1);
+                            sb_append_cstr(sb, "case ");
+                            gen_expr_opt(sb, v, false, true);
+                            sb_append_cstr(sb, ":\n");
+                        }
+                    }
+
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_cstr(sb, "{\n");
+                    if (arm->body->kind == ND_BLOCK)
+                    {
+                        gen_block_body(sb, arm->body, indent + 2, tmp_id);
+                    }
+                    else
+                    {
+                        gen_stmt(sb, arm->body, indent + 2, tmp_id);
+                    }
+                    sb_append_indent(sb, indent + 2);
+                    sb_append_cstr(sb, "break;\n");
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_cstr(sb, "}\n");
+                }
+
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
                 return;
@@ -918,7 +1167,18 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent)
         case ND_BREAK:
             {
                 sb_append_indent(sb, indent);
-                sb_append_cstr(sb, "break;\n");
+                if (node->break_label_id != 0)
+                {
+                    sb_append_fmt(
+                        sb,
+                        "goto tinoc_brk_%u;\n",
+                        node->break_label_id
+                    );
+                }
+                else
+                {
+                    sb_append_cstr(sb, "break;\n");
+                }
                 return;
             }
         case ND_CONTINUE:
@@ -982,9 +1242,10 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 
 static void gen_proc(StrBuilder *sb, const Proc *fn)
 {
+    u32 tmp_id = 0;
     gen_proc_sig(sb, fn);
     sb_append_cstr(sb, "\n{\n");
-    gen_block_body(sb, fn->body, 1);
+    gen_block_body(sb, fn->body, 1, &tmp_id);
     sb_append_cstr(sb, "}\n");
 }
 
@@ -1018,6 +1279,16 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         return;
     }
 
+    if (node->kind == ND_CASE)
+    {
+        for (const Node *a = node->args; a != nullptr; a = a->next)
+        {
+            scan_runtime_needs(a, needs, true);
+        }
+        scan_runtime_needs(node->body, needs, in_const);
+        return;
+    }
+
     if (node->kind == ND_BUILTIN && !in_const && node->ty != nullptr)
     {
         switch (node->builtin)
@@ -1042,6 +1313,8 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         }
     }
 
+    scan_runtime_needs(node->init, needs, in_const);
+    scan_runtime_needs(node->step, needs, in_const);
     scan_runtime_needs(node->lhs, needs, in_const);
     scan_runtime_needs(node->rhs, needs, in_const);
     scan_runtime_needs(node->cond, needs, in_const);

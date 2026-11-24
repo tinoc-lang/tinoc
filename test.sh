@@ -105,6 +105,7 @@ run_pass_test "tests/test_audit_fixes1.tnc" 0
 run_pass_test "syntax/main_proc.tnc" 0
 run_pass_test "syntax/primitives.tnc" 0
 run_pass_test "syntax/variables.tnc" 133
+run_pass_test "tests/test_control_flow.tnc" 0
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
@@ -126,6 +127,14 @@ run_fail_test "unary_pos_lvalue" "proc main(): c_int { mut x: i32 = 1; +x = 2; r
 run_fail_test "div_by_zero_const" "const X: i32 = 1 / 0; proc main(): c_int { return X; }"
 run_fail_test "mod_by_zero_lit" "proc main(): c_int { let x: i32 = 5 % 0; return x; }"
 run_fail_test "shift_widens_rhs" "proc main(): c_int { let b: u8 = 1; let s: u64 = 2; let y: u64 = b << s; return 0; }"
+run_fail_test "range_capture_immut" "proc main(): c_int { for 0..5 -> i { i = 1; } return 0; }"
+run_fail_test "range_type_mismatch" "proc main(): c_int { let a: u8 = 0; let b: i32 = 5; for a..b -> i { } return 0; }"
+run_fail_test "switch_dup_case" "proc main(): c_int { const A: i32 = 2; switch 1 { 2 => return 1; A => return 2; else => return 0; } }"
+run_fail_test "switch_else_not_last" "proc main(): c_int { switch 1 { else => return 0; 1 => return 1; } }"
+run_fail_test "switch_break_no_loop" "proc main(): c_int { switch 1 { 1 => break; else => {} } return 0; }"
+run_fail_test "switch_non_const_case" "proc main(): c_int { let k: i32 = 1; switch 1 { k => return 1; else => return 0; } }"
+run_fail_test "switch_str_scrutinee" "proc main(): c_int { switch \"hi\" { else => return 0; } }"
+run_fail_test "loop_with_break_no_ret" "proc f(): i32 { loop { break; } } proc main(): c_int { return f(); }"
 
 run_diag_test() {
     name="$1"

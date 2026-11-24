@@ -1,0 +1,22 @@
+// proc test(b: i32): void {
+//     mut b_mut = b;
+//     b_mut = 0;
+// }
+ 
+proc main(): c_int
+{
+    //test(0);
+    let test2 = test1();
+    mut sum: i32 = 0;
+    mut i = 0;
+    while i < 100 {
+        sum+=i;
+        i+=1;
+        sum += @cast(i32, test2.len);
+}
+    return sum;
+}
+
+proc test1(): str {
+    return "hi";
+}

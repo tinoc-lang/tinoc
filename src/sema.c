@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
-#include "sema.h"
 #include "diag.h"
 #include "map.h"
+#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -24,12 +24,14 @@ typedef struct Symbol      Symbol;
 
 struct Symbol
 {
-    Str          name;
-    Type        *ty;
-    bool         is_mut;
-    bool         is_const;
-    bool         is_param;
-    Span         span;
+    Str   name;
+    Type *ty;
+    bool  is_mut;
+    bool  is_const;
+    bool  is_param;
+    Span  span;
+    const Node
+        *const_init; // Initializer AST for `const` bindings (for const eval)
     GlobalEntry *global_entry; // Non-null for top-level globals
 };
 
@@ -51,6 +53,18 @@ struct Scope
     StrMap symbols; // name -> Symbol*
 };
 
+enum
+{
+    MAX_LOOP_DEPTH = 64,
+};
+
+typedef struct
+{
+    Node *node;         // Enclosing loop AST node
+    u32   switch_depth; // `switch` nesting depth when this loop was entered
+    bool  has_break;    // true if any `break;` targets this loop
+} LoopInfo;
+
 typedef struct
 {
     Arena *arena;
@@ -58,9 +72,12 @@ typedef struct
     StrMap procs;        // name -> Proc*
     Proc
         *cur_proc; // Procedure currently being analyzed (nullptr at file scope)
-    u32  loop_depth;     // Active enclosing loop count for break/continue
-    Node *resolved_head; // Topologically sorted globals head
-    Node *resolved_tail; // Topologically sorted globals tail
+    LoopInfo loop_stack[MAX_LOOP_DEPTH];
+    u32      loop_depth;    // Active enclosing loop count for break/continue
+    u32      switch_depth;  // Active enclosing switch count
+    u32      next_label_id; // Counter for `goto` exit labels across switches
+    Node    *resolved_head; // Topologically sorted globals head
+    Node    *resolved_tail; // Topologically sorted globals tail
 } SemaCtx;
 
 // Creates a new lexical scope chained to `parent` (nullptr for proc root).
@@ -905,6 +922,250 @@ static void check_init_type(
     diag_emit(&d);
 }
 
+// Evaluates a compile-time integer/char/bool expression to `i64` for switch
+// duplicate-case checking. Returns false if the expression cannot be folded.
+static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+
+    switch (node->kind)
+    {
+        case ND_NUM:
+        case ND_CHAR:
+            *out = node->val;
+            return true;
+
+        case ND_BOOL:
+            *out = node->bool_val ? 1 : 0;
+            return true;
+
+        case ND_IDENT:
+            {
+                Symbol *sym = scope_lookup(scope, node->name);
+                if (sym == nullptr || !sym->is_const ||
+                    sym->const_init == nullptr)
+                {
+                    return false;
+                }
+                return eval_const_int(scope, sym->const_init, out);
+            }
+
+        case ND_POS:
+            return eval_const_int(scope, node->lhs, out);
+
+        case ND_NEG:
+            {
+                i64 v = 0;
+                if (!eval_const_int(scope, node->lhs, &v))
+                {
+                    return false;
+                }
+                *out = (i64)(0ULL - (u64)v);
+                return true;
+            }
+
+        case ND_NOT:
+            {
+                i64 v = 0;
+                if (!eval_const_int(scope, node->lhs, &v))
+                {
+                    return false;
+                }
+                *out = (v == 0) ? 1 : 0;
+                return true;
+            }
+
+        case ND_BITNOT:
+            {
+                i64 v = 0;
+                if (!eval_const_int(scope, node->lhs, &v))
+                {
+                    return false;
+                }
+                *out = (i64)(~(u64)v);
+                return true;
+            }
+
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_SHL:
+        case ND_SHR:
+        case ND_BITAND:
+        case ND_BITXOR:
+        case ND_BITOR:
+        case ND_EQ:
+        case ND_NE:
+        case ND_LT:
+        case ND_LE:
+        case ND_GT:
+        case ND_GE:
+        case ND_LOGAND:
+        case ND_LOGOR:
+            {
+                i64 lv = 0;
+                i64 rv = 0;
+                if (!eval_const_int(scope, node->lhs, &lv) ||
+                    !eval_const_int(scope, node->rhs, &rv))
+                {
+                    return false;
+                }
+                switch (node->kind)
+                {
+                    case ND_ADD:
+                        *out = (i64)((u64)lv + (u64)rv);
+                        return true;
+                    case ND_SUB:
+                        *out = (i64)((u64)lv - (u64)rv);
+                        return true;
+                    case ND_MUL:
+                        *out = (i64)((u64)lv * (u64)rv);
+                        return true;
+                    case ND_DIV:
+                        if (rv == 0)
+                        {
+                            return false;
+                        }
+                        *out = lv / rv;
+                        return true;
+                    case ND_MOD:
+                        if (rv == 0)
+                        {
+                            return false;
+                        }
+                        *out = lv % rv;
+                        return true;
+                    case ND_SHL:
+                        *out = (i64)((u64)lv << (u64)rv);
+                        return true;
+                    case ND_SHR:
+                        *out = (node->ty != nullptr && ty_is_unsigned(node->ty))
+                                   ? (i64)((u64)lv >> (u64)rv)
+                                   : (lv >> rv);
+                        return true;
+                    case ND_BITAND:
+                        *out = (i64)((u64)lv & (u64)rv);
+                        return true;
+                    case ND_BITXOR:
+                        *out = (i64)((u64)lv ^ (u64)rv);
+                        return true;
+                    case ND_BITOR:
+                        *out = (i64)((u64)lv | (u64)rv);
+                        return true;
+                    case ND_EQ:
+                        *out = (lv == rv) ? 1 : 0;
+                        return true;
+                    case ND_NE:
+                        *out = (lv != rv) ? 1 : 0;
+                        return true;
+                    case ND_LT:
+                        *out = (lv < rv) ? 1 : 0;
+                        return true;
+                    case ND_LE:
+                        *out = (lv <= rv) ? 1 : 0;
+                        return true;
+                    case ND_GT:
+                        *out = (lv > rv) ? 1 : 0;
+                        return true;
+                    case ND_GE:
+                        *out = (lv >= rv) ? 1 : 0;
+                        return true;
+                    case ND_LOGAND:
+                        *out = (lv != 0 && rv != 0) ? 1 : 0;
+                        return true;
+                    case ND_LOGOR:
+                        *out = (lv != 0 || rv != 0) ? 1 : 0;
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+
+        case ND_BUILTIN:
+            switch (node->builtin)
+            {
+                case BLT_SIZE_OF:
+                    *out = (i64)ty_size(node->target_ty);
+                    return true;
+                case BLT_CAST:
+                    return eval_const_int(scope, node->args, out);
+                case BLT_MIN:
+                case BLT_MAX:
+                    {
+                        i64 a = 0;
+                        i64 b = 0;
+                        if (!eval_const_int(scope, node->args, &a) ||
+                            !eval_const_int(scope, node->args->next, &b))
+                        {
+                            return false;
+                        }
+                        *out = (node->builtin == BLT_MIN) ? (a < b ? a : b)
+                                                          : (a > b ? a : b);
+                        return true;
+                    }
+                case BLT_CLAMP:
+                    {
+                        i64 x  = 0;
+                        i64 lo = 0;
+                        i64 hi = 0;
+                        if (!eval_const_int(scope, node->args, &x) ||
+                            !eval_const_int(scope, node->args->next, &lo) ||
+                            !eval_const_int(scope, node->args->next->next, &hi))
+                        {
+                            return false;
+                        }
+                        *out = x < lo ? lo : (x > hi ? hi : x);
+                        return true;
+                    }
+                case BLT_ABS:
+                    {
+                        i64 x = 0;
+                        if (!eval_const_int(scope, node->args, &x))
+                        {
+                            return false;
+                        }
+                        *out = x < 0 ? (i64)(0ULL - (u64)x) : x;
+                        return true;
+                    }
+                default:
+                    return false;
+            }
+
+        default:
+            return false;
+    }
+}
+
+static void push_loop(SemaCtx *ctx, Node *loop_node)
+{
+    if (ctx->loop_depth >= MAX_LOOP_DEPTH)
+    {
+        diag_error(
+            DIAG_SEMA,
+            loop_node->span,
+            "loop nesting exceeds maximum depth (%d)",
+            MAX_LOOP_DEPTH
+        );
+    }
+
+    ctx->loop_stack[ctx->loop_depth++] = (LoopInfo){
+        .node         = loop_node,
+        .switch_depth = ctx->switch_depth,
+        .has_break    = false,
+    };
+}
+
+static void pop_loop(SemaCtx *ctx, Node *loop_node)
+{
+    ctx->loop_depth--;
+    loop_node->has_break = ctx->loop_stack[ctx->loop_depth].has_break;
+}
+
 // Conservatively checks whether all control-flow paths through `node` return.
 static bool stmt_always_returns(const Node *node)
 {
@@ -932,6 +1193,30 @@ static bool stmt_always_returns(const Node *node)
             return node->else_branch != nullptr &&
                    stmt_always_returns(node->then_branch) &&
                    stmt_always_returns(node->else_branch);
+
+        case ND_LOOP:
+            return !node->has_break;
+
+        case ND_FOR:
+            return node->cond == nullptr && !node->has_break;
+
+        case ND_SWITCH:
+            {
+                bool has_default = false;
+                for (const Node *arm = node->body; arm != nullptr;
+                     arm             = arm->next)
+                {
+                    if (arm->is_default)
+                    {
+                        has_default = true;
+                    }
+                    if (!stmt_always_returns(arm->body))
+                    {
+                        return false;
+                    }
+                }
+                return has_default;
+            }
 
         default:
             return false;
@@ -1761,11 +2046,12 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                 Symbol *sym = arena_push(scope->arena, Symbol);
                 *sym        = (Symbol){
-                           .name     = node->name,
-                           .ty       = ty,
-                           .is_mut   = node->is_mut,
-                           .is_const = node->is_const,
-                           .span     = node->span,
+                           .name       = node->name,
+                           .ty         = ty,
+                           .is_mut     = node->is_mut,
+                           .is_const   = node->is_const,
+                           .span       = node->span,
+                           .const_init = node->is_const ? node->init : nullptr,
                 };
 
                 Proc *proc_clash =
@@ -1987,13 +2273,288 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_WHILE:
             {
                 check_condition(ctx, scope, node->cond, "while");
-                ctx->loop_depth++;
+                push_loop(ctx, node);
                 analyze_stmt(ctx, scope, node->body);
-                ctx->loop_depth--;
+                pop_loop(ctx, node);
+                break;
+            }
+
+        case ND_LOOP:
+            {
+                push_loop(ctx, node);
+                analyze_stmt(ctx, scope, node->body);
+                pop_loop(ctx, node);
+                break;
+            }
+
+        case ND_FOR:
+            {
+                Scope loop_scope = scope_create(ctx->arena, scope);
+
+                if (node->init != nullptr)
+                {
+                    analyze_stmt(ctx, &loop_scope, node->init);
+                }
+                if (node->cond != nullptr)
+                {
+                    check_condition(ctx, &loop_scope, node->cond, "for");
+                }
+                if (node->step != nullptr)
+                {
+                    analyze_stmt(ctx, &loop_scope, node->step);
+                }
+
+                push_loop(ctx, node);
+                analyze_block_stmts(ctx, &loop_scope, node->body);
+                pop_loop(ctx, node);
+                break;
+            }
+
+        case ND_FOR_RANGE:
+            {
+                Type *lo_ty = analyze_expr(ctx, scope, node->lhs);
+                Type *hi_ty = analyze_expr(ctx, scope, node->rhs);
+
+                if (!ty_is_integer(lo_ty) || !ty_is_integer(hi_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "range bounds must be integers",
+                        .found       = !ty_is_integer(lo_ty) ? ty_name(lo_ty)
+                                                             : ty_name(hi_ty),
+                        .expected    = "integer type",
+                    };
+                    diag_emit(&d);
+                }
+
+                adopt_numeric_literal_type(
+                    node->lhs,
+                    &lo_ty,
+                    node->rhs,
+                    &hi_ty
+                );
+
+                if (!ty_eq(lo_ty, hi_ty))
+                {
+                    char help_buf[96] = {};
+                    (void)snprintf(
+                        help_buf,
+                        sizeof(help_buf),
+                        "convert explicitly with '@cast(%s, ...)'",
+                        ty_name(lo_ty)
+                    );
+                    Diag d = {
+                        .stage         = DIAG_TYPE,
+                        .title         = "range bounds have mismatched types",
+                        .primary       = node->rhs->span,
+                        .primary_msg   = "does not match range start type",
+                        .secondary     = node->lhs->span,
+                        .secondary_msg = "range start has this type",
+                        .found         = ty_name(hi_ty),
+                        .expected      = ty_name(lo_ty),
+                        .help          = help_buf,
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = lo_ty;
+
+                Scope loop_scope = scope_create(ctx->arena, scope);
+                if (!str_eq_cstr(node->name, "_"))
+                {
+                    Proc *proc_clash =
+                        (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                    if (proc_clash != nullptr)
+                    {
+                        Diag d = {
+                            .stage         = DIAG_SEMA,
+                            .primary       = node->annot_span,
+                            .primary_msg   = "loop capture conflicts with a "
+                                             "procedure",
+                            .secondary     = proc_clash->span,
+                            .secondary_msg = "procedure defined here",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    Symbol *sym = arena_push(loop_scope.arena, Symbol);
+                    *sym        = (Symbol){
+                               .name     = node->name,
+                               .ty       = lo_ty,
+                               .is_mut   = false,
+                               .is_const = false,
+                               .span     = node->annot_span,
+                    };
+                    scope_define_or_error(&loop_scope, sym);
+                }
+
+                push_loop(ctx, node);
+                analyze_block_stmts(ctx, &loop_scope, node->body);
+                pop_loop(ctx, node);
+                break;
+            }
+
+        case ND_SWITCH:
+            {
+                Type *scrut_ty = analyze_expr(ctx, scope, node->cond);
+                if (!ty_is_integer(scrut_ty) && scrut_ty->kind != TY_BOOL)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->cond->span,
+                        .primary_msg = "switch expression must be an integer, "
+                                       "char, or bool",
+                        .found       = ty_name(scrut_ty),
+                        .expected    = "integer, char, or bool",
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = scrut_ty;
+
+                typedef struct SeenCase SeenCase;
+
+                struct SeenCase
+                {
+                    SeenCase *next;
+                    i64       val;
+                    Span      span;
+                };
+
+                SeenCase *seen_cases  = nullptr;
+                Node     *default_arm = nullptr;
+
+                ctx->switch_depth++;
+
+                for (Node *arm = node->body; arm != nullptr; arm = arm->next)
+                {
+                    if (default_arm != nullptr)
+                    {
+                        Diag d = {
+                            .stage         = DIAG_SEMA,
+                            .primary       = arm->span,
+                            .primary_msg   = arm->is_default
+                                                 ? "duplicate 'else' arm in "
+                                                   "'switch'"
+                                                 : "arm cannot appear after "
+                                                   "'else' in 'switch'",
+                            .secondary     = default_arm->span,
+                            .secondary_msg = "'else' arm defined here",
+                            .help = "place a single 'else =>' arm last in "
+                                    "'switch'",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    if (arm->is_default)
+                    {
+                        default_arm = arm;
+                    }
+                    else
+                    {
+                        for (Node *v = arm->args; v != nullptr; v = v->next)
+                        {
+                            analyze_expr(ctx, scope, v);
+
+                            if (!is_const_expr(scope, v))
+                            {
+                                Diag d = {
+                                    .stage   = DIAG_SEMA,
+                                    .primary = v->span,
+                                    .primary_msg =
+                                        "switch case value must be a "
+                                        "compile-time constant",
+                                };
+                                diag_emit(&d);
+                            }
+
+                            check_init_type(
+                                v->span,
+                                node->cond->span,
+                                "switch expression here",
+                                scrut_ty,
+                                v,
+                                "switch case type mismatch"
+                            );
+
+                            i64 cval = 0;
+                            if (eval_const_int(scope, v, &cval))
+                            {
+                                for (SeenCase *sc = seen_cases; sc != nullptr;
+                                     sc           = sc->next)
+                                {
+                                    if (sc->val == cval)
+                                    {
+                                        Diag d = {
+                                            .stage         = DIAG_SEMA,
+                                            .primary       = v->span,
+                                            .primary_msg   = "duplicate case "
+                                                             "value in 'switch'",
+                                            .secondary     = sc->span,
+                                            .secondary_msg = "first matched "
+                                                             "here",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                }
+
+                                SeenCase *sc = arena_push(ctx->arena, SeenCase);
+                                *sc          = (SeenCase){
+                                             .next = seen_cases,
+                                             .val  = cval,
+                                             .span = v->span,
+                                };
+                                seen_cases = sc;
+                            }
+                        }
+                    }
+
+                    if (arm->body->kind == ND_BLOCK)
+                    {
+                        analyze_stmt(ctx, scope, arm->body);
+                    }
+                    else
+                    {
+                        Scope arm_scope = scope_create(ctx->arena, scope);
+                        analyze_stmt(ctx, &arm_scope, arm->body);
+                    }
+                }
+
+                ctx->switch_depth--;
                 break;
             }
 
         case ND_BREAK:
+            {
+                if (ctx->loop_depth == 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'break' outside of loop",
+                        .note        = ctx->switch_depth > 0
+                                           ? "switch arms do not fall through "
+                                             "in Tinoc; 'break' only exits an "
+                                             "enclosing loop"
+                                           : nullptr,
+                    };
+                    diag_emit(&d);
+                }
+
+                LoopInfo *top  = &ctx->loop_stack[ctx->loop_depth - 1];
+                top->has_break = true;
+
+                if (ctx->switch_depth > top->switch_depth)
+                {
+                    if (top->node->break_label_id == 0)
+                    {
+                        top->node->break_label_id = ++ctx->next_label_id;
+                    }
+                    node->break_label_id = top->node->break_label_id;
+                }
+                break;
+            }
+
         case ND_CONTINUE:
             {
                 if (ctx->loop_depth == 0)
@@ -2001,9 +2562,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     Diag d = {
                         .stage       = DIAG_SEMA,
                         .primary     = node->span,
-                        .primary_msg = node->kind == ND_BREAK
-                                           ? "'break' outside of loop"
-                                           : "'continue' outside of loop",
+                        .primary_msg = "'continue' outside of loop",
                     };
                     diag_emit(&d);
                 }
@@ -2100,9 +2659,10 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         );
     }
 
-    decl->ty       = ty;
-    entry->sym->ty = ty;
-    entry->state   = RES_RESOLVED;
+    decl->ty               = ty;
+    entry->sym->ty         = ty;
+    entry->sym->const_init = decl->is_const ? decl->init : nullptr;
+    entry->state           = RES_RESOLVED;
 
     // Append in post-order so dependencies are always emitted before
     // dependents.
@@ -2225,8 +2785,9 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
 // Pass 3: binds parameters and type-checks the procedure body.
 static void analyze_proc(SemaCtx *ctx, Proc *fn)
 {
-    ctx->cur_proc   = fn;
-    ctx->loop_depth = 0;
+    ctx->cur_proc     = fn;
+    ctx->loop_depth   = 0;
+    ctx->switch_depth = 0;
 
     Scope scope = scope_create(ctx->arena, ctx->global_scope);
 
