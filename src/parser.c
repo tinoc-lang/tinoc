@@ -1024,9 +1024,42 @@ static Node *mul(Arena *arena, Token **rest, Token *tok)
     }
 }
 
-// unary = ("+" | "-" | "!" | "~") unary | postfix
+// unary = ("+" | "-" | "!" | "~") unary
+//       | "&" "raw"? "mut"? unary
+//       | postfix
 static Node *unary(Arena *arena, Token **rest, Token *tok)
 {
+    if (equal(tok, "&"))
+    {
+        Span start_sp = tok_span(tok);
+        tok           = tok->next;
+
+        // Contextual `raw` keyword after `&` (preserves `&raw` when `raw` is a
+        // variable followed by a terminator like `;`, `)`, `,`).
+        bool is_raw = false;
+        if (tok->kind == TK_IDENT && equal(tok, "raw") &&
+            (equal(tok->next, "mut") || tok->next->kind == TK_IDENT ||
+             equal(tok->next, "(")))
+        {
+            is_raw = true;
+            tok    = tok->next;
+        }
+
+        bool is_mut = false;
+        if (equal(tok, "mut"))
+        {
+            is_mut = true;
+            tok    = tok->next;
+        }
+
+        Node *operand = unary(arena, rest, tok);
+        Node *node    = new_unary(arena, ND_ADDR, operand);
+        node->is_raw  = is_raw;
+        node->is_mut  = is_mut;
+        node->span    = span_join(start_sp, operand->span);
+        return node;
+    }
+
     if (equal(tok, "+"))
     {
         Span  sp   = tok_span(tok);
@@ -1062,13 +1095,35 @@ static Node *unary(Arena *arena, Token **rest, Token *tok)
     return postfix(arena, rest, tok);
 }
 
-// postfix = primary ("." ident | "(" (expr ("," expr)*)? ")")*
+// postfix = primary (".*" | ".&" | "." ident | "(" (expr ("," expr)*)? ")")*
 static Node *postfix(Arena *arena, Token **rest, Token *tok)
 {
     Node *node = primary(arena, &tok, tok);
 
     for (;;)
     {
+        if (equal(tok, ".*"))
+        {
+            Span op_sp = tok_span(tok);
+            tok        = tok->next;
+
+            Node *d = new_unary(arena, ND_DEREF_PTR, node);
+            d->span = span_join(node->span, op_sp);
+            node    = d;
+            continue;
+        }
+
+        if (equal(tok, ".&"))
+        {
+            Span op_sp = tok_span(tok);
+            tok        = tok->next;
+
+            Node *d = new_unary(arena, ND_DEREF_REF, node);
+            d->span = span_join(node->span, op_sp);
+            node    = d;
+            continue;
+        }
+
         if (equal(tok, "."))
         {
             tok             = tok->next;
@@ -1214,9 +1269,8 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
 
     if (BUILTINS[match_idx].has_type_arg)
     {
-        Token *ty_tok    = tok;
-        node->annot_type = consume_ident(&tok, tok);
-        node->annot_span = tok_span(ty_tok);
+        node->type_expr  = parse_type_expr(arena, &tok, tok);
+        node->annot_span = node->type_expr->span;
         if (BUILTINS[match_idx].expr_args > 0)
         {
             tok = expect_punct(tok, ",");
@@ -1365,16 +1419,15 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     {
         for (;;)
         {
-            Span psp    = tok_span(tok);
-            Str  pnm    = consume_ident(&tok, tok);
-            tok         = expect_punct(tok, ":");
-            Token *ttok = tok;
-            Str    ptnm = consume_ident(&tok, tok);
+            Span psp      = tok_span(tok);
+            Str  pnm      = consume_ident(&tok, tok);
+            tok           = expect_punct(tok, ":");
+            TypeExpr *pte = parse_type_expr(arena, &tok, tok);
 
             Param *p     = arena_push_array(arena, Param, 1);
             p->name      = pnm;
-            p->type_name = ptnm;
-            p->span      = span_join(psp, tok_span(ttok));
+            p->type_expr = pte;
+            p->span      = span_join(psp, pte->span);
             pcur = pcur->next = p;
 
             if (!equal(tok, ","))
@@ -1391,38 +1444,31 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     Span ret_sp = proc_sp;
     if (equal(tok, ":"))
     {
-        tok          = tok->next;
-        ret_sp       = tok_span(tok);
-        fn->ret_type = consume_ident(&tok, tok);
-    }
-    else
-    {
-        fn->ret_type = STR_LIT("void");
+        tok               = tok->next;
+        fn->ret_type_expr = parse_type_expr(arena, &tok, tok);
+        ret_sp            = fn->ret_type_expr->span;
     }
 
-    if (str_eq_cstr(fn->name, "main") && !str_eq_cstr(fn->ret_type, "c_int") &&
-        !str_eq_cstr(fn->ret_type, "i32"))
+    if (str_eq_cstr(fn->name, "main"))
     {
-        char found_buf[64] = {};
-        (void)snprintf(
-            found_buf,
-            sizeof(found_buf),
-            "'%.*s'",
-            (int)fn->ret_type.len,
-            fn->ret_type.ptr
-        );
+        bool main_ret_ok = fn->ret_type_expr != nullptr &&
+                           fn->ret_type_expr->kind == TYE_NAME &&
+                           (str_eq_cstr(fn->ret_type_expr->name, "c_int") ||
+                            str_eq_cstr(fn->ret_type_expr->name, "i32"));
 
-        Diag d = {
-            .stage         = DIAG_PARSE,
-            .primary       = ret_sp,
-            .primary_msg   = "invalid return type for 'main' in p1",
-            .secondary     = proc_sp,
-            .secondary_msg = "in entry point procedure 'main'",
-            .found         = found_buf,
-            .expected      = "'c_int' or 'i32'",
-            .fix_text      = "proc main(): c_int",
-        };
-        diag_emit(&d);
+        if (!main_ret_ok)
+        {
+            Diag d = {
+                .stage         = DIAG_PARSE,
+                .primary       = ret_sp,
+                .primary_msg   = "invalid return type for 'main' in p1",
+                .secondary     = proc_sp,
+                .secondary_msg = "in entry point procedure 'main'",
+                .expected      = "'c_int' or 'i32'",
+                .fix_text      = "proc main(): c_int",
+            };
+            diag_emit(&d);
+        }
     }
 
     fn->body = compound_stmt(arena, &tok, tok);
