@@ -1,5 +1,6 @@
 #pragma once
 
+#include "arena.h"
 #include "types.h"
 
 // === primitive & built-in type kinds ===
@@ -29,9 +30,14 @@ typedef enum
     TY_F64,
 
     // Strings & null
-    TY_STR,   // Immutable UTF-8 view: { const uint8_t *ptr; size_t len; }
-    TY_CSTR,  // Null-terminated C string: const char *
-    TY_NULL,  // nullptr literal
+    TY_STR,  // Immutable UTF-8 view: { const uint8_t *ptr; size_t len; }
+    TY_CSTR, // Null-terminated C string: const char *
+    TY_NULL, // nullptr literal
+
+    // Compound indirection types
+    TY_PTR, // Raw nullable pointer: *T or *mut T
+    TY_REF, // Non-null reference: &T or &mut T
+
     TY_ERROR, // Error recovery
     TY_COUNT,
 } TypeKind;
@@ -40,7 +46,10 @@ typedef struct Type Type;
 
 struct Type
 {
-    TypeKind kind;
+    TypeKind    kind;
+    bool        is_mut; // true for *mut T / &mut T
+    Type       *base;   // Pointee / referent type for TY_PTR / TY_REF
+    const char *name;   // Cached printable name for compound types
 };
 
 // === singleton types (immutable, process-wide) ===
@@ -149,13 +158,36 @@ NODISCARD static inline bool ty_is_unsigned(const Type *ty)
     }
 }
 
+NODISCARD static inline bool ty_is_ptr(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_PTR;
+}
+
+NODISCARD static inline bool ty_is_ref(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_REF;
+}
+
+NODISCARD static inline bool ty_is_ptr_or_ref(const Type *ty)
+{
+    return ty_is_ptr(ty) || ty_is_ref(ty);
+}
+
 NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
 {
     if (a == nullptr || b == nullptr)
     {
         return false;
     }
-    return a->kind == b->kind;
+    if (a->kind != b->kind)
+    {
+        return false;
+    }
+    if (a->kind == TY_PTR || a->kind == TY_REF)
+    {
+        return a->is_mut == b->is_mut && ty_eq(a->base, b->base);
+    }
+    return true;
 }
 
 NODISCARD static inline bool ty_is_scalar(const Type *ty)
@@ -166,6 +198,12 @@ NODISCARD static inline bool ty_is_scalar(const Type *ty)
 NODISCARD usize       ty_size(const Type *ty);
 NODISCARD Type       *ty_from_kind(TypeKind kind);
 NODISCARD const char *ty_name(const Type *ty);
+
+// Constructs a raw pointer type (`*T` or `*mut T`) in `arena`.
+NODISCARD Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut);
+
+// Constructs a non-null reference type (`&T` or `&mut T`) in `arena`.
+NODISCARD Type *ty_make_ref(Arena *arena, Type *base, bool is_mut);
 
 // Resolves a Tinoc type name (e.g. "i32", "f64", "str", "c_str") to a Type*.
 // Returns nullptr if unknown.
