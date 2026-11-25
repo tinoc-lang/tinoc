@@ -165,7 +165,78 @@ static Str consume_ident(Token **rest, Token *tok)
     return name;
 }
 
-// var_decl = ("let" | "mut" | "const") ident (":" ident)? "=" expr ";"
+// type_expr = ("*" | "&") "mut"? type_expr
+//           | "&&" "mut"? type_expr
+//           | ident
+static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
+{
+    if (equal(tok, "&&"))
+    {
+        Span outer_sp = span_make(tok->loc, 1);
+        Span inner_sp = span_make(tok->loc + 1, 1);
+        tok           = tok->next;
+
+        bool inner_mut = false;
+        if (equal(tok, "mut"))
+        {
+            inner_mut = true;
+            tok       = tok->next;
+        }
+
+        TypeExpr *base = parse_type_expr(arena, &tok, tok);
+
+        TypeExpr *inner = arena_push_array(arena, TypeExpr, 1);
+        inner->kind     = TYE_REF;
+        inner->is_mut   = inner_mut;
+        inner->inner    = base;
+        inner->span     = span_join(inner_sp, base->span);
+
+        TypeExpr *outer = arena_push_array(arena, TypeExpr, 1);
+        outer->kind     = TYE_REF;
+        outer->is_mut   = false;
+        outer->inner    = inner;
+        outer->span     = span_join(outer_sp, base->span);
+
+        *rest = tok;
+        return outer;
+    }
+
+    if (equal(tok, "*") || equal(tok, "&"))
+    {
+        Span start_sp = tok_span(tok);
+        bool is_ptr   = equal(tok, "*");
+        tok           = tok->next;
+
+        bool is_mut = false;
+        if (equal(tok, "mut"))
+        {
+            is_mut = true;
+            tok    = tok->next;
+        }
+
+        TypeExpr *inner = parse_type_expr(arena, &tok, tok);
+
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = is_ptr ? TYE_PTR : TYE_REF;
+        te->is_mut   = is_mut;
+        te->inner    = inner;
+        te->span     = span_join(start_sp, inner->span);
+        *rest        = tok;
+        return te;
+    }
+
+    Span sp   = tok_span(tok);
+    Str  name = consume_ident(&tok, tok);
+
+    TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+    te->kind     = TYE_NAME;
+    te->name     = name;
+    te->span     = sp;
+    *rest        = tok;
+    return te;
+}
+
+// var_decl = ("let" | "mut" | "const") ident (":" type_expr)? "=" expr ";"
 static Node *var_decl(Arena *arena, Token **rest, Token *tok)
 {
     Span start_sp = tok_span(tok);
@@ -194,9 +265,8 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
     if (equal(tok, ":"))
     {
         tok              = tok->next;
-        Token *type_tok  = tok;
-        node->annot_type = consume_ident(&tok, tok);
-        node->annot_span = tok_span(type_tok);
+        node->type_expr  = parse_type_expr(arena, &tok, tok);
+        node->annot_span = node->type_expr->span;
         node->span       = span_join(node->span, node->annot_span);
     }
 
