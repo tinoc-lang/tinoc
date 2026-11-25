@@ -113,14 +113,24 @@ static Str map_c_type_from_ty(const Type *ty)
     }
 }
 
-static Str map_c_type(Str tinoc_type)
+// Emits a C23 type declarator using east-const (`T const *`) so arbitrary
+// pointer/reference nesting (`**mut i32`, `*c_str`, etc.) is unambiguous.
+static void gen_c_type(StrBuilder *sb, const Type *ty)
 {
-    Type *ty = ty_from_name(tinoc_type);
-    if (ty != nullptr)
+    if (ty == nullptr)
     {
-        return map_c_type_from_ty(ty);
+        sb_append_cstr(sb, "int");
+        return;
     }
-    return tinoc_type;
+
+    if (ty->kind == TY_PTR || ty->kind == TY_REF)
+    {
+        gen_c_type(sb, ty->base);
+        sb_append_cstr(sb, ty->is_mut ? " *" : " const *");
+        return;
+    }
+
+    sb_append_str(sb, map_c_type_from_ty(ty));
 }
 
 static void gen_char_lit(StrBuilder *sb, u8 ch)
@@ -224,6 +234,7 @@ static const char *assign_op_str(AssignOp op)
     switch (op)
     {
         case ASSIGN_PLAIN:
+        case ASSIGN_DEREF:
             return " = ";
         case ASSIGN_ADD:
             return " += ";
@@ -274,13 +285,12 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     gen_expr_opt(sb, node->args, parens, in_const);
                     return;
                 }
-                Str dst_c = map_c_type_from_ty(node->target_ty);
                 if (parens)
                 {
                     sb_append_char(sb, '(');
                 }
                 sb_append_char(sb, '(');
-                sb_append_str(sb, dst_c);
+                gen_c_type(sb, node->target_ty);
                 sb_append_cstr(sb, ")(");
                 gen_expr_opt(sb, node->args, false, in_const);
                 sb_append_char(sb, ')');
@@ -292,13 +302,11 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_BIT_CAST:
             {
-                const Node *arg   = node->args;
-                Str         src_c = map_c_type_from_ty(arg->ty);
-                Str         dst_c = map_c_type_from_ty(node->target_ty);
+                const Node *arg = node->args;
                 sb_append_cstr(sb, "((union { ");
-                sb_append_str(sb, src_c);
+                gen_c_type(sb, arg->ty);
                 sb_append_cstr(sb, " s; ");
-                sb_append_str(sb, dst_c);
+                gen_c_type(sb, node->target_ty);
                 sb_append_cstr(sb, " d; }){ .s = ");
                 gen_expr_opt(sb, arg, false, in_const);
                 sb_append_cstr(sb, " }).d");
@@ -307,17 +315,18 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_SIZE_OF:
             {
                 sb_append_cstr(sb, "sizeof(");
-                sb_append_str(sb, map_c_type_from_ty(node->target_ty));
+                gen_c_type(sb, node->target_ty);
                 sb_append_char(sb, ')');
                 return;
             }
         case BLT_ALIGN_OF:
             {
                 sb_append_cstr(sb, "alignof(");
-                sb_append_str(sb, map_c_type_from_ty(node->target_ty));
+                gen_c_type(sb, node->target_ty);
                 sb_append_char(sb, ')');
                 return;
             }
+
         case BLT_MIN:
         case BLT_MAX:
             {
@@ -592,6 +601,36 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 }
                 return;
             }
+        case ND_ADDR:
+            {
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '&');
+                gen_expr_opt(sb, node->lhs, true, in_const);
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
+                return;
+            }
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+            {
+                if (parens)
+                {
+                    sb_append_char(sb, '(');
+                }
+                sb_append_char(sb, '*');
+                gen_expr_opt(sb, node->lhs, true, in_const);
+                if (parens)
+                {
+                    sb_append_char(sb, ')');
+                }
+                return;
+            }
+
         case ND_EQ:
         case ND_NE:
             {
@@ -753,42 +792,25 @@ static void gen_var_decl_head(
     bool        is_mut
 )
 {
-    bool is_ptr = ty != nullptr && (ty->kind == TY_NULL || ty->kind == TY_CSTR);
-
-    Str c_ty = map_c_type_from_ty(ty);
-
     if (is_const && type_supports_c23_constexpr(ty))
     {
         sb_append_cstr(sb, "constexpr ");
-        sb_append_str(sb, c_ty);
-        if (!is_ptr)
-        {
-            sb_append_char(sb, ' ');
-        }
+        gen_c_type(sb, ty);
+        sb_append_char(sb, ' ');
         gen_ident(sb, name);
         return;
     }
 
-    bool emit_const = is_const || !is_mut;
-    if (is_ptr)
+    gen_c_type(sb, ty);
+    if (is_const || !is_mut)
     {
-        sb_append_str(sb, c_ty);
-        if (emit_const)
-        {
-            sb_append_cstr(sb, "const ");
-        }
-        gen_ident(sb, name);
+        sb_append_cstr(sb, " const ");
     }
     else
     {
-        if (emit_const)
-        {
-            sb_append_cstr(sb, "const ");
-        }
-        sb_append_str(sb, c_ty);
         sb_append_char(sb, ' ');
-        gen_ident(sb, name);
     }
+    gen_ident(sb, name);
 }
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
@@ -837,6 +859,22 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
     sb_append_cstr(sb, ";\n");
 }
 
+static void gen_assign_inline(StrBuilder *sb, const Node *node)
+{
+    if (node->assign_op == ASSIGN_DEREF)
+    {
+        sb_append_cstr(sb, "*(");
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ") = ");
+        gen_expr_top(sb, node->rhs);
+        return;
+    }
+
+    gen_expr_top(sb, node->lhs);
+    sb_append_cstr(sb, assign_op_str(node->assign_op));
+    gen_expr_top(sb, node->rhs);
+}
+
 // Emits an inline `for` header clause (ND_VAR_DECL, ND_ASSIGN, or
 // ND_EXPR_STMT).
 static void gen_for_clause(StrBuilder *sb, const Node *node)
@@ -852,9 +890,7 @@ static void gen_for_clause(StrBuilder *sb, const Node *node)
             gen_var_decl_inline(sb, node, false);
             break;
         case ND_ASSIGN:
-            gen_expr_top(sb, node->lhs);
-            sb_append_cstr(sb, assign_op_str(node->assign_op));
-            gen_expr_top(sb, node->rhs);
+            gen_assign_inline(sb, node);
             break;
         case ND_EXPR_STMT:
             gen_expr_top(sb, node->lhs);
@@ -889,9 +925,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         case ND_ASSIGN:
             {
                 sb_append_indent(sb, indent);
-                gen_expr_top(sb, node->lhs);
-                sb_append_cstr(sb, assign_op_str(node->assign_op));
-                gen_expr_top(sb, node->rhs);
+                gen_assign_inline(sb, node);
                 sb_append_cstr(sb, ";\n");
                 return;
             }
@@ -1216,21 +1250,15 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
-    Str c_ret;
     if (str_eq_cstr(fn->name, "main"))
     {
-        c_ret = STR_LIT("int");
-    }
-    else if (fn->ret_ty != nullptr)
-    {
-        c_ret = map_c_type_from_ty(fn->ret_ty);
+        sb_append_cstr(sb, "int");
     }
     else
     {
-        c_ret = map_c_type(fn->ret_type);
+        gen_c_type(sb, fn->ret_ty);
     }
 
-    sb_append_str(sb, c_ret);
     sb_append_char(sb, ' ');
     gen_ident(sb, fn->name);
     sb_append_char(sb, '(');
