@@ -234,7 +234,6 @@ static const char *assign_op_str(AssignOp op)
     switch (op)
     {
         case ASSIGN_PLAIN:
-        case ASSIGN_DEREF:
             return " = ";
         case ASSIGN_ADD:
             return " += ";
@@ -861,15 +860,6 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
 
 static void gen_assign_inline(StrBuilder *sb, const Node *node)
 {
-    if (node->assign_op == ASSIGN_DEREF)
-    {
-        sb_append_cstr(sb, "*(");
-        gen_expr_top(sb, node->lhs);
-        sb_append_cstr(sb, ") = ");
-        gen_expr_top(sb, node->rhs);
-        return;
-    }
-
     gen_expr_top(sb, node->lhs);
     sb_append_cstr(sb, assign_op_str(node->assign_op));
     gen_expr_top(sb, node->rhs);

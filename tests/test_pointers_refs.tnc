@@ -1,0 +1,109 @@
+proc swap(a: &mut i32, b: &mut i32): void
+{
+    let tmp: i32 = a.&;
+    a.& = b.&;
+    b.& = tmp;
+}
+
+proc read_ref(r: &i32): i32
+{
+    return r.&;
+}
+
+proc read_ptr(p: *i32): i32
+{
+    if p == nullptr
+    {
+        return -1;
+    }
+    return p.*;
+}
+
+proc write_ptr(p: *mut i32, val: i32): void
+{
+    if p != nullptr
+    {
+        p.* = val;
+    }
+}
+
+proc main(): c_int
+{
+    mut x: i32 = 10;
+    mut y: i32 = 20;
+
+    // Address-of sugar `.=` on explicit ref/ptr declarations
+    let rx_sugar: &i32 .= x;
+    let mrx_sugar: &mut i32 .= x;
+    let rp_sugar: *i32 .= x;
+    mut mp_sugar: *mut i32 .= y;
+
+    @assert(rx_sugar.& == 10);
+    @assert(rp_sugar.* == 10);
+    mrx_sugar.& = 12;
+    @assert(x == 12);
+    mp_sugar.* = 22;
+    @assert(y == 22);
+
+    // Explicit `&` / `&mut` inference, deref, and compound assign
+    let rx = &x;
+    let mrx = &mut x;
+    @assert(rx.& == 12);
+    @assert(read_ref(rx) == 12);
+    @assert(read_ref(mrx) == 12); // implicit &mut i32 -> &i32 downgrade
+
+    mrx.& = 15;
+    @assert(x == 15);
+    mrx.& += 5;
+    @assert(x == 20);
+
+    x = 3;
+    y = 9;
+    swap(&mut x, &mut y);
+    @assert(x == 9 and y == 3);
+
+    // Raw pointers: &raw, &raw mut, nullptr, downgrade, .*
+    let rp = &raw x;
+    mut mp = &raw mut y;
+    let empty: *i32 = nullptr;
+
+    @assert(rp != nullptr);
+    @assert(empty == nullptr);
+    @assert(mp != rp);
+    @assert(read_ptr(rp) == 9);
+    @assert(read_ptr(mp) == 3); // implicit *mut i32 -> *i32 downgrade
+    @assert(read_ptr(empty) == -1);
+
+    write_ptr(mp, 42);
+    @assert(y == 42);
+    mp.* += 8;
+    @assert(y == 50);
+
+    // Nested pointers & references (**mut i32, &&i32)
+    let pp: **mut i32 .= mp;
+    @assert(pp.*.* == 50);
+    pp.*.* = 77;
+    @assert(y == 77);
+
+    let rrx: &&i32 .= rx;
+    @assert(rrx.&.& == 9);
+
+    // Field access through dereferenced reference/pointer
+    let s: str = "Tinoc";
+    let rs: &str .= s;
+    let ps: *str .= s;
+    @assert(rs.&.len == 5 and ps.*.len == 5);
+
+    // @size_of / @cast with pointer & void pointer
+    @assert(@size_of(*i32) == @size_of(usize));
+    let vp: *void = @cast(*void, rp);
+    let back: *i32 = @cast(*i32, vp);
+    @assert(back.* == 9);
+
+    // Contextual `raw` variable name still works with `&raw`
+    let raw: i32 = 99;
+    let r_raw: &i32 = &raw;
+    @assert(r_raw.& == 99);
+
+    return 0;
+}

@@ -175,7 +175,7 @@ ty_make_indirection(Arena *arena, TypeKind kind, Type *base, bool is_mut)
         sb_append_cstr(&sb, "mut ");
     }
     sb_append_cstr(&sb, ty_name(base));
-    const char *name = sb_to_cstr(&sb);
+    const char *name = sb_to_cstr(&sb, arena);
 
     Type *ty   = arena_push(arena, Type);
     ty->kind   = kind;

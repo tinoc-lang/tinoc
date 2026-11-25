@@ -106,6 +106,7 @@ run_pass_test "syntax/main_proc.tnc" 0
 run_pass_test "syntax/primitives.tnc" 0
 run_pass_test "syntax/variables.tnc" 133
 run_pass_test "tests/test_control_flow.tnc" 0
+run_pass_test "tests/test_pointers_refs.tnc" 0
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
@@ -143,6 +144,22 @@ run_fail_test "shift_overflow_lit" "proc main(): c_int { mut b: u8 = 1; b <<= 8;
 run_fail_test "div_assign_zero" "proc main(): c_int { mut x: i32 = 5; x /= 0; return x; }"
 run_fail_test "mod_assign_zero" "proc main(): c_int { mut x: i32 = 5; x %= 0; return x; }"
 run_fail_test "bitcast_bool_err" "proc main(): c_int { let x: u8 = 2; let b = @bit_cast(bool, x); return 0; }"
+run_fail_test "ref_nullptr_init" "proc main(): c_int { let r: &i32 = nullptr; return 0; }"
+run_fail_test "ref_nullptr_cmp" "proc main(): c_int { let x: i32 = 1; let r = &x; if r == nullptr { return 1; } return 0; }"
+run_fail_test "mut_ref_to_let" "proc main(): c_int { let x: i32 = 1; let r = &mut x; return 0; }"
+run_fail_test "mut_ptr_to_let" "proc main(): c_int { let x: i32 = 1; let p = &raw mut x; return 0; }"
+run_fail_test "deref_ptr_on_ref" "proc main(): c_int { let x: i32 = 1; let r = &x; return r.*; }"
+run_fail_test "deref_ref_on_ptr" "proc main(): c_int { let x: i32 = 1; let p = &raw x; return p.&; }"
+run_fail_test "assign_immut_ref_deref" "proc main(): c_int { let x: i32 = 1; let r: &i32 .= x; r.& = 2; return 0; }"
+run_fail_test "assign_immut_ptr_deref" "proc main(): c_int { let x: i32 = 1; let p: *i32 .= x; p.* = 2; return 0; }"
+run_fail_test "addr_sugar_no_type" "proc main(): c_int { let x: i32 = 1; let r .= x; return 0; }"
+run_fail_test "addr_sugar_non_ptr" "proc main(): c_int { let x: i32 = 1; let y: i32 .= x; return 0; }"
+run_fail_test "addr_sugar_mut_on_let" "proc main(): c_int { let x: i32 = 1; let r: &mut i32 .= x; return 0; }"
+run_fail_test "addr_sugar_temp" "proc main(): c_int { let r: &i32 .= 1 + 2; return 0; }"
+
+run_fail_test "addr_of_temp" "proc main(): c_int { let r = &(1 + 2); return 0; }"
+run_fail_test "deref_void_ptr" "proc main(): c_int { let x: i32 = 1; let p: *void = @cast(*void, &raw x); let v = p.*; return 0; }"
+run_fail_test "ref_to_void" "proc f(r: &void): void {} proc main(): c_int { return 0; }"
 
 run_diag_test() {
     name="$1"

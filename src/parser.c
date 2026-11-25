@@ -270,8 +270,38 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
         node->span       = span_join(node->span, node->annot_span);
     }
 
-    tok        = expect_punct(tok, "=");
-    node->init = expr(arena, &tok, tok);
+    if (equal(tok, ".="))
+    {
+        Span op_sp = tok_span(tok);
+        if (node->type_expr == nullptr || (node->type_expr->kind != TYE_PTR &&
+                                           node->type_expr->kind != TYE_REF))
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .primary     = op_sp,
+                .primary_msg = "'.=' requires an explicit pointer or reference "
+                               "type annotation",
+                .expected    = "': &T', ': &mut T', ': *T', or ': *mut T' "
+                               "before '.='",
+                .help        = "example: let r: &i32 .= val;",
+            };
+            diag_emit(&d);
+        }
+
+        tok          = tok->next;
+        Node *target = expr(arena, &tok, tok);
+
+        Node *addr   = new_unary(arena, ND_ADDR, target);
+        addr->is_raw = (node->type_expr->kind == TYE_PTR);
+        addr->is_mut = node->type_expr->is_mut;
+        addr->span   = span_join(op_sp, target->span);
+        node->init   = addr;
+    }
+    else
+    {
+        tok        = expect_punct(tok, "=");
+        node->init = expr(arena, &tok, tok);
+    }
 
     *rest = expect_punct(tok, ";");
     return node;
@@ -284,12 +314,12 @@ static bool match_assign_op(const Token *tok, AssignOp *out_op)
         const char *text;
         AssignOp    op;
     } OPS[] = {
-        { "=", ASSIGN_PLAIN },   { ".=", ASSIGN_DEREF },
-        { "+=", ASSIGN_ADD },    { "-=", ASSIGN_SUB },
-        { "*=", ASSIGN_MUL },    { "/=", ASSIGN_DIV },
-        { "%=", ASSIGN_MOD },    { "<<=", ASSIGN_SHL },
-        { ">>=", ASSIGN_SHR },   { "&=", ASSIGN_BITAND },
-        { "^=", ASSIGN_BITXOR }, { "|=", ASSIGN_BITOR },
+        { "=", ASSIGN_PLAIN },   { "+=", ASSIGN_ADD },
+        { "-=", ASSIGN_SUB },    { "*=", ASSIGN_MUL },
+        { "/=", ASSIGN_DIV },    { "%=", ASSIGN_MOD },
+        { "<<=", ASSIGN_SHL },   { ">>=", ASSIGN_SHR },
+        { "&=", ASSIGN_BITAND }, { "^=", ASSIGN_BITXOR },
+        { "|=", ASSIGN_BITOR },
     };
 
     if (tok->kind != TK_PUNCT)

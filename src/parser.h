@@ -74,7 +74,6 @@ typedef enum
 typedef enum
 {
     ASSIGN_PLAIN = 0, // =
-    ASSIGN_DEREF,     // .= (write-through for *mut T / &mut T)
     ASSIGN_ADD,       // +=
     ASSIGN_SUB,       // -=
     ASSIGN_MUL,       // *=

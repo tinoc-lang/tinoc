@@ -2428,62 +2428,6 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_ASSIGN:
             {
-                if (node->assign_op == ASSIGN_DEREF)
-                {
-                    Type *lhs_ty = analyze_expr(ctx, scope, node->lhs);
-                    if (!ty_is_ptr_or_ref(lhs_ty))
-                    {
-                        Diag d = {
-                            .stage       = DIAG_TYPE,
-                            .primary     = node->lhs->span,
-                            .primary_msg = "'.=' requires a mutable pointer or "
-                                           "reference",
-                            .found       = ty_name(lhs_ty),
-                            .expected    = "*mut T or &mut T",
-                        };
-                        diag_emit(&d);
-                    }
-                    if (!lhs_ty->is_mut)
-                    {
-                        Diag d = {
-                            .stage       = DIAG_SEMA,
-                            .primary     = node->lhs->span,
-                            .primary_msg = "cannot write through immutable "
-                                           "pointer or reference",
-                            .found       = ty_name(lhs_ty),
-                            .help        = lhs_ty->kind == TY_PTR
-                                               ? "use '*mut T' to write through "
-                                                 "a pointer"
-                                               : "use '&mut T' to write through "
-                                                 "a reference",
-                        };
-                        diag_emit(&d);
-                    }
-                    if (lhs_ty->base->kind == TY_VOID)
-                    {
-                        Diag d = {
-                            .stage   = DIAG_TYPE,
-                            .primary = node->lhs->span,
-                            .primary_msg =
-                                "cannot write through a void pointer",
-                            .found = ty_name(lhs_ty),
-                        };
-                        diag_emit(&d);
-                    }
-
-                    analyze_expr(ctx, scope, node->rhs);
-                    check_init_type(
-                        node->rhs->span,
-                        node->lhs->span,
-                        "write-through target here",
-                        lhs_ty->base,
-                        node->rhs,
-                        "type mismatch in write-through assignment"
-                    );
-                    node->ty = lhs_ty->base;
-                    break;
-                }
-
                 Type *lhs_ty = nullptr;
                 Span  decl_sp =
                     node->lhs != nullptr ? node->lhs->span : node->span;
@@ -2556,9 +2500,6 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                             node->rhs,
                             "type mismatch in assignment"
                         );
-                        break;
-
-                    case ASSIGN_DEREF:
                         break;
 
                     case ASSIGN_ADD:
