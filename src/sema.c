@@ -906,6 +906,40 @@ resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
     return ty;
 }
 
+// Recursively resolves a parsed TypeExpr into a canonical Type*.
+static Type *resolve_type_expr(
+    Arena          *arena,
+    const TypeExpr *te,
+    const char     *msg,
+    bool            allow_void
+)
+{
+    if (te == nullptr)
+    {
+        return &ty_void;
+    }
+
+    switch (te->kind)
+    {
+        case TYE_NAME:
+            return resolve_type_name(te->name, te->span, msg, allow_void);
+
+        case TYE_PTR:
+            {
+                Type *base = resolve_type_expr(arena, te->inner, msg, true);
+                return ty_make_ptr(arena, base, te->is_mut);
+            }
+
+        case TYE_REF:
+            {
+                Type *base = resolve_type_expr(arena, te->inner, msg, false);
+                return ty_make_ref(arena, base, te->is_mut);
+            }
+    }
+
+    return &ty_error;
+}
+
 // Checks that `init` matches `expected`, updating literal node types on fit
 // so codegen emits matching C integer suffixes.
 static void check_init_type(
@@ -931,6 +965,39 @@ static void check_init_type(
     if (ty_eq(expected, actual))
     {
         return;
+    }
+
+    // Implicit mut-to-const downgrade: `*mut T -> *T` and `&mut T -> &T`.
+    if (ty_is_ptr_or_ref(expected) && actual->kind == expected->kind &&
+        !expected->is_mut && actual->is_mut &&
+        ty_eq(expected->base, actual->base))
+    {
+        return;
+    }
+
+    // `nullptr` coerces to any raw pointer (`*T` or `*mut T`), never to `&T`.
+    if (expected->kind == TY_PTR && actual->kind == TY_NULL)
+    {
+        init->ty = expected;
+        return;
+    }
+
+    if (expected->kind == TY_REF && actual->kind == TY_NULL)
+    {
+        Diag d = {
+            .stage         = DIAG_TYPE,
+            .title         = msg,
+            .primary       = span,
+            .primary_msg   = "cannot assign 'nullptr' to a reference",
+            .secondary     = sec_span,
+            .secondary_msg = sec_msg,
+            .found         = "nullptr",
+            .expected      = ty_name(expected),
+            .note          = "references are always non-null in Tinoc",
+            .help          = "use a raw pointer ('*T' or '*mut T') for "
+                             "nullable values",
+        };
+        diag_emit(&d);
     }
 
     u64  mag    = 0;
@@ -1317,11 +1384,9 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_SIZE_OF:
         case BLT_ALIGN_OF:
             {
-                Span ty_sp =
-                    node->annot_span.len > 0 ? node->annot_span : node->span;
-                node->target_ty = resolve_type_name(
-                    node->annot_type,
-                    ty_sp,
+                node->target_ty = resolve_type_expr(
+                    ctx->arena,
+                    node->type_expr,
                     "unknown type",
                     false
                 );
@@ -1331,22 +1396,32 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
 
         case BLT_CAST:
             {
-                Span ty_sp =
-                    node->annot_span.len > 0 ? node->annot_span : node->span;
-                Type *dst = resolve_type_name(
-                    node->annot_type,
-                    ty_sp,
+                Type *dst = resolve_type_expr(
+                    ctx->arena,
+                    node->type_expr,
                     "unknown cast target type",
                     false
                 );
 
                 Type *src = analyze_expr(ctx, scope, node->args);
 
-                bool ok = (src->kind != TY_VOID) &&
-                          (ty_eq(src, dst) ||
-                           (ty_is_numeric(src) && ty_is_numeric(dst)) ||
-                           (src->kind == TY_BOOL && ty_is_integer(dst)) ||
-                           (ty_is_integer(src) && dst->kind == TY_BOOL));
+                bool ptr_cast =
+                    (ty_is_ptr(src) && ty_is_ptr(dst)) ||
+                    (ty_is_ref(src) && ty_is_ptr(dst)) ||
+                    (ty_is_ptr(src) && dst->kind == TY_CSTR) ||
+                    (src->kind == TY_CSTR && ty_is_ptr(dst)) ||
+                    (src->kind == TY_NULL && ty_is_ptr(dst)) ||
+                    (ty_is_ptr(src) &&
+                     (dst->kind == TY_USIZE || dst->kind == TY_ISIZE)) ||
+                    ((src->kind == TY_USIZE || src->kind == TY_ISIZE) &&
+                     ty_is_ptr(dst));
+
+                bool ok =
+                    (src->kind != TY_VOID) &&
+                    (ty_eq(src, dst) ||
+                     (ty_is_numeric(src) && ty_is_numeric(dst)) ||
+                     (src->kind == TY_BOOL && ty_is_integer(dst)) ||
+                     (ty_is_integer(src) && dst->kind == TY_BOOL) || ptr_cast);
 
                 if (!ok)
                 {
@@ -1367,14 +1442,13 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
 
         case BLT_BIT_CAST:
             {
-                Span ty_sp =
-                    node->annot_span.len > 0 ? node->annot_span : node->span;
-                Type *dst = resolve_type_name(
-                    node->annot_type,
-                    ty_sp,
+                Type *dst = resolve_type_expr(
+                    ctx->arena,
+                    node->type_expr,
                     "unknown bit_cast target type",
                     false
                 );
+
                 Type *src = analyze_expr(ctx, scope, node->args);
 
                 if (!ty_is_numeric(src) || !ty_is_numeric(dst))
@@ -1722,6 +1796,146 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_BUILTIN:
             return analyze_builtin(ctx, scope, node);
 
+        case ND_ADDR:
+            {
+                Node *target = node->lhs;
+                bool  is_lval =
+                    target != nullptr &&
+                    (target->kind == ND_IDENT || target->kind == ND_DEREF_PTR ||
+                     target->kind == ND_DEREF_REF);
+
+                if (!is_lval)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "cannot take address of a temporary "
+                                       "value",
+                        .expected    = "a variable or dereferenced "
+                                       "pointer/reference",
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *inner_ty = analyze_expr(ctx, scope, target);
+
+                if (node->is_mut)
+                {
+                    if (target->kind == ND_IDENT)
+                    {
+                        Symbol *sym = scope_lookup(scope, target->name);
+                        if (sym != nullptr && !sym->is_mut)
+                        {
+                            Diag d = {
+                                .stage   = DIAG_SEMA,
+                                .primary = node->span,
+                                .primary_msg =
+                                    node->is_raw
+                                        ? "cannot take '*mut' pointer to "
+                                          "immutable binding"
+                                        : "cannot take '&mut' reference to "
+                                          "immutable binding",
+                                .secondary     = sym->span,
+                                .secondary_msg = "binding declared here",
+                                .help = "declare with 'mut' to allow mutable "
+                                        "borrowing",
+                            };
+                            diag_emit(&d);
+                        }
+                    }
+                    else if (target->lhs->ty != nullptr &&
+                             !target->lhs->ty->is_mut)
+                    {
+                        Diag d = {
+                            .stage   = DIAG_SEMA,
+                            .primary = node->span,
+                            .primary_msg =
+                                "cannot take mutable address through an "
+                                "immutable pointer or reference",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+
+                node->ty =
+                    node->is_raw
+                        ? ty_make_ptr(ctx->arena, inner_ty, node->is_mut)
+                        : ty_make_ref(ctx->arena, inner_ty, node->is_mut);
+                return node->ty;
+            }
+
+        case ND_DEREF_PTR:
+            {
+                Type *lhs_ty = analyze_expr(ctx, scope, node->lhs);
+                if (lhs_ty->kind == TY_REF)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot use '.*' on a reference",
+                        .found       = ty_name(lhs_ty),
+                        .help        = "use '.&' to dereference a reference",
+                    };
+                    diag_emit(&d);
+                }
+                if (lhs_ty->kind != TY_PTR)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot dereference non-pointer type",
+                        .found       = ty_name(lhs_ty),
+                        .expected    = "*T or *mut T",
+                    };
+                    diag_emit(&d);
+                }
+                if (lhs_ty->base->kind == TY_VOID)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot dereference a void pointer",
+                        .found       = ty_name(lhs_ty),
+                        .help        = "cast to a concrete pointer type with "
+                                       "'@cast(*T, ...)' first",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = lhs_ty->base;
+                return node->ty;
+            }
+
+        case ND_DEREF_REF:
+            {
+                Type *lhs_ty = analyze_expr(ctx, scope, node->lhs);
+                if (lhs_ty->kind == TY_PTR)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot use '.&' on a raw pointer",
+                        .found       = ty_name(lhs_ty),
+                        .help        = "use '.*' to dereference a raw pointer",
+                    };
+                    diag_emit(&d);
+                }
+                if (lhs_ty->kind != TY_REF)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot dereference non-reference type",
+                        .found       = ty_name(lhs_ty),
+                        .expected    = "&T or &mut T",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = lhs_ty->base;
+                return node->ty;
+            }
+
         case ND_POS:
             {
                 Type *inner = analyze_expr(ctx, scope, node->lhs);
@@ -1938,6 +2152,26 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                 bool cstr_null =
                     (lhs->kind == TY_CSTR && rhs->kind == TY_NULL) ||
                     (lhs->kind == TY_NULL && rhs->kind == TY_CSTR);
+                bool ptr_null = (lhs->kind == TY_PTR && rhs->kind == TY_NULL) ||
+                                (lhs->kind == TY_NULL && rhs->kind == TY_PTR);
+                bool ref_null = (lhs->kind == TY_REF && rhs->kind == TY_NULL) ||
+                                (lhs->kind == TY_NULL && rhs->kind == TY_REF);
+                bool compat_indir = ty_is_ptr_or_ref(lhs) &&
+                                    rhs->kind == lhs->kind &&
+                                    ty_eq(lhs->base, rhs->base);
+
+                if (ref_null)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot compare a reference to "
+                                       "'nullptr'",
+                        .note        = "references are always non-null in "
+                                       "Tinoc",
+                    };
+                    diag_emit(&d);
+                }
 
                 if (both_int || both_float)
                 {
@@ -1957,7 +2191,8 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         );
                     }
                 }
-                else if (!ty_eq(lhs, rhs) && !cstr_null)
+                else if (!ty_eq(lhs, rhs) && !cstr_null && !ptr_null &&
+                         !compat_indir)
                 {
                     Diag d = {
                         .stage   = DIAG_TYPE,
@@ -2089,13 +2324,11 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
             {
                 Type *ty = nullptr;
 
-                if (node->annot_type.len > 0)
+                if (node->type_expr != nullptr)
                 {
-                    Span ty_sp = node->annot_span.len > 0 ? node->annot_span
-                                                          : node->span;
-                    ty         = resolve_type_name(
-                        node->annot_type,
-                        ty_sp,
+                    ty = resolve_type_expr(
+                        ctx->arena,
+                        node->type_expr,
                         "unknown type",
                         false
                     );
@@ -2195,63 +2428,151 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_ASSIGN:
             {
-                if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
+                if (node->assign_op == ASSIGN_DEREF)
+                {
+                    Type *lhs_ty = analyze_expr(ctx, scope, node->lhs);
+                    if (!ty_is_ptr_or_ref(lhs_ty))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "'.=' requires a mutable pointer or "
+                                           "reference",
+                            .found       = ty_name(lhs_ty),
+                            .expected    = "*mut T or &mut T",
+                        };
+                        diag_emit(&d);
+                    }
+                    if (!lhs_ty->is_mut)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "cannot write through immutable "
+                                           "pointer or reference",
+                            .found       = ty_name(lhs_ty),
+                            .help        = lhs_ty->kind == TY_PTR
+                                               ? "use '*mut T' to write through "
+                                                 "a pointer"
+                                               : "use '&mut T' to write through "
+                                                 "a reference",
+                        };
+                        diag_emit(&d);
+                    }
+                    if (lhs_ty->base->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage   = DIAG_TYPE,
+                            .primary = node->lhs->span,
+                            .primary_msg =
+                                "cannot write through a void pointer",
+                            .found = ty_name(lhs_ty),
+                        };
+                        diag_emit(&d);
+                    }
+
+                    analyze_expr(ctx, scope, node->rhs);
+                    check_init_type(
+                        node->rhs->span,
+                        node->lhs->span,
+                        "write-through target here",
+                        lhs_ty->base,
+                        node->rhs,
+                        "type mismatch in write-through assignment"
+                    );
+                    node->ty = lhs_ty->base;
+                    break;
+                }
+
+                Type *lhs_ty = nullptr;
+                Span  decl_sp =
+                    node->lhs != nullptr ? node->lhs->span : node->span;
+                const char *decl_msg = "target here";
+
+                if (node->lhs != nullptr && node->lhs->kind == ND_IDENT)
+                {
+                    Symbol *sym = scope_lookup(scope, node->lhs->name);
+                    if (sym == nullptr)
+                    {
+                        emit_undeclared_ident_err(
+                            ctx,
+                            scope,
+                            node->lhs->name,
+                            node->lhs->span,
+                            true
+                        );
+                    }
+
+                    if (!sym->is_mut)
+                    {
+                        emit_immutable_assign_err(sym, node->lhs->span);
+                    }
+
+                    node->lhs->ty = sym->ty;
+                    lhs_ty        = sym->ty;
+                    decl_sp       = sym->span;
+                    decl_msg      = "variable declared here";
+                }
+                else if (node->lhs != nullptr &&
+                         (node->lhs->kind == ND_DEREF_PTR ||
+                          node->lhs->kind == ND_DEREF_REF))
+                {
+                    lhs_ty = analyze_expr(ctx, scope, node->lhs);
+                    if (!node->lhs->lhs->ty->is_mut)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "cannot assign through immutable "
+                                           "pointer or reference",
+                            .found       = ty_name(node->lhs->lhs->ty),
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else
                 {
                     Diag d = {
                         .stage = DIAG_SEMA,
                         .primary =
                             node->lhs != nullptr ? node->lhs->span : node->span,
                         .primary_msg = "expression is not assignable",
-                        .expected    = "a mutable variable",
+                        .expected    = "a mutable variable or dereferenced "
+                                       "pointer/reference",
                     };
                     diag_emit(&d);
                 }
 
-                Symbol *sym = scope_lookup(scope, node->lhs->name);
-                if (sym == nullptr)
-                {
-                    emit_undeclared_ident_err(
-                        ctx,
-                        scope,
-                        node->lhs->name,
-                        node->lhs->span,
-                        true
-                    );
-                }
-
-                if (!sym->is_mut)
-                {
-                    emit_immutable_assign_err(sym, node->lhs->span);
-                }
-
-                node->lhs->ty = sym->ty;
-                Type *rhs_ty  = analyze_expr(ctx, scope, node->rhs);
+                Type *rhs_ty = analyze_expr(ctx, scope, node->rhs);
 
                 switch (node->assign_op)
                 {
                     case ASSIGN_PLAIN:
                         check_init_type(
                             node->rhs->span,
-                            sym->span,
-                            "variable declared here",
-                            sym->ty,
+                            decl_sp,
+                            decl_msg,
+                            lhs_ty,
                             node->rhs,
                             "type mismatch in assignment"
                         );
+                        break;
+
+                    case ASSIGN_DEREF:
                         break;
 
                     case ASSIGN_ADD:
                     case ASSIGN_SUB:
                     case ASSIGN_MUL:
                     case ASSIGN_DIV:
-                        if (!ty_is_numeric(sym->ty))
+                        if (!ty_is_numeric(lhs_ty))
                         {
                             Diag d = {
                                 .stage       = DIAG_TYPE,
                                 .primary     = node->span,
                                 .primary_msg = "arithmetic compound assignment "
                                                "requires a numeric target",
-                                .found       = ty_name(sym->ty),
+                                .found       = ty_name(lhs_ty),
                                 .expected    = "integer or float type",
                             };
                             diag_emit(&d);
@@ -2262,9 +2583,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         }
                         check_init_type(
                             node->rhs->span,
-                            sym->span,
-                            "variable declared here",
-                            sym->ty,
+                            decl_sp,
+                            decl_msg,
+                            lhs_ty,
                             node->rhs,
                             "type mismatch in compound assignment"
                         );
@@ -2274,7 +2595,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     case ASSIGN_BITAND:
                     case ASSIGN_BITXOR:
                     case ASSIGN_BITOR:
-                        if (!ty_is_integer(sym->ty))
+                        if (!ty_is_integer(lhs_ty))
                         {
                             Diag d = {
                                 .stage       = DIAG_TYPE,
@@ -2282,7 +2603,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                                 .primary_msg = "modulo/bitwise compound "
                                                "assignment requires an integer "
                                                "target",
-                                .found       = ty_name(sym->ty),
+                                .found       = ty_name(lhs_ty),
                                 .expected    = "integer type",
                             };
                             diag_emit(&d);
@@ -2293,9 +2614,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         }
                         check_init_type(
                             node->rhs->span,
-                            sym->span,
-                            "variable declared here",
-                            sym->ty,
+                            decl_sp,
+                            decl_msg,
+                            lhs_ty,
                             node->rhs,
                             "type mismatch in compound assignment"
                         );
@@ -2303,25 +2624,25 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                     case ASSIGN_SHL:
                     case ASSIGN_SHR:
-                        if (!ty_is_integer(sym->ty) || !ty_is_integer(rhs_ty))
+                        if (!ty_is_integer(lhs_ty) || !ty_is_integer(rhs_ty))
                         {
                             Diag d = {
                                 .stage       = DIAG_TYPE,
                                 .primary     = node->span,
                                 .primary_msg = "shift compound assignment "
                                                "requires integer operands",
-                                .found       = !ty_is_integer(sym->ty)
-                                                   ? ty_name(sym->ty)
+                                .found       = !ty_is_integer(lhs_ty)
+                                                   ? ty_name(lhs_ty)
                                                    : ty_name(rhs_ty),
                                 .expected    = "integer type",
                             };
                             diag_emit(&d);
                         }
-                        check_shift_count(sym->ty, node->rhs);
+                        check_shift_count(lhs_ty, node->rhs);
                         break;
                 }
 
-                node->ty = sym->ty;
+                node->ty = lhs_ty;
                 break;
             }
 
@@ -2729,10 +3050,14 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     Node *decl = entry->decl;
     Type *ty   = nullptr;
 
-    if (decl->annot_type.len > 0)
+    if (decl->type_expr != nullptr)
     {
-        Span ty_sp = decl->annot_span.len > 0 ? decl->annot_span : decl->span;
-        ty = resolve_type_name(decl->annot_type, ty_sp, "unknown type", false);
+        ty = resolve_type_expr(
+            ctx->arena,
+            decl->type_expr,
+            "unknown type",
+            false
+        );
     }
 
     if (decl->init == nullptr)
@@ -2884,15 +3209,15 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
         diag_emit(&d);
     }
 
-    if (fn->ret_type.len == 0)
+    if (fn->ret_type_expr == nullptr)
     {
         fn->ret_ty = &ty_void;
     }
     else
     {
-        fn->ret_ty = resolve_type_name(
-            fn->ret_type,
-            fn->span,
+        fn->ret_ty = resolve_type_expr(
+            ctx->arena,
+            fn->ret_type_expr,
             "unknown return type",
             true
         );
@@ -2900,9 +3225,9 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
 
     for (Param *p = fn->params; p != nullptr; p = p->next)
     {
-        p->ty = resolve_type_name(
-            p->type_name,
-            p->span,
+        p->ty = resolve_type_expr(
+            ctx->arena,
+            p->type_expr,
             "unknown parameter type",
             false
         );
