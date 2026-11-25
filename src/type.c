@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "type.h"
 #include "str.h"
+#include "type.h"
 #endif
 
 // === singleton definitions ===
@@ -57,7 +57,9 @@ usize ty_size(const Type *ty)
         case TY_USIZE:
             return sizeof(usize);
         case TY_CSTR:
-            return sizeof(const char *);
+        case TY_PTR:
+        case TY_REF:
+            return sizeof(void *);
         default:
             return 0;
     }
@@ -153,11 +155,44 @@ const char *ty_name(const Type *ty)
             return "c_str";
         case TY_NULL:
             return "nullptr";
+        case TY_PTR:
+        case TY_REF:
+            return ty->name != nullptr ? ty->name : "<ptr>";
         case TY_ERROR:
             return "<error>";
         default:
             return "<unknown>";
     }
+}
+
+static Type *
+ty_make_indirection(Arena *arena, TypeKind kind, Type *base, bool is_mut)
+{
+    StrBuilder sb = sb_init(arena);
+    sb_append_char(&sb, kind == TY_PTR ? '*' : '&');
+    if (is_mut)
+    {
+        sb_append_cstr(&sb, "mut ");
+    }
+    sb_append_cstr(&sb, ty_name(base));
+    const char *name = sb_to_cstr(&sb);
+
+    Type *ty   = arena_push(arena, Type);
+    ty->kind   = kind;
+    ty->is_mut = is_mut;
+    ty->base   = base;
+    ty->name   = name;
+    return ty;
+}
+
+Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut)
+{
+    return ty_make_indirection(arena, TY_PTR, base, is_mut);
+}
+
+Type *ty_make_ref(Arena *arena, Type *base, bool is_mut)
+{
+    return ty_make_indirection(arena, TY_REF, base, is_mut);
 }
 
 Type *ty_from_name(Str name)
