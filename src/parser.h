@@ -34,6 +34,7 @@ typedef enum
     ND_NEG,    // -x
     ND_NOT,    // !x
     ND_BITNOT, // ~x
+    ND_ADDR,   // &x, &mut x, &raw x, &raw mut x
 
     // Literals
     ND_NUM,   // Integer literal
@@ -44,9 +45,11 @@ typedef enum
     ND_NULL,  // nullptr
 
     // Postfix & builtins
-    ND_FIELD,   // expr.ident
-    ND_CALL,    // expr(arg1, arg2, ...)
-    ND_BUILTIN, // @prelude(...)
+    ND_FIELD,     // expr.ident
+    ND_CALL,      // expr(arg1, arg2, ...)
+    ND_BUILTIN,   // @prelude(...)
+    ND_DEREF_PTR, // expr.*
+    ND_DEREF_REF, // expr.&
 
     // Names & storage
     ND_IDENT,    // Variable / identifier reference
@@ -71,6 +74,7 @@ typedef enum
 typedef enum
 {
     ASSIGN_PLAIN = 0, // =
+    ASSIGN_DEREF,     // .= (write-through for *mut T / &mut T)
     ASSIGN_ADD,       // +=
     ASSIGN_SUB,       // -=
     ASSIGN_MUL,       // *=
@@ -82,6 +86,24 @@ typedef enum
     ASSIGN_BITXOR,    // ^=
     ASSIGN_BITOR,     // |=
 } AssignOp;
+
+typedef enum
+{
+    TYE_NAME = 0, // Primitive or named type (e.g. i32, str, void)
+    TYE_PTR,      // *T or *mut T
+    TYE_REF,      // &T or &mut T
+} TypeExprKind;
+
+typedef struct TypeExpr TypeExpr;
+
+struct TypeExpr
+{
+    TypeExprKind kind;
+    bool         is_mut; // true for *mut T / &mut T
+    Str          name;   // For TYE_NAME
+    TypeExpr    *inner;  // For TYE_PTR / TYE_REF
+    Span         span;
+};
 
 typedef enum
 {
@@ -115,15 +137,16 @@ struct Node
     Node *then_branch; // Then block for ND_IF
     Node *else_branch; // Optional else block or chained ND_IF
 
-    i64    val;        // Value if kind == ND_NUM or ND_CHAR
-    double fval;       // Value if kind == ND_FLOAT
-    Str    str;        // Value if kind == ND_STR
-    Str    name;       // Identifier / field / range capture name
-    Str    annot_type; // Explicit type annotation (empty if inferred)
+    i64       val;       // Value if kind == ND_NUM or ND_CHAR
+    double    fval;      // Value if kind == ND_FLOAT
+    Str       str;       // Value if kind == ND_STR
+    Str       name;      // Identifier / field / range capture name
+    TypeExpr *type_expr; // Explicit type annotation or builtin type argument
 
     bool bool_val;     // Value if kind == ND_BOOL
-    bool is_mut;       // true for `mut` declarations
+    bool is_mut;       // true for `mut` declarations and `&mut`/`&raw mut`
     bool is_const;     // true for `const` declarations
+    bool is_raw;       // true for `&raw` / `&raw mut` in ND_ADDR
     bool is_inclusive; // true for `..=` in ND_FOR_RANGE
     bool is_default;   // true for `else =>` arm in ND_CASE
     bool has_break; // true if any `break;` targets this loop (filled by sema)
@@ -141,24 +164,24 @@ typedef struct Param Param;
 
 struct Param
 {
-    Param *next;
-    Str    name;
-    Str    type_name;
-    Type  *ty;
-    Span   span;
+    Param    *next;
+    Str       name;
+    TypeExpr *type_expr;
+    Type     *ty;
+    Span      span;
 };
 
 typedef struct Proc Proc;
 
 struct Proc
 {
-    Proc  *next;     // Next procedure in translation unit
-    Str    name;     // Procedure name
-    Param *params;   // Parameter list
-    Str    ret_type; // Return type name (as written)
-    Type  *ret_ty;   // Resolved return type (filled by sema)
-    Node  *body;     // ND_BLOCK body
-    Span   span;     // Source span of the procedure
+    Proc     *next;          // Next procedure in translation unit
+    Str       name;          // Procedure name
+    Param    *params;        // Parameter list
+    TypeExpr *ret_type_expr; // Return type AST (nullptr if omitted -> void)
+    Type     *ret_ty;        // Resolved return type (filled by sema)
+    Node     *body;          // ND_BLOCK body
+    Span      span;          // Source span of the procedure
 };
 
 typedef struct
