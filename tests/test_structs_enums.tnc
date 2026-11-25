@@ -1,0 +1,160 @@
+type Byte = u8;
+type PairPtr = *mut Pair;
+type AliasVec = Vec2;
+
+enum Color
+{
+    Red,
+    Green,
+    Blue = 10,
+    Alpha,
+}
+
+enum OpCode: u8
+{
+    Nop,
+    Add,
+    Sub,
+    Halt = 255,
+}
+
+struct Vec2
+{
+    x: f32;
+    y: f32;
+}
+
+struct Rect
+{
+    origin: Vec2;
+    size: AliasVec;
+}
+
+struct Pair
+{
+    key: i32;
+    next: PairPtr;
+}
+
+struct RefBox
+{
+    target: &mut i32;
+}
+
+proc make_vec(x: f32, y: f32): Vec2
+{
+    return .{ x: x, y: y };
+}
+
+proc add_vec(a: Vec2, b: Vec2): Vec2
+{
+    return .{ x: a.x + b.x, y: a.y + b.y };
+}
+
+proc scale_vec(v: &mut Vec2, factor: f32): void
+{
+    v.&.x *= factor;
+    v.&.y *= factor;
+}
+
+proc default_color(): Color
+{
+    return .Green;
+}
+
+proc color_code(c: Color): i32
+{
+    switch c
+    {
+        .Red => return 1;
+        .Green => return 2;
+        .Blue, .Alpha => return 3;
+    }
+    return 0;
+}
+
+proc is_halt(op: OpCode): bool
+{
+    switch op
+    {
+        OpCode.Halt => return true;
+        else => return false;
+    }
+}
+
+proc main(): c_int
+{
+    // 1. Explicit, contextual, partial, and zero-init struct literals
+    let a = Vec2 { x: 1.5, y: 2.5 };
+    mut b: Vec2 = .{ x: 3.0 };
+    let z: Vec2 = .{};
+    let z2 = Vec2 {};
+
+    @assert(a.x == 1.5 and a.y == 2.5);
+    @assert(b.x == 3.0 and b.y == 0.0);
+    @assert(z.x == 0.0 and z.y == 0.0);
+    @assert(z2.x == 0.0 and z2.y == 0.0);
+
+    // 2. Value copy semantics (mutating copy does not affect original)
+    mut copy = a;
+    copy.x = 9.0;
+    @assert(a.x == 1.5 and copy.x == 9.0);
+
+    // 3. Nested structs, contextual literals in args/returns/assignments
+    mut r: Rect = .{
+        origin: .{ x: 1.0, y: 2.0 },
+        size: make_vec(10.0, 20.0),
+    };
+    @assert(r.origin.x == 1.0 and r.size.y == 20.0);
+
+    let sum = add_vec(r.origin, .{ x: 4.0, y: 3.0 });
+    @assert(sum.x == 5.0 and sum.y == 5.0);
+
+    r.origin = .{ x: 2.0, y: 4.0 };
+    scale_vec(&mut r.origin, 2.0);
+    @assert(r.origin.x == 4.0 and r.origin.y == 8.0);
+
+    // 4. Field address-of & explicit deref through pointers/references
+    let px: *mut f32 .= b.x;
+    px.* += 7.0;
+    @assert(b.x == 10.0);
+
+    let rb: &Vec2 .= b;
+    @assert(rb.&.x == 10.0);
+
+    // 5. Self-referential struct via pointer alias
+    mut tail = Pair { key: 20 };
+    mut head = Pair { key: 10, next: &raw mut tail };
+    @assert(head.next != nullptr);
+    @assert(head.next.*.key == 20);
+    head.next.*.key = 99;
+    @assert(tail.key == 99);
+
+    // 6. Struct containing a reference (explicitly initialized)
+    mut counter: i32 = 5;
+    let box = RefBox { target: &mut counter };
+    box.target.& += 10;
+    @assert(counter == 15);
+
+    // 7. Enums: scoped, contextual `.Variant`, backing types, casts, switch
+    let c1 = Color.Red;
+    let c2: Color = .Alpha;
+    let c3 = default_color();
+
+    @assert(c1 == .Red and .Red == c1);
+    @assert(c2 != .Blue);
+    @assert(@cast(i32, c1) == 0);
+    @assert(@cast(i32, Color.Blue) == 10);
+    @assert(@cast(i32, c2) == 11);
+    @assert(color_code(c1) == 1);
+    @assert(color_code(c3) == 2);
+    @assert(color_code(.Blue) == 3);
+
+    let op: OpCode = .Halt;
+    let raw_op: Byte = @cast(Byte, op);
+    @assert(@size_of(OpCode) == 1);
+    @assert(raw_op == 255);
+    @assert(is_halt(.Halt) and !is_halt(.Add));
+
+    return 0;
+}

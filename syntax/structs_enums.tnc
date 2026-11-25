@@ -1,0 +1,64 @@
+type Byte = u8;
+type NodePtr = *mut Node;
+
+enum TokenKind: u8
+{
+    Ident,
+    Number,
+    Eof = 99,
+    Error,
+}
+
+struct Vec2
+{
+    x: f32;
+    y: f32;
+}
+
+struct Node
+{
+    kind: TokenKind;
+    val: i32;
+    next: NodePtr;
+}
+
+proc make_vec(x: f32, y: f32): Vec2
+{
+    return .{ x: x, y: y };
+}
+
+proc translate(v: &mut Vec2, delta: Vec2): void
+{
+    v.&.x += delta.x;
+    v.&.y += delta.y;
+}
+
+proc is_end(k: TokenKind): bool
+{
+    switch k
+    {
+        .Eof, .Error => return true;
+        else => return false;
+    }
+}
+
+proc main(): c_int
+{
+    let a = make_vec(1.0, 2.0);
+    mut b: Vec2 = .{ x: 3.0 };
+    let z: Vec2 = .{};
+
+    translate(&mut b, .{ x: 1.0, y: 4.0 });
+
+    let r: &Vec2 .= b;
+    let n = Node { kind: .Ident, val: 42 };
+    let k: TokenKind = .Number;
+    let tag: Byte = @cast(Byte, k);
+
+    if a.x == 1.0 and r.&.y == 4.0 and z.x == 0.0 and n.next == nullptr and
+       tag == 1 and !is_end(n.kind)
+    {
+        return 0;
+    }
+    return 1;
+}

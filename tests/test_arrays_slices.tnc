@@ -1,0 +1,95 @@
+const N: usize = 4;
+
+struct Point
+{
+    x: i32;
+    y: i32;
+}
+
+proc sum_slice(xs: []i32): i32
+{
+    mut total: i32 = 0;
+    for xs -> v
+    {
+        total += v;
+    }
+    return total;
+}
+
+proc double_all(xs: []mut i32): void
+{
+    for 0..xs.len -> i
+    {
+        xs[i] *= 2;
+    }
+}
+
+proc make_arr(): [3]i32
+{
+    return [7, 8, 9];
+}
+
+proc main(): c_int
+{
+    // 1. Fixed arrays: literal, const length, zero-init, value copy
+    mut nums: [N]i32 = [10, 20, 30, 40];
+    let zeros: [4]i32 = .{};
+    @assert(nums.len == 4 and zeros.len == 4);
+    @assert(zeros[0] == 0 and zeros[3] == 0);
+
+    mut copy = nums;
+    copy[0] = 999;
+    @assert(nums[0] == 10 and copy[0] == 999);
+
+    let ret_arr = make_arr();
+    @assert(ret_arr[0] == 7 and ret_arr[2] == 9);
+
+    // 2. Iteration over fixed array (`for arr -> x`)
+    mut arr_sum: i32 = 0;
+    for nums -> v
+    {
+        arr_sum += v;
+    }
+    @assert(arr_sum == 100);
+
+    // 3. Slicing forms: [lo..hi], [..hi], [lo..], [..]
+    let s_mid: []i32 = nums[1..3];
+    let s_head: []i32 = nums[..2];
+    let s_tail: []i32 = nums[2..];
+    let s_all: []i32 = nums[..];
+
+    @assert(s_mid.len == 2 and s_mid[0] == 20 and s_mid[1] == 30);
+    @assert(s_head.len == 2 and sum_slice(s_head) == 30);
+    @assert(s_tail.len == 2 and sum_slice(s_tail) == 70);
+    @assert(s_all.len == 4 and sum_slice(s_all) == 100);
+
+    // Sub-slicing a slice
+    let sub: []i32 = s_all[1..4];
+    @assert(sub.len == 3 and sum_slice(sub) == 90);
+
+    // 4. Mutable slice + implicit []mut T -> []T downgrade
+    let mslice: []mut i32 = nums[1..3];
+    double_all(mslice);
+    @assert(nums[0] == 10 and nums[1] == 40 and nums[2] == 60 and nums[3] == 40);
+    @assert(sum_slice(mslice) == 100);
+
+    // 5. Raw pointer access (.ptr)
+    let p: *i32 = s_mid.ptr;
+    let mp: *mut i32 = mslice.ptr;
+    @assert(p != nullptr and p.* == 40);
+    mp.* = 45;
+    @assert(nums[1] == 45);
+
+    // 6. Array of structs (zero-init + field mutation)
+    mut pts: [2]Point = .{};
+    pts[0] = .{ x: 3, y: 4 };
+    pts[1].x = 9;
+    @assert(pts[0].x == 3 and pts[0].y == 4);
+    @assert(pts[1].x == 9 and pts[1].y == 0);
+
+    // 7. `str` byte indexing
+    let word: str = "Tinoc";
+    @assert(word[0] == 'T' and word[4] == 'c');
+
+    return 0;
+}
