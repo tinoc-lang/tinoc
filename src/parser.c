@@ -284,12 +284,12 @@ static bool match_assign_op(const Token *tok, AssignOp *out_op)
         const char *text;
         AssignOp    op;
     } OPS[] = {
-        { "=", ASSIGN_PLAIN },   { "+=", ASSIGN_ADD },
-        { "-=", ASSIGN_SUB },    { "*=", ASSIGN_MUL },
-        { "/=", ASSIGN_DIV },    { "%=", ASSIGN_MOD },
-        { "<<=", ASSIGN_SHL },   { ">>=", ASSIGN_SHR },
-        { "&=", ASSIGN_BITAND }, { "^=", ASSIGN_BITXOR },
-        { "|=", ASSIGN_BITOR },
+        { "=", ASSIGN_PLAIN },   { ".=", ASSIGN_DEREF },
+        { "+=", ASSIGN_ADD },    { "-=", ASSIGN_SUB },
+        { "*=", ASSIGN_MUL },    { "/=", ASSIGN_DIV },
+        { "%=", ASSIGN_MOD },    { "<<=", ASSIGN_SHL },
+        { ">>=", ASSIGN_SHR },   { "&=", ASSIGN_BITAND },
+        { "^=", ASSIGN_BITXOR }, { "|=", ASSIGN_BITOR },
     };
 
     if (tok->kind != TK_PUNCT)
