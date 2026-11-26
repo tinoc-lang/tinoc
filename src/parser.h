@@ -37,12 +37,15 @@ typedef enum
     ND_ADDR,   // &x, &mut x, &raw x, &raw mut x
 
     // Literals
-    ND_NUM,   // Integer literal
-    ND_FLOAT, // Floating-point literal
-    ND_CHAR,  // Character literal
-    ND_STR,   // String literal
-    ND_BOOL,  // Boolean literal (true / false)
-    ND_NULL,  // nullptr
+    ND_NUM,        // Integer literal
+    ND_FLOAT,      // Floating-point literal
+    ND_CHAR,       // Character literal
+    ND_STR,        // String literal
+    ND_BOOL,       // Boolean literal (true / false)
+    ND_NULL,       // nullptr
+    ND_STRUCT_LIT, // TypeName { .f = e, ... } or .{ .f = e, ... }
+    ND_FIELD_INIT, // .f = expr inside ND_STRUCT_LIT
+    ND_ENUM_LIT,   // .Variant (contextual) or resolved EnumName.Variant
 
     // Postfix & builtins
     ND_FIELD,     // expr.ident
@@ -183,8 +186,65 @@ struct Proc
     Span      span;          // Source span of the procedure
 };
 
+typedef struct FieldDecl FieldDecl;
+
+struct FieldDecl
+{
+    FieldDecl *next;
+    Str        name;
+    TypeExpr  *type_expr;
+    Span       span;
+};
+
+typedef struct StructDecl StructDecl;
+
+struct StructDecl
+{
+    StructDecl *next;
+    Str         name;
+    FieldDecl  *fields;
+    Type       *ty; // Resolved TY_STRUCT (filled by sema)
+    Span        span;
+};
+
+typedef struct VariantDecl VariantDecl;
+
+struct VariantDecl
+{
+    VariantDecl *next;
+    Str          name;
+    Node        *init; // Optional explicit integer value expression
+    Span         span;
+};
+
+typedef struct EnumDecl EnumDecl;
+
+struct EnumDecl
+{
+    EnumDecl *next;
+    Str       name;
+    TypeExpr *backing_type; // Optional explicit integer type (nullptr -> i32)
+    VariantDecl *variants;
+    Type        *ty; // Resolved TY_ENUM (filled by sema)
+    Span         span;
+};
+
+typedef struct TypeAliasDecl TypeAliasDecl;
+
+struct TypeAliasDecl
+{
+    TypeAliasDecl *next;
+    Str            name;
+    TypeExpr      *target;
+    Span           span;
+};
+
 typedef struct
 {
+    TypeAliasDecl *aliases; // Top-level `type Name = ...;` declarations
+    EnumDecl      *enums;   // Top-level `enum Name { ... }` declarations
+    StructDecl
+         *structs; // Top-level `struct Name { ... }` (topo-sorted by sema)
     Node *globals; // Top-level `const` and `mut` declarations (ND_VAR_DECL)
     Proc *procs;   // Top-level procedure definitions
 } Program;

@@ -60,6 +60,8 @@ usize ty_size(const Type *ty)
         case TY_PTR:
         case TY_REF:
             return sizeof(void *);
+        case TY_ENUM:
+            return ty_size(ty->base);
         default:
             return 0;
     }
@@ -157,7 +159,10 @@ const char *ty_name(const Type *ty)
             return "nullptr";
         case TY_PTR:
         case TY_REF:
-            return ty->name != nullptr ? ty->name : "<ptr>";
+        case TY_STRUCT:
+        case TY_ENUM:
+            return ty->name != nullptr ? ty->name : "<type>";
+
         case TY_ERROR:
             return "<error>";
         default:
@@ -193,6 +198,62 @@ Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut)
 Type *ty_make_ref(Arena *arena, Type *base, bool is_mut)
 {
     return ty_make_indirection(arena, TY_REF, base, is_mut);
+}
+
+static const char *copy_str_cstr(Arena *arena, Str name)
+{
+    StrBuilder sb = sb_init(arena);
+    sb_append_str(&sb, name);
+    return sb_to_cstr(&sb, arena);
+}
+
+Type *ty_make_struct(Arena *arena, Str name)
+{
+    Type *ty = arena_push(arena, Type);
+    ty->kind = TY_STRUCT;
+    ty->name = copy_str_cstr(arena, name);
+    return ty;
+}
+
+Type *ty_make_enum(Arena *arena, Str name, Type *backing)
+{
+    Type *ty = arena_push(arena, Type);
+    ty->kind = TY_ENUM;
+    ty->base = backing;
+    ty->name = copy_str_cstr(arena, name);
+    return ty;
+}
+
+const StructField *ty_find_field(const Type *ty, Str name)
+{
+    if (ty == nullptr || ty->kind != TY_STRUCT)
+    {
+        return nullptr;
+    }
+    for (const StructField *f = ty->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq(f->name, name))
+        {
+            return f;
+        }
+    }
+    return nullptr;
+}
+
+const EnumVariant *ty_find_variant(const Type *ty, Str name)
+{
+    if (ty == nullptr || ty->kind != TY_ENUM)
+    {
+        return nullptr;
+    }
+    for (const EnumVariant *v = ty->variants; v != nullptr; v = v->next)
+    {
+        if (str_eq(v->name, name))
+        {
+            return v;
+        }
+    }
+    return nullptr;
 }
 
 Type *ty_from_name(Str name)

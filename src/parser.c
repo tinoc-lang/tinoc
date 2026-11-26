@@ -4,9 +4,21 @@
 #include "str.h"
 #endif
 
+static bool g_no_struct_lit = false;
+
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok);
 static Node *stmt(Arena *arena, Token **rest, Token *tok);
 static Node *expr(Arena *arena, Token **rest, Token *tok);
+
+static Node *expr_no_struct(Arena *arena, Token **rest, Token *tok)
+{
+    bool saved      = g_no_struct_lit;
+    g_no_struct_lit = true;
+    Node *node      = expr(arena, rest, tok);
+    g_no_struct_lit = saved;
+    return node;
+}
+
 static Node *log_or(Arena *arena, Token **rest, Token *tok);
 static Node *log_and(Arena *arena, Token **rest, Token *tok);
 static Node *equality(Arena *arena, Token **rest, Token *tok);
@@ -376,7 +388,7 @@ static Node *if_stmt(Arena *arena, Token **rest, Token *tok)
 
     Node *node        = new_node(arena, ND_IF);
     node->span        = start_sp;
-    node->cond        = expr(arena, &tok, tok);
+    node->cond        = expr_no_struct(arena, &tok, tok);
     node->then_branch = compound_stmt(arena, &tok, tok);
 
     if (equal(tok, "else"))
@@ -404,7 +416,7 @@ static Node *while_stmt(Arena *arena, Token **rest, Token *tok)
 
     Node *node = new_node(arena, ND_WHILE);
     node->span = start_sp;
-    node->cond = expr(arena, &tok, tok);
+    node->cond = expr_no_struct(arena, &tok, tok);
     node->body = compound_stmt(arena, &tok, tok);
 
     *rest = tok;
@@ -524,7 +536,10 @@ static Node *for_stmt(Arena *arena, Token **rest, Token *tok)
 
     if (!equal(tok, "{"))
     {
-        node->step = assign_or_expr(arena, &tok, tok);
+        bool saved      = g_no_struct_lit;
+        g_no_struct_lit = true;
+        node->step      = assign_or_expr(arena, &tok, tok);
+        g_no_struct_lit = saved;
     }
 
     node->body = compound_stmt(arena, &tok, tok);
@@ -541,7 +556,7 @@ static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
 
     Node *node = new_node(arena, ND_SWITCH);
     node->span = start_sp;
-    node->cond = expr(arena, &tok, tok);
+    node->cond = expr_no_struct(arena, &tok, tok);
 
     tok = expect_punct(tok, "{");
 
@@ -1327,8 +1342,69 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
     return node;
 }
 
-// primary = "@" builtin | "(" expr ")" | num | char | str | "true" | "false" |
-// "nullptr" | ident
+// Parses `{ (.field = expr (, .field = expr)* ,?)? }` for struct literals.
+static Node *parse_struct_lit_fields(
+    Arena    *arena,
+    Token   **rest,
+    Token    *tok,
+    TypeExpr *type_expr,
+    Span      start_sp
+)
+{
+    tok = expect_punct(tok, "{");
+
+    bool saved      = g_no_struct_lit;
+    g_no_struct_lit = false;
+
+    Node  head = {};
+    Node *cur  = &head;
+
+    while (!equal(tok, "}"))
+    {
+        if (tok->kind == TK_EOF)
+        {
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '}' before end of file"
+            );
+        }
+
+        Span dot_sp = tok_span(tok);
+        tok         = expect_punct(tok, ".");
+        Str fname   = consume_ident(&tok, tok);
+        tok         = expect_punct(tok, "=");
+        Node *val   = expr(arena, &tok, tok);
+
+        Node *fi = new_node(arena, ND_FIELD_INIT);
+        fi->name = fname;
+        fi->lhs  = val;
+        fi->span = span_join(dot_sp, val->span);
+        cur = cur->next = fi;
+
+        if (!equal(tok, ","))
+        {
+            break;
+        }
+        tok = tok->next;
+    }
+
+    g_no_struct_lit = saved;
+
+    Span close_sp = tok_span(tok);
+    tok           = expect_punct(tok, "}");
+
+    Node *lit      = new_node(arena, ND_STRUCT_LIT);
+    lit->type_expr = type_expr;
+    lit->args      = head.next;
+    lit->span      = span_join(start_sp, close_sp);
+    *rest          = tok;
+    return lit;
+}
+
+// primary = "@" builtin | "(" expr ")" | ".{" ... "}" | "." ident
+//         | num | float | char | str | "true" | "false" | "nullptr"
+//         | ident ("{" ... "}")?
 static Node *primary(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "@"))
@@ -1338,9 +1414,36 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
     if (equal(tok, "("))
     {
-        Node *node = expr(arena, &tok, tok->next);
-        *rest      = expect_punct(tok, ")");
+        bool saved      = g_no_struct_lit;
+        g_no_struct_lit = false;
+        Node *node      = expr(arena, &tok, tok->next);
+        g_no_struct_lit = saved;
+        *rest           = expect_punct(tok, ")");
         return node;
+    }
+
+    if (equal(tok, "."))
+    {
+        Span dot_sp = tok_span(tok);
+        if (equal(tok->next, "{"))
+        {
+            return parse_struct_lit_fields(
+                arena,
+                rest,
+                tok->next,
+                nullptr,
+                dot_sp
+            );
+        }
+        if (tok->next->kind == TK_IDENT)
+        {
+            Token *var_tok = tok->next;
+            Node  *node    = new_node(arena, ND_ENUM_LIT);
+            node->name     = tok_str(var_tok);
+            node->span     = span_join(dot_sp, tok_span(var_tok));
+            *rest          = var_tok->next;
+            return node;
+        }
     }
 
     if (tok->kind == TK_NUM)
@@ -1401,6 +1504,16 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
     if (tok->kind == TK_IDENT)
     {
+        if (!g_no_struct_lit && equal(tok->next, "{"))
+        {
+            Span      sp = tok_span(tok);
+            TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+            te->kind     = TYE_NAME;
+            te->name     = tok_str(tok);
+            te->span     = sp;
+            return parse_struct_lit_fields(arena, rest, tok->next, te, sp);
+        }
+
         Node *node = new_node(arena, ND_IDENT);
         node->name = tok_str(tok);
         node->span = tok_span(tok);
@@ -1506,8 +1619,151 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     return fn;
 }
 
+// struct_decl = "struct" ident "{" (ident ":" type_expr ";")* "}"
+static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "struct");
+
+    Token *name_tok = tok;
+    Str    name     = consume_ident(&tok, tok);
+    tok             = expect_punct(tok, "{");
+
+    FieldDecl  fhead = {};
+    FieldDecl *fcur  = &fhead;
+
+    while (!equal(tok, "}"))
+    {
+        if (tok->kind == TK_EOF)
+        {
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '}' before end of file"
+            );
+        }
+
+        Span fsp      = tok_span(tok);
+        Str  fnm      = consume_ident(&tok, tok);
+        tok           = expect_punct(tok, ":");
+        TypeExpr *fte = parse_type_expr(arena, &tok, tok);
+        tok           = expect_punct(tok, ";");
+
+        FieldDecl *f = arena_push_array(arena, FieldDecl, 1);
+        f->name      = fnm;
+        f->type_expr = fte;
+        f->span      = span_join(fsp, fte->span);
+        fcur = fcur->next = f;
+    }
+
+    tok = expect_punct(tok, "}");
+
+    StructDecl *sd = arena_push_array(arena, StructDecl, 1);
+    sd->name       = name;
+    sd->fields     = fhead.next;
+    sd->span       = span_join(start_sp, tok_span(name_tok));
+    *rest          = tok;
+    return sd;
+}
+
+// enum_decl = "enum" ident (":" type_expr)?
+//             "{" (ident ("=" expr)? ("," ident ("=" expr)?)* ","?)? "}"
+static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "enum");
+
+    Token *name_tok = tok;
+    Str    name     = consume_ident(&tok, tok);
+
+    TypeExpr *backing = nullptr;
+    if (equal(tok, ":"))
+    {
+        tok     = tok->next;
+        backing = parse_type_expr(arena, &tok, tok);
+    }
+
+    tok = expect_punct(tok, "{");
+
+    VariantDecl  vhead = {};
+    VariantDecl *vcur  = &vhead;
+
+    while (!equal(tok, "}"))
+    {
+        if (tok->kind == TK_EOF)
+        {
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '}' before end of file"
+            );
+        }
+
+        Span  vsp  = tok_span(tok);
+        Str   vnm  = consume_ident(&tok, tok);
+        Node *init = nullptr;
+        if (equal(tok, "="))
+        {
+            tok  = tok->next;
+            init = expr(arena, &tok, tok);
+        }
+
+        VariantDecl *v = arena_push_array(arena, VariantDecl, 1);
+        v->name        = vnm;
+        v->init        = init;
+        v->span        = init != nullptr ? span_join(vsp, init->span) : vsp;
+        vcur = vcur->next = v;
+
+        if (!equal(tok, ","))
+        {
+            break;
+        }
+        tok = tok->next;
+    }
+
+    tok = expect_punct(tok, "}");
+
+    EnumDecl *ed     = arena_push_array(arena, EnumDecl, 1);
+    ed->name         = name;
+    ed->backing_type = backing;
+    ed->variants     = vhead.next;
+    ed->span         = span_join(start_sp, tok_span(name_tok));
+    *rest            = tok;
+    return ed;
+}
+
+// type_alias_decl = "type" ident "=" type_expr ";"
+static TypeAliasDecl *type_alias_decl(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "type");
+
+    Str name         = consume_ident(&tok, tok);
+    tok              = expect_punct(tok, "=");
+    TypeExpr *target = parse_type_expr(arena, &tok, tok);
+    tok              = expect_punct(tok, ";");
+
+    TypeAliasDecl *td = arena_push_array(arena, TypeAliasDecl, 1);
+    td->name          = name;
+    td->target        = target;
+    td->span          = span_join(start_sp, target->span);
+    *rest             = tok;
+    return td;
+}
+
 Program parse(Arena *arena, Token *tok)
 {
+    g_no_struct_lit = false;
+
+    TypeAliasDecl  ahead = {};
+    TypeAliasDecl *acur  = &ahead;
+
+    EnumDecl  ehead = {};
+    EnumDecl *ecur  = &ehead;
+
+    StructDecl  shead = {};
+    StructDecl *scur  = &shead;
+
     Node  ghead = {};
     Node *gcur  = &ghead;
 
@@ -1519,6 +1775,24 @@ Program parse(Arena *arena, Token *tok)
         if (equal(tok, "proc"))
         {
             pcur = pcur->next = proc_def(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(tok, "struct"))
+        {
+            scur = scur->next = struct_decl(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(tok, "enum"))
+        {
+            ecur = ecur->next = enum_decl(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(tok, "type"))
+        {
+            acur = acur->next = type_alias_decl(arena, &tok, tok);
             continue;
         }
 
@@ -1535,7 +1809,8 @@ Program parse(Arena *arena, Token *tok)
                 .primary     = tok_span(tok),
                 .primary_msg = "'let' is only allowed inside procedures",
                 .found       = "'let'",
-                .expected    = "'const', 'mut', or 'proc'",
+                .expected    = "'proc', 'struct', 'enum', 'type', 'const', "
+                               "or 'mut'",
                 .note = "use 'const' for compile-time globals or 'mut' for "
                         "mutable globals",
             };
@@ -1567,13 +1842,17 @@ Program parse(Arena *arena, Token *tok)
             .primary     = tok_span(tok),
             .primary_msg = "unexpected token at file scope",
             .found       = found_buf,
-            .expected    = "'proc', 'const', or 'mut'",
+            .expected    = "'proc', 'struct', 'enum', 'type', 'const', or "
+                           "'mut'",
             .help        = help,
         };
         diag_emit(&d);
     }
 
     return (Program){
+        .aliases = ahead.next,
+        .enums   = ehead.next,
+        .structs = shead.next,
         .globals = ghead.next,
         .procs   = phead.next,
     };
