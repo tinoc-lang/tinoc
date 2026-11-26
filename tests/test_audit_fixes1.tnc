@@ -1,12 +1,12 @@
-proc int(struct: i32): i32
+proc int(union: i32): i32
 {
-    let default: i32 = +struct;
+    let default: i32 = +union;
     return default + 1;
 }
 
 proc main(): c_int
 {
-    // Bug 1: same-type @cast on str (must not emit illegal C struct cast)
+    // Bug 1: same-type @cast on str (must not emit illegal C union cast)
     let s: str = @cast(str, "hello");
     @assert(s == "hello");
 
@@ -14,7 +14,7 @@ proc main(): c_int
     let raw: str = "\0a\x01beef";
     @assert(raw.len == 7);
 
-    // Bug 5: C23 keyword identifiers (int, struct, default, auto)
+    // Bug 5: C23 keyword identifiers (int, union, default, auto)
     let auto: i32 = int(41);
     @assert(auto == 42);
 

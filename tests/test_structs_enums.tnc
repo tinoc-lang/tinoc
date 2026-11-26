@@ -48,7 +48,7 @@ proc make_vec(x: f32, y: f32): Vec2
 
 proc add_vec(a: Vec2, b: Vec2): Vec2
 {
-    return .{ x: a.x + b.x, y: a.y + b.y };
+    return .{ .x = a.x + b.x, .y = a.y + b.y };
 }
 
 proc scale_vec(v: &mut Vec2, factor: f32): void
@@ -85,8 +85,8 @@ proc is_halt(op: OpCode): bool
 proc main(): c_int
 {
     // 1. Explicit, contextual, partial, and zero-init struct literals
-    let a = Vec2 { x: 1.5, y: 2.5 };
-    mut b: Vec2 = .{ x: 3.0 };
+    let a = Vec2 { .x = 1.5, .y = 2.5 };
+    mut b: Vec2 = .{ .x = 3.0 };
     let z: Vec2 = .{};
     let z2 = Vec2 {};
 
@@ -102,15 +102,15 @@ proc main(): c_int
 
     // 3. Nested structs, contextual literals in args/returns/assignments
     mut r: Rect = .{
-        origin: .{ x: 1.0, y: 2.0 },
-        size: make_vec(10.0, 20.0),
+        .origin = .{ .x = 1.0, .y = 2.0 },
+        .size = make_vec(10.0, 20.0),
     };
     @assert(r.origin.x == 1.0 and r.size.y == 20.0);
 
-    let sum = add_vec(r.origin, .{ x: 4.0, y: 3.0 });
+    let sum = add_vec(r.origin, .{ .x = 4.0, .y = 3.0 });
     @assert(sum.x == 5.0 and sum.y == 5.0);
 
-    r.origin = .{ x: 2.0, y: 4.0 };
+    r.origin = .{ .x = 2.0, .y = 4.0 };
     scale_vec(&mut r.origin, 2.0);
     @assert(r.origin.x == 4.0 and r.origin.y == 8.0);
 
@@ -123,8 +123,8 @@ proc main(): c_int
     @assert(rb.&.x == 10.0);
 
     // 5. Self-referential struct via pointer alias
-    mut tail = Pair { key: 20 };
-    mut head = Pair { key: 10, next: &raw mut tail };
+    mut tail = Pair { .key = 20 };
+    mut head = Pair { .key = 10, .next = &raw mut tail };
     @assert(head.next != nullptr);
     @assert(head.next.*.key == 20);
     head.next.*.key = 99;
@@ -132,7 +132,7 @@ proc main(): c_int
 
     // 6. Struct containing a reference (explicitly initialized)
     mut counter: i32 = 5;
-    let box = RefBox { target: &mut counter };
+    let box = RefBox { .target = &mut counter };
     box.target.& += 10;
     @assert(counter == 15);
 

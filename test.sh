@@ -107,6 +107,8 @@ run_pass_test "syntax/primitives.tnc" 0
 run_pass_test "syntax/variables.tnc" 133
 run_pass_test "tests/test_control_flow.tnc" 0
 run_pass_test "tests/test_pointers_refs.tnc" 0
+run_pass_test "syntax/structs_enums.tnc" 0
+run_pass_test "tests/test_structs_enums.tnc" 0
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
@@ -160,6 +162,16 @@ run_fail_test "addr_sugar_temp" "proc main(): c_int { let r: &i32 .= 1 + 2; retu
 run_fail_test "addr_of_temp" "proc main(): c_int { let r = &(1 + 2); return 0; }"
 run_fail_test "deref_void_ptr" "proc main(): c_int { let x: i32 = 1; let p: *void = @cast(*void, &raw x); let v = p.*; return 0; }"
 run_fail_test "ref_to_void" "proc f(r: &void): void {} proc main(): c_int { return 0; }"
+run_fail_test "struct_unknown_field" "struct S { x: i32; } proc main(): c_int { let s = S { .y = 1 }; return 0; }"
+run_fail_test "struct_dup_field_init" "struct S { x: i32; } proc main(): c_int { let s = S { .x = 1, .x = 2 }; return 0; }"
+run_fail_test "struct_immut_field_assign" "struct S { x: i32; } proc main(): c_int { let s = S { .x = 1 }; s.x = 2; return 0; }"
+run_fail_test "struct_ref_zero_init" "struct R { p: &i32; } proc main(): c_int { let r: R = .{}; return 0; }"
+run_fail_test "struct_self_by_value" "struct Bad { next: Bad; } proc main(): c_int { return 0; }"
+run_fail_test "struct_anon_no_context" "proc main(): c_int { let x = .{ .a = 1 }; return 0; }"
+run_fail_test "enum_dup_variant" "enum E { A, A } proc main(): c_int { return 0; }"
+run_fail_test "enum_int_mix" "enum E { A, B } proc main(): c_int { let e = E.A; if e == 0 { return 1; } return 0; }"
+run_fail_test "enum_dot_no_context" "enum E { A } proc main(): c_int { let x = .A; return 0; }"
+run_fail_test "type_alias_cycle" "type A = B; type B = A; proc main(): c_int { return 0; }"
 
 run_diag_test() {
     name="$1"

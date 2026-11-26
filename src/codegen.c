@@ -130,6 +130,13 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
         return;
     }
 
+    if (ty->kind == TY_STRUCT || ty->kind == TY_ENUM)
+    {
+        Str nm = { .ptr = ty->name, .len = strlen(ty->name) };
+        gen_ident(sb, nm);
+        return;
+    }
+
     sb_append_str(sb, map_c_type_from_ty(ty));
 }
 
@@ -524,6 +531,42 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 sb_append_cstr(sb, "nullptr");
                 return;
             }
+        case ND_ENUM_LIT:
+            {
+                sb_append_cstr(sb, node->ty->name);
+                sb_append_char(sb, '_');
+                sb_append_str(sb, node->name);
+                return;
+            }
+        case ND_STRUCT_LIT:
+            {
+                sb_append_char(sb, '(');
+                gen_c_type(sb, node->ty);
+                sb_append_cstr(sb, "){");
+                if (node->args == nullptr)
+                {
+                    sb_append_char(sb, '0');
+                }
+                else
+                {
+                    sb_append_char(sb, ' ');
+                    for (const Node *fi = node->args; fi != nullptr;
+                         fi             = fi->next)
+                    {
+                        if (fi != node->args)
+                        {
+                            sb_append_cstr(sb, ", ");
+                        }
+                        sb_append_char(sb, '.');
+                        gen_ident(sb, fi->name);
+                        sb_append_cstr(sb, " = ");
+                        gen_expr_opt(sb, fi->lhs, false, in_const);
+                    }
+                    sb_append_char(sb, ' ');
+                }
+                sb_append_char(sb, '}');
+                return;
+            }
         case ND_IDENT:
             {
                 gen_ident(sb, node->name);
@@ -703,7 +746,7 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             {
                 gen_expr(sb, node->lhs);
                 sb_append_char(sb, '.');
-                sb_append_str(sb, node->name);
+                gen_ident(sb, node->name);
                 return;
             }
         case ND_CALL:
@@ -727,6 +770,7 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 return;
             }
 
+        case ND_FIELD_INIT:
         case ND_VAR_DECL:
         case ND_ASSIGN:
         case ND_RETURN:
@@ -777,6 +821,7 @@ static bool type_supports_c23_constexpr(const Type *ty)
         case TY_F32:
         case TY_F64:
         case TY_NULL:
+        case TY_ENUM:
             return true;
         default:
             return false;
@@ -836,6 +881,32 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
             sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
             sb_append_escaped_cstr(sb, node->init->str);
             sb_append_fmt(sb, ", .len = %zu }", (size_t)node->init->str.len);
+        }
+        else if (is_global && node->init->kind == ND_STRUCT_LIT)
+        {
+            sb_append_char(sb, '{');
+            if (node->init->args == nullptr)
+            {
+                sb_append_char(sb, '0');
+            }
+            else
+            {
+                sb_append_char(sb, ' ');
+                for (const Node *fi = node->init->args; fi != nullptr;
+                     fi             = fi->next)
+                {
+                    if (fi != node->init->args)
+                    {
+                        sb_append_cstr(sb, ", ");
+                    }
+                    sb_append_char(sb, '.');
+                    gen_ident(sb, fi->name);
+                    sb_append_cstr(sb, " = ");
+                    gen_expr_opt(sb, fi->lhs, false, true);
+                }
+                sb_append_char(sb, ' ');
+            }
+            sb_append_char(sb, '}');
         }
         else
         {
@@ -1494,6 +1565,79 @@ Str codegen(Arena *arena, const Program *prog)
                 sb_append_char(&sb, '\n');
                 break;
             }
+        }
+    }
+
+    // User-defined enums (C23 fixed underlying types)
+    if (prog->enums != nullptr)
+    {
+        for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
+        {
+            sb_append_cstr(&sb, "typedef enum : ");
+            gen_c_type(&sb, ed->ty->base);
+            sb_append_cstr(&sb, "\n{\n");
+            for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                 v                    = v->next)
+            {
+                sb_append_cstr(&sb, "    ");
+                sb_append_str(&sb, ed->name);
+                sb_append_char(&sb, '_');
+                sb_append_str(&sb, v->name);
+                if (ty_is_unsigned(ed->ty->base))
+                {
+                    sb_append_fmt(
+                        &sb,
+                        " = %lluULL,\n",
+                        (unsigned long long)(u64)v->val
+                    );
+                }
+                else
+                {
+                    sb_append_fmt(&sb, " = %lldLL,\n", (long long)v->val);
+                }
+            }
+            sb_append_cstr(&sb, "} ");
+            gen_ident(&sb, ed->name);
+            sb_append_cstr(&sb, ";\n\n");
+        }
+    }
+
+    // Forward declarations for all structs (enables self-referential pointers)
+    if (prog->structs != nullptr)
+    {
+        for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+        {
+            sb_append_cstr(&sb, "typedef struct ");
+            gen_ident(&sb, sd->name);
+            sb_append_char(&sb, ' ');
+            gen_ident(&sb, sd->name);
+            sb_append_cstr(&sb, ";\n");
+        }
+        sb_append_char(&sb, '\n');
+
+        // Struct definitions (already topologically sorted by sema)
+        for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+        {
+            sb_append_cstr(&sb, "struct ");
+            gen_ident(&sb, sd->name);
+            sb_append_cstr(&sb, "\n{\n");
+            if (sd->ty->fields == nullptr)
+            {
+                sb_append_cstr(&sb, "    uint8_t _tnc_empty;\n");
+            }
+            else
+            {
+                for (const StructField *sf = sd->ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    sb_append_cstr(&sb, "    ");
+                    gen_c_type(&sb, sf->ty);
+                    sb_append_char(&sb, ' ');
+                    gen_ident(&sb, sf->name);
+                    sb_append_cstr(&sb, ";\n");
+                }
+            }
+            sb_append_cstr(&sb, "};\n\n");
         }
     }
 
