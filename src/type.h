@@ -34,22 +34,43 @@ typedef enum
     TY_CSTR, // Null-terminated C string: const char *
     TY_NULL, // nullptr literal
 
-    // Compound indirection types
-    TY_PTR, // Raw nullable pointer: *T or *mut T
-    TY_REF, // Non-null reference: &T or &mut T
+    // Compound & user-defined types
+    TY_PTR,    // Raw nullable pointer: *T or *mut T
+    TY_REF,    // Non-null reference: &T or &mut T
+    TY_STRUCT, // User-defined value struct
+    TY_ENUM,   // User-defined integer-backed enum
 
     TY_ERROR, // Error recovery
     TY_COUNT,
 } TypeKind;
 
-typedef struct Type Type;
+typedef struct Type        Type;
+typedef struct StructField StructField;
+typedef struct EnumVariant EnumVariant;
+
+struct StructField
+{
+    StructField *next;
+    Str          name;
+    Type        *ty;
+};
+
+struct EnumVariant
+{
+    EnumVariant *next;
+    Str          name;
+    i64          val;
+};
 
 struct Type
 {
-    TypeKind    kind;
-    bool        is_mut; // true for *mut T / &mut T
-    Type       *base;   // Pointee / referent type for TY_PTR / TY_REF
-    const char *name;   // Cached printable name for compound types
+    TypeKind kind;
+    bool     is_mut;  // true for *mut T / &mut T
+    bool     has_ref; // true if TY_STRUCT (transitively) contains a &T field
+    Type    *base; // Pointee/referent (TY_PTR/TY_REF) or backing int (TY_ENUM)
+    const char  *name;     // Cached printable name for compound/user types
+    StructField *fields;   // Field list for TY_STRUCT
+    EnumVariant *variants; // Variant list for TY_ENUM
 };
 
 // === singleton types (immutable, process-wide) ===
@@ -173,6 +194,16 @@ NODISCARD static inline bool ty_is_ptr_or_ref(const Type *ty)
     return ty_is_ptr(ty) || ty_is_ref(ty);
 }
 
+NODISCARD static inline bool ty_is_struct(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_STRUCT;
+}
+
+NODISCARD static inline bool ty_is_enum(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_ENUM;
+}
+
 NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
 {
     if (a == nullptr || b == nullptr)
@@ -182,6 +213,10 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     if (a->kind != b->kind)
     {
         return false;
+    }
+    if (a->kind == TY_STRUCT || a->kind == TY_ENUM)
+    {
+        return a == b;
     }
     if (a->kind == TY_PTR || a->kind == TY_REF)
     {
@@ -204,6 +239,18 @@ NODISCARD Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut);
 
 // Constructs a non-null reference type (`&T` or `&mut T`) in `arena`.
 NODISCARD Type *ty_make_ref(Arena *arena, Type *base, bool is_mut);
+
+// Constructs a nominal struct type shell in `arena` (fields populated by sema).
+NODISCARD Type *ty_make_struct(Arena *arena, Str name);
+
+// Constructs a nominal enum type with backing integer type in `arena`.
+NODISCARD Type *ty_make_enum(Arena *arena, Str name, Type *backing);
+
+// Looks up a field on a TY_STRUCT type, returning nullptr if not found.
+NODISCARD const StructField *ty_find_field(const Type *ty, Str name);
+
+// Looks up a variant on a TY_ENUM type, returning nullptr if not found.
+NODISCARD const EnumVariant *ty_find_variant(const Type *ty, Str name);
 
 // Resolves a Tinoc type name (e.g. "i32", "f64", "str", "c_str") to a Type*.
 // Returns nullptr if unknown.

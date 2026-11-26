@@ -43,7 +43,7 @@ struct RefBox
 
 proc make_vec(x: f32, y: f32): Vec2
 {
-    return .{ x: x, y: y };
+    return .{ .x = x, .y = y };
 }
 
 proc add_vec(a: Vec2, b: Vec2): Vec2
