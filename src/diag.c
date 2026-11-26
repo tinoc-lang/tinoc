@@ -53,6 +53,8 @@ static const char *stage_name(DiagStage stage)
             return "TYPE";
         case DIAG_CODEGEN:
             return "CODEGEN";
+        case DIAG_BUILD:
+            return "BUILD";
     }
     return "ERROR";
 }

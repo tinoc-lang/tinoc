@@ -12,6 +12,7 @@
 
 // === compiler headers ===
 
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
@@ -20,6 +21,7 @@
 
 // === compiler modules ===
 
+#include "cli.c"     // NOLINT(bugprone-suspicious-include)
 #include "codegen.c" // NOLINT(bugprone-suspicious-include)
 #include "diag.c"    // NOLINT(bugprone-suspicious-include)
 #include "lexer.c"   // NOLINT(bugprone-suspicious-include)

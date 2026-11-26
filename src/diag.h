@@ -9,6 +9,7 @@ typedef enum
     DIAG_SEMA,
     DIAG_TYPE,
     DIAG_CODEGEN,
+    DIAG_BUILD,
 } DiagStage;
 
 typedef struct

@@ -1,0 +1,40 @@
+#pragma once
+
+#include "types.h"
+
+typedef enum
+{
+    CMD_EMIT = 0, // tinoc emit [file.tnc] [-o out.c] | tinoc <file.tnc> | -e
+    CMD_CHECK,    // tinoc check [file.tnc]
+    CMD_BUILD,    // tinoc build [file.tnc] [-o out]
+    CMD_RUN,      // tinoc run [file.tnc] [-- args...]
+    CMD_CLEAN,    // tinoc clean
+    CMD_HELP,     // tinoc help | --help | -h
+    CMD_VERSION,  // tinoc version | --version | -V
+} CliCmd;
+
+typedef enum
+{
+    PROF_DEBUG = 0, // -O0 -g
+    PROF_RELEASE,   // -O2 -DNDEBUG
+    PROF_FAST,      // -O3 -DNDEBUG
+} BuildProfile;
+
+typedef struct
+{
+    CliCmd       cmd;
+    BuildProfile profile;
+    const char  *input_path; // Source file path (auto-detected if omitted)
+    const char  *eval_code;  // Inline code from `-e <code>`
+    const char  *out_path;   // Explicit `-o <path>` (nullptr = default)
+    const char  *cc;         // C23 compiler override (`--cc`, $CC, or "clang")
+    bool         keep_c;     // Keep generated `.c` next to output binary
+    bool         no_cache;   // Bypass `.tinoc/` incremental cache
+    bool         verbose;    // Print exact backend command & stage timings
+    bool         quiet;      // Suppress non-error status output
+    int          run_argc;   // Arguments after `--` for `tinoc run`
+    char       **run_argv;
+} BuildPlan;
+
+// Entry point for the Tinoc CLI driver and zero-config build system.
+int tinoc_cli_main(int argc, char **argv);
