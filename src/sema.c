@@ -65,19 +65,47 @@ typedef struct
     bool  has_break;    // true if any `break;` targets this loop
 } LoopInfo;
 
+typedef enum
+{
+    TY_DECL_ALIAS = 0,
+    TY_DECL_ENUM,
+    TY_DECL_STRUCT,
+} TypeDeclKind;
+
+typedef struct TypeEntry TypeEntry;
+
+struct TypeEntry
+{
+    TypeDeclKind kind;
+    Str          name;
+    Span         span;
+    Type        *resolved; // Canonical Type* once resolved
+    ResolveState state;    // 3-state DFS for alias & by-value struct cycles
+
+    union
+    {
+        TypeAliasDecl *alias_decl;
+        EnumDecl      *enum_decl;
+        StructDecl    *struct_decl;
+    };
+};
+
 typedef struct
 {
     Arena *arena;
     Scope *global_scope; // Root scope holding all top-level globals
+    StrMap types;        // name -> TypeEntry*
     StrMap procs;        // name -> Proc*
     Proc
         *cur_proc; // Procedure currently being analyzed (nullptr at file scope)
-    LoopInfo loop_stack[MAX_LOOP_DEPTH];
-    u32      loop_depth;    // Active enclosing loop count for break/continue
-    u32      switch_depth;  // Active enclosing switch count
-    u32      next_label_id; // Counter for `goto` exit labels across switches
-    Node    *resolved_head; // Topologically sorted globals head
-    Node    *resolved_tail; // Topologically sorted globals tail
+    LoopInfo    loop_stack[MAX_LOOP_DEPTH];
+    u32         loop_depth;    // Active enclosing loop count for break/continue
+    u32         switch_depth;  // Active enclosing switch count
+    u32         next_label_id; // Counter for `goto` exit labels across switches
+    StructDecl *resolved_structs_head; // Topologically sorted structs head
+    StructDecl *resolved_structs_tail; // Topologically sorted structs tail
+    Node       *resolved_head;         // Topologically sorted globals head
+    Node       *resolved_tail;         // Topologically sorted globals tail
 } SemaCtx;
 
 // Creates a new lexical scope chained to `parent` (nullptr for proc root).
@@ -375,6 +403,17 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_STR:
         case ND_BOOL:
         case ND_NULL:
+        case ND_ENUM_LIT:
+            return true;
+
+        case ND_STRUCT_LIT:
+            for (const Node *fi = node->args; fi != nullptr; fi = fi->next)
+            {
+                if (!is_const_expr(scope, fi->lhs))
+                {
+                    return false;
+                }
+            }
             return true;
 
         case ND_IDENT:
@@ -836,12 +875,28 @@ static const char *suggest_type_alias(Str name)
     return nullptr;
 }
 
-// Resolves a type name from source. When `allow_void` is false, `void` is
-// rejected (variables and parameters cannot have void type).
-static Type *
-resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
+static Type *resolve_type_entry(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
+
+// Resolves a type name from source (built-ins + user-defined structs, enums,
+// and type aliases). When `allow_void` is false, `void` is rejected.
+static Type *resolve_type_name(
+    SemaCtx    *ctx,
+    Str         name,
+    Span        span,
+    const char *msg,
+    bool        allow_void
+)
 {
     Type *ty = ty_from_name(name);
+    if (ty == nullptr && ctx != nullptr)
+    {
+        TypeEntry *entry = (TypeEntry *)strmap_get_ptr(&ctx->types, name);
+        if (entry != nullptr)
+        {
+            ty = resolve_type_entry(ctx, entry, span);
+        }
+    }
+
     if (ty == nullptr)
     {
         static const char *const TYPE_NAMES[] = {
@@ -908,7 +963,7 @@ resolve_type_name(Str name, Span span, const char *msg, bool allow_void)
 
 // Recursively resolves a parsed TypeExpr into a canonical Type*.
 static Type *resolve_type_expr(
-    Arena          *arena,
+    SemaCtx        *ctx,
     const TypeExpr *te,
     const char     *msg,
     bool            allow_void
@@ -922,18 +977,18 @@ static Type *resolve_type_expr(
     switch (te->kind)
     {
         case TYE_NAME:
-            return resolve_type_name(te->name, te->span, msg, allow_void);
+            return resolve_type_name(ctx, te->name, te->span, msg, allow_void);
 
         case TYE_PTR:
             {
-                Type *base = resolve_type_expr(arena, te->inner, msg, true);
-                return ty_make_ptr(arena, base, te->is_mut);
+                Type *base = resolve_type_expr(ctx, te->inner, msg, true);
+                return ty_make_ptr(ctx->arena, base, te->is_mut);
             }
 
         case TYE_REF:
             {
-                Type *base = resolve_type_expr(arena, te->inner, msg, false);
-                return ty_make_ref(arena, base, te->is_mut);
+                Type *base = resolve_type_expr(ctx, te->inner, msg, false);
+                return ty_make_ref(ctx->arena, base, te->is_mut);
             }
     }
 
@@ -1081,6 +1136,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
     {
         case ND_NUM:
         case ND_CHAR:
+        case ND_ENUM_LIT:
             *out = node->val;
             return true;
 
@@ -1236,8 +1292,16 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
             switch (node->builtin)
             {
                 case BLT_SIZE_OF:
-                    *out = (i64)ty_size(node->target_ty);
-                    return true;
+                    {
+                        usize sz = ty_size(node->target_ty);
+                        if (sz == 0)
+                        {
+                            return false;
+                        }
+                        *out = (i64)sz;
+                        return true;
+                    }
+
                 case BLT_CAST:
                     return eval_const_int(scope, node->args, out);
                 case BLT_MIN:
@@ -1371,9 +1435,12 @@ static bool stmt_always_returns(const Node *node)
 
 // === expression & statement analysis ===
 
-static void  resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span);
+static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span);
+static Type *
+analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected);
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
 static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
+
 static void
 check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name);
 
@@ -1385,7 +1452,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_ALIGN_OF:
             {
                 node->target_ty = resolve_type_expr(
-                    ctx->arena,
+                    ctx,
                     node->type_expr,
                     "unknown type",
                     false
@@ -1397,7 +1464,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_CAST:
             {
                 Type *dst = resolve_type_expr(
-                    ctx->arena,
+                    ctx,
                     node->type_expr,
                     "unknown cast target type",
                     false
@@ -1416,12 +1483,15 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     ((src->kind == TY_USIZE || src->kind == TY_ISIZE) &&
                      ty_is_ptr(dst));
 
-                bool ok =
-                    (src->kind != TY_VOID) &&
-                    (ty_eq(src, dst) ||
-                     (ty_is_numeric(src) && ty_is_numeric(dst)) ||
-                     (src->kind == TY_BOOL && ty_is_integer(dst)) ||
-                     (ty_is_integer(src) && dst->kind == TY_BOOL) || ptr_cast);
+                bool enum_cast = (src->kind == TY_ENUM && ty_is_integer(dst)) ||
+                                 (ty_is_integer(src) && dst->kind == TY_ENUM);
+
+                bool ok = (src->kind != TY_VOID) &&
+                          (ty_eq(src, dst) ||
+                           (ty_is_numeric(src) && ty_is_numeric(dst)) ||
+                           (src->kind == TY_BOOL && ty_is_integer(dst)) ||
+                           (ty_is_integer(src) && dst->kind == TY_BOOL) ||
+                           ptr_cast || enum_cast);
 
                 if (!ok)
                 {
@@ -1443,7 +1513,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_BIT_CAST:
             {
                 Type *dst = resolve_type_expr(
-                    ctx->arena,
+                    ctx,
                     node->type_expr,
                     "unknown bit_cast target type",
                     false
@@ -1638,7 +1708,73 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
     return node->ty;
 }
 
+// Checks whether `node` (already analyzed) is an assignable/addressable lvalue,
+// and whether the underlying storage is mutable.
+static bool check_lvalue_mut(
+    Scope       *scope,
+    const Node  *node,
+    bool        *out_is_mut,
+    Span        *out_decl_sp,
+    const char **out_decl_msg
+)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+
+    switch (node->kind)
+    {
+        case ND_IDENT:
+            {
+                Symbol *sym = scope_lookup(scope, node->name);
+                if (sym == nullptr)
+                {
+                    return false;
+                }
+                *out_is_mut   = sym->is_mut;
+                *out_decl_sp  = sym->span;
+                *out_decl_msg = "variable declared here";
+                return true;
+            }
+
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+            {
+                *out_is_mut = node->lhs->ty != nullptr && node->lhs->ty->is_mut;
+                *out_decl_sp  = node->span;
+                *out_decl_msg = "target here";
+                return true;
+            }
+
+        case ND_FIELD:
+            {
+                if (node->lhs->ty == nullptr ||
+                    node->lhs->ty->kind != TY_STRUCT)
+                {
+                    return false;
+                }
+                return check_lvalue_mut(
+                    scope,
+                    node->lhs,
+                    out_is_mut,
+                    out_decl_sp,
+                    out_decl_msg
+                );
+            }
+
+        default:
+            return false;
+    }
+}
+
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
+{
+    return analyze_expr_expected(ctx, scope, node, nullptr);
+}
+
+static Type *
+analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 {
     if (node == nullptr)
     {
@@ -1655,6 +1791,219 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_NULL:
             {
                 node->ty = infer_literal_type(node);
+                return node->ty;
+            }
+
+        case ND_STRUCT_LIT:
+            {
+                Type *st_ty = nullptr;
+                if (node->type_expr != nullptr)
+                {
+                    st_ty = resolve_type_expr(
+                        ctx,
+                        node->type_expr,
+                        "unknown struct type",
+                        false
+                    );
+                }
+                else if (expected != nullptr && expected->kind == TY_STRUCT)
+                {
+                    st_ty = expected;
+                }
+                else
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "cannot infer struct type for '.{ ... }'",
+                        .expected = expected != nullptr ? ty_name(expected)
+                                                        : "a struct type",
+                        .help     = "add a type annotation or use an "
+                                    "explicit struct name 'MyStruct { ... }'",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (st_ty->kind != TY_STRUCT)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "struct literal requires a struct type",
+                        .found       = ty_name(st_ty),
+                        .expected    = "a struct type",
+                    };
+                    diag_emit(&d);
+                }
+
+                // Track initialized fields to catch duplicates and missing
+                // refs.
+                typedef struct SeenField SeenField;
+
+                struct SeenField
+                {
+                    SeenField *next;
+                    Str        name;
+                    Span       span;
+                };
+
+                SeenField *seen = nullptr;
+
+                for (Node *fi = node->args; fi != nullptr; fi = fi->next)
+                {
+                    const StructField *sf = ty_find_field(st_ty, fi->name);
+                    if (sf == nullptr)
+                    {
+                        char title_buf[96] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "unknown field '" STR_FMT "' in struct '%s'",
+                            STR_ARG(fi->name),
+                            ty_name(st_ty)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .title       = title_buf,
+                            .primary     = fi->span,
+                            .primary_msg = "no such field on struct",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    for (SeenField *s = seen; s != nullptr; s = s->next)
+                    {
+                        if (str_eq(s->name, fi->name))
+                        {
+                            Diag d = {
+                                .stage         = DIAG_SEMA,
+                                .primary       = fi->span,
+                                .primary_msg   = "duplicate field initializer",
+                                .secondary     = s->span,
+                                .secondary_msg = "field first initialized here",
+                            };
+                            diag_emit(&d);
+                        }
+                    }
+
+                    SeenField *entry = arena_push(ctx->arena, SeenField);
+                    *entry           = (SeenField){
+                                  .next = seen,
+                                  .name = fi->name,
+                                  .span = fi->span,
+                    };
+                    seen = entry;
+
+                    analyze_expr_expected(ctx, scope, fi->lhs, sf->ty);
+                    check_init_type(
+                        fi->lhs->span,
+                        fi->span,
+                        "field initializer here",
+                        sf->ty,
+                        fi->lhs,
+                        "struct field type mismatch"
+                    );
+                    fi->ty = sf->ty;
+                }
+
+                // Reference fields cannot be zero-initialized.
+                for (const StructField *sf = st_ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    bool needs_init =
+                        sf->ty->kind == TY_REF ||
+                        (sf->ty->kind == TY_STRUCT && sf->ty->has_ref);
+                    if (!needs_init)
+                    {
+                        continue;
+                    }
+
+                    bool found = false;
+                    for (SeenField *s = seen; s != nullptr; s = s->next)
+                    {
+                        if (str_eq(s->name, sf->name))
+                        {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found)
+                    {
+                        char msg_buf[128] = {};
+                        (void)snprintf(
+                            msg_buf,
+                            sizeof(msg_buf),
+                            "field '" STR_FMT "' contains a reference and "
+                            "cannot be zero-initialized",
+                            STR_ARG(sf->name)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->span,
+                            .primary_msg = msg_buf,
+                            .note        = "references are always non-null in "
+                                           "Tinoc",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+
+                node->ty = st_ty;
+                return node->ty;
+            }
+
+        case ND_ENUM_LIT:
+            {
+                if (node->ty != nullptr && node->ty->kind == TY_ENUM)
+                {
+                    return node->ty;
+                }
+
+                if (expected == nullptr || expected->kind != TY_ENUM)
+                {
+                    char title_buf[96] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "cannot infer enum type for '." STR_FMT "'",
+                        STR_ARG(node->name)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .title       = title_buf,
+                        .primary     = node->span,
+                        .primary_msg = "no expected enum type in this context",
+                        .expected    = expected != nullptr ? ty_name(expected)
+                                                           : "an enum type",
+                        .help        = "qualify explicitly as "
+                                       "'EnumName." STR_FMT "'",
+                    };
+                    diag_emit(&d);
+                }
+
+                const EnumVariant *v = ty_find_variant(expected, node->name);
+                if (v == nullptr)
+                {
+                    char title_buf[96] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "unknown variant '" STR_FMT "' on enum '%s'",
+                        STR_ARG(node->name),
+                        ty_name(expected)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .title       = title_buf,
+                        .primary     = node->span,
+                        .primary_msg = "no such variant on enum",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->val = v->val;
+                node->ty  = expected;
                 return node->ty;
             }
 
@@ -1684,6 +2033,46 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_FIELD:
             {
+                // Check for scoped enum variant access: `EnumName.Variant`
+                if (node->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->name) == nullptr)
+                {
+                    TypeEntry *te = (TypeEntry *)
+                        strmap_get_ptr(&ctx->types, node->lhs->name);
+                    if (te != nullptr)
+                    {
+                        Type *et = resolve_type_entry(ctx, te, node->lhs->span);
+                        if (et->kind == TY_ENUM)
+                        {
+                            const EnumVariant *v =
+                                ty_find_variant(et, node->name);
+                            if (v == nullptr)
+                            {
+                                char title_buf[96] = {};
+                                (void)snprintf(
+                                    title_buf,
+                                    sizeof(title_buf),
+                                    "unknown variant '" STR_FMT
+                                    "' on enum '%s'",
+                                    STR_ARG(node->name),
+                                    ty_name(et)
+                                );
+                                Diag d = {
+                                    .stage       = DIAG_TYPE,
+                                    .title       = title_buf,
+                                    .primary     = node->span,
+                                    .primary_msg = "no such variant on enum",
+                                };
+                                diag_emit(&d);
+                            }
+                            node->kind = ND_ENUM_LIT;
+                            node->val  = v->val;
+                            node->ty   = et;
+                            return node->ty;
+                        }
+                    }
+                }
+
                 Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
 
                 if (obj_ty->kind == TY_STR)
@@ -1710,6 +2099,31 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         .help = "'str' only has field 'len' (type usize)",
                     };
                     diag_emit(&d);
+                }
+
+                if (obj_ty->kind == TY_STRUCT)
+                {
+                    const StructField *sf = ty_find_field(obj_ty, node->name);
+                    if (sf == nullptr)
+                    {
+                        char title_buf[96] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "unknown field '" STR_FMT "' on struct '%s'",
+                            STR_ARG(node->name),
+                            ty_name(obj_ty)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .title       = title_buf,
+                            .primary     = node->span,
+                            .primary_msg = "no such field on struct",
+                        };
+                        diag_emit(&d);
+                    }
+                    node->ty = sf->ty;
+                    return node->ty;
                 }
 
                 Diag d = {
@@ -1771,7 +2185,7 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
                 while (p != nullptr && a != nullptr)
                 {
-                    analyze_expr(ctx, scope, a);
+                    analyze_expr_expected(ctx, scope, a, p->ty);
                     check_init_type(
                         a->span,
                         p->span,
@@ -1798,11 +2212,19 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_ADDR:
             {
-                Node *target = node->lhs;
-                bool  is_lval =
-                    target != nullptr &&
-                    (target->kind == ND_IDENT || target->kind == ND_DEREF_PTR ||
-                     target->kind == ND_DEREF_REF);
+                Node *target   = node->lhs;
+                Type *inner_ty = analyze_expr(ctx, scope, target);
+
+                bool        is_mut   = false;
+                Span        decl_sp  = target->span;
+                const char *decl_msg = "target here";
+                bool        is_lval  = check_lvalue_mut(
+                    scope,
+                    target,
+                    &is_mut,
+                    &decl_sp,
+                    &decl_msg
+                );
 
                 if (!is_lval)
                 {
@@ -1811,50 +2233,28 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
                         .primary     = node->span,
                         .primary_msg = "cannot take address of a temporary "
                                        "value",
-                        .expected    = "a variable or dereferenced "
-                                       "pointer/reference",
+                        .expected    = "a variable, struct field, or "
+                                       "dereferenced pointer/reference",
                     };
                     diag_emit(&d);
                 }
 
-                Type *inner_ty = analyze_expr(ctx, scope, target);
-
-                if (node->is_mut)
+                if (node->is_mut && !is_mut)
                 {
-                    if (target->kind == ND_IDENT)
-                    {
-                        Symbol *sym = scope_lookup(scope, target->name);
-                        if (sym != nullptr && !sym->is_mut)
-                        {
-                            Diag d = {
-                                .stage   = DIAG_SEMA,
-                                .primary = node->span,
-                                .primary_msg =
-                                    node->is_raw
-                                        ? "cannot take '*mut' pointer to "
-                                          "immutable binding"
-                                        : "cannot take '&mut' reference to "
-                                          "immutable binding",
-                                .secondary     = sym->span,
-                                .secondary_msg = "binding declared here",
-                                .help = "declare with 'mut' to allow mutable "
-                                        "borrowing",
-                            };
-                            diag_emit(&d);
-                        }
-                    }
-                    else if (target->lhs->ty != nullptr &&
-                             !target->lhs->ty->is_mut)
-                    {
-                        Diag d = {
-                            .stage   = DIAG_SEMA,
-                            .primary = node->span,
-                            .primary_msg =
-                                "cannot take mutable address through an "
-                                "immutable pointer or reference",
-                        };
-                        diag_emit(&d);
-                    }
+                    Diag d = {
+                        .stage         = DIAG_SEMA,
+                        .primary       = node->span,
+                        .primary_msg   = node->is_raw
+                                             ? "cannot take '*mut' pointer to "
+                                               "immutable value"
+                                             : "cannot take '&mut' reference to "
+                                               "immutable value",
+                        .secondary     = decl_sp,
+                        .secondary_msg = decl_msg,
+                        .help          = "declare with 'mut' to allow mutable "
+                                         "borrowing",
+                    };
+                    diag_emit(&d);
                 }
 
                 node->ty =
@@ -2134,8 +2534,20 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_EQ:
         case ND_NE:
             {
-                Type *lhs = analyze_expr(ctx, scope, node->lhs);
-                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+                Type *lhs = nullptr;
+                Type *rhs = nullptr;
+
+                if (node->lhs->kind == ND_ENUM_LIT &&
+                    node->lhs->ty == nullptr && node->rhs->kind != ND_ENUM_LIT)
+                {
+                    rhs = analyze_expr(ctx, scope, node->rhs);
+                    lhs = analyze_expr_expected(ctx, scope, node->lhs, rhs);
+                }
+                else
+                {
+                    lhs = analyze_expr(ctx, scope, node->lhs);
+                    rhs = analyze_expr_expected(ctx, scope, node->rhs, lhs);
+                }
 
                 if (lhs->kind == TY_VOID || rhs->kind == TY_VOID)
                 {
@@ -2327,7 +2739,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 if (node->type_expr != nullptr)
                 {
                     ty = resolve_type_expr(
-                        ctx->arena,
+                        ctx,
                         node->type_expr,
                         "unknown type",
                         false
@@ -2336,7 +2748,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                 if (node->init != nullptr)
                 {
-                    Type *init_ty = analyze_expr(ctx, scope, node->init);
+                    Type *init_ty =
+                        analyze_expr_expected(ctx, scope, node->init, ty);
 
                     if (init_ty->kind == TY_VOID)
                     {
@@ -2457,19 +2870,35 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     decl_sp       = sym->span;
                     decl_msg      = "variable declared here";
                 }
-                else if (node->lhs != nullptr &&
-                         (node->lhs->kind == ND_DEREF_PTR ||
-                          node->lhs->kind == ND_DEREF_REF))
+                else if (node->lhs != nullptr)
                 {
-                    lhs_ty = analyze_expr(ctx, scope, node->lhs);
-                    if (!node->lhs->lhs->ty->is_mut)
+                    lhs_ty      = analyze_expr(ctx, scope, node->lhs);
+                    bool is_mut = false;
+                    if (!check_lvalue_mut(
+                            scope,
+                            node->lhs,
+                            &is_mut,
+                            &decl_sp,
+                            &decl_msg
+                        ))
                     {
                         Diag d = {
                             .stage       = DIAG_SEMA,
                             .primary     = node->lhs->span,
-                            .primary_msg = "cannot assign through immutable "
-                                           "pointer or reference",
-                            .found       = ty_name(node->lhs->lhs->ty),
+                            .primary_msg = "expression is not assignable",
+                            .expected    = "a mutable variable, struct field, "
+                                           "or dereferenced pointer/reference",
+                        };
+                        diag_emit(&d);
+                    }
+                    if (!is_mut)
+                    {
+                        Diag d = {
+                            .stage         = DIAG_SEMA,
+                            .primary       = node->lhs->span,
+                            .primary_msg   = "cannot assign to immutable value",
+                            .secondary     = decl_sp,
+                            .secondary_msg = decl_msg,
                         };
                         diag_emit(&d);
                     }
@@ -2477,17 +2906,15 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 else
                 {
                     Diag d = {
-                        .stage = DIAG_SEMA,
-                        .primary =
-                            node->lhs != nullptr ? node->lhs->span : node->span,
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
                         .primary_msg = "expression is not assignable",
-                        .expected    = "a mutable variable or dereferenced "
-                                       "pointer/reference",
                     };
                     diag_emit(&d);
                 }
 
-                Type *rhs_ty = analyze_expr(ctx, scope, node->rhs);
+                Type *rhs_ty =
+                    analyze_expr_expected(ctx, scope, node->rhs, lhs_ty);
 
                 switch (node->assign_op)
                 {
@@ -2609,7 +3036,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else
                 {
-                    analyze_expr(ctx, scope, node->lhs);
+                    analyze_expr_expected(ctx, scope, node->lhs, ret_ty);
+
                     if (ret_ty->kind == TY_VOID)
                     {
                         Diag d = {
@@ -2789,18 +3217,20 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_SWITCH:
             {
                 Type *scrut_ty = analyze_expr(ctx, scope, node->cond);
-                if (!ty_is_integer(scrut_ty) && scrut_ty->kind != TY_BOOL)
+                if (!ty_is_integer(scrut_ty) && scrut_ty->kind != TY_BOOL &&
+                    scrut_ty->kind != TY_ENUM)
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->cond->span,
                         .primary_msg = "switch expression must be an integer, "
-                                       "char, or bool",
+                                       "char, bool, or enum",
                         .found       = ty_name(scrut_ty),
-                        .expected    = "integer, char, or bool",
+                        .expected    = "integer, char, bool, or enum",
                     };
                     diag_emit(&d);
                 }
+
                 node->ty = scrut_ty;
 
                 typedef struct SeenCase SeenCase;
@@ -2845,7 +3275,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     {
                         for (Node *v = arm->args; v != nullptr; v = v->next)
                         {
-                            analyze_expr(ctx, scope, v);
+                            analyze_expr_expected(ctx, scope, v, scrut_ty);
 
                             if (!is_const_expr(scope, v))
                             {
@@ -2993,12 +3423,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
 
     if (decl->type_expr != nullptr)
     {
-        ty = resolve_type_expr(
-            ctx->arena,
-            decl->type_expr,
-            "unknown type",
-            false
-        );
+        ty = resolve_type_expr(ctx, decl->type_expr, "unknown type", false);
     }
 
     if (decl->init == nullptr)
@@ -3011,7 +3436,8 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         diag_emit(&d);
     }
 
-    Type *init_ty = analyze_expr(ctx, ctx->global_scope, decl->init);
+    Type *init_ty =
+        analyze_expr_expected(ctx, ctx->global_scope, decl->init, ty);
 
     if (init_ty->kind == TY_VOID)
     {
@@ -3157,7 +3583,7 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
     else
     {
         fn->ret_ty = resolve_type_expr(
-            ctx->arena,
+            ctx,
             fn->ret_type_expr,
             "unknown return type",
             true
@@ -3167,7 +3593,7 @@ static void register_proc(SemaCtx *ctx, Proc *fn)
     for (Param *p = fn->params; p != nullptr; p = p->next)
     {
         p->ty = resolve_type_expr(
-            ctx->arena,
+            ctx,
             p->type_expr,
             "unknown parameter type",
             false
@@ -3249,19 +3675,357 @@ static void analyze_proc(SemaCtx *ctx, Proc *fn)
     }
 }
 
+static void register_type_entry(SemaCtx *ctx, TypeEntry *entry)
+{
+    if (ty_from_name(entry->name) != nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = entry->span,
+            .primary_msg = "cannot redefine built-in type name",
+        };
+        diag_emit(&d);
+    }
+
+    TypeEntry *existing = (TypeEntry *)strmap_get_ptr(&ctx->types, entry->name);
+    if (existing != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = entry->span,
+            .primary_msg   = "duplicate type declaration",
+            .secondary     = existing->span,
+            .secondary_msg = "previously declared here",
+        };
+        diag_emit(&d);
+    }
+
+    strmap_put_ptr(&ctx->types, entry->name, entry);
+}
+
+static Type *resolve_type_entry(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
+{
+    if (entry->kind == TY_DECL_STRUCT || entry->kind == TY_DECL_ENUM)
+    {
+        return entry->resolved;
+    }
+
+    if (entry->state == RES_RESOLVED)
+    {
+        return entry->resolved;
+    }
+
+    if (entry->state == RES_VISITING)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = ref_span,
+            .primary_msg   = "cyclic type alias definition",
+            .secondary     = entry->span,
+            .secondary_msg = "alias cycle starts here",
+        };
+        diag_emit(&d);
+    }
+
+    entry->state    = RES_VISITING;
+    entry->resolved = resolve_type_expr(
+        ctx,
+        entry->alias_decl->target,
+        "unknown target type in alias",
+        true
+    );
+    entry->state = RES_RESOLVED;
+    return entry->resolved;
+}
+
+static void resolve_enum_decl(SemaCtx *ctx, EnumDecl *ed)
+{
+    Type *backing = &ty_i32;
+    if (ed->backing_type != nullptr)
+    {
+        backing = resolve_type_expr(
+            ctx,
+            ed->backing_type,
+            "unknown enum backing type",
+            false
+        );
+        if (!ty_is_integer(backing) || backing->kind == TY_CHAR)
+        {
+            Diag d = {
+                .stage       = DIAG_TYPE,
+                .primary     = ed->backing_type->span,
+                .primary_msg = "enum backing type must be an integer type",
+                .found       = ty_name(backing),
+                .expected    = "i8..i64, isize, u8..u64, or usize",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    ed->ty->base = backing;
+
+    EnumVariant  vhead    = {};
+    EnumVariant *vcur     = &vhead;
+    i64          next_val = 0;
+
+    for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
+    {
+        for (EnumVariant *prev = vhead.next; prev != nullptr; prev = prev->next)
+        {
+            if (str_eq(prev->name, vd->name))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = vd->span,
+                    .primary_msg = "duplicate variant in enum",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        i64 val = next_val;
+        if (vd->init != nullptr)
+        {
+            analyze_expr_expected(ctx, ctx->global_scope, vd->init, backing);
+            if (!is_const_expr(ctx->global_scope, vd->init) ||
+                !eval_const_int(ctx->global_scope, vd->init, &val))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = vd->init->span,
+                    .primary_msg = "enum variant value must be a compile-time "
+                                   "integer constant",
+                };
+                diag_emit(&d);
+            }
+            check_init_type(
+                vd->init->span,
+                vd->span,
+                "variant declared here",
+                backing,
+                vd->init,
+                "enum variant value does not fit backing type"
+            );
+        }
+
+        EnumVariant *ev = arena_push(ctx->arena, EnumVariant);
+        *ev             = (EnumVariant){
+                        .next = nullptr,
+                        .name = vd->name,
+                        .val  = val,
+        };
+        vcur = vcur->next = ev;
+        next_val          = (i64)((u64)val + 1ULL);
+    }
+
+    ed->ty->variants = vhead.next;
+}
+
+static void resolve_struct_fields(SemaCtx *ctx, StructDecl *sd)
+{
+    StructField  fhead = {};
+    StructField *fcur  = &fhead;
+
+    for (FieldDecl *fd = sd->fields; fd != nullptr; fd = fd->next)
+    {
+        for (StructField *prev = fhead.next; prev != nullptr; prev = prev->next)
+        {
+            if (str_eq(prev->name, fd->name))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = fd->span,
+                    .primary_msg = "duplicate field name in struct",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        Type *fty =
+            resolve_type_expr(ctx, fd->type_expr, "unknown field type", false);
+
+        StructField *sf = arena_push(ctx->arena, StructField);
+        *sf             = (StructField){
+                        .next = nullptr,
+                        .name = fd->name,
+                        .ty   = fty,
+        };
+        fcur = fcur->next = sf;
+    }
+
+    sd->ty->fields = fhead.next;
+}
+
+// Topologically sorts structs by by-value field dependencies and detects
+// infinite-size recursive struct cycles (e.g. `struct Bad { next: Bad; }`).
+static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
+{
+    if (entry->state == RES_RESOLVED)
+    {
+        return;
+    }
+
+    if (entry->state == RES_VISITING)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = ref_span,
+            .primary_msg   = "recursive struct has infinite size",
+            .secondary     = entry->span,
+            .secondary_msg = "struct defined here",
+            .help          = "use a raw pointer ('*T' or '*mut T') for "
+                             "self-referential fields",
+        };
+        diag_emit(&d);
+    }
+
+    entry->state = RES_VISITING;
+
+    StructDecl *sd      = entry->struct_decl;
+    bool        has_ref = false;
+
+    const FieldDecl   *fd = sd->fields;
+    const StructField *sf = sd->ty->fields;
+    while (fd != nullptr && sf != nullptr)
+    {
+        if (sf->ty->kind == TY_REF)
+        {
+            has_ref = true;
+        }
+        else if (sf->ty->kind == TY_STRUCT)
+        {
+            Str dep_name = {
+                .ptr = sf->ty->name,
+                .len = strlen(sf->ty->name),
+            };
+            TypeEntry *dep = (TypeEntry *)strmap_get_ptr(&ctx->types, dep_name);
+            if (dep != nullptr)
+            {
+                topo_sort_struct(ctx, dep, fd->span);
+            }
+            if (sf->ty->has_ref)
+            {
+                has_ref = true;
+            }
+        }
+        fd = fd->next;
+        sf = sf->next;
+    }
+
+    sd->ty->has_ref = has_ref;
+    entry->state    = RES_RESOLVED;
+
+    sd->next = nullptr;
+    if (ctx->resolved_structs_tail == nullptr)
+    {
+        ctx->resolved_structs_head = sd;
+        ctx->resolved_structs_tail = sd;
+    }
+    else
+    {
+        ctx->resolved_structs_tail->next = sd;
+        ctx->resolved_structs_tail       = sd;
+    }
+}
+
 void sema_analyze(Arena *arena, Program *prog)
 {
     Scope global_scope = scope_create(arena, nullptr);
 
     SemaCtx ctx = {
-        .arena         = arena,
-        .global_scope  = &global_scope,
-        .procs         = strmap_init(arena),
-        .cur_proc      = nullptr,
-        .loop_depth    = 0,
-        .resolved_head = nullptr,
-        .resolved_tail = nullptr,
+        .arena                 = arena,
+        .global_scope          = &global_scope,
+        .types                 = strmap_init(arena),
+        .procs                 = strmap_init(arena),
+        .cur_proc              = nullptr,
+        .loop_depth            = 0,
+        .resolved_structs_head = nullptr,
+        .resolved_structs_tail = nullptr,
+        .resolved_head         = nullptr,
+        .resolved_tail         = nullptr,
     };
+
+    // Pass 0a: register all user-defined types (aliases, enums, structs).
+    for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
+    {
+        TypeEntry *e = arena_push(arena, TypeEntry);
+        *e           = (TypeEntry){
+                      .kind       = TY_DECL_ALIAS,
+                      .name       = td->name,
+                      .span       = td->span,
+                      .alias_decl = td,
+        };
+        register_type_entry(&ctx, e);
+    }
+
+    for (EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
+    {
+        ed->ty       = ty_make_enum(arena, ed->name, &ty_i32);
+        TypeEntry *e = arena_push(arena, TypeEntry);
+        *e           = (TypeEntry){
+                      .kind      = TY_DECL_ENUM,
+                      .name      = ed->name,
+                      .span      = ed->span,
+                      .resolved  = ed->ty,
+                      .enum_decl = ed,
+        };
+        register_type_entry(&ctx, e);
+    }
+
+    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+    {
+        sd->ty       = ty_make_struct(arena, sd->name);
+        TypeEntry *e = arena_push(arena, TypeEntry);
+        *e           = (TypeEntry){
+                      .kind        = TY_DECL_STRUCT,
+                      .name        = sd->name,
+                      .span        = sd->span,
+                      .resolved    = sd->ty,
+                      .struct_decl = sd,
+        };
+        register_type_entry(&ctx, e);
+    }
+
+    // Pass 0b: resolve type aliases, enum variants, and struct fields.
+    for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
+    {
+        TypeEntry *e = (TypeEntry *)strmap_get_ptr(&ctx.types, td->name);
+        (void)resolve_type_entry(&ctx, e, td->span);
+    }
+
+    for (EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
+    {
+        resolve_enum_decl(&ctx, ed);
+    }
+
+    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+    {
+        resolve_struct_fields(&ctx, sd);
+    }
+
+    // Snapshot struct list before topo_sort_struct rewires `sd->next`.
+    StructDecl **struct_list  = nullptr;
+    usize        struct_count = 0;
+    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+    {
+        struct_count++;
+    }
+    if (struct_count > 0)
+    {
+        struct_list = arena_push_array(arena, StructDecl *, struct_count);
+        usize idx   = 0;
+        for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+        {
+            struct_list[idx++] = sd;
+        }
+        for (usize i = 0; i < struct_count; i++)
+        {
+            TypeEntry *e =
+                (TypeEntry *)strmap_get_ptr(&ctx.types, struct_list[i]->name);
+            topo_sort_struct(&ctx, e, struct_list[i]->span);
+        }
+        prog->structs = ctx.resolved_structs_head;
+    }
 
     // Pass 1: register all top-level globals and procedures.
     GlobalEntry *entries = register_globals(&ctx, prog->globals);
