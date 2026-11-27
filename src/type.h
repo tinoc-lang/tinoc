@@ -37,6 +37,8 @@ typedef enum
     // Compound & user-defined types
     TY_PTR,    // Raw nullable pointer: *T or *mut T
     TY_REF,    // Non-null reference: &T or &mut T
+    TY_ARRAY,  // Fixed-size value array: [N]T
+    TY_SLICE,  // Fat pointer slice: []T or []mut T
     TY_STRUCT, // User-defined value struct
     TY_ENUM,   // User-defined integer-backed enum
 
@@ -64,13 +66,25 @@ struct EnumVariant
 
 struct Type
 {
-    TypeKind kind;
-    bool     is_mut;  // true for *mut T / &mut T
-    bool     has_ref; // true if TY_STRUCT (transitively) contains a &T field
-    Type    *base; // Pointee/referent (TY_PTR/TY_REF) or backing int (TY_ENUM)
-    const char  *name;     // Cached printable name for compound/user types
-    StructField *fields;   // Field list for TY_STRUCT
-    EnumVariant *variants; // Variant list for TY_ENUM
+    TypeKind     kind;
+    bool         is_mut;  // true for *mut T, &mut T, []mut T
+    bool         has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
+    usize        array_len; // Element count for TY_ARRAY
+    u32          type_id;   // Canonical ID for interned TY_ARRAY / TY_SLICE
+    Type        *base;      // Pointee/referent/elem or backing int (TY_ENUM)
+    Type        *ro_pair;   // Non-null on []mut T when downgraded to []T
+    const char  *name;      // Cached printable Tinoc name
+    const char  *c_name;    // Canonical C23 typedef name (TY_ARRAY / TY_SLICE)
+    StructField *fields;    // Field list for TY_STRUCT
+    EnumVariant *variants;  // Variant list for TY_ENUM
+};
+
+typedef struct TypeList TypeList;
+
+struct TypeList
+{
+    TypeList *next;
+    Type     *ty;
 };
 
 // === singleton types (immutable, process-wide) ===
@@ -204,6 +218,16 @@ NODISCARD static inline bool ty_is_enum(const Type *ty)
     return ty != nullptr && ty->kind == TY_ENUM;
 }
 
+NODISCARD static inline bool ty_is_array(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_ARRAY;
+}
+
+NODISCARD static inline bool ty_is_slice(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_SLICE;
+}
+
 NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
 {
     if (a == nullptr || b == nullptr)
@@ -218,9 +242,13 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     {
         return a == b;
     }
-    if (a->kind == TY_PTR || a->kind == TY_REF)
+    if (a->kind == TY_PTR || a->kind == TY_REF || a->kind == TY_SLICE)
     {
         return a->is_mut == b->is_mut && ty_eq(a->base, b->base);
+    }
+    if (a->kind == TY_ARRAY)
+    {
+        return a->array_len == b->array_len && ty_eq(a->base, b->base);
     }
     return true;
 }
@@ -245,6 +273,13 @@ NODISCARD Type *ty_make_struct(Arena *arena, Str name);
 
 // Constructs a nominal enum type with backing integer type in `arena`.
 NODISCARD Type *ty_make_enum(Arena *arena, Str name, Type *backing);
+
+// Constructs a fixed-size array type (`[N]T`) with canonical C typedef name.
+NODISCARD Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id);
+
+// Constructs a slice type (`[]T` or `[]mut T`) with canonical C typedef name.
+NODISCARD Type *
+ty_make_slice(Arena *arena, Type *elem, bool is_mut, u32 type_id);
 
 // Looks up a field on a TY_STRUCT type, returning nullptr if not found.
 NODISCARD const StructField *ty_find_field(const Type *ty, Str name);

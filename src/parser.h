@@ -46,6 +46,7 @@ typedef enum
     ND_STRUCT_LIT, // TypeName { .f = e, ... } or .{ .f = e, ... }
     ND_FIELD_INIT, // .f = expr inside ND_STRUCT_LIT
     ND_ENUM_LIT,   // .Variant (contextual) or resolved EnumName.Variant
+    ND_ARRAY_LIT,  // [e1, e2, ...]
 
     // Postfix & builtins
     ND_FIELD,     // expr.ident
@@ -53,6 +54,8 @@ typedef enum
     ND_BUILTIN,   // @prelude(...)
     ND_DEREF_PTR, // expr.*
     ND_DEREF_REF, // expr.&
+    ND_INDEX,     // expr[idx]
+    ND_SLICE,     // expr[lo..hi], expr[..hi], expr[lo..], expr[..]
 
     // Names & storage
     ND_IDENT,    // Variable / identifier reference
@@ -68,6 +71,7 @@ typedef enum
     ND_LOOP,      // loop { ... }
     ND_FOR,       // for init; cond; step { ... }
     ND_FOR_RANGE, // for lo..hi -> cap { ... } / for lo..=hi -> cap { ... }
+    ND_FOR_EACH,  // for arr_or_slice -> cap { ... }
     ND_SWITCH,    // switch expr { arms... }
     ND_CASE,      // val1, val2 => stmt / else => stmt
     ND_BREAK,     // break;
@@ -94,16 +98,20 @@ typedef enum
     TYE_NAME = 0, // Primitive or named type (e.g. i32, str, void)
     TYE_PTR,      // *T or *mut T
     TYE_REF,      // &T or &mut T
+    TYE_ARRAY,    // [N]T
+    TYE_SLICE,    // []T or []mut T
 } TypeExprKind;
 
+typedef struct Node     Node;
 typedef struct TypeExpr TypeExpr;
 
 struct TypeExpr
 {
     TypeExprKind kind;
-    bool         is_mut; // true for *mut T / &mut T
-    Str          name;   // For TYE_NAME
-    TypeExpr    *inner;  // For TYE_PTR / TYE_REF
+    bool         is_mut;   // true for *mut T, &mut T, []mut T
+    Str          name;     // For TYE_NAME
+    Node        *len_expr; // Compile-time length expression for TYE_ARRAY
+    TypeExpr    *inner;    // For TYE_PTR / TYE_REF / TYE_ARRAY / TYE_SLICE
     Span         span;
 };
 
@@ -119,8 +127,6 @@ typedef enum
     BLT_ABS,      // @abs(x)
     BLT_ASSERT,   // @assert(cond)
 } BuiltinKind;
-
-typedef struct Node Node;
 
 struct Node
 {
@@ -158,6 +164,7 @@ struct Node
 
     Type *ty;        // Resolved type (filled by semantic analysis)
     Type *target_ty; // Explicit type argument (filled by sema for builtins)
+    Type *coerce_ty; // Target type for implicit []mut T -> []T downgrade
     Span  span;      // Source span for diagnostics
     Span annot_span; // Source span of explicit type annotation or range capture
 };
@@ -244,9 +251,11 @@ typedef struct
     TypeAliasDecl *aliases; // Top-level `type Name = ...;` declarations
     EnumDecl      *enums;   // Top-level `enum Name { ... }` declarations
     StructDecl
-         *structs; // Top-level `struct Name { ... }` (topo-sorted by sema)
-    Node *globals; // Top-level `const` and `mut` declarations (ND_VAR_DECL)
-    Proc *procs;   // Top-level procedure definitions
+             *structs; // Top-level `struct Name { ... }` (topo-sorted by sema)
+    TypeList *anon_types; // Interned TY_ARRAY & TY_SLICE types (filled by sema)
+    u32       anon_count; // Total interned anon type count (filled by sema)
+    Node     *globals; // Top-level `const` and `mut` declarations (ND_VAR_DECL)
+    Proc     *procs;   // Top-level procedure definitions
 } Program;
 
 // Parses a token stream into a Program (globals + procedures) in `arena`.

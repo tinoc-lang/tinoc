@@ -177,11 +177,53 @@ static Str consume_ident(Token **rest, Token *tok)
     return name;
 }
 
-// type_expr = ("*" | "&") "mut"? type_expr
+// type_expr = "[" "]" "mut"? type_expr
+//           | "[" expr "]" type_expr
+//           | ("*" | "&") "mut"? type_expr
 //           | "&&" "mut"? type_expr
 //           | ident
 static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
 {
+    if (equal(tok, "["))
+    {
+        Span start_sp = tok_span(tok);
+        tok           = tok->next;
+
+        if (equal(tok, "]"))
+        {
+            tok = tok->next;
+
+            bool is_mut = false;
+            if (equal(tok, "mut"))
+            {
+                is_mut = true;
+                tok    = tok->next;
+            }
+
+            TypeExpr *inner = parse_type_expr(arena, &tok, tok);
+
+            TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+            te->kind     = TYE_SLICE;
+            te->is_mut   = is_mut;
+            te->inner    = inner;
+            te->span     = span_join(start_sp, inner->span);
+            *rest        = tok;
+            return te;
+        }
+
+        Node *len_expr  = expr(arena, &tok, tok);
+        tok             = expect_punct(tok, "]");
+        TypeExpr *inner = parse_type_expr(arena, &tok, tok);
+
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = TYE_ARRAY;
+        te->len_expr = len_expr;
+        te->inner    = inner;
+        te->span     = span_join(start_sp, inner->span);
+        *rest        = tok;
+        return te;
+    }
+
     if (equal(tok, "&&"))
     {
         Span outer_sp = span_make(tok->loc, 1);
@@ -480,6 +522,23 @@ static Node *for_stmt(Arena *arena, Token **rest, Token *tok)
     else
     {
         Node *first = expr(arena, &tok, tok);
+
+        if (equal(tok, "->"))
+        {
+            tok            = tok->next;
+            Token *cap_tok = tok;
+            Str    cap     = consume_ident(&tok, tok);
+
+            Node *node       = new_node(arena, ND_FOR_EACH);
+            node->lhs        = first;
+            node->name       = cap;
+            node->annot_span = tok_span(cap_tok);
+            node->span       = span_join(start_sp, node->annot_span);
+            node->body       = compound_stmt(arena, &tok, tok);
+
+            *rest = tok;
+            return node;
+        }
 
         if (equal(tok, "..") || equal(tok, "..="))
         {
@@ -1214,6 +1273,70 @@ static Node *postfix(Arena *arena, Token **rest, Token *tok)
             continue;
         }
 
+        if (equal(tok, "["))
+        {
+            tok             = tok->next;
+            bool saved      = g_no_struct_lit;
+            g_no_struct_lit = false;
+
+            if (equal(tok, ".."))
+            {
+                tok      = tok->next;
+                Node *hi = nullptr;
+                if (!equal(tok, "]"))
+                {
+                    hi = expr(arena, &tok, tok);
+                }
+                g_no_struct_lit = saved;
+
+                Span close_sp = tok_span(tok);
+                tok           = expect_punct(tok, "]");
+
+                Node *sl = new_node(arena, ND_SLICE);
+                sl->lhs  = node;
+                sl->init = nullptr;
+                sl->rhs  = hi;
+                sl->span = span_join(node->span, close_sp);
+                node     = sl;
+                continue;
+            }
+
+            Node *first = expr(arena, &tok, tok);
+
+            if (equal(tok, ".."))
+            {
+                tok      = tok->next;
+                Node *hi = nullptr;
+                if (!equal(tok, "]"))
+                {
+                    hi = expr(arena, &tok, tok);
+                }
+                g_no_struct_lit = saved;
+
+                Span close_sp = tok_span(tok);
+                tok           = expect_punct(tok, "]");
+
+                Node *sl = new_node(arena, ND_SLICE);
+                sl->lhs  = node;
+                sl->init = first;
+                sl->rhs  = hi;
+                sl->span = span_join(node->span, close_sp);
+                node     = sl;
+                continue;
+            }
+
+            g_no_struct_lit = saved;
+            Span close_sp   = tok_span(tok);
+            tok             = expect_punct(tok, "]");
+
+            Node *ix = new_node(arena, ND_INDEX);
+            ix->lhs  = node;
+            ix->rhs  = first;
+            ix->span = span_join(node->span, close_sp);
+            node     = ix;
+            continue;
+        }
+
         *rest = tok;
         return node;
     }
@@ -1420,6 +1543,45 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
         g_no_struct_lit = saved;
         *rest           = expect_punct(tok, ")");
         return node;
+    }
+
+    if (equal(tok, "["))
+    {
+        Span start_sp   = tok_span(tok);
+        tok             = tok->next;
+        bool saved      = g_no_struct_lit;
+        g_no_struct_lit = false;
+
+        Node  head = {};
+        Node *cur  = &head;
+
+        while (!equal(tok, "]"))
+        {
+            if (tok->kind == TK_EOF)
+            {
+                diag_error(
+                    DIAG_PARSE,
+                    tok_span(tok),
+                    "expected ']' before end of file"
+                );
+            }
+            cur = cur->next = expr(arena, &tok, tok);
+            if (!equal(tok, ","))
+            {
+                break;
+            }
+            tok = tok->next;
+        }
+
+        g_no_struct_lit = saved;
+        Span close_sp   = tok_span(tok);
+        tok             = expect_punct(tok, "]");
+
+        Node *arr = new_node(arena, ND_ARRAY_LIT);
+        arr->args = head.next;
+        arr->span = span_join(start_sp, close_sp);
+        *rest     = tok;
+        return arr;
     }
 
     if (equal(tok, "."))

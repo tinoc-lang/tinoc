@@ -62,6 +62,10 @@ usize ty_size(const Type *ty)
             return sizeof(void *);
         case TY_ENUM:
             return ty_size(ty->base);
+        case TY_ARRAY:
+            return ty_size(ty->base) * ty->array_len;
+        case TY_SLICE:
+            return sizeof(void *) + sizeof(usize);
         default:
             return 0;
     }
@@ -159,6 +163,8 @@ const char *ty_name(const Type *ty)
             return "nullptr";
         case TY_PTR:
         case TY_REF:
+        case TY_ARRAY:
+        case TY_SLICE:
         case TY_STRUCT:
         case TY_ENUM:
             return ty->name != nullptr ? ty->name : "<type>";
@@ -221,6 +227,44 @@ Type *ty_make_enum(Arena *arena, Str name, Type *backing)
     ty->kind = TY_ENUM;
     ty->base = backing;
     ty->name = copy_str_cstr(arena, name);
+    return ty;
+}
+
+Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id)
+{
+    StrBuilder nb = sb_init(arena);
+    sb_append_fmt(&nb, "[%zu]%s", len, ty_name(elem));
+
+    StrBuilder cb = sb_init(arena);
+    sb_append_fmt(&cb, "tnc_arr_%u", type_id);
+
+    Type *ty      = arena_push(arena, Type);
+    ty->kind      = TY_ARRAY;
+    ty->base      = elem;
+    ty->array_len = len;
+    ty->type_id   = type_id;
+    ty->has_ref   = elem != nullptr && (elem->kind == TY_REF || elem->has_ref);
+    ty->name      = sb_to_cstr(&nb, arena);
+    ty->c_name    = sb_to_cstr(&cb, arena);
+    return ty;
+}
+
+Type *ty_make_slice(Arena *arena, Type *elem, bool is_mut, u32 type_id)
+{
+    StrBuilder nb = sb_init(arena);
+    sb_append_cstr(&nb, is_mut ? "[]mut " : "[]");
+    sb_append_cstr(&nb, ty_name(elem));
+
+    StrBuilder cb = sb_init(arena);
+    sb_append_fmt(&cb, "tnc_slice_%u", type_id);
+
+    Type *ty    = arena_push(arena, Type);
+    ty->kind    = TY_SLICE;
+    ty->is_mut  = is_mut;
+    ty->base    = elem;
+    ty->type_id = type_id;
+    ty->name    = sb_to_cstr(&nb, arena);
+    ty->c_name  = sb_to_cstr(&cb, arena);
     return ty;
 }
 

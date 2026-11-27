@@ -1,0 +1,18 @@
+struct User
+{
+    username: str;
+    age: u8;
+}
+
+proc make_user(username: str, age: u8): User
+{
+    return .{.username = username, .age = age};
+}
+
+proc main(): c_int
+{
+    let user: User = .{};
+    if user.age == 0 and user.username == "" {
+    return 1;}
+    return 0;
+}
