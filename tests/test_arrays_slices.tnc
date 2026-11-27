@@ -82,7 +82,7 @@ proc main(): c_int
 
     // 6. Array of structs (zero-init + field mutation)
     mut pts: [2]Point = .{};
-    pts[0] = .{ x: 3, y: 4 };
+    pts[0] = .{ .x = 3, .y = 4 };
     pts[1].x = 9;
     @assert(pts[0].x == 3 and pts[0].y == 4);
     @assert(pts[1].x == 9 and pts[1].y == 0);

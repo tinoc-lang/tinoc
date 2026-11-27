@@ -109,6 +109,8 @@ run_pass_test "tests/test_control_flow.tnc" 0
 run_pass_test "tests/test_pointers_refs.tnc" 0
 run_pass_test "syntax/structs_enums.tnc" 0
 run_pass_test "tests/test_structs_enums.tnc" 0
+run_pass_test "syntax/arrays_slices.tnc" 0
+run_pass_test "tests/test_arrays_slices.tnc" 0
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
@@ -172,6 +174,13 @@ run_fail_test "enum_dup_variant" "enum E { A, A } proc main(): c_int { return 0;
 run_fail_test "enum_int_mix" "enum E { A, B } proc main(): c_int { let e = E.A; if e == 0 { return 1; } return 0; }"
 run_fail_test "enum_dot_no_context" "enum E { A } proc main(): c_int { let x = .A; return 0; }"
 run_fail_test "type_alias_cycle" "type A = B; type B = A; proc main(): c_int { return 0; }"
+run_fail_test "array_len_mismatch" "proc main(): c_int { let a: [3]i32 = [1, 2]; return 0; }"
+run_fail_test "array_non_const_len" "proc main(): c_int { let n: usize = 3; let a: [n]i32 = .{}; return 0; }"
+run_fail_test "array_immut_index_assign" "proc main(): c_int { let a: [2]i32 = [1, 2]; a[0] = 3; return 0; }"
+run_fail_test "slice_mut_from_immut" "proc main(): c_int { let a: [2]i32 = [1, 2]; let s: []mut i32 = a[..]; return 0; }"
+run_fail_test "slice_immut_write" "proc f(s: []i32): void { s[0] = 1; } proc main(): c_int { return 0; }"
+run_fail_test "str_index_write" "proc main(): c_int { mut s: str = \"hi\"; s[0] = 65; return 0; }"
+run_fail_test "for_slice_capture_immut" "proc main(): c_int { let a: [2]i32 = [1, 2]; for a -> x { x = 5; } return 0; }"
 
 run_diag_test() {
     name="$1"

@@ -130,6 +130,12 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
         return;
     }
 
+    if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE)
+    {
+        sb_append_cstr(sb, ty->c_name);
+        return;
+    }
+
     if (ty->kind == TY_STRUCT || ty->kind == TY_ENUM)
     {
         Str nm = { .ptr = ty->name, .len = strlen(ty->name) };
@@ -444,7 +450,25 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 }
 
 static void
+gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const);
+
+static void
 gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
+{
+    if (node->coerce_ty != nullptr && node->coerce_ty->kind == TY_SLICE &&
+        node->ty != nullptr && node->ty->kind == TY_SLICE)
+    {
+        sb_append_fmt(sb, "tinoc_ro_%s(", node->ty->c_name);
+        gen_expr_raw(sb, node, false, in_const);
+        sb_append_char(sb, ')');
+        return;
+    }
+
+    gen_expr_raw(sb, node, parens, in_const);
+}
+
+static void
+gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
     switch (node->kind)
     {
@@ -565,6 +589,119 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_char(sb, ' ');
                 }
                 sb_append_char(sb, '}');
+                return;
+            }
+        case ND_ARRAY_LIT:
+            {
+                sb_append_char(sb, '(');
+                gen_c_type(sb, node->ty);
+                sb_append_cstr(sb, "){ .data = { ");
+                for (const Node *el = node->args; el != nullptr; el = el->next)
+                {
+                    if (el != node->args)
+                    {
+                        sb_append_cstr(sb, ", ");
+                    }
+                    gen_expr_opt(sb, el, false, in_const);
+                }
+                sb_append_cstr(sb, " } }");
+                return;
+            }
+        case ND_INDEX:
+            {
+                gen_expr(sb, node->lhs);
+                if (node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY)
+                {
+                    sb_append_cstr(sb, ".data[");
+                }
+                else
+                {
+                    sb_append_cstr(sb, ".ptr[");
+                }
+                gen_expr_top(sb, node->rhs);
+                sb_append_char(sb, ']');
+                return;
+            }
+        case ND_SLICE:
+            {
+                const Type *lhs_ty = node->lhs->ty;
+                const Type *dst_ty = node->ty;
+
+                if (lhs_ty->kind == TY_ARRAY)
+                {
+                    sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
+                    gen_expr(sb, node->lhs);
+                    sb_append_cstr(sb, ".data, ");
+                    if (node->init != nullptr)
+                    {
+                        sb_append_cstr(sb, "(size_t)(");
+                        gen_expr_top(sb, node->init);
+                        sb_append_char(sb, ')');
+                    }
+                    else
+                    {
+                        sb_append_cstr(sb, "0ULL");
+                    }
+                    sb_append_cstr(sb, ", ");
+                    if (node->rhs != nullptr)
+                    {
+                        sb_append_cstr(sb, "(size_t)(");
+                        gen_expr_top(sb, node->rhs);
+                        sb_append_char(sb, ')');
+                    }
+                    else
+                    {
+                        sb_append_fmt(sb, "%zuULL", (size_t)lhs_ty->array_len);
+                    }
+                    sb_append_char(sb, ')');
+                    return;
+                }
+
+                // Sub-slicing a slice (`s[lo..hi]` or `s[lo..]`)
+                if (node->rhs != nullptr)
+                {
+                    sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
+                    gen_expr(sb, node->lhs);
+                    sb_append_cstr(sb, ".ptr, ");
+                    if (node->init != nullptr)
+                    {
+                        sb_append_cstr(sb, "(size_t)(");
+                        gen_expr_top(sb, node->init);
+                        sb_append_char(sb, ')');
+                    }
+                    else
+                    {
+                        sb_append_cstr(sb, "0ULL");
+                    }
+                    sb_append_cstr(sb, ", (size_t)(");
+                    gen_expr_top(sb, node->rhs);
+                    sb_append_cstr(sb, "))");
+                    return;
+                }
+
+                sb_append_fmt(sb, "tinoc_tail_%s(", dst_ty->c_name);
+                if (!dst_ty->is_mut && lhs_ty->is_mut)
+                {
+                    sb_append_fmt(sb, "tinoc_ro_%s(", lhs_ty->c_name);
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_char(sb, ')');
+                }
+                else
+                {
+                    gen_expr_top(sb, node->lhs);
+                }
+                sb_append_cstr(sb, ", ");
+                if (node->init != nullptr)
+                {
+                    sb_append_cstr(sb, "(size_t)(");
+                    gen_expr_top(sb, node->init);
+                    sb_append_char(sb, ')');
+                }
+                else
+                {
+                    sb_append_cstr(sb, "0ULL");
+                }
+                sb_append_char(sb, ')');
                 return;
             }
         case ND_IDENT:
@@ -744,6 +881,24 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_FIELD:
             {
+                if (node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY)
+                {
+                    if (str_eq_cstr(node->name, "len"))
+                    {
+                        sb_append_fmt(
+                            sb,
+                            "%zuULL",
+                            (size_t)node->lhs->ty->array_len
+                        );
+                        return;
+                    }
+                    if (str_eq_cstr(node->name, "ptr"))
+                    {
+                        gen_expr(sb, node->lhs);
+                        sb_append_cstr(sb, ".data");
+                        return;
+                    }
+                }
                 gen_expr(sb, node->lhs);
                 sb_append_char(sb, '.');
                 gen_ident(sb, node->name);
@@ -781,6 +936,7 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_LOOP:
         case ND_FOR:
         case ND_FOR_RANGE:
+        case ND_FOR_EACH:
         case ND_SWITCH:
         case ND_CASE:
         case ND_BREAK:
@@ -907,6 +1063,20 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
                 sb_append_char(sb, ' ');
             }
             sb_append_char(sb, '}');
+        }
+        else if (is_global && node->init->kind == ND_ARRAY_LIT)
+        {
+            sb_append_cstr(sb, "{ .data = { ");
+            for (const Node *el = node->init->args; el != nullptr;
+                 el             = el->next)
+            {
+                if (el != node->init->args)
+                {
+                    sb_append_cstr(sb, ", ");
+                }
+                gen_expr_opt(sb, el, false, true);
+            }
+            sb_append_cstr(sb, " } }");
         }
         else
         {
@@ -1222,6 +1392,86 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 gen_break_label(sb, node->break_label_id, indent);
                 return;
             }
+        case ND_FOR_EACH:
+            {
+                u32         id     = ++(*tmp_id);
+                const Type *col_ty = node->lhs->ty;
+                bool        bind   = !str_eq_cstr(node->name, "_");
+
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+
+                sb_append_indent(sb, indent + 1);
+                gen_c_type(sb, col_ty);
+                sb_append_fmt(sb, " const _tnc_col_%u = ", id);
+                gen_expr_top(sb, node->lhs);
+                sb_append_cstr(sb, ";\n");
+
+                sb_append_indent(sb, indent + 1);
+                if (col_ty->kind == TY_ARRAY)
+                {
+                    sb_append_fmt(
+                        sb,
+                        "for (size_t _tnc_it_%u = 0; _tnc_it_%u < %zuULL; "
+                        "_tnc_it_%u++)\n",
+                        id,
+                        id,
+                        (size_t)col_ty->array_len,
+                        id
+                    );
+                }
+                else
+                {
+                    sb_append_fmt(
+                        sb,
+                        "for (size_t _tnc_it_%u = 0; _tnc_it_%u < "
+                        "_tnc_col_%u.len; _tnc_it_%u++)\n",
+                        id,
+                        id,
+                        id,
+                        id
+                    );
+                }
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_cstr(sb, "{\n");
+
+                if (bind)
+                {
+                    sb_append_indent(sb, indent + 2);
+                    gen_c_type(sb, node->ty);
+                    sb_append_cstr(sb, " const ");
+                    gen_ident(sb, node->name);
+                    if (col_ty->kind == TY_ARRAY)
+                    {
+                        sb_append_fmt(
+                            sb,
+                            " = _tnc_col_%u.data[_tnc_it_%u];\n",
+                            id,
+                            id
+                        );
+                    }
+                    else
+                    {
+                        sb_append_fmt(
+                            sb,
+                            " = _tnc_col_%u.ptr[_tnc_it_%u];\n",
+                            id,
+                            id
+                        );
+                    }
+                }
+
+                gen_block_body(sb, node->body, indent + 2, tmp_id);
+
+                sb_append_indent(sb, indent + 1);
+                sb_append_cstr(sb, "}\n");
+
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+                gen_break_label(sb, node->break_label_id, indent);
+                return;
+            }
         case ND_SWITCH:
             {
                 bool is_bool = node->ty != nullptr && node->ty->kind == TY_BOOL;
@@ -1517,6 +1767,35 @@ static void emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs)
     }
 }
 
+static void emit_array_typedef_if_needed(
+    StrBuilder *sb,
+    const Type *ty,
+    bool       *emitted,
+    u32         anon_count
+)
+{
+    if (ty == nullptr || ty->kind != TY_ARRAY || ty->type_id == 0 ||
+        ty->type_id > anon_count)
+    {
+        return;
+    }
+    if (emitted[ty->type_id])
+    {
+        return;
+    }
+
+    // Emit nested array element typedef first (`[2][3]i32` -> `[3]i32` first).
+    if (ty->base != nullptr && ty->base->kind == TY_ARRAY)
+    {
+        emit_array_typedef_if_needed(sb, ty->base, emitted, anon_count);
+    }
+
+    sb_append_cstr(sb, "typedef struct { ");
+    gen_c_type(sb, ty->base);
+    sb_append_fmt(sb, " data[%zu]; } %s;\n", (size_t)ty->array_len, ty->c_name);
+    emitted[ty->type_id] = true;
+}
+
 Str codegen(Arena *arena, const Program *prog)
 {
     RuntimeNeeds needs = {};
@@ -1602,7 +1881,8 @@ Str codegen(Arena *arena, const Program *prog)
         }
     }
 
-    // Forward declarations for all structs (enables self-referential pointers)
+    // Forward declarations for all structs (enables self-referential pointers
+    // and slice typedefs referencing struct pointers).
     if (prog->structs != nullptr)
     {
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
@@ -1614,10 +1894,101 @@ Str codegen(Arena *arena, const Program *prog)
             sb_append_cstr(&sb, ";\n");
         }
         sb_append_char(&sb, '\n');
+    }
 
-        // Struct definitions (already topologically sorted by sema)
+    // Slice typedefs & slice helpers (only need struct forward declarations)
+    bool has_slices = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t->kind != TY_SLICE)
+        {
+            continue;
+        }
+        has_slices = true;
+        sb_append_cstr(&sb, "typedef struct { ");
+        gen_c_type(&sb, t->base);
+        sb_append_cstr(
+            &sb,
+            t->is_mut ? " *ptr; size_t len; } " : " const *ptr; size_t len; } "
+        );
+        sb_append_cstr(&sb, t->c_name);
+        sb_append_cstr(&sb, ";\n");
+    }
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t->kind != TY_SLICE)
+        {
+            continue;
+        }
+        sb_append_fmt(
+            &sb,
+            "[[maybe_unused]] static inline %s tinoc_mk_%s(",
+            t->c_name,
+            t->c_name
+        );
+        gen_c_type(&sb, t->base);
+        sb_append_fmt(
+            &sb,
+            "%sptr, size_t lo, size_t hi) { return (%s){ .ptr = ptr + lo, "
+            ".len = hi - lo }; }\n",
+            t->is_mut ? " *" : " const *",
+            t->c_name
+        );
+        sb_append_fmt(
+            &sb,
+            "[[maybe_unused]] static inline %s tinoc_tail_%s(%s s, size_t lo) "
+            "{ return (%s){ .ptr = s.ptr + lo, .len = s.len - lo }; }\n",
+            t->c_name,
+            t->c_name,
+            t->c_name,
+            t->c_name
+        );
+        if (t->ro_pair != nullptr)
+        {
+            sb_append_fmt(
+                &sb,
+                "[[maybe_unused]] static inline %s tinoc_ro_%s(%s s) "
+                "{ return (%s){ .ptr = s.ptr, .len = s.len }; }\n",
+                t->ro_pair->c_name,
+                t->c_name,
+                t->c_name,
+                t->ro_pair->c_name
+            );
+        }
+    }
+    if (has_slices)
+    {
+        sb_append_char(&sb, '\n');
+    }
+
+    bool *arr_emitted = nullptr;
+    if (prog->anon_count > 0)
+    {
+        arr_emitted =
+            arena_push_array(arena, bool, (usize)prog->anon_count + 1);
+    }
+
+    // Struct definitions (emit any field array typedefs just before use)
+    if (prog->structs != nullptr)
+    {
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
+            for (const StructField *sf = sd->ty->fields; sf != nullptr;
+                 sf                    = sf->next)
+            {
+                if (sf->ty->kind == TY_ARRAY)
+                {
+                    emit_array_typedef_if_needed(
+                        &sb,
+                        sf->ty,
+                        arr_emitted,
+                        prog->anon_count
+                    );
+                }
+            }
+
             sb_append_cstr(&sb, "struct ");
             gen_ident(&sb, sd->name);
             sb_append_cstr(&sb, "\n{\n");
@@ -1639,6 +2010,26 @@ Str codegen(Arena *arena, const Program *prog)
             }
             sb_append_cstr(&sb, "};\n\n");
         }
+    }
+
+    // Remaining fixed-array typedefs (e.g. local/param/return `[N]T` types)
+    bool has_extra_arrs = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        if (tl->ty->kind == TY_ARRAY && !arr_emitted[tl->ty->type_id])
+        {
+            emit_array_typedef_if_needed(
+                &sb,
+                tl->ty,
+                arr_emitted,
+                prog->anon_count
+            );
+            has_extra_arrs = true;
+        }
+    }
+    if (has_extra_arrs)
+    {
+        sb_append_char(&sb, '\n');
     }
 
     // Top-level globals (already topologically sorted by sema)
