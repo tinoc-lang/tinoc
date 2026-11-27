@@ -104,9 +104,72 @@ typedef struct
     u32         next_label_id; // Counter for `goto` exit labels across switches
     StructDecl *resolved_structs_head; // Topologically sorted structs head
     StructDecl *resolved_structs_tail; // Topologically sorted structs tail
+    TypeList   *anon_types_head;       // Interned TY_ARRAY & TY_SLICE list head
+    TypeList   *anon_types_tail;       // Interned TY_ARRAY & TY_SLICE list tail
+    u32         next_anon_id;          // 1-based canonical ID counter
     Node       *resolved_head;         // Topologically sorted globals head
     Node       *resolved_tail;         // Topologically sorted globals tail
 } SemaCtx;
+
+static Type *intern_array_type(SemaCtx *ctx, Type *elem, usize len)
+{
+    for (TypeList *tl = ctx->anon_types_head; tl != nullptr; tl = tl->next)
+    {
+        if (tl->ty->kind == TY_ARRAY && tl->ty->array_len == len &&
+            ty_eq(tl->ty->base, elem))
+        {
+            return tl->ty;
+        }
+    }
+
+    u32   id = ++ctx->next_anon_id;
+    Type *ty = ty_make_array(ctx->arena, elem, len, id);
+
+    TypeList *node = arena_push(ctx->arena, TypeList);
+    node->next     = nullptr;
+    node->ty       = ty;
+    if (ctx->anon_types_tail == nullptr)
+    {
+        ctx->anon_types_head = node;
+        ctx->anon_types_tail = node;
+    }
+    else
+    {
+        ctx->anon_types_tail->next = node;
+        ctx->anon_types_tail       = node;
+    }
+    return ty;
+}
+
+static Type *intern_slice_type(SemaCtx *ctx, Type *elem, bool is_mut)
+{
+    for (TypeList *tl = ctx->anon_types_head; tl != nullptr; tl = tl->next)
+    {
+        if (tl->ty->kind == TY_SLICE && tl->ty->is_mut == is_mut &&
+            ty_eq(tl->ty->base, elem))
+        {
+            return tl->ty;
+        }
+    }
+
+    u32   id = ++ctx->next_anon_id;
+    Type *ty = ty_make_slice(ctx->arena, elem, is_mut, id);
+
+    TypeList *node = arena_push(ctx->arena, TypeList);
+    node->next     = nullptr;
+    node->ty       = ty;
+    if (ctx->anon_types_tail == nullptr)
+    {
+        ctx->anon_types_head = node;
+        ctx->anon_types_tail = node;
+    }
+    else
+    {
+        ctx->anon_types_tail->next = node;
+        ctx->anon_types_tail       = node;
+    }
+    return ty;
+}
 
 // Creates a new lexical scope chained to `parent` (nullptr for proc root).
 static Scope scope_create(Arena *arena, Scope *parent)
@@ -415,6 +478,21 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 }
             }
             return true;
+
+        case ND_ARRAY_LIT:
+            for (const Node *el = node->args; el != nullptr; el = el->next)
+            {
+                if (!is_const_expr(scope, el))
+                {
+                    return false;
+                }
+            }
+            return true;
+
+        case ND_FIELD:
+            return node->lhs != nullptr && node->lhs->ty != nullptr &&
+                   node->lhs->ty->kind == TY_ARRAY &&
+                   str_eq_cstr(node->name, "len");
 
         case ND_IDENT:
             {
@@ -876,6 +954,9 @@ static const char *suggest_type_alias(Str name)
 }
 
 static Type *resolve_type_entry(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
+static bool  eval_const_int(Scope *scope, const Node *node, i64 *out);
+static Type *
+analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected);
 
 // Resolves a type name from source (built-ins + user-defined structs, enums,
 // and type aliases). When `allow_void` is false, `void` is rejected.
@@ -990,6 +1071,46 @@ static Type *resolve_type_expr(
                 Type *base = resolve_type_expr(ctx, te->inner, msg, false);
                 return ty_make_ref(ctx->arena, base, te->is_mut);
             }
+
+        case TYE_SLICE:
+            {
+                Type *elem = resolve_type_expr(ctx, te->inner, msg, false);
+                return intern_slice_type(ctx, elem, te->is_mut);
+            }
+
+        case TYE_ARRAY:
+            {
+                Type *elem = resolve_type_expr(ctx, te->inner, msg, false);
+                Type *lty  = analyze_expr_expected(
+                    ctx,
+                    ctx->global_scope,
+                    te->len_expr,
+                    &ty_usize
+                );
+                i64 len_val = 0;
+                if (!ty_is_integer(lty) ||
+                    !is_const_expr(ctx->global_scope, te->len_expr) ||
+                    !eval_const_int(ctx->global_scope, te->len_expr, &len_val))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = te->len_expr->span,
+                        .primary_msg = "array length must be a compile-time "
+                                       "integer constant",
+                    };
+                    diag_emit(&d);
+                }
+                if (len_val <= 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = te->len_expr->span,
+                        .primary_msg = "array length must be greater than zero",
+                    };
+                    diag_emit(&d);
+                }
+                return intern_array_type(ctx, elem, (usize)len_val);
+            }
     }
 
     return &ty_error;
@@ -1027,6 +1148,16 @@ static void check_init_type(
         !expected->is_mut && actual->is_mut &&
         ty_eq(expected->base, actual->base))
     {
+        return;
+    }
+
+    // Implicit mut-to-const slice downgrade: `[]mut T -> []T`.
+    if (expected->kind == TY_SLICE && actual->kind == TY_SLICE &&
+        !expected->is_mut && actual->is_mut &&
+        ty_eq(expected->base, actual->base))
+    {
+        actual->ro_pair = expected;
+        init->coerce_ty = expected;
         return;
     }
 
@@ -1139,6 +1270,16 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
         case ND_ENUM_LIT:
             *out = node->val;
             return true;
+
+        case ND_FIELD:
+            if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+                node->lhs->ty->kind == TY_ARRAY &&
+                str_eq_cstr(node->name, "len"))
+            {
+                *out = (i64)node->lhs->ty->array_len;
+                return true;
+            }
+            return false;
 
         case ND_BOOL:
             *out = node->bool_val ? 1 : 0;
@@ -1763,6 +1904,32 @@ static bool check_lvalue_mut(
                 );
             }
 
+        case ND_INDEX:
+            {
+                if (node->lhs->ty == nullptr)
+                {
+                    return false;
+                }
+                if (node->lhs->ty->kind == TY_ARRAY)
+                {
+                    return check_lvalue_mut(
+                        scope,
+                        node->lhs,
+                        out_is_mut,
+                        out_decl_sp,
+                        out_decl_msg
+                    );
+                }
+                if (node->lhs->ty->kind == TY_SLICE)
+                {
+                    *out_is_mut   = node->lhs->ty->is_mut;
+                    *out_decl_sp  = node->lhs->span;
+                    *out_decl_msg = "slice here";
+                    return true;
+                }
+                return false;
+            }
+
         default:
             return false;
     }
@@ -1796,6 +1963,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_STRUCT_LIT:
             {
+                // Contextual zero-init `.{}` for fixed arrays `[N]T`
+                if (node->type_expr == nullptr && node->args == nullptr &&
+                    expected != nullptr && expected->kind == TY_ARRAY)
+                {
+                    if (expected->has_ref)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->span,
+                            .primary_msg = "cannot zero-initialize array "
+                                           "containing references",
+                            .note        = "references are always non-null in "
+                                           "Tinoc",
+                        };
+                        diag_emit(&d);
+                    }
+                    node->ty = expected;
+                    return node->ty;
+                }
+
                 Type *st_ty = nullptr;
                 if (node->type_expr != nullptr)
                 {
@@ -2007,6 +2194,224 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 return node->ty;
             }
 
+        case ND_ARRAY_LIT:
+            {
+                if (node->args == nullptr)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "empty array literal is not allowed",
+                        .help        = "use '.{}' with an explicit '[N]T' "
+                                       "type to zero-initialize an array",
+                    };
+                    diag_emit(&d);
+                }
+
+                usize count = 0;
+                for (const Node *el = node->args; el != nullptr; el = el->next)
+                {
+                    count++;
+                }
+
+                Type *elem_expected = nullptr;
+                if (expected != nullptr && expected->kind == TY_ARRAY)
+                {
+                    if (count != expected->array_len)
+                    {
+                        char found_buf[48] = {};
+                        char exp_buf[48]   = {};
+                        (void)snprintf(
+                            found_buf,
+                            sizeof(found_buf),
+                            "%zu elements",
+                            count
+                        );
+                        (void)snprintf(
+                            exp_buf,
+                            sizeof(exp_buf),
+                            "%zu elements",
+                            expected->array_len
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->span,
+                            .primary_msg = "array literal length mismatch",
+                            .found       = found_buf,
+                            .expected    = exp_buf,
+                        };
+                        diag_emit(&d);
+                    }
+                    elem_expected = expected->base;
+                }
+
+                Type *elem_ty = elem_expected;
+                for (Node *el = node->args; el != nullptr; el = el->next)
+                {
+                    Type *et = analyze_expr_expected(ctx, scope, el, elem_ty);
+                    if (elem_ty == nullptr)
+                    {
+                        elem_ty = et;
+                    }
+                    else
+                    {
+                        check_init_type(
+                            el->span,
+                            node->span,
+                            "array literal here",
+                            elem_ty,
+                            el,
+                            "array element type mismatch"
+                        );
+                    }
+                }
+
+                node->ty = (expected != nullptr && expected->kind == TY_ARRAY)
+                               ? expected
+                               : intern_array_type(ctx, elem_ty, count);
+                return node->ty;
+            }
+
+        case ND_INDEX:
+            {
+                Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
+                Type *idx_ty = analyze_expr(ctx, scope, node->rhs);
+
+                if (!ty_is_integer(idx_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->rhs->span,
+                        .primary_msg = "index must be an integer",
+                        .found       = ty_name(idx_ty),
+                        .expected    = "integer type",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (obj_ty->kind == TY_ARRAY || obj_ty->kind == TY_SLICE)
+                {
+                    node->ty = obj_ty->base;
+                    return node->ty;
+                }
+
+                if (obj_ty->kind == TY_STR)
+                {
+                    node->ty = &ty_u8;
+                    return node->ty;
+                }
+
+                Diag d = {
+                    .stage       = DIAG_TYPE,
+                    .primary     = node->span,
+                    .primary_msg = "cannot index into this type",
+                    .found       = ty_name(obj_ty),
+                    .expected    = "[N]T, []T, []mut T, or str",
+                };
+                diag_emit(&d);
+            }
+
+        case ND_SLICE:
+            {
+                Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
+                if (obj_ty->kind != TY_ARRAY && obj_ty->kind != TY_SLICE)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "cannot slice this type",
+                        .found       = ty_name(obj_ty),
+                        .expected    = "[N]T, []T, or []mut T",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (node->init != nullptr)
+                {
+                    Type *lo_ty = analyze_expr(ctx, scope, node->init);
+                    if (!ty_is_integer(lo_ty))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->init->span,
+                            .primary_msg = "slice start bound must be an "
+                                           "integer",
+                            .found       = ty_name(lo_ty),
+                            .expected    = "integer type",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+
+                if (node->rhs != nullptr)
+                {
+                    Type *hi_ty = analyze_expr(ctx, scope, node->rhs);
+                    if (!ty_is_integer(hi_ty))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "slice end bound must be an integer",
+                            .found       = ty_name(hi_ty),
+                            .expected    = "integer type",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+
+                bool can_mut = false;
+                if (obj_ty->kind == TY_SLICE)
+                {
+                    can_mut = obj_ty->is_mut;
+                }
+                else
+                {
+                    Span        dsp  = node->lhs->span;
+                    const char *dmsg = nullptr;
+                    bool        lv   = check_lvalue_mut(
+                        scope,
+                        node->lhs,
+                        &can_mut,
+                        &dsp,
+                        &dmsg
+                    );
+                    if (!lv)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "cannot slice a temporary array "
+                                           "value",
+                            .help        = "bind the array to a variable "
+                                           "before slicing",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+
+                bool want_mut = false;
+                if (expected != nullptr && expected->kind == TY_SLICE)
+                {
+                    want_mut = expected->is_mut;
+                }
+
+                if (want_mut && !can_mut)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "cannot take mutable slice '[]mut' from "
+                                       "immutable array or slice",
+                        .help        = "declare the array with 'mut' or use "
+                                       "an immutable '[]' slice",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = intern_slice_type(ctx, obj_ty->base, want_mut);
+                return node->ty;
+            }
+
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
@@ -2097,6 +2502,55 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         .primary_msg = "no such field on 'str'",
                         .expected    = "'len'",
                         .help = "'str' only has field 'len' (type usize)",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (obj_ty->kind == TY_ARRAY || obj_ty->kind == TY_SLICE)
+                {
+                    if (str_eq_cstr(node->name, "len"))
+                    {
+                        node->ty = &ty_usize;
+                        return node->ty;
+                    }
+                    if (str_eq_cstr(node->name, "ptr"))
+                    {
+                        bool ptr_mut = false;
+                        if (obj_ty->kind == TY_SLICE)
+                        {
+                            ptr_mut = obj_ty->is_mut;
+                        }
+                        else
+                        {
+                            Span        dsp  = node->lhs->span;
+                            const char *dmsg = nullptr;
+                            (void)check_lvalue_mut(
+                                scope,
+                                node->lhs,
+                                &ptr_mut,
+                                &dsp,
+                                &dmsg
+                            );
+                        }
+                        node->ty =
+                            ty_make_ptr(ctx->arena, obj_ty->base, ptr_mut);
+                        return node->ty;
+                    }
+
+                    char title_buf[96] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "unknown field '" STR_FMT "' on '%s'",
+                        STR_ARG(node->name),
+                        ty_name(obj_ty)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .title       = title_buf,
+                        .primary     = node->span,
+                        .primary_msg = "no such field",
+                        .expected    = "'len' or 'ptr'",
                     };
                     diag_emit(&d);
                 }
@@ -3214,6 +3668,69 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 break;
             }
 
+        case ND_FOR_EACH:
+            {
+                Type *col_ty  = analyze_expr(ctx, scope, node->lhs);
+                Type *elem_ty = nullptr;
+
+                if (col_ty->kind == TY_ARRAY || col_ty->kind == TY_SLICE)
+                {
+                    elem_ty = col_ty->base;
+                }
+                else if (col_ty->kind == TY_STR)
+                {
+                    elem_ty = &ty_u8;
+                }
+                else
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->lhs->span,
+                        .primary_msg = "cannot iterate over this type with "
+                                       "'for'",
+                        .found       = ty_name(col_ty),
+                        .expected    = "[N]T, []T, []mut T, or str",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = elem_ty;
+
+                Scope loop_scope = scope_create(ctx->arena, scope);
+                if (!str_eq_cstr(node->name, "_"))
+                {
+                    Proc *proc_clash =
+                        (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                    if (proc_clash != nullptr)
+                    {
+                        Diag d = {
+                            .stage         = DIAG_SEMA,
+                            .primary       = node->annot_span,
+                            .primary_msg   = "loop capture conflicts with a "
+                                             "procedure",
+                            .secondary     = proc_clash->span,
+                            .secondary_msg = "procedure defined here",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    Symbol *sym = arena_push(loop_scope.arena, Symbol);
+                    *sym        = (Symbol){
+                               .name     = node->name,
+                               .ty       = elem_ty,
+                               .is_mut   = false,
+                               .is_const = false,
+                               .span     = node->annot_span,
+                    };
+                    scope_define_or_error(&loop_scope, sym);
+                }
+
+                push_loop(ctx, node);
+                analyze_block_stmts(ctx, &loop_scope, node->body);
+                pop_loop(ctx, node);
+                break;
+            }
+
         case ND_SWITCH:
             {
                 Type *scrut_ty = analyze_expr(ctx, scope, node->cond);
@@ -3888,22 +4405,28 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
     const StructField *sf = sd->ty->fields;
     while (fd != nullptr && sf != nullptr)
     {
-        if (sf->ty->kind == TY_REF)
+        Type *inner = sf->ty;
+        while (inner->kind == TY_ARRAY)
+        {
+            inner = inner->base;
+        }
+
+        if (inner->kind == TY_REF)
         {
             has_ref = true;
         }
-        else if (sf->ty->kind == TY_STRUCT)
+        else if (inner->kind == TY_STRUCT)
         {
             Str dep_name = {
-                .ptr = sf->ty->name,
-                .len = strlen(sf->ty->name),
+                .ptr = inner->name,
+                .len = strlen(inner->name),
             };
             TypeEntry *dep = (TypeEntry *)strmap_get_ptr(&ctx->types, dep_name);
             if (dep != nullptr)
             {
                 topo_sort_struct(ctx, dep, fd->span);
             }
-            if (sf->ty->has_ref)
+            if (inner->has_ref)
             {
                 has_ref = true;
             }
@@ -3986,6 +4509,9 @@ void sema_analyze(Arena *arena, Program *prog)
         register_type_entry(&ctx, e);
     }
 
+    // Register global shells early so `const N` works inside `[N]T` types.
+    GlobalEntry *entries = register_globals(&ctx, prog->globals);
+
     // Pass 0b: resolve type aliases, enum variants, and struct fields.
     for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
     {
@@ -4027,8 +4553,7 @@ void sema_analyze(Arena *arena, Program *prog)
         prog->structs = ctx.resolved_structs_head;
     }
 
-    // Pass 1: register all top-level globals and procedures.
-    GlobalEntry *entries = register_globals(&ctx, prog->globals);
+    // Pass 1: register all top-level procedures.
     for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         register_proc(&ctx, fn);
@@ -4046,4 +4571,7 @@ void sema_analyze(Arena *arena, Program *prog)
     {
         analyze_proc(&ctx, fn);
     }
+
+    prog->anon_types = ctx.anon_types_head;
+    prog->anon_count = ctx.next_anon_id;
 }
