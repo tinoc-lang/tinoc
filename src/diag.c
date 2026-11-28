@@ -10,13 +10,92 @@
 #include <string.h>
 #include <unistd.h>
 
-static const char *diag_path   = "<input>";
-static const char *diag_source = nullptr;
+typedef struct
+{
+    const char *path;
+    const char *source;
+    usize       len;
+} DiagFile;
+
+enum
+{
+    MAX_DIAG_FILES = 256,
+};
+
+static const char *diag_path                  = "<input>";
+static const char *diag_source                = nullptr;
+static DiagFile    diag_files[MAX_DIAG_FILES] = {};
+static usize       diag_file_count            = 0;
 
 void diag_set_source(const char *path, const char *source)
 {
-    diag_path   = (path != nullptr && path[0] != '\0') ? path : "<input>";
+    const char *safe_path =
+        (path != nullptr && path[0] != '\0') ? path : "<input>";
+    diag_path   = safe_path;
     diag_source = source;
+
+    if (source == nullptr)
+    {
+        return;
+    }
+
+    for (usize i = 0; i < diag_file_count; i++)
+    {
+        if (diag_files[i].source == source)
+        {
+            diag_files[i].path = safe_path;
+            return;
+        }
+    }
+
+    if (diag_file_count < MAX_DIAG_FILES)
+    {
+        diag_files[diag_file_count++] = (DiagFile){
+            .path   = safe_path,
+            .source = source,
+            .len    = strlen(source),
+        };
+    }
+}
+
+static bool find_span_source(
+    Span         sp,
+    const char **out_path,
+    const char **out_src,
+    const char **out_end
+)
+{
+    if (sp.loc == nullptr)
+    {
+        return false;
+    }
+
+    for (usize i = 0; i < diag_file_count; i++)
+    {
+        const char *s = diag_files[i].source;
+        const char *e = s + diag_files[i].len;
+        if (sp.loc >= s && sp.loc <= e)
+        {
+            *out_path = diag_files[i].path;
+            *out_src  = s;
+            *out_end  = e;
+            return true;
+        }
+    }
+
+    if (diag_source != nullptr)
+    {
+        const char *e = diag_source + strlen(diag_source);
+        if (sp.loc >= diag_source && sp.loc <= e)
+        {
+            *out_path = diag_path;
+            *out_src  = diag_source;
+            *out_end  = e;
+            return true;
+        }
+    }
+
+    return false;
 }
 
 Span span_make(const char *loc, u32 len)
@@ -622,12 +701,23 @@ NORETURN void diag_emit(const Diag *diag)
         reset
     );
 
-    const char *src     = diag_source;
-    const char *src_end = (src != nullptr) ? (src + strlen(src)) : nullptr;
+    const char *active_path = diag_path;
+    const char *src         = nullptr;
+    const char *src_end     = nullptr;
 
-    bool pri_ok = has_valid_span(diag->primary, src, src_end);
-    bool sec_ok = diag->secondary.len > 0 &&
-                  has_valid_span(diag->secondary, src, src_end);
+    bool pri_ok = find_span_source(diag->primary, &active_path, &src, &src_end);
+    bool sec_ok = false;
+
+    if (pri_ok)
+    {
+        sec_ok = diag->secondary.len > 0 &&
+                 has_valid_span(diag->secondary, src, src_end);
+    }
+    else if (diag->secondary.len > 0)
+    {
+        sec_ok =
+            find_span_source(diag->secondary, &active_path, &src, &src_end);
+    }
 
     if (!pri_ok && !sec_ok)
     {
@@ -691,7 +781,7 @@ NORETURN void diag_emit(const Diag *diag)
         dim,
         reset,
         bold,
-        diag_path,
+        active_path,
         pri_line,
         pri_col + 1,
         reset,

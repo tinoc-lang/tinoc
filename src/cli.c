@@ -1,9 +1,10 @@
 #ifndef TINOC_UNITY_BUILD
-#include "cli.h"
 #include "arena.h"
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
+#include "map.h"
 #include "parser.h"
 #include "sema.h"
 #include "str.h"
@@ -762,57 +763,132 @@ static void merge_program(Program *dst, const Program *src)
     }
 }
 
-static Program load_and_merge(
+static void dir_of_path(const char *path, char *out, usize out_cap)
+{
+    const char *slash = strrchr(path, '/');
+    if (slash == nullptr)
+    {
+        (void)snprintf(out, out_cap, ".");
+        return;
+    }
+    if (slash == path)
+    {
+        (void)snprintf(out, out_cap, "/");
+        return;
+    }
+
+    usize len = (usize)(slash - path);
+    if (len >= out_cap)
+    {
+        len = out_cap - 1;
+    }
+    memcpy(out, path, len);
+    out[len] = '\0';
+}
+
+static void resolve_import_path(
     Arena      *arena,
-    const char *base_dir,
-    const char *entry_path,
-    const char *source
+    const char *cur_dir,
+    Str         imp_path,
+    char       *out,
+    usize       out_cap
 )
 {
-    diag_set_source(entry_path, source);
-    Token  *tok  = lexme(arena, source);
-    Program prog = parse(arena, tok);
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(&sb, cur_dir);
+    sb_append_char(&sb, '/');
 
-    // Process imports (relative to the importing file's directory)
+    usize i = 0;
+    if (imp_path.len >= 2 && imp_path.ptr[0] == '.' && imp_path.ptr[1] == '.')
+    {
+        sb_append_cstr(&sb, "../");
+        i = 2;
+        if (i < imp_path.len &&
+            (imp_path.ptr[i] == '.' || imp_path.ptr[i] == '/'))
+        {
+            i++;
+        }
+    }
+    else if (imp_path.len >= 1 && imp_path.ptr[0] == '.')
+    {
+        i = 1;
+        if (i < imp_path.len && imp_path.ptr[i] == '/')
+        {
+            i++;
+        }
+    }
+
+    for (; i < imp_path.len; i++)
+    {
+        char ch = imp_path.ptr[i];
+        sb_append_char(&sb, ch == '.' ? '/' : ch);
+    }
+
+    if (!str_ends_with(sb_as_str(&sb), STR_LIT(".tnc")))
+    {
+        sb_append_cstr(&sb, ".tnc");
+    }
+
+    Str resolved = sb_as_str(&sb);
+    (void)snprintf(out, out_cap, STR_FMT, STR_ARG(resolved));
+}
+
+static Str canonical_module_key(Arena *arena, const char *path)
+{
+    char *real = realpath(path, nullptr);
+    if (real != nullptr)
+    {
+        Str key = arena_push_str(arena, str_from_cstr(real));
+        free(real);
+        return key;
+    }
+    return arena_push_str(arena, str_from_cstr(path));
+}
+
+static Program load_and_merge(
+    Arena      *arena,
+    StrMap     *loaded,
+    const char *entry_path,
+    const char *source,
+    StageTimes *times
+)
+{
+    const char *saved_path = arena_strdup_mut(arena, entry_path);
+    diag_set_source(saved_path, source);
+
+    double  t0   = now_ms();
+    Token  *tok  = lexme(arena, source);
+    double  t1   = now_ms();
+    Program prog = parse(arena, tok);
+    double  t2   = now_ms();
+
+    times->lex_ms += t1 - t0;
+    times->parse_ms += t2 - t1;
+
+    char cur_dir[512] = {};
+    dir_of_path(saved_path, cur_dir, sizeof(cur_dir));
+
     for (ImportDecl *imp = prog.imports; imp != nullptr; imp = imp->next)
     {
         char import_path[512] = {};
-        // Simple relative resolution: base_dir + "/" + imp->path
-        // Resolve relative to the importing file's directory
-        if (imp->path.len > 0 && imp->path.ptr[0] == '.')
-        {
-            // .foo or ..foo style (simplified)
-            snprintf(
-                import_path,
-                sizeof(import_path),
-                "%s/%.*s.tnc",
-                base_dir,
-                (int)imp->path.len,
-                imp->path.ptr
-            );
-        }
-        else
-        {
-            snprintf(
-                import_path,
-                sizeof(import_path),
-                "%s/%.*s.tnc",
-                base_dir,
-                (int)imp->path.len,
-                imp->path.ptr
-            );
-        }
+        resolve_import_path(
+            arena,
+            cur_dir,
+            imp->path,
+            import_path,
+            sizeof(import_path)
+        );
 
-        char *imp_source = read_file_text(arena, import_path);
-        if (imp_source == nullptr)
+        Str key = canonical_module_key(arena, import_path);
+        if (strmap_get_ptr(loaded, key) != nullptr)
         {
-            // Try without adding .tnc if it already has extension, or just skip
-            // for now
             continue;
         }
+        strmap_put_ptr(loaded, key, (void *)1);
 
+        char   *imp_source = read_file_text(arena, import_path);
         Program imported =
-            load_and_merge(arena, base_dir, import_path, imp_source);
+            load_and_merge(arena, loaded, import_path, imp_source, times);
         merge_program(&prog, &imported);
     }
 
@@ -827,31 +903,20 @@ static Str run_frontend(
     StageTimes *times
 )
 {
-    diag_set_source(diag_file, source);
+    times->lex_ms   = 0.0;
+    times->parse_ms = 0.0;
 
-    double t0 = now_ms();
-    // Determine base directory for relative imports
-    char        base_dir[512] = ".";
-    const char *slash         = strrchr(diag_file, '/');
-    if (slash != nullptr)
-    {
-        size_t len = (size_t)(slash - diag_file);
-        if (len < sizeof(base_dir))
-        {
-            memcpy(base_dir, diag_file, len);
-            base_dir[len] = '\0';
-        }
-    }
+    StrMap loaded    = strmap_init(arena);
+    Str    entry_key = canonical_module_key(arena, diag_file);
+    strmap_put_ptr(&loaded, entry_key, (void *)1);
 
-    double  t1  = now_ms();
-    Program prg = load_and_merge(arena, base_dir, diag_file, source);
-    double  t2  = now_ms();
+    Program prg = load_and_merge(arena, &loaded, diag_file, source, times);
+
+    double t2 = now_ms();
     sema_analyze(arena, &prg);
     double t3 = now_ms();
 
-    times->lex_ms   = t1 - t0;
-    times->parse_ms = t2 - t1;
-    times->sema_ms  = t3 - t2;
+    times->sema_ms = t3 - t2;
 
     if (!do_codegen)
     {
