@@ -560,11 +560,16 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_escaped_cstr(sb, node->str);
                     return;
                 }
-                sb_append_cstr(sb, "(str_t){ .ptr = (const uint8_t *)");
+                if (!in_const)
+                {
+                    sb_append_cstr(sb, "(str_t)");
+                }
+                sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
                 sb_append_escaped_cstr(sb, node->str);
                 sb_append_fmt(sb, ", .len = %zu }", (size_t)node->str.len);
                 return;
             }
+
         case ND_BOOL:
             {
                 sb_append_cstr(sb, node->bool_val ? "true" : "false");
@@ -584,9 +589,13 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_STRUCT_LIT:
             {
-                sb_append_char(sb, '(');
-                gen_c_type(sb, node->ty);
-                sb_append_cstr(sb, "){");
+                if (!in_const)
+                {
+                    sb_append_char(sb, '(');
+                    gen_c_type(sb, node->ty);
+                    sb_append_char(sb, ')');
+                }
+                sb_append_char(sb, '{');
                 if (node->args == nullptr)
                 {
                     sb_append_char(sb, '0');
@@ -613,9 +622,13 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_ARRAY_LIT:
             {
-                sb_append_char(sb, '(');
-                gen_c_type(sb, node->ty);
-                sb_append_cstr(sb, "){ .data = { ");
+                if (!in_const)
+                {
+                    sb_append_char(sb, '(');
+                    gen_c_type(sb, node->ty);
+                    sb_append_char(sb, ')');
+                }
+                sb_append_cstr(sb, "{ .data = { ");
                 for (const Node *el = node->args; el != nullptr; el = el->next)
                 {
                     if (el != node->args)
@@ -627,6 +640,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 sb_append_cstr(sb, " } }");
                 return;
             }
+
         case ND_INDEX:
             {
                 gen_expr(sb, node->lhs);
@@ -1057,46 +1071,6 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
             sb_append_cstr(sb, "{ .ptr = (const uint8_t *)");
             sb_append_escaped_cstr(sb, node->init->str);
             sb_append_fmt(sb, ", .len = %zu }", (size_t)node->init->str.len);
-        }
-        else if (is_global && node->init->kind == ND_STRUCT_LIT)
-        {
-            sb_append_char(sb, '{');
-            if (node->init->args == nullptr)
-            {
-                sb_append_char(sb, '0');
-            }
-            else
-            {
-                sb_append_char(sb, ' ');
-                for (const Node *fi = node->init->args; fi != nullptr;
-                     fi             = fi->next)
-                {
-                    if (fi != node->init->args)
-                    {
-                        sb_append_cstr(sb, ", ");
-                    }
-                    sb_append_char(sb, '.');
-                    gen_ident(sb, fi->name);
-                    sb_append_cstr(sb, " = ");
-                    gen_expr_opt(sb, fi->lhs, false, true);
-                }
-                sb_append_char(sb, ' ');
-            }
-            sb_append_char(sb, '}');
-        }
-        else if (is_global && node->init->kind == ND_ARRAY_LIT)
-        {
-            sb_append_cstr(sb, "{ .data = { ");
-            for (const Node *el = node->init->args; el != nullptr;
-                 el             = el->next)
-            {
-                if (el != node->init->args)
-                {
-                    sb_append_cstr(sb, ", ");
-                }
-                gen_expr_opt(sb, el, false, true);
-            }
-            sb_append_cstr(sb, " } }");
         }
         else
         {

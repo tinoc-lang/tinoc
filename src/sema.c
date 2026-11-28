@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
+#include "sema.h"
 #include "diag.h"
 #include "map.h"
-#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -497,17 +497,18 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
-                if (sym == nullptr || !sym->is_const)
+                if (sym == nullptr || !sym->is_const || sym->ty == nullptr)
                 {
                     return false;
                 }
-                if (sym->ty != nullptr &&
-                    (sym->ty->kind == TY_STR || sym->ty->kind == TY_CSTR))
+                if (!ty_is_scalar(sym->ty) && sym->ty->kind != TY_ENUM &&
+                    sym->ty->kind != TY_NULL)
                 {
                     return false;
                 }
                 return true;
             }
+
         case ND_POS:
         case ND_NEG:
         case ND_NOT:
@@ -1370,27 +1371,36 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         *out = (i64)((u64)lv * (u64)rv);
                         return true;
                     case ND_DIV:
-                        if (rv == 0)
+                        if (rv == 0 || (lv == INT64_MIN && rv == -1))
                         {
                             return false;
                         }
                         *out = lv / rv;
                         return true;
                     case ND_MOD:
-                        if (rv == 0)
+                        if (rv == 0 || (lv == INT64_MIN && rv == -1))
                         {
                             return false;
                         }
                         *out = lv % rv;
                         return true;
                     case ND_SHL:
+                        if (rv < 0 || rv >= 64)
+                        {
+                            return false;
+                        }
                         *out = (i64)((u64)lv << (u64)rv);
                         return true;
                     case ND_SHR:
+                        if (rv < 0 || rv >= 64)
+                        {
+                            return false;
+                        }
                         *out = (node->ty != nullptr && ty_is_unsigned(node->ty))
                                    ? (i64)((u64)lv >> (u64)rv)
                                    : (lv >> rv);
                         return true;
+
                     case ND_BITAND:
                         *out = (i64)((u64)lv & (u64)rv);
                         return true;
@@ -2409,6 +2419,10 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
 
                 node->ty = intern_slice_type(ctx, obj_ty->base, want_mut);
+                if (obj_ty->kind == TY_SLICE && obj_ty->is_mut && !want_mut)
+                {
+                    obj_ty->ro_pair = node->ty;
+                }
                 return node->ty;
             }
 

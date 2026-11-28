@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "diag.h"
 #include "parser.h"
+#include "diag.h"
 #include "str.h"
 #endif
 
@@ -294,34 +294,42 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
 static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
 {
     Span start = tok_span(tok);
-    tok = expect_punct(tok, "#");
+    tok        = expect_punct(tok, "#");
 
     Token *name_tok = tok;
-    Str name = consume_ident(&tok, tok);
+    Str    name     = consume_ident(&tok, tok);
 
     TagKind kind;
-    Str str_val = {};
-    u64 int_val = 0;
+    Str     str_val = {};
+    u64     int_val = 0;
 
     if (str_eq_cstr(name, "link"))
     {
         kind = TAG_LINK;
         if (tok->kind != TK_STR)
         {
-            diag_error(DIAG_PARSE, tok_span(tok), "#link expects a string literal");
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "#link expects a string literal"
+            );
         }
         str_val = tok->str;
-        tok = tok->next;
+        tok     = tok->next;
     }
     else if (str_eq_cstr(name, "cname"))
     {
         kind = TAG_CNAME;
         if (tok->kind != TK_STR)
         {
-            diag_error(DIAG_PARSE, tok_span(tok), "#cname expects a string literal");
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "#cname expects a string literal"
+            );
         }
         str_val = tok->str;
-        tok = tok->next;
+        tok     = tok->next;
     }
     else if (str_eq_cstr(name, "c_struct"))
     {
@@ -332,10 +340,14 @@ static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
         kind = TAG_ALIGN;
         if (tok->kind != TK_NUM)
         {
-            diag_error(DIAG_PARSE, tok_span(tok), "#align expects an integer literal");
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "#align expects an integer literal"
+            );
         }
         int_val = (u64)tok->val;
-        tok = tok->next;
+        tok     = tok->next;
     }
     else if (str_eq_cstr(name, "export"))
     {
@@ -343,27 +355,34 @@ static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
         if (tok->kind == TK_STR)
         {
             str_val = tok->str;
-            tok = tok->next;
+            tok     = tok->next;
         }
     }
     else
     {
-        diag_error(DIAG_PARSE, tok_span(name_tok), "unknown tag '#%.*s'", (int)name.len, name.ptr);
+        diag_error(
+            DIAG_PARSE,
+            tok_span(name_tok),
+            "unknown tag '#%.*s'",
+            (int)name.len,
+            name.ptr
+        );
     }
 
-    Tag *tag = arena_push_array(arena, Tag, 1);
-    tag->kind = kind;
+    Tag *tag     = arena_push_array(arena, Tag, 1);
+    tag->kind    = kind;
     tag->str_val = str_val;
     tag->int_val = int_val;
-    tag->span = span_join(start, tok_span(tok->next ? tok->next : tok)); // rough
+    tag->span =
+        span_join(start, tok_span(tok->next ? tok->next : tok)); // rough
     *rest = tok;
     return tag;
 }
 
 static Tag *parse_tags(Arena *arena, Token **rest, Token *tok)
 {
-    Tag head = {};
-    Tag *cur = &head;
+    Tag  head = {};
+    Tag *cur  = &head;
 
     while (equal(tok, "#"))
     {
@@ -374,10 +393,9 @@ static Tag *parse_tags(Arena *arena, Token **rest, Token *tok)
     return head.next;
 }
 
-
 static Node *var_decl(Arena *arena, Token **rest, Token *tok)
 {
-    Tag *tags = parse_tags(arena, &tok, tok);
+    Tag *tags     = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     bool is_mut   = equal(tok, "mut");
     bool is_const = equal(tok, "const");
@@ -1794,7 +1812,7 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 // proc_def = "proc" ident "(" ")" (":" ident)? compound_stmt
 static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
 {
-    Tag *tags = parse_tags(arena, &tok, tok);
+    Tag *tags    = parse_tags(arena, &tok, tok);
     Span proc_sp = tok_span(tok);
     tok          = expect_punct(tok, "proc");
 
@@ -1869,12 +1887,11 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     return fn;
 }
 
-
 // tag = "#" ident (string | number)?
 // struct_decl = "struct" ident "{" (ident ":" type_expr ";")* "}"
 static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
 {
-    Tag *tags = parse_tags(arena, &tok, tok);
+    Tag *tags     = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "struct");
 
@@ -1924,7 +1941,7 @@ static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
 //             "{" (ident ("=" expr)? ("," ident ("=" expr)?)* ","?)? "}"
 static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
 {
-    Tag *tags = parse_tags(arena, &tok, tok);
+    Tag *tags     = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "enum");
 
@@ -1991,7 +2008,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
 // type_alias_decl = "type" ident "=" type_expr ";"
 static TypeAliasDecl *type_alias_decl(Arena *arena, Token **rest, Token *tok)
 {
-    Tag *tags = parse_tags(arena, &tok, tok);
+    Tag *tags     = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "type");
 
@@ -2037,7 +2054,8 @@ Program parse(Arena *arena, Token *tok)
         Token *lookahead = tok;
         if (equal(lookahead, "#"))
         {
-            // Just advance lookahead for dispatch; actual parse happens in decl functions
+            // Just advance lookahead for dispatch; actual parse happens in decl
+            // functions
             Token *tmp = lookahead;
             parse_tags(arena, &tmp, tmp); // discard, functions reparse
             lookahead = tmp;
@@ -2045,7 +2063,8 @@ Program parse(Arena *arena, Token *tok)
 
         if (equal(lookahead, "proc"))
         {
-            // Note: proc_def will re-parse tags if present; for simplicity we let it
+            // Note: proc_def will re-parse tags if present; for simplicity we
+            // let it
             pcur = pcur->next = proc_def(arena, &tok, tok);
             continue;
         }
@@ -2076,13 +2095,13 @@ Program parse(Arena *arena, Token *tok)
 
         if (equal(lookahead, "import"))
         {
-            tok = lookahead;
+            tok           = lookahead;
             Span start_sp = tok_span(tok);
-            tok = expect_punct(tok, "import");
+            tok           = expect_punct(tok, "import");
 
             // Collect path as string (simple: join idents and dots)
-            char path_buf[256] = {};
-            usize path_len = 0;
+            char  path_buf[256] = {};
+            usize path_len      = 0;
             while (tok->kind == TK_IDENT || equal(tok, ".") || equal(tok, "/"))
             {
                 if (path_len + (usize)tok->len < sizeof(path_buf) - 1)
@@ -2098,9 +2117,9 @@ Program parse(Arena *arena, Token *tok)
             }
 
             ImportDecl *imp = arena_push_array(arena, ImportDecl, 1);
-            Str tmp = str_from_parts(path_buf, path_len);
-            imp->path = arena_push_str(arena, tmp);
-            imp->span = start_sp;
+            Str         tmp = str_from_parts(path_buf, path_len);
+            imp->path       = arena_push_str(arena, tmp);
+            imp->span       = start_sp;
             icur = icur->next = imp;
             continue;
         }

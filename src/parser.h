@@ -131,11 +131,11 @@ typedef enum
 // === Tags / Attributes ===
 typedef enum
 {
-    TAG_LINK = 0,   // #link "lib"
-    TAG_CNAME,      // #cname "symbol"
-    TAG_C_STRUCT,   // #c_struct
-    TAG_ALIGN,      // #align N
-    TAG_EXPORT,     // #export or #export "symbol"
+    TAG_LINK = 0, // #link "lib"
+    TAG_CNAME,    // #cname "symbol"
+    TAG_C_STRUCT, // #c_struct
+    TAG_ALIGN,    // #align N
+    TAG_EXPORT,   // #export or #export "symbol"
 } TagKind;
 
 typedef struct Tag Tag;
@@ -149,10 +149,9 @@ struct Tag
     Span    span;
 };
 
-
 struct Node
 {
-    Tag       *tags;      // Tags on variable declarations
+    Tag *tags; // Tags on variable declarations
 
     NodeKind    kind;      // Node kind
     AssignOp    assign_op; // Operator kind for ND_ASSIGN
@@ -192,7 +191,6 @@ struct Node
     Span  span;      // Source span for diagnostics
     Span annot_span; // Source span of explicit type annotation or range capture
 };
-
 
 typedef struct Param Param;
 
@@ -274,7 +272,6 @@ struct TypeAliasDecl
     TypeExpr      *target;
     Span           span;
 };
-
 
 typedef struct ImportDecl ImportDecl;
 

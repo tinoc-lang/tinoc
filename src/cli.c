@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "arena.h"
 #include "cli.h"
+#include "arena.h"
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
@@ -677,7 +677,6 @@ typedef struct
     bool   cache_hit;
 } StageTimes;
 
-
 static void merge_program(Program *dst, const Program *src)
 {
     // Append lists (simple linear append)
@@ -690,45 +689,88 @@ static void merge_program(Program *dst, const Program *src)
         }
         else
         {
-            while (tail->next != nullptr) tail = tail->next;
+            while (tail->next != nullptr)
+            {
+                tail = tail->next;
+            }
             tail->next = src->aliases;
         }
     }
     if (src->enums != nullptr)
     {
         EnumDecl *tail = dst->enums;
-        if (tail == nullptr) dst->enums = src->enums;
-        else { while (tail->next) tail = tail->next; tail->next = src->enums; }
+        if (tail == nullptr)
+        {
+            dst->enums = src->enums;
+        }
+        else
+        {
+            while (tail->next)
+            {
+                tail = tail->next;
+            }
+            tail->next = src->enums;
+        }
     }
     if (src->structs != nullptr)
     {
         StructDecl *tail = dst->structs;
-        if (tail == nullptr) dst->structs = src->structs;
-        else { while (tail->next) tail = tail->next; tail->next = src->structs; }
+        if (tail == nullptr)
+        {
+            dst->structs = src->structs;
+        }
+        else
+        {
+            while (tail->next)
+            {
+                tail = tail->next;
+            }
+            tail->next = src->structs;
+        }
     }
     if (src->globals != nullptr)
     {
         Node *tail = dst->globals;
-        if (tail == nullptr) dst->globals = src->globals;
-        else { while (tail->next) tail = tail->next; tail->next = src->globals; }
+        if (tail == nullptr)
+        {
+            dst->globals = src->globals;
+        }
+        else
+        {
+            while (tail->next)
+            {
+                tail = tail->next;
+            }
+            tail->next = src->globals;
+        }
     }
     if (src->procs != nullptr)
     {
         Proc *tail = dst->procs;
-        if (tail == nullptr) dst->procs = src->procs;
-        else { while (tail->next) tail = tail->next; tail->next = src->procs; }
+        if (tail == nullptr)
+        {
+            dst->procs = src->procs;
+        }
+        else
+        {
+            while (tail->next)
+            {
+                tail = tail->next;
+            }
+            tail->next = src->procs;
+        }
     }
 }
 
 static Program load_and_merge(
-    Arena *arena,
+    Arena      *arena,
     const char *base_dir,
     const char *entry_path,
     const char *source
 )
 {
     diag_set_source(entry_path, source);
-    Token *tok = lexme(arena, source);
+    Token  *tok  = lexme(arena, source);
     Program prog = parse(arena, tok);
 
     // Process imports (relative to the importing file's directory)
@@ -740,23 +782,37 @@ static Program load_and_merge(
         if (imp->path.len > 0 && imp->path.ptr[0] == '.')
         {
             // .foo or ..foo style (simplified)
-            snprintf(import_path, sizeof(import_path), "%s/%.*s.tnc",
-                     base_dir, (int)imp->path.len, imp->path.ptr);
+            snprintf(
+                import_path,
+                sizeof(import_path),
+                "%s/%.*s.tnc",
+                base_dir,
+                (int)imp->path.len,
+                imp->path.ptr
+            );
         }
         else
         {
-            snprintf(import_path, sizeof(import_path), "%s/%.*s.tnc",
-                     base_dir, (int)imp->path.len, imp->path.ptr);
+            snprintf(
+                import_path,
+                sizeof(import_path),
+                "%s/%.*s.tnc",
+                base_dir,
+                (int)imp->path.len,
+                imp->path.ptr
+            );
         }
 
         char *imp_source = read_file_text(arena, import_path);
         if (imp_source == nullptr)
         {
-            // Try without adding .tnc if it already has extension, or just skip for now
+            // Try without adding .tnc if it already has extension, or just skip
+            // for now
             continue;
         }
 
-        Program imported = load_and_merge(arena, base_dir, import_path, imp_source);
+        Program imported =
+            load_and_merge(arena, base_dir, import_path, imp_source);
         merge_program(&prog, &imported);
     }
 
@@ -773,10 +829,10 @@ static Str run_frontend(
 {
     diag_set_source(diag_file, source);
 
-    double  t0  = now_ms();
+    double t0 = now_ms();
     // Determine base directory for relative imports
-    char base_dir[512] = ".";
-    const char *slash = strrchr(diag_file, '/');
+    char        base_dir[512] = ".";
+    const char *slash         = strrchr(diag_file, '/');
     if (slash != nullptr)
     {
         size_t len = (size_t)(slash - diag_file);
