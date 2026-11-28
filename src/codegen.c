@@ -9,7 +9,6 @@
 #include <stdio.h>
 #include <string.h>
 
-
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
@@ -83,7 +82,6 @@ static void gen_export_name(StrBuilder *sb, const Proc *fn)
     gen_ident(sb, fn->name);
     (void)fn;
 }
-
 
 static Str map_c_type_from_ty(const Type *ty)
 {
@@ -2014,15 +2012,20 @@ Str codegen(Arena *arena, const Program *prog)
             const Tag *align_tag = find_tag(sd->tags, TAG_ALIGN);
             // #c_struct stored for future use
             sb_append_cstr(&sb, "struct ");
-            if (align_tag != nullptr)
-            {
-                sb_append_fmt(&sb, "alignas(%llu) ", (unsigned long long)align_tag->int_val);
-            }
             gen_ident(&sb, sd->name);
             sb_append_cstr(&sb, "\n{\n");
             if (sd->ty->fields == nullptr)
             {
-                sb_append_cstr(&sb, "    uint8_t _tnc_empty;\n");
+                sb_append_cstr(&sb, "    ");
+                if (align_tag != nullptr)
+                {
+                    sb_append_fmt(
+                        &sb,
+                        "alignas(%llu) ",
+                        (unsigned long long)align_tag->int_val
+                    );
+                }
+                sb_append_cstr(&sb, "uint8_t _tnc_empty;\n");
             }
             else
             {
@@ -2030,6 +2033,14 @@ Str codegen(Arena *arena, const Program *prog)
                      sf                    = sf->next)
                 {
                     sb_append_cstr(&sb, "    ");
+                    if (sf == sd->ty->fields && align_tag != nullptr)
+                    {
+                        sb_append_fmt(
+                            &sb,
+                            "alignas(%llu) ",
+                            (unsigned long long)align_tag->int_val
+                        );
+                    }
                     gen_c_type(&sb, sf->ty);
                     sb_append_char(&sb, ' ');
                     gen_ident(&sb, sf->name);
@@ -2095,10 +2106,13 @@ Str codegen(Arena *arena, const Program *prog)
         gen_proc(&sb, fn);
 
         // Emit #define alias for #cname / #export "name" so both names work
-        const Tag *cname = find_tag(fn->tags, TAG_CNAME);
+        const Tag *cname      = find_tag(fn->tags, TAG_CNAME);
         const Tag *export_tag = find_tag(fn->tags, TAG_EXPORT);
-        const Tag *alias_src = (cname != nullptr && cname->str_val.len > 0) ? cname :
-                               (export_tag != nullptr && export_tag->str_val.len > 0) ? export_tag : nullptr;
+        const Tag *alias_src =
+            (cname != nullptr && cname->str_val.len > 0) ? cname
+            : (export_tag != nullptr && export_tag->str_val.len > 0)
+                ? export_tag
+                : nullptr;
         if (alias_src != nullptr)
         {
             sb_append_cstr(&sb, "#define ");
