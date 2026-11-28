@@ -1,0 +1,115 @@
+// === Tinoc P1/P2 Module System & Import Syntax ===
+
+// 1. Package & Project-Root Imports (binds last segment as namespace)
+import std.io;
+import math.vec;
+
+// 2. Relative Imports (`.` = current dir, `..` = parent dir)
+import .helper;
+import .sub.parser;
+import ..shared.config;
+
+// 3. Namespace Aliasing (`as`)
+import math.matrix as mat;
+import .code_generator as cg;
+
+// 4. Selective Symbol Extraction (`:`)
+import math.vec : Vec2, add_vec, dot_vec as dot;
+
+// 5. Unpack All Public/Package Symbols Into Current Scope (`.*`)
+import math.constants.*;
+
+// 6. Grouped Import Block (shared prefix, Allman braces)
+import std
+{
+    mem;
+    fmt as f;
+    time : Instant, now;
+    bits.*;
+}
+
+// 7. Re-Exports (`pub import` & `pkg import`)
+pub import .helper : HelperCtx;
+pkg import .sub.parser;
+
+// === Visibility Modifiers (P1/P2 Declarations) ===
+
+// Module-private by default (visible only inside this file)
+const INTERNAL_SEED: u32 = 0x9E3779B9;
+mut s_call_count: i32 = 0;
+
+proc bump_internal(x: i32): i32
+{
+    s_call_count += 1;
+    return x + 1;
+}
+
+// Package-visible (`pkg`: visible across all files in the same package)
+pkg enum Stage: u8
+{
+    Lex = 0,
+    Parse = 1,
+    Codegen = 2,
+}
+
+pkg proc get_default_stage(): Stage
+{
+    return .Parse;
+}
+
+// Public (`pub`: visible to external packages and importers)
+pub type Scalar = f32;
+
+pub const MAX_ITEMS: usize = 64;
+
+pub struct Rect
+{
+    pub min: Vec2;
+    pub max: Vec2;
+    cached_area: Scalar; // Private field: accessible only inside this module
+}
+
+pub proc make_rect(min: Vec2, max: Vec2): Rect
+{
+    let w: Scalar = max.x - min.x;
+    let h: Scalar = max.y - min.y;
+    return .{
+        .min = min,
+        .max = max,
+        .cached_area = w * h,
+    };
+}
+
+pub proc rect_area(r: &Rect): Scalar
+{
+    return r.&.cached_area;
+}
+
+// === Entry Point Verification (P1/P2 Procedural Usage) ===
+
+proc main(): c_int
+{
+    // Qualified access via `vec` namespace vs. selective `Vec2` / `dot`
+    let a: Vec2 = vec.make_vec2(3.0, 4.0);
+    let b: vec.Vec2 = .{ .x = 1.0, .y = 2.0 };
+
+    let sum: Vec2 = add_vec(a, b);
+    let d: f32 = dot(a, b);
+
+    // Public struct & private field encapsulated via free procedural API
+    let box = make_rect(a, sum);
+    let area: Scalar = rect_area(&box);
+
+    // Package enum & module-private state
+    let st: Stage = get_default_stage();
+    let v: i32 = bump_internal(10);
+
+    @assert(sum.x == 4.0 and sum.y == 6.0);
+    @assert(d == 11.0);
+    @assert(area == 2.0);
+    @assert(@cast(u8, st) == 1);
+    @assert(v == 11 and s_call_count == 1);
+    @assert(PI > 3.14); // Brought into scope via `import math.constants.*;`
+
+    return 0;
+}

@@ -1,0 +1,20 @@
+pub struct Vec2
+{
+    pub x: f32;
+    pub y: f32;
+}
+
+pub proc make_vec2(x: f32, y: f32): Vec2
+{
+    return .{ .x = x, .y = y };
+}
+
+pub proc add_vec(a: Vec2, b: Vec2): Vec2
+{
+    return .{ .x = a.x + b.x, .y = a.y + b.y };
+}
+
+pub proc dot_vec(a: Vec2, b: Vec2): f32
+{
+    return a.x * b.x + a.y * b.y;
+}
