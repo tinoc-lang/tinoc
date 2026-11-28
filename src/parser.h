@@ -128,8 +128,32 @@ typedef enum
     BLT_ASSERT,   // @assert(cond)
 } BuiltinKind;
 
+// === Tags / Attributes ===
+typedef enum
+{
+    TAG_LINK = 0,   // #link "lib"
+    TAG_CNAME,      // #cname "symbol"
+    TAG_C_STRUCT,   // #c_struct
+    TAG_ALIGN,      // #align N
+    TAG_EXPORT,     // #export or #export "symbol"
+} TagKind;
+
+typedef struct Tag Tag;
+
+struct Tag
+{
+    Tag    *next;
+    TagKind kind;
+    Str     str_val; // For #link, #cname, #export
+    u64     int_val; // For #align
+    Span    span;
+};
+
+
 struct Node
 {
+    Tag       *tags;      // Tags on variable declarations
+
     NodeKind    kind;      // Node kind
     AssignOp    assign_op; // Operator kind for ND_ASSIGN
     BuiltinKind builtin;   // Builtin kind for ND_BUILTIN
@@ -169,6 +193,7 @@ struct Node
     Span annot_span; // Source span of explicit type annotation or range capture
 };
 
+
 typedef struct Param Param;
 
 struct Param
@@ -185,6 +210,7 @@ typedef struct Proc Proc;
 struct Proc
 {
     Proc     *next;          // Next procedure in translation unit
+    Tag      *tags;          // Attribute tags (#export, #cname, ...)
     Str       name;          // Procedure name
     Param    *params;        // Parameter list
     TypeExpr *ret_type_expr; // Return type AST (nullptr if omitted -> void)
@@ -208,6 +234,7 @@ typedef struct StructDecl StructDecl;
 struct StructDecl
 {
     StructDecl *next;
+    Tag        *tags; // #c_struct, #align, ...
     Str         name;
     FieldDecl  *fields;
     Type       *ty; // Resolved TY_STRUCT (filled by sema)
@@ -229,6 +256,7 @@ typedef struct EnumDecl EnumDecl;
 struct EnumDecl
 {
     EnumDecl *next;
+    Tag      *tags;
     Str       name;
     TypeExpr *backing_type; // Optional explicit integer type (nullptr -> i32)
     VariantDecl *variants;
@@ -241,13 +269,25 @@ typedef struct TypeAliasDecl TypeAliasDecl;
 struct TypeAliasDecl
 {
     TypeAliasDecl *next;
+    Tag           *tags;
     Str            name;
     TypeExpr      *target;
     Span           span;
 };
 
+
+typedef struct ImportDecl ImportDecl;
+
+struct ImportDecl
+{
+    ImportDecl *next;
+    Str         path; // The import path string
+    Span        span;
+};
+
 typedef struct
 {
+    ImportDecl    *imports; // Top-level import declarations
     TypeAliasDecl *aliases; // Top-level `type Name = ...;` declarations
     EnumDecl      *enums;   // Top-level `enum Name { ... }` declarations
     StructDecl

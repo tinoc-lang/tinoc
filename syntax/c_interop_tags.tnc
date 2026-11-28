@@ -1,0 +1,168 @@
+// ============================================================================
+// Tinoc P1/P2 C Interop & Tags Syntax
+// ============================================================================
+// Core P1/P2 Tags (5):
+//   1. #link <str>       -> Links native library (passes -l<lib> to C23 linker)
+//   2. #cname <str>      -> Maps Tinoc declaration to an exact C symbol name
+//   3. #c_struct         -> Emits `struct Name` instead of typedef `Name`
+//   4. #align <usize>    -> Sets alignment via C23 native `alignas(N)`
+//   5. #export [str]     -> Exports unmangled C symbol for C callers
+// ============================================================================
+
+// 1. Header-Backed `extern` Block (Verified via C23 static_assert + _Generic)
+#link "c"
+extern <stdio.h>
+{
+    const EOF: c_int;
+    struct FILE; // Opaque C type: valid only behind *FILE or *mut FILE
+
+    proc puts(s: c_str): c_int;
+    proc printf(fmt: c_str, ...): c_int;
+
+    #cname "fopen"
+    proc open_file(path: c_str, mode: c_str): *mut FILE;
+
+    proc fread(dst: *mut void, size: usize, count: usize, stream: *mut FILE): usize;
+    proc fclose(stream: *mut FILE): c_int;
+}
+
+#link "m"
+extern <math.h>
+{
+    proc sqrt(x: f64): f64;
+    proc atan2(y: f64, x: f64): f64;
+}
+
+// 2. Local Header `extern` with `#c_struct` & Public Visibility (`pub extern`)
+pub extern "native_gfx.h"
+{
+    #c_struct
+    struct RawExtent
+    {
+        width: c_uint;
+        height: c_uint;
+    }
+
+    proc create_extent(w: c_uint, h: c_uint): RawExtent;
+}
+
+// 3. Headerless `extern` (Linker-Only Symbols / Assembly / External .o)
+extern proc ext_fast_crc32(data: [*]u8, len: usize): u32;
+extern mut ext_global_flags: c_uint;
+
+// 4. Namespace `extern import` (For C Macros & Rapid Prototyping)
+extern import c
+{
+    <errno.h>;
+    <stdlib.h>;
+}
+
+// ============================================================================
+// C-ABI Data Layouts: `#align`, `union`, and Function Pointers
+// ============================================================================
+
+#align 16
+struct SimdVec4
+{
+    x: f32;
+    y: f32;
+    z: f32;
+    w: f32;
+}
+
+union CValue
+{
+    as_int: c_long;
+    as_float: f64;
+    as_ptr: *mut void;
+}
+
+// Non-capturing C callback type (lowers 1:1 to `int (*)(const void *, const void *)`)
+type CompareFn = proc(a: *void, b: *void): c_int;
+
+proc cmp_i32(a: *void, b: *void): c_int
+{
+    let lhs: i32 = @cast(*i32, a).*;
+    let rhs: i32 = @cast(*i32, b).*;
+    if lhs < rhs
+    {
+        return -1;
+    }
+    if lhs > rhs
+    {
+        return 1;
+    }
+    return 0;
+}
+
+// ============================================================================
+// Reverse Interop: Exposing Tinoc Procedures to C (`#export`)
+// ============================================================================
+
+// Unmangled C symbol: `tinoc_sum_buffer`
+#export
+proc tinoc_sum_buffer(ptr: [*]i32, len: usize): i32
+{
+    // Convert C multi-pointer buffer into a bounds-safe Tinoc slice
+    let items: []i32 = ptr[0..len];
+    mut total: i32 = 0;
+    for items -> v
+    {
+        total += v;
+    }
+    return total;
+}
+
+// Custom exported C symbol name: `tnc_ffi_scale`
+#export "tnc_ffi_scale"
+proc scale_value(x: i32, factor: i32): i32
+{
+    return x * factor;
+}
+
+// ============================================================================
+// Entry Point Verification
+// ============================================================================
+
+proc main(): c_int
+{
+    // 1. Typed header-backed C calls
+    let root: f64 = sqrt(16.0);
+    @assert(root == 4.0);
+    @assert(EOF < 0);
+
+    // 2. `#align` & `union` layout verification
+    @assert(@align_of(SimdVec4) == 16);
+    @assert(@size_of(SimdVec4) == 16);
+
+    mut u: CValue = .{ .as_int = 42 };
+    @assert(u.as_int == 42);
+    u.as_float = 2.5;
+    @assert(u.as_float == 2.5);
+
+    // 3. Bridging Tinoc fixed arrays / slices to C multi-pointers & callbacks
+    mut nums: [4]i32 = [40, 10, 30, 20];
+    let raw_ptr: [*]i32 = nums[..].ptr;
+    @assert(tinoc_sum_buffer(raw_ptr, nums.len) == 100);
+
+    let sorter: CompareFn = cmp_i32;
+    @assert(sorter != nullptr);
+
+    // 4. Boundary-checked `extern import c` usage (explicit target type required)
+    let err: c_int = c.errno;
+    let mem: *mut void = c.malloc(64);
+    if mem != nullptr
+    {
+        c.free(mem);
+    }
+
+    // 5. Nullable opaque C pointer check
+    let missing: *mut FILE = open_file("__nonexistent_tinoc_file__.bin", "rb");
+    if missing == nullptr and err >= 0
+    {
+        return 0;
+    }
+
+    fclose(missing);
+    return 1;
+}

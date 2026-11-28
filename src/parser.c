@@ -291,8 +291,93 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
 }
 
 // var_decl = ("let" | "mut" | "const") ident (":" type_expr)? "=" expr ";"
+static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
+{
+    Span start = tok_span(tok);
+    tok = expect_punct(tok, "#");
+
+    Token *name_tok = tok;
+    Str name = consume_ident(&tok, tok);
+
+    TagKind kind;
+    Str str_val = {};
+    u64 int_val = 0;
+
+    if (str_eq_cstr(name, "link"))
+    {
+        kind = TAG_LINK;
+        if (tok->kind != TK_STR)
+        {
+            diag_error(DIAG_PARSE, tok_span(tok), "#link expects a string literal");
+        }
+        str_val = tok->str;
+        tok = tok->next;
+    }
+    else if (str_eq_cstr(name, "cname"))
+    {
+        kind = TAG_CNAME;
+        if (tok->kind != TK_STR)
+        {
+            diag_error(DIAG_PARSE, tok_span(tok), "#cname expects a string literal");
+        }
+        str_val = tok->str;
+        tok = tok->next;
+    }
+    else if (str_eq_cstr(name, "c_struct"))
+    {
+        kind = TAG_C_STRUCT;
+    }
+    else if (str_eq_cstr(name, "align"))
+    {
+        kind = TAG_ALIGN;
+        if (tok->kind != TK_NUM)
+        {
+            diag_error(DIAG_PARSE, tok_span(tok), "#align expects an integer literal");
+        }
+        int_val = (u64)tok->val;
+        tok = tok->next;
+    }
+    else if (str_eq_cstr(name, "export"))
+    {
+        kind = TAG_EXPORT;
+        if (tok->kind == TK_STR)
+        {
+            str_val = tok->str;
+            tok = tok->next;
+        }
+    }
+    else
+    {
+        diag_error(DIAG_PARSE, tok_span(name_tok), "unknown tag '#%.*s'", (int)name.len, name.ptr);
+    }
+
+    Tag *tag = arena_push_array(arena, Tag, 1);
+    tag->kind = kind;
+    tag->str_val = str_val;
+    tag->int_val = int_val;
+    tag->span = span_join(start, tok_span(tok->next ? tok->next : tok)); // rough
+    *rest = tok;
+    return tag;
+}
+
+static Tag *parse_tags(Arena *arena, Token **rest, Token *tok)
+{
+    Tag head = {};
+    Tag *cur = &head;
+
+    while (equal(tok, "#"))
+    {
+        cur = cur->next = parse_one_tag(arena, &tok, tok);
+    }
+
+    *rest = tok;
+    return head.next;
+}
+
+
 static Node *var_decl(Arena *arena, Token **rest, Token *tok)
 {
+    Tag *tags = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     bool is_mut   = equal(tok, "mut");
     bool is_const = equal(tok, "const");
@@ -309,6 +394,7 @@ static Node *var_decl(Arena *arena, Token **rest, Token *tok)
     tok = tok->next;
 
     Node *node     = new_node(arena, ND_VAR_DECL);
+    node->tags     = tags;
     node->is_mut   = is_mut;
     node->is_const = is_const;
 
@@ -1708,10 +1794,12 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 // proc_def = "proc" ident "(" ")" (":" ident)? compound_stmt
 static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
 {
+    Tag *tags = parse_tags(arena, &tok, tok);
     Span proc_sp = tok_span(tok);
     tok          = expect_punct(tok, "proc");
 
     Proc *fn = arena_push_array(arena, Proc, 1);
+    fn->tags = tags;
     fn->name = consume_ident(&tok, tok);
     fn->span = proc_sp;
 
@@ -1781,9 +1869,12 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok)
     return fn;
 }
 
+
+// tag = "#" ident (string | number)?
 // struct_decl = "struct" ident "{" (ident ":" type_expr ";")* "}"
 static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
 {
+    Tag *tags = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "struct");
 
@@ -1821,6 +1912,7 @@ static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
     tok = expect_punct(tok, "}");
 
     StructDecl *sd = arena_push_array(arena, StructDecl, 1);
+    sd->tags       = tags;
     sd->name       = name;
     sd->fields     = fhead.next;
     sd->span       = span_join(start_sp, tok_span(name_tok));
@@ -1832,6 +1924,7 @@ static StructDecl *struct_decl(Arena *arena, Token **rest, Token *tok)
 //             "{" (ident ("=" expr)? ("," ident ("=" expr)?)* ","?)? "}"
 static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
 {
+    Tag *tags = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "enum");
 
@@ -1886,6 +1979,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
     tok = expect_punct(tok, "}");
 
     EnumDecl *ed     = arena_push_array(arena, EnumDecl, 1);
+    ed->tags         = tags;
     ed->name         = name;
     ed->backing_type = backing;
     ed->variants     = vhead.next;
@@ -1897,6 +1991,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok)
 // type_alias_decl = "type" ident "=" type_expr ";"
 static TypeAliasDecl *type_alias_decl(Arena *arena, Token **rest, Token *tok)
 {
+    Tag *tags = parse_tags(arena, &tok, tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "type");
 
@@ -1906,6 +2001,7 @@ static TypeAliasDecl *type_alias_decl(Arena *arena, Token **rest, Token *tok)
     tok              = expect_punct(tok, ";");
 
     TypeAliasDecl *td = arena_push_array(arena, TypeAliasDecl, 1);
+    td->tags          = tags;
     td->name          = name;
     td->target        = target;
     td->span          = span_join(start_sp, target->span);
@@ -1916,6 +2012,9 @@ static TypeAliasDecl *type_alias_decl(Arena *arena, Token **rest, Token *tok)
 Program parse(Arena *arena, Token *tok)
 {
     g_no_struct_lit = false;
+
+    ImportDecl  ihead = {};
+    ImportDecl *icur  = &ihead;
 
     TypeAliasDecl  ahead = {};
     TypeAliasDecl *acur  = &ahead;
@@ -1934,33 +2033,75 @@ Program parse(Arena *arena, Token *tok)
 
     while (tok->kind != TK_EOF)
     {
-        if (equal(tok, "proc"))
+        // Allow tags before any declaration
+        Token *lookahead = tok;
+        if (equal(lookahead, "#"))
         {
+            // Just advance lookahead for dispatch; actual parse happens in decl functions
+            Token *tmp = lookahead;
+            parse_tags(arena, &tmp, tmp); // discard, functions reparse
+            lookahead = tmp;
+        }
+
+        if (equal(lookahead, "proc"))
+        {
+            // Note: proc_def will re-parse tags if present; for simplicity we let it
             pcur = pcur->next = proc_def(arena, &tok, tok);
             continue;
         }
 
-        if (equal(tok, "struct"))
+        if (equal(lookahead, "struct"))
         {
             scur = scur->next = struct_decl(arena, &tok, tok);
             continue;
         }
 
-        if (equal(tok, "enum"))
+        if (equal(lookahead, "enum"))
         {
             ecur = ecur->next = enum_decl(arena, &tok, tok);
             continue;
         }
 
-        if (equal(tok, "type"))
+        if (equal(lookahead, "type"))
         {
             acur = acur->next = type_alias_decl(arena, &tok, tok);
             continue;
         }
 
-        if (equal(tok, "const") || equal(tok, "mut"))
+        if (equal(lookahead, "const") || equal(lookahead, "mut"))
         {
             gcur = gcur->next = var_decl(arena, &tok, tok);
+            continue;
+        }
+
+        if (equal(lookahead, "import"))
+        {
+            tok = lookahead;
+            Span start_sp = tok_span(tok);
+            tok = expect_punct(tok, "import");
+
+            // Collect path as string (simple: join idents and dots)
+            char path_buf[256] = {};
+            usize path_len = 0;
+            while (tok->kind == TK_IDENT || equal(tok, ".") || equal(tok, "/"))
+            {
+                if (path_len + (usize)tok->len < sizeof(path_buf) - 1)
+                {
+                    memcpy(path_buf + path_len, tok->loc, (size_t)tok->len);
+                    path_len += (usize)tok->len;
+                }
+                tok = tok->next;
+            }
+            if (equal(tok, ";"))
+            {
+                tok = tok->next;
+            }
+
+            ImportDecl *imp = arena_push_array(arena, ImportDecl, 1);
+            Str tmp = str_from_parts(path_buf, path_len);
+            imp->path = arena_push_str(arena, tmp);
+            imp->span = start_sp;
+            icur = icur->next = imp;
             continue;
         }
 
@@ -2012,6 +2153,7 @@ Program parse(Arena *arena, Token *tok)
     }
 
     return (Program){
+        .imports = ihead.next,
         .aliases = ahead.next,
         .enums   = ehead.next,
         .structs = shead.next,

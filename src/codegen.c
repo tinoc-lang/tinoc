@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 
+
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
@@ -62,6 +63,27 @@ static void gen_ident(StrBuilder *sb, Str name)
     }
     sb_append_str(sb, name);
 }
+
+static const Tag *find_tag(const Tag *tags, TagKind kind)
+{
+    for (const Tag *t = tags; t != nullptr; t = t->next)
+    {
+        if (t->kind == kind)
+        {
+            return t;
+        }
+    }
+    return nullptr;
+}
+
+static void gen_export_name(StrBuilder *sb, const Proc *fn)
+{
+    // Always emit the original Tinoc name so internal calls work.
+    // Custom C names are handled via #define aliases after the function.
+    gen_ident(sb, fn->name);
+    (void)fn;
+}
+
 
 static Str map_c_type_from_ty(const Type *ty)
 {
@@ -1571,7 +1593,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     }
 
     sb_append_char(sb, ' ');
-    gen_ident(sb, fn->name);
+    gen_export_name(sb, fn);
     sb_append_char(sb, '(');
 
     if (fn->params == nullptr)
@@ -1989,7 +2011,13 @@ Str codegen(Arena *arena, const Program *prog)
                 }
             }
 
+            const Tag *align_tag = find_tag(sd->tags, TAG_ALIGN);
+            // #c_struct stored for future use
             sb_append_cstr(&sb, "struct ");
+            if (align_tag != nullptr)
+            {
+                sb_append_fmt(&sb, "alignas(%llu) ", (unsigned long long)align_tag->int_val);
+            }
             gen_ident(&sb, sd->name);
             sb_append_cstr(&sb, "\n{\n");
             if (sd->ty->fields == nullptr)
@@ -2065,6 +2093,20 @@ Str codegen(Arena *arena, const Program *prog)
             sb_append_char(&sb, '\n');
         }
         gen_proc(&sb, fn);
+
+        // Emit #define alias for #cname / #export "name" so both names work
+        const Tag *cname = find_tag(fn->tags, TAG_CNAME);
+        const Tag *export_tag = find_tag(fn->tags, TAG_EXPORT);
+        const Tag *alias_src = (cname != nullptr && cname->str_val.len > 0) ? cname :
+                               (export_tag != nullptr && export_tag->str_val.len > 0) ? export_tag : nullptr;
+        if (alias_src != nullptr)
+        {
+            sb_append_cstr(&sb, "#define ");
+            sb_append_str(&sb, alias_src->str_val);
+            sb_append_char(&sb, ' ');
+            gen_ident(&sb, fn->name);
+            sb_append_char(&sb, '\n');
+        }
     }
 
     return sb_as_str(&sb);

@@ -109,6 +109,8 @@ run_pass_test "tests/test_control_flow.tnc" 0
 run_pass_test "tests/test_pointers_refs.tnc" 0
 run_pass_test "syntax/structs_enums.tnc" 0
 run_pass_test "tests/test_structs_enums.tnc" 0
+run_pass_test "tests/test_tags.tnc" 0
+run_pass_test "tests/test_modules.tnc" 0
 run_pass_test "syntax/arrays_slices.tnc" 0
 run_pass_test "tests/test_arrays_slices.tnc" 0
 

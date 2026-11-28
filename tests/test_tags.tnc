@@ -1,0 +1,59 @@
+// Test for tags: #align, #c_struct, #export, #cname
+
+#align 16
+struct AlignedVec
+{
+    x: f32;
+    y: f32;
+    z: f32;
+    w: f32;
+}
+
+#c_struct
+struct PlainStruct
+{
+    val: i32;
+}
+
+#export
+proc exported_sum(a: i32, b: i32): i32
+{
+    return a + b;
+}
+
+#cname "custom_mul"
+proc multiply(a: i32, b: i32): i32
+{
+    return a * b;
+}
+
+proc main(): c_int
+{
+    let v: AlignedVec = .{ .x = 1.0, .y = 2.0, .z = 3.0, .w = 4.0 };
+    if @align_of(AlignedVec) != 16
+    {
+        return 1;
+    }
+    if @size_of(AlignedVec) != 16
+    {
+        return 2;
+    }
+
+    let p: PlainStruct = .{ .val = 42 };
+    if p.val != 42
+    {
+        return 3;
+    }
+
+    if exported_sum(10, 20) != 30
+    {
+        return 4;
+    }
+
+    if multiply(6, 7) != 42
+    {
+        return 5;
+    }
+
+    return 0;
+}
