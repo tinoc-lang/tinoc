@@ -1008,6 +1008,11 @@ static void collect_tags_links(Arena *arena, const Tag *tags, StrVec *libs)
 static void
 collect_program_links(Arena *arena, const Program *prg, StrVec *libs)
 {
+    for (const ExternHeader *eh = prg->extern_headers; eh != nullptr;
+         eh                     = eh->next)
+    {
+        collect_tags_links(arena, eh->tags, libs);
+    }
     for (const Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
     {
         collect_tags_links(arena, fn->tags, libs);
@@ -1199,6 +1204,7 @@ static const char *build_native_binary(
     cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
     cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-const-variable");
     cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-pointer-sign");
 
     switch (plan->profile)
     {
@@ -1216,7 +1222,14 @@ static const char *build_native_binary(
             break;
     }
 
+    char input_dir[512] = {};
+    dir_of_path(input_path, input_dir, sizeof(input_dir));
+    StrBuilder ib = sb_init(arena);
+    sb_append_fmt(&ib, "-I%s", input_dir);
+    cc_argv[ac++] = sb_to_cstr(&ib, arena);
+
     cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
+
     if (link_libs != nullptr)
     {
         for (usize i = 0; i < link_libs->len; i++)

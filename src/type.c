@@ -23,6 +23,7 @@ Type ty_f64   = { .kind = TY_F64 };
 Type ty_str   = { .kind = TY_STR };
 Type ty_cstr  = { .kind = TY_CSTR };
 Type ty_null  = { .kind = TY_NULL };
+Type ty_c_raw = { .kind = TY_C_RAW };
 Type ty_error = { .kind = TY_ERROR };
 
 usize ty_size(const Type *ty)

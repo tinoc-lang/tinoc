@@ -145,24 +145,24 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
         return;
     }
 
-    if (ty->kind == TY_PTR || ty->kind == TY_REF)
+    if (ty->kind == TY_PTR || ty->kind == TY_MPTR || ty->kind == TY_REF)
     {
         gen_c_type(sb, ty->base);
         sb_append_cstr(sb, ty->is_mut ? " *" : " const *");
         return;
     }
 
-    if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE)
+    if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE || ty->kind == TY_FN)
     {
         sb_append_cstr(sb, ty->c_name);
         return;
     }
 
-    if (ty->kind == TY_STRUCT || ty->kind == TY_ENUM)
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION || ty->kind == TY_ENUM)
     {
-        if (ty->kind == TY_STRUCT && ty->is_c_struct)
+        if (ty->is_c_struct)
         {
-            sb_append_cstr(sb, "struct ");
+            sb_append_cstr(sb, ty->kind == TY_UNION ? "union " : "struct ");
         }
         const char *cname = ty->c_name != nullptr ? ty->c_name : ty->name;
         Str         nm    = { .ptr = cname, .len = strlen(cname) };
@@ -665,10 +665,16 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 {
                     sb_append_cstr(sb, ".data[");
                 }
+                else if (node->lhs->ty != nullptr &&
+                         node->lhs->ty->kind == TY_MPTR)
+                {
+                    sb_append_char(sb, '[');
+                }
                 else
                 {
                     sb_append_cstr(sb, ".ptr[");
                 }
+
                 gen_expr_top(sb, node->rhs);
                 sb_append_char(sb, ']');
                 return;
@@ -705,6 +711,27 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         sb_append_fmt(sb, "%zuULL", (size_t)lhs_ty->array_len);
                     }
                     sb_append_char(sb, ')');
+                    return;
+                }
+
+                if (lhs_ty->kind == TY_MPTR)
+                {
+                    sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
+                    gen_expr(sb, node->lhs);
+                    sb_append_cstr(sb, ", ");
+                    if (node->init != nullptr)
+                    {
+                        sb_append_cstr(sb, "(size_t)(");
+                        gen_expr_top(sb, node->init);
+                        sb_append_char(sb, ')');
+                    }
+                    else
+                    {
+                        sb_append_cstr(sb, "0ULL");
+                    }
+                    sb_append_cstr(sb, ", (size_t)(");
+                    gen_expr_top(sb, node->rhs);
+                    sb_append_cstr(sb, "))");
                     return;
                 }
 
@@ -1144,7 +1171,26 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 
 static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
 {
+    if (indent == 0 && node->is_header_extern)
+    {
+        return;
+    }
     sb_append_indent(sb, indent);
+    if (indent == 0 && node->is_extern)
+    {
+        sb_append_cstr(sb, "extern ");
+        bool has_cname = node->c_name.len > 0;
+        gen_var_decl_head(
+            sb,
+            node->ty,
+            has_cname ? node->c_name : node->name,
+            false,
+            node->is_mut,
+            has_cname
+        );
+        sb_append_cstr(sb, ";\n");
+        return;
+    }
     if (indent == 0 && find_tag(node->tags, TAG_EXPORT) == nullptr &&
         find_tag(node->tags, TAG_CNAME) == nullptr)
     {
@@ -1616,7 +1662,11 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
-    if (!fn->is_exported && !str_eq_cstr(fn->name, "main"))
+    if (fn->is_extern)
+    {
+        sb_append_cstr(sb, "extern ");
+    }
+    else if (!fn->is_exported && !str_eq_cstr(fn->name, "main"))
     {
         sb_append_cstr(sb, "[[maybe_unused]] static ");
     }
@@ -1633,7 +1683,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     gen_export_name(sb, fn);
     sb_append_char(sb, '(');
 
-    if (fn->params == nullptr)
+    if (fn->params == nullptr && !fn->is_variadic)
     {
         sb_append_cstr(sb, "void");
     }
@@ -1646,6 +1696,14 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
                 sb_append_cstr(sb, ", ");
             }
             gen_var_decl_head(sb, p->ty, p->name, false, false, false);
+        }
+        if (fn->is_variadic)
+        {
+            if (fn->params != nullptr)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            sb_append_cstr(sb, "...");
         }
     }
 
@@ -1872,7 +1930,30 @@ Str codegen(Arena *arena, const Program *prog)
         sb_append_cstr(&sb, "#include <stdio.h>\n");
         sb_append_cstr(&sb, "#include <stdlib.h>\n");
     }
-    sb_append_cstr(&sb, "#include <string.h>\n\n");
+    sb_append_cstr(&sb, "#include <string.h>\n");
+    for (const ExternHeader *eh = prog->extern_headers; eh != nullptr;
+         eh                     = eh->next)
+    {
+        bool dup = false;
+        for (const ExternHeader *prev = prog->extern_headers; prev != eh;
+             prev                     = prev->next)
+        {
+            if (prev->is_system == eh->is_system &&
+                str_eq(prev->path, eh->path))
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+        {
+            continue;
+        }
+        sb_append_cstr(&sb, eh->is_system ? "#include <" : "#include \"");
+        sb_append_str(&sb, eh->path);
+        sb_append_cstr(&sb, eh->is_system ? ">\n" : "\"\n");
+    }
+    sb_append_char(&sb, '\n');
     sb_append_cstr(&sb, "typedef struct {\n");
     sb_append_cstr(&sb, "    const uint8_t *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
@@ -1959,12 +2040,19 @@ Str codegen(Arena *arena, const Program *prog)
     // and slice typedefs referencing struct pointers).
     if (prog->structs != nullptr)
     {
+        bool emitted_fwd = false;
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
+            if (sd->is_header_extern)
+            {
+                continue;
+            }
+            emitted_fwd        = true;
+            const char *kw     = sd->is_union ? "union " : "struct ";
             const char *scname = sd->ty->c_name;
             if (sd->ty->is_c_struct)
             {
-                sb_append_cstr(&sb, "struct ");
+                sb_append_cstr(&sb, kw);
                 if (scname != nullptr)
                 {
                     sb_append_cstr(&sb, scname);
@@ -1977,7 +2065,8 @@ Str codegen(Arena *arena, const Program *prog)
             }
             else
             {
-                sb_append_cstr(&sb, "typedef struct ");
+                sb_append_cstr(&sb, "typedef ");
+                sb_append_cstr(&sb, kw);
                 if (scname != nullptr)
                 {
                     sb_append_cstr(&sb, scname);
@@ -1993,6 +2082,52 @@ Str codegen(Arena *arena, const Program *prog)
                 sb_append_cstr(&sb, ";\n");
             }
         }
+        if (emitted_fwd)
+        {
+            sb_append_char(&sb, '\n');
+        }
+    }
+
+    // Function pointer typedefs (`typedef ret (*tnc_fn_N)(params...);`)
+    bool has_fns = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t->kind != TY_FN)
+        {
+            continue;
+        }
+        has_fns = true;
+        sb_append_cstr(&sb, "typedef ");
+        gen_c_type(&sb, t->base);
+        sb_append_fmt(&sb, " (*%s)(", t->c_name);
+        if (t->params == nullptr && !t->is_variadic)
+        {
+            sb_append_cstr(&sb, "void");
+        }
+        else
+        {
+            for (const TypeList *p = t->params; p != nullptr; p = p->next)
+            {
+                if (p != t->params)
+                {
+                    sb_append_cstr(&sb, ", ");
+                }
+                gen_c_type(&sb, p->ty);
+            }
+            if (t->is_variadic)
+            {
+                if (t->params != nullptr)
+                {
+                    sb_append_cstr(&sb, ", ");
+                }
+                sb_append_cstr(&sb, "...");
+            }
+        }
+        sb_append_cstr(&sb, ");\n");
+    }
+    if (has_fns)
+    {
         sb_append_char(&sb, '\n');
     }
 
@@ -2075,6 +2210,10 @@ Str codegen(Arena *arena, const Program *prog)
     {
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
+            if (sd->is_header_extern || sd->is_opaque)
+            {
+                continue;
+            }
             for (const StructField *sf = sd->ty->fields; sf != nullptr;
                  sf                    = sf->next)
             {
@@ -2090,7 +2229,7 @@ Str codegen(Arena *arena, const Program *prog)
             }
 
             const Tag *align_tag = find_tag(sd->tags, TAG_ALIGN);
-            sb_append_cstr(&sb, "struct ");
+            sb_append_cstr(&sb, sd->is_union ? "union " : "struct ");
             if (sd->ty->c_name != nullptr)
             {
                 sb_append_cstr(&sb, sd->ty->c_name);
@@ -2167,11 +2306,11 @@ Str codegen(Arena *arena, const Program *prog)
         sb_append_char(&sb, '\n');
     }
 
-    // Forward declarations for non-main procedures
+    // Forward declarations for non-main procedures (skip header-backed externs)
     bool has_protos = false;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
-        if (!str_eq_cstr(fn->name, "main"))
+        if (!str_eq_cstr(fn->name, "main") && !fn->is_header_extern)
         {
             gen_proc_sig(&sb, fn);
             sb_append_cstr(&sb, ";\n");
@@ -2183,12 +2322,18 @@ Str codegen(Arena *arena, const Program *prog)
         sb_append_char(&sb, '\n');
     }
 
+    bool first_body = true;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
-        if (fn != prog->procs)
+        if (fn->is_extern)
+        {
+            continue;
+        }
+        if (!first_body)
         {
             sb_append_char(&sb, '\n');
         }
+        first_body = false;
         gen_proc(&sb, fn);
     }
 

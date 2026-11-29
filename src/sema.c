@@ -125,11 +125,12 @@ struct ModInfo
 {
     ModInfo     *next;
     Module      *mod;
-    Scope        scope;      // Module-level globals + imported globals
-    StrMap       types;      // Local + imported: name -> TypeEntry*
-    StrMap       procs;      // Local + imported: name -> Proc*
-    StrMap       namespaces; // Bound namespaces: alias -> ModInfo*
-    StrMap       exports;    // Exported/re-exported: name -> ExportEntry*
+    Scope        scope;        // Module-level globals + imported globals
+    StrMap       types;        // Local + imported: name -> TypeEntry*
+    StrMap       procs;        // Local + imported: name -> Proc*
+    StrMap       namespaces;   // Bound Tinoc namespaces: alias -> ModInfo*
+    StrMap       c_namespaces; // Bound `extern import` C namespaces
+    StrMap       exports;      // Exported/re-exported: name -> ExportEntry*
     GlobalEntry *global_entries;
 };
 
@@ -344,6 +345,78 @@ static Type *intern_slice_type(SemaCtx *ctx, Type *elem, bool is_mut)
         ctx->anon_types_tail       = node;
     }
     return ty;
+}
+
+static Type *
+intern_fn_type(SemaCtx *ctx, TypeList *params, Type *ret, bool is_variadic)
+{
+    for (TypeList *tl = ctx->anon_types_head; tl != nullptr; tl = tl->next)
+    {
+        if (tl->ty->kind != TY_FN || tl->ty->is_variadic != is_variadic ||
+            !ty_eq(tl->ty->base, ret))
+        {
+            continue;
+        }
+        const TypeList *pa = tl->ty->params;
+        const TypeList *pb = params;
+        bool            eq = true;
+        while (pa != nullptr && pb != nullptr)
+        {
+            if (!ty_eq(pa->ty, pb->ty))
+            {
+                eq = false;
+                break;
+            }
+            pa = pa->next;
+            pb = pb->next;
+        }
+        if (eq && pa == nullptr && pb == nullptr)
+        {
+            return tl->ty;
+        }
+    }
+
+    u32   id = ++ctx->next_anon_id;
+    Type *ty = ty_make_fn(ctx->arena, params, ret, is_variadic, id);
+
+    TypeList *node = arena_push(ctx->arena, TypeList);
+    node->next     = nullptr;
+    node->ty       = ty;
+    if (ctx->anon_types_tail == nullptr)
+    {
+        ctx->anon_types_head = node;
+        ctx->anon_types_tail = node;
+    }
+    else
+    {
+        ctx->anon_types_tail->next = node;
+        ctx->anon_types_tail       = node;
+    }
+    return ty;
+}
+
+static void check_not_opaque(const Type *ty, Span span, const char *ctx_msg)
+{
+    if (ty != nullptr && ty->kind == TY_STRUCT && ty->is_opaque)
+    {
+        char title_buf[128] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "opaque struct '%s' cannot be used %s",
+            ty_name(ty),
+            ctx_msg
+        );
+        Diag d = {
+            .stage       = DIAG_TYPE,
+            .title       = title_buf,
+            .primary     = span,
+            .primary_msg = "incomplete opaque C type",
+            .help        = "opaque structs can only be used behind pointers "
+                           "('*T' or '*mut T')",
+        };
+        diag_emit(&d);
+    }
 }
 
 // Creates a new lexical scope chained to `parent` (nullptr for proc root).
@@ -1305,6 +1378,39 @@ static Type *resolve_type_expr(
                 return ty_make_ptr(ctx->arena, base, te->is_mut);
             }
 
+        case TYE_MPTR:
+            {
+                Type *base = resolve_type_expr(ctx, te->inner, msg, false);
+                return ty_make_mptr(ctx->arena, base, te->is_mut);
+            }
+
+        case TYE_FN:
+            {
+                TypeList  phead = {};
+                TypeList *pcur  = &phead;
+                for (const Param *p = te->params; p != nullptr; p = p->next)
+                {
+                    Type *pty = resolve_type_expr(
+                        ctx,
+                        p->type_expr,
+                        "unknown function pointer parameter type",
+                        false
+                    );
+                    TypeList *tl = arena_push(ctx->arena, TypeList);
+                    tl->ty       = pty;
+                    pcur = pcur->next = tl;
+                }
+                Type *ret = te->inner != nullptr
+                                ? resolve_type_expr(
+                                      ctx,
+                                      te->inner,
+                                      "unknown function pointer return type",
+                                      true
+                                  )
+                                : &ty_void;
+                return intern_fn_type(ctx, phead.next, ret, te->is_variadic);
+            }
+
         case TYE_REF:
             {
                 Type *base = resolve_type_expr(ctx, te->inner, msg, false);
@@ -1381,14 +1487,30 @@ static void check_init_type(
         actual = &ty_error;
     }
 
+    if (actual->kind == TY_C_RAW)
+    {
+        init->ty = expected;
+        return;
+    }
+
     if (ty_eq(expected, actual))
     {
         return;
     }
 
-    // Implicit mut-to-const downgrade: `*mut T -> *T` and `&mut T -> &T`.
+    // Implicit mut-to-const downgrade: `*mut T -> *T`, `[*]mut T -> [*]T`,
+    // `&mut T -> &T`.
     if (ty_is_ptr_or_ref(expected) && actual->kind == expected->kind &&
         !expected->is_mut && actual->is_mut &&
+        ty_eq(expected->base, actual->base))
+    {
+        return;
+    }
+
+    // Pointer-to-multi-pointer coercion: `*T -> [*]T`, `*mut T -> [*]mut T /
+    // [*]T`.
+    if (expected->kind == TY_MPTR && actual->kind == TY_PTR &&
+        (!expected->is_mut || actual->is_mut) &&
         ty_eq(expected->base, actual->base))
     {
         return;
@@ -1404,8 +1526,11 @@ static void check_init_type(
         return;
     }
 
-    // `nullptr` coerces to any raw pointer (`*T` or `*mut T`), never to `&T`.
-    if (expected->kind == TY_PTR && actual->kind == TY_NULL)
+    // `nullptr` coerces to any raw pointer (`*T`, `[*]T`) or function pointer
+    // (`TY_FN`).
+    if ((expected->kind == TY_PTR || expected->kind == TY_MPTR ||
+         expected->kind == TY_FN) &&
+        actual->kind == TY_NULL)
     {
         init->ty = expected;
         return;
@@ -1877,6 +2002,11 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     "unknown type",
                     false
                 );
+                check_not_opaque(
+                    node->target_ty,
+                    node->type_expr->span,
+                    "in '@size_of' / '@align_of'"
+                );
                 node->ty = &ty_usize;
                 return node->ty;
             }
@@ -1893,15 +2023,17 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 Type *src = analyze_expr(ctx, scope, node->args);
 
                 bool ptr_cast =
-                    (ty_is_ptr(src) && ty_is_ptr(dst)) ||
-                    (ty_is_ref(src) && ty_is_ptr(dst)) ||
-                    (ty_is_ptr(src) && dst->kind == TY_CSTR) ||
-                    (src->kind == TY_CSTR && ty_is_ptr(dst)) ||
-                    (src->kind == TY_NULL && ty_is_ptr(dst)) ||
-                    (ty_is_ptr(src) &&
+                    (ty_is_any_ptr(src) && ty_is_any_ptr(dst)) ||
+                    (ty_is_ref(src) && ty_is_any_ptr(dst)) ||
+                    (ty_is_any_ptr(src) && dst->kind == TY_CSTR) ||
+                    (src->kind == TY_CSTR && ty_is_any_ptr(dst)) ||
+                    (src->kind == TY_NULL &&
+                     (ty_is_any_ptr(dst) || dst->kind == TY_FN)) ||
+                    (ty_is_any_ptr(src) &&
                      (dst->kind == TY_USIZE || dst->kind == TY_ISIZE)) ||
                     ((src->kind == TY_USIZE || src->kind == TY_ISIZE) &&
-                     ty_is_ptr(dst));
+                     ty_is_any_ptr(dst)) ||
+                    (src->kind == TY_C_RAW);
 
                 bool enum_cast = (src->kind == TY_ENUM && ty_is_integer(dst)) ||
                                  (ty_is_integer(src) && dst->kind == TY_ENUM);
@@ -2177,7 +2309,8 @@ static bool check_lvalue_mut(
         case ND_FIELD:
             {
                 if (node->lhs->ty == nullptr ||
-                    node->lhs->ty->kind != TY_STRUCT)
+                    (node->lhs->ty->kind != TY_STRUCT &&
+                     node->lhs->ty->kind != TY_UNION))
                 {
                     return false;
                 }
@@ -2206,11 +2339,12 @@ static bool check_lvalue_mut(
                         out_decl_msg
                     );
                 }
-                if (node->lhs->ty->kind == TY_SLICE)
+                if (node->lhs->ty->kind == TY_SLICE ||
+                    node->lhs->ty->kind == TY_MPTR)
                 {
                     *out_is_mut   = node->lhs->ty->is_mut;
                     *out_decl_sp  = node->lhs->span;
-                    *out_decl_msg = "slice here";
+                    *out_decl_msg = "pointer/slice here";
                     return true;
                 }
                 return false;
@@ -2279,7 +2413,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         false
                     );
                 }
-                else if (expected != nullptr && expected->kind == TY_STRUCT)
+                else if (expected != nullptr && (expected->kind == TY_STRUCT ||
+                                                 expected->kind == TY_UNION))
                 {
                     st_ty = expected;
                 }
@@ -2289,26 +2424,30 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         .stage   = DIAG_TYPE,
                         .primary = node->span,
                         .primary_msg =
-                            "cannot infer struct type for '.{ ... }'",
-                        .expected = expected != nullptr ? ty_name(expected)
-                                                        : "a struct type",
+                            "cannot infer struct/union type for '.{ ... }'",
+                        .expected = expected != nullptr
+                                        ? ty_name(expected)
+                                        : "a struct or union type",
                         .help     = "add a type annotation or use an "
-                                    "explicit struct name 'MyStruct { ... }'",
+                                    "explicit name 'MyStruct { ... }'",
                     };
                     diag_emit(&d);
                 }
 
-                if (st_ty->kind != TY_STRUCT)
+                if (st_ty->kind != TY_STRUCT && st_ty->kind != TY_UNION)
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->span,
-                        .primary_msg = "struct literal requires a struct type",
+                        .primary_msg = "literal requires a struct or union "
+                                       "type",
                         .found       = ty_name(st_ty),
-                        .expected    = "a struct type",
+                        .expected    = "a struct or union type",
                     };
                     diag_emit(&d);
                 }
+
+                check_not_opaque(st_ty, node->span, "in a struct literal");
 
                 // Track initialized fields to catch duplicates and missing
                 // refs.
@@ -2577,7 +2716,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     diag_emit(&d);
                 }
 
-                if (obj_ty->kind == TY_ARRAY || obj_ty->kind == TY_SLICE)
+                if (obj_ty->kind == TY_ARRAY || obj_ty->kind == TY_SLICE ||
+                    obj_ty->kind == TY_MPTR)
                 {
                     node->ty = obj_ty->base;
                     return node->ty;
@@ -2602,14 +2742,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_SLICE:
             {
                 Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
-                if (obj_ty->kind != TY_ARRAY && obj_ty->kind != TY_SLICE)
+                if (obj_ty->kind != TY_ARRAY && obj_ty->kind != TY_SLICE &&
+                    obj_ty->kind != TY_MPTR)
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->span,
                         .primary_msg = "cannot slice this type",
                         .found       = ty_name(obj_ty),
-                        .expected    = "[N]T, []T, or []mut T",
+                        .expected    = "[N]T, []T, []mut T, [*]T, or [*]mut T",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (obj_ty->kind == TY_MPTR && node->rhs == nullptr)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "slicing a multi-pointer requires an "
+                                       "explicit end bound",
+                        .help        = "example: ptr[0..len]",
                     };
                     diag_emit(&d);
                 }
@@ -2648,7 +2801,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
 
                 bool can_mut = false;
-                if (obj_ty->kind == TY_SLICE)
+                if (obj_ty->kind == TY_SLICE || obj_ty->kind == TY_MPTR)
                 {
                     can_mut = obj_ty->is_mut;
                 }
@@ -2709,6 +2862,28 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 Symbol *sym = scope_lookup(scope, node->name);
                 if (sym == nullptr)
                 {
+                    Proc *fn = (Proc *)
+                        strmap_get_ptr(&ctx->cur_mod->procs, node->name);
+                    if (fn != nullptr)
+                    {
+                        TypeList  phead = {};
+                        TypeList *pcur  = &phead;
+                        for (const Param *p = fn->params; p != nullptr;
+                             p              = p->next)
+                        {
+                            TypeList *tl = arena_push(ctx->arena, TypeList);
+                            tl->ty       = p->ty;
+                            pcur = pcur->next = tl;
+                        }
+                        node->c_name = fn->c_name;
+                        node->ty     = intern_fn_type(
+                            ctx,
+                            phead.next,
+                            fn->ret_ty,
+                            fn->is_variadic
+                        );
+                        return node->ty;
+                    }
                     emit_undeclared_ident_err(
                         ctx,
                         scope,
@@ -2731,7 +2906,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_FIELD:
             {
-                // Qualified enum variant: `ns.EnumName.Variant`
+                // 1. Qualified enum variant: `ns.EnumName.Variant`
                 if (node->lhs->kind == ND_FIELD &&
                     node->lhs->lhs->kind == ND_IDENT &&
                     scope_lookup(scope, node->lhs->lhs->name) == nullptr)
@@ -2788,11 +2963,22 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     }
                 }
 
-                // Qualified namespace global (`ns.GLOBAL`) or local
-                // `Enum.Variant`
+                // 2. `extern import` C symbol (`c.errno`), qualified global
+                // (`ns.GLOBAL`), or local `Enum.Variant`
                 if (node->lhs->kind == ND_IDENT &&
                     scope_lookup(scope, node->lhs->name) == nullptr)
                 {
+                    if (strmap_get_ptr(
+                            &ctx->cur_mod->c_namespaces,
+                            node->lhs->name
+                        ) != nullptr)
+                    {
+                        node->kind   = ND_IDENT;
+                        node->c_name = node->name;
+                        node->ty = expected != nullptr ? expected : &ty_c_raw;
+                        return node->ty;
+                    }
+
                     ModInfo *ns = (ModInfo *)strmap_get_ptr(
                         &ctx->cur_mod->namespaces,
                         node->lhs->name
@@ -2969,8 +3155,13 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     diag_emit(&d);
                 }
 
-                if (obj_ty->kind == TY_STRUCT)
+                if (obj_ty->kind == TY_STRUCT || obj_ty->kind == TY_UNION)
                 {
+                    check_not_opaque(
+                        obj_ty,
+                        node->lhs->span,
+                        "for field access"
+                    );
                     const StructField *sf = ty_find_field(obj_ty, node->name);
                     if (sf == nullptr)
                     {
@@ -3008,6 +3199,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
             {
                 Proc *callee = nullptr;
 
+                // 1. `extern import c` raw call: `c.malloc(64)`, `c.free(mem)`
+                if (node->lhs != nullptr && node->lhs->kind == ND_FIELD &&
+                    node->lhs->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->lhs->name) == nullptr &&
+                    strmap_get_ptr(
+                        &ctx->cur_mod->c_namespaces,
+                        node->lhs->lhs->name
+                    ) != nullptr)
+                {
+                    for (Node *a = node->args; a != nullptr; a = a->next)
+                    {
+                        (void)analyze_expr(ctx, scope, a);
+                    }
+                    node->lhs->kind   = ND_IDENT;
+                    node->lhs->c_name = node->lhs->name;
+                    node->ty = expected != nullptr ? expected : &ty_c_raw;
+                    return node->ty;
+                }
+
+                // 2. Qualified module proc call: `ns.foo(...)`
                 if (node->lhs != nullptr && node->lhs->kind == ND_FIELD &&
                     node->lhs->lhs->kind == ND_IDENT &&
                     scope_lookup(scope, node->lhs->lhs->name) == nullptr)
@@ -3038,21 +3249,71 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     }
                 }
 
-                if (callee == nullptr)
+                // 3. Direct local/imported proc call
+                if (callee == nullptr && node->lhs != nullptr &&
+                    node->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->name) == nullptr)
                 {
-                    if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
-                    {
-                        Diag d = {
-                            .stage       = DIAG_SEMA,
-                            .primary     = node->span,
-                            .primary_msg = "call target must be a procedure "
-                                           "name",
-                        };
-                        diag_emit(&d);
-                    }
-
                     callee = (Proc *)
                         strmap_get_ptr(&ctx->cur_mod->procs, node->lhs->name);
+                }
+
+                // 4. Indirect function pointer call (`fn_ptr(...)`)
+                if (callee == nullptr && node->lhs != nullptr)
+                {
+                    bool is_unbound_ident =
+                        node->lhs->kind == ND_IDENT &&
+                        scope_lookup(scope, node->lhs->name) == nullptr;
+                    if (!is_unbound_ident)
+                    {
+                        Type *ft = analyze_expr(ctx, scope, node->lhs);
+                        if (ft->kind != TY_FN)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->lhs->span,
+                                .primary_msg = "expression is not callable",
+                                .found       = ty_name(ft),
+                                .expected    = "a procedure or function "
+                                               "pointer",
+                            };
+                            diag_emit(&d);
+                        }
+
+                        const TypeList *p = ft->params;
+                        Node           *a = node->args;
+                        while (p != nullptr && a != nullptr)
+                        {
+                            analyze_expr_expected(ctx, scope, a, p->ty);
+                            check_init_type(
+                                a->span,
+                                node->lhs->span,
+                                "function pointer called here",
+                                p->ty,
+                                a,
+                                "argument type mismatch"
+                            );
+                            p = p->next;
+                            a = a->next;
+                        }
+                        if (p != nullptr || (a != nullptr && !ft->is_variadic))
+                        {
+                            Diag d = {
+                                .stage       = DIAG_SEMA,
+                                .primary     = node->span,
+                                .primary_msg = "wrong number of arguments in "
+                                               "function pointer call",
+                            };
+                            diag_emit(&d);
+                        }
+                        while (a != nullptr)
+                        {
+                            (void)analyze_expr(ctx, scope, a);
+                            a = a->next;
+                        }
+                        node->ty = ft->base;
+                        return node->ty;
+                    }
                 }
 
                 if (callee == nullptr)
@@ -3107,9 +3368,15 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     a = a->next;
                 }
 
-                if (p != nullptr || a != nullptr)
+                if (p != nullptr || (a != nullptr && !callee->is_variadic))
                 {
                     emit_call_arity_err(callee, node);
+                }
+
+                while (a != nullptr)
+                {
+                    (void)analyze_expr(ctx, scope, a);
+                    a = a->next;
                 }
 
                 node->callee = callee;
@@ -3188,14 +3455,14 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     };
                     diag_emit(&d);
                 }
-                if (lhs_ty->kind != TY_PTR)
+                if (!ty_is_any_ptr(lhs_ty))
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->span,
                         .primary_msg = "cannot dereference non-pointer type",
                         .found       = ty_name(lhs_ty),
-                        .expected    = "*T or *mut T",
+                        .expected    = "*T, *mut T, [*]T, or [*]mut T",
                     };
                     diag_emit(&d);
                 }
@@ -3211,6 +3478,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     };
                     diag_emit(&d);
                 }
+                check_not_opaque(lhs_ty->base, node->span, "for dereference");
 
                 node->ty = lhs_ty->base;
                 return node->ty;
@@ -3474,8 +3742,11 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 bool cstr_null =
                     (lhs->kind == TY_CSTR && rhs->kind == TY_NULL) ||
                     (lhs->kind == TY_NULL && rhs->kind == TY_CSTR);
-                bool ptr_null = (lhs->kind == TY_PTR && rhs->kind == TY_NULL) ||
-                                (lhs->kind == TY_NULL && rhs->kind == TY_PTR);
+                bool ptr_null = ((ty_is_any_ptr(lhs) || lhs->kind == TY_FN) &&
+                                 rhs->kind == TY_NULL) ||
+                                (lhs->kind == TY_NULL &&
+                                 (ty_is_any_ptr(rhs) || rhs->kind == TY_FN));
+
                 bool ref_null = (lhs->kind == TY_REF && rhs->kind == TY_NULL) ||
                                 (lhs->kind == TY_NULL && rhs->kind == TY_REF);
                 bool compat_indir = ty_is_ptr_or_ref(lhs) &&
@@ -3688,8 +3959,22 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                     if (ty == nullptr)
                     {
+                        if (init_ty->kind == TY_C_RAW)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->init->span,
+                                .primary_msg = "cannot infer type from 'extern "
+                                               "import' C expression",
+                                .help        = "add an explicit type "
+                                               "annotation (e.g. 'let x: "
+                                               "c_int = c.errno;')",
+                            };
+                            diag_emit(&d);
+                        }
                         ty = init_ty;
                     }
+
                     else
                     {
                         check_init_type(
@@ -3718,6 +4003,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     ty = &ty_error;
                 }
 
+                check_not_opaque(ty, node->span, "as a variable type");
                 node->ty = ty;
 
                 Symbol *sym = arena_push(scope->arena, Symbol);
@@ -4402,6 +4688,28 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         ty = resolve_type_expr(ctx, decl->type_expr, "unknown type", false);
     }
 
+    if (decl->is_extern)
+    {
+        check_not_opaque(ty, decl->span, "as an extern variable type");
+        decl->ty       = ty;
+        entry->sym->ty = ty;
+        entry->state   = RES_RESOLVED;
+        ctx->cur_mod   = saved_mod;
+
+        decl->next = nullptr;
+        if (ctx->resolved_tail == nullptr)
+        {
+            ctx->resolved_head = decl;
+            ctx->resolved_tail = decl;
+        }
+        else
+        {
+            ctx->resolved_tail->next = decl;
+            ctx->resolved_tail       = decl;
+        }
+        return;
+    }
+
     if (decl->init == nullptr)
     {
         Diag d = {
@@ -4619,10 +4927,11 @@ static GlobalEntry *register_globals(SemaCtx *ctx, ModInfo *mi, Node *globals)
         if (custom_c_name.len == 0)
         {
             custom_c_name =
-                has_export
+                (has_export || decl->is_extern)
                     ? decl->name
                     : make_mangled_name(ctx->arena, mi->mod->id, decl->name);
         }
+
         decl->c_name = custom_c_name;
 
         Symbol *sym = arena_push(ctx->arena, Symbol);
@@ -4707,7 +5016,7 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     }
 
     Str  c_name      = STR_EMPTY;
-    bool is_exported = is_main;
+    bool is_exported = is_main || fn->is_extern;
     for (const Tag *t = fn->tags; t != nullptr; t = t->next)
     {
         if (t->kind == TAG_CNAME && t->str_val.len > 0)
@@ -4769,6 +5078,7 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             "unknown return type",
             true
         );
+        check_not_opaque(fn->ret_ty, fn->ret_type_expr->span, "as return type");
     }
 
     for (Param *p = fn->params; p != nullptr; p = p->next)
@@ -4779,6 +5089,7 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             "unknown parameter type",
             false
         );
+        check_not_opaque(p->ty, p->span, "as parameter type");
     }
 }
 
@@ -5039,6 +5350,7 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
 
         Type *fty =
             resolve_type_expr(ctx, fd->type_expr, "unknown field type", false);
+        check_not_opaque(fty, fd->span, "as a struct/union field");
 
         StructField *sf = arena_push(ctx->arena, StructField);
         *sf             = (StructField){
@@ -5107,7 +5419,7 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
         {
             has_ref = true;
         }
-        else if (inner->kind == TY_STRUCT)
+        else if (inner->kind == TY_STRUCT || inner->kind == TY_UNION)
         {
             Str dep_name = {
                 .ptr = inner->name,
@@ -5305,13 +5617,14 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     {
         ModInfo *mi = arena_push(arena, ModInfo);
         *mi         = (ModInfo){
-                    .next       = nullptr,
-                    .mod        = m,
-                    .scope      = scope_create(arena, nullptr),
-                    .types      = strmap_init(arena),
-                    .procs      = strmap_init(arena),
-                    .namespaces = strmap_init(arena),
-                    .exports    = strmap_init(arena),
+                    .next         = nullptr,
+                    .mod          = m,
+                    .scope        = scope_create(arena, nullptr),
+                    .types        = strmap_init(arena),
+                    .procs        = strmap_init(arena),
+                    .namespaces   = strmap_init(arena),
+                    .c_namespaces = strmap_init(arena),
+                    .exports      = strmap_init(arena),
         };
         if (ctx.mods_tail == nullptr)
         {
@@ -5370,12 +5683,20 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
             register_type_entry(&ctx, mi, e);
         }
 
+        for (ExternImport *ei = prg->extern_imports; ei != nullptr;
+             ei               = ei->next)
+        {
+            strmap_put_ptr(&mi->c_namespaces, ei->ns_name, (void *)1);
+        }
+
         for (StructDecl *sd = prg->structs; sd != nullptr; sd = sd->next)
         {
             validate_tags(sd->tags, TAG_TARGET_STRUCT, false);
-            sd->ty               = ty_make_struct(arena, sd->name);
+            sd->ty               = sd->is_union ? ty_make_union(arena, sd->name)
+                                                : ty_make_struct(arena, sd->name);
             sd->ty->owner_mod_id = mi->mod->id;
             sd->ty->owner_pkg    = mi->mod->pkg;
+            sd->ty->is_opaque    = sd->is_opaque;
             for (const Tag *t = sd->tags; t != nullptr; t = t->next)
             {
                 if (t->kind == TAG_ALIGN)
@@ -5387,13 +5708,18 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     sd->ty->is_c_struct = true;
                 }
             }
-            if (!sd->ty->is_c_struct)
+            if (sd->ty->is_c_struct || sd->is_header_extern)
+            {
+                sd->ty->c_name = arena_push_cstr(arena, sd->name);
+            }
+            else
             {
                 sd->ty->c_name = arena_push_cstr(
                     arena,
                     make_mangled_name(arena, mi->mod->id, sd->name)
                 );
             }
+
             TypeEntry *e = arena_push(arena, TypeEntry);
             *e           = (TypeEntry){
                           .kind        = TY_DECL_STRUCT,
@@ -5496,22 +5822,35 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     {
         for (Proc *fn = mi->mod->ast.procs; fn != nullptr; fn = fn->next)
         {
+            if (fn->is_extern)
+            {
+                continue;
+            }
             analyze_proc(&ctx, mi, fn);
         }
     }
 
     // Pass 3: assemble unified Program for C23 codegen.
-    TypeAliasDecl  ahead = {};
-    TypeAliasDecl *acur  = &ahead;
-    EnumDecl       ehead = {};
-    EnumDecl      *ecur  = &ehead;
-    Proc           phead = {};
-    Proc          *pcur  = &phead;
+    ExternHeader   ehhead = {};
+    ExternHeader  *ehcur  = &ehhead;
+    TypeAliasDecl  ahead  = {};
+    TypeAliasDecl *acur   = &ahead;
+    EnumDecl       ehead  = {};
+    EnumDecl      *ecur   = &ehead;
+    Proc           phead  = {};
+    Proc          *pcur   = &phead;
 
     for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
         Program *prg = &mi->mod->ast;
 
+        for (ExternHeader *eh = prg->extern_headers; eh != nullptr;)
+        {
+            ExternHeader *next = eh->next;
+            eh->next           = nullptr;
+            ehcur = ehcur->next = eh;
+            eh                  = next;
+        }
         for (TypeAliasDecl *td = prg->aliases; td != nullptr;)
         {
             TypeAliasDecl *next = td->next;
@@ -5536,13 +5875,14 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     }
 
     return (Program){
-        .aliases    = ahead.next,
-        .enums      = ehead.next,
-        .structs    = ctx.resolved_structs_head,
-        .anon_types = ctx.anon_types_head,
-        .anon_count = ctx.next_anon_id,
-        .globals    = ctx.resolved_head,
-        .procs      = phead.next,
+        .extern_headers = ehhead.next,
+        .aliases        = ahead.next,
+        .enums          = ehead.next,
+        .structs        = ctx.resolved_structs_head,
+        .anon_types     = ctx.anon_types_head,
+        .anon_count     = ctx.next_anon_id,
+        .globals        = ctx.resolved_head,
+        .procs          = phead.next,
     };
 }
 

@@ -132,6 +132,7 @@ extern Type ty_f64;
 extern Type ty_str;
 extern Type ty_cstr;
 extern Type ty_null;
+extern Type ty_c_raw;
 extern Type ty_error;
 
 // === classification helpers ===

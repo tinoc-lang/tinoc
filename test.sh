@@ -113,8 +113,6 @@ run_pass_test "tests/test_control_flow.tnc" 0
 run_pass_test "tests/test_pointers_refs.tnc" 0
 run_pass_test "syntax/structs_enums.tnc" 0
 run_pass_test "tests/test_structs_enums.tnc" 0
-run_pass_test "tests/test_tags.tnc" 0
-run_pass_test "tests/test_modules.tnc" 0
 run_pass_test "syntax/arrays_slices.tnc" 0
 run_pass_test "tests/test_arrays_slices.tnc" 0
 run_pass_test "tests/test_tags.tnc" 0
@@ -122,6 +120,36 @@ run_pass_test "tests/test_modules.tnc" 0
 run_pass_test "tests/mod_basic/main.tnc" 0
 run_pass_test "tests/mod_grouped_reexport/main.tnc" 0
 run_pass_test "tests/mod_std/main.tnc" 0 -std=tests/fake_std
+
+run_build_test() {
+    src="$1"
+    expected_code="$2"
+    shift 2
+    name="$(printf '%s' "$src" | tr '/.' '__')"
+    bin_out="$TMP_DIR/${name}"
+
+    if ! "$TINOC" build --no-cache -q "$@" "$src" -o "$bin_out" 2> "$TMP_DIR/${name}.err"; then
+        printf "  %s✗%s %-34s %s(tinoc build error)%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$C_RESET"
+        cat "$TMP_DIR/${name}.err" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    set +e
+    "$bin_out"
+    actual_code=$?
+    set -e
+
+    if [ "$actual_code" -eq "$expected_code" ]; then
+        printf "  %s✓%s %-34s %sexit %d%s\n" "$C_GREEN" "$C_RESET" "$src" "$C_DIM" "$actual_code" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %sexpected %d, got %d%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$expected_code" "$actual_code" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+}
+
+run_build_test "tests/c_interop/main.tnc" 0
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
@@ -196,6 +224,13 @@ run_fail_test "align_non_pow2" "#align 3 struct S { x: i32; } proc main(): c_int
 run_fail_test "align_on_proc" "#align 16 proc f(): void {} proc main(): c_int { return 0; }"
 run_fail_test "cname_empty" "#cname \"\" proc f(): void {} proc main(): c_int { return 0; }"
 run_fail_test "temp_array_ptr" "proc main(): c_int { let p = [1, 2].ptr; return 0; }"
+run_fail_test "opaque_by_val" "extern <stdio.h> { struct FILE; } proc f(x: FILE): void {} proc main(): c_int { return 0; }"
+run_fail_test "opaque_size_of" "extern <stdio.h> { struct FILE; } proc main(): c_int { let n = @size_of(FILE); return 0; }"
+run_fail_test "opaque_deref" "extern <stdio.h> { struct FILE; } proc f(p: *FILE): void { let x = p.*; } proc main(): c_int { return 0; }"
+run_fail_test "mptr_open_slice" "proc f(p: [*]i32): []i32 { return p[0..]; } proc main(): c_int { return 0; }"
+run_fail_test "mptr_immut_write" "proc f(p: [*]i32): void { p[0] = 1; } proc main(): c_int { return 0; }"
+run_fail_test "c_import_no_type" "extern import c { <errno.h>; } proc main(): c_int { let e = c.errno; return 0; }"
+run_fail_test "variadic_non_extern" "proc f(a: i32, ...): void {} proc main(): c_int { return 0; }"
 
 run_fail_file_test() {
     name="$1"
