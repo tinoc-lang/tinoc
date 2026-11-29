@@ -25,6 +25,7 @@ typedef struct Symbol      Symbol;
 struct Symbol
 {
     Str   name;
+    Str   c_name;
     Type *ty;
     bool  is_mut;
     bool  is_const;
@@ -2456,7 +2457,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     resolve_global(ctx, sym->global_entry, node->span);
                 }
 
-                node->ty = sym->ty;
+                node->c_name = sym->c_name;
+                node->ty     = sym->ty;
                 return node->ty;
             }
 
@@ -3357,10 +3359,11 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         emit_immutable_assign_err(sym, node->lhs->span);
                     }
 
-                    node->lhs->ty = sym->ty;
-                    lhs_ty        = sym->ty;
-                    decl_sp       = sym->span;
-                    decl_msg      = "variable declared here";
+                    node->lhs->c_name = sym->c_name;
+                    node->lhs->ty     = sym->ty;
+                    lhs_ty            = sym->ty;
+                    decl_sp           = sym->span;
+                    decl_msg          = "variable declared here";
                 }
                 else if (node->lhs != nullptr)
                 {
@@ -4063,9 +4066,26 @@ static GlobalEntry *register_globals(SemaCtx *ctx, Node *globals)
 
     for (Node *decl = globals; decl != nullptr; decl = decl->next)
     {
+        Str custom_c_name = STR_EMPTY;
+        for (const Tag *t = decl->tags; t != nullptr; t = t->next)
+        {
+            if (t->kind == TAG_CNAME && t->str_val.len > 0)
+            {
+                custom_c_name = t->str_val;
+                break;
+            }
+            if (t->kind == TAG_EXPORT && t->str_val.len > 0 &&
+                custom_c_name.len == 0)
+            {
+                custom_c_name = t->str_val;
+            }
+        }
+        decl->c_name = custom_c_name;
+
         Symbol *sym = arena_push(ctx->arena, Symbol);
         *sym        = (Symbol){
                    .name         = decl->name,
+                   .c_name       = custom_c_name,
                    .ty           = nullptr,
                    .is_mut       = decl->is_mut,
                    .is_const     = decl->is_const,
@@ -4647,7 +4667,12 @@ void sema_analyze(Arena *arena, Program *prog)
             {
                 sd->ty->align_override = (usize)t->int_val;
             }
+            else if (t->kind == TAG_C_STRUCT)
+            {
+                sd->ty->is_c_struct = true;
+            }
         }
+
         TypeEntry *e = arena_push(arena, TypeEntry);
         *e           = (TypeEntry){
                       .kind        = TY_DECL_STRUCT,

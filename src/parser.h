@@ -169,10 +169,11 @@ struct Node
     Node *then_branch; // Then block for ND_IF
     Node *else_branch; // Optional else block or chained ND_IF
 
-    i64       val;       // Value if kind == ND_NUM or ND_CHAR
-    double    fval;      // Value if kind == ND_FLOAT
-    Str       str;       // Value if kind == ND_STR
-    Str       name;      // Identifier / field / range capture name
+    i64       val;    // Value if kind == ND_NUM or ND_CHAR
+    double    fval;   // Value if kind == ND_FLOAT
+    Str       str;    // Value if kind == ND_STR
+    Str       name;   // Identifier / field / range capture name
+    Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
     TypeExpr *type_expr; // Explicit type annotation or builtin type argument
 
     bool bool_val;     // Value if kind == ND_BOOL

@@ -169,6 +169,10 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
 
     if (ty->kind == TY_STRUCT || ty->kind == TY_ENUM)
     {
+        if (ty->kind == TY_STRUCT && ty->is_c_struct)
+        {
+            sb_append_cstr(sb, "struct ");
+        }
         Str nm = { .ptr = ty->name, .len = strlen(ty->name) };
         gen_ident(sb, nm);
         return;
@@ -751,9 +755,17 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_IDENT:
             {
-                gen_ident(sb, node->name);
+                if (node->c_name.len > 0)
+                {
+                    sb_append_str(sb, node->c_name);
+                }
+                else
+                {
+                    gen_ident(sb, node->name);
+                }
                 return;
             }
+
         case ND_POS:
             {
                 if (parens)
@@ -1041,7 +1053,8 @@ static void gen_var_decl_head(
     const Type *ty,
     Str         name,
     bool        is_const,
-    bool        is_mut
+    bool        is_mut,
+    bool        raw_name
 )
 {
     if (is_const && type_supports_c23_constexpr(ty))
@@ -1049,7 +1062,14 @@ static void gen_var_decl_head(
         sb_append_cstr(sb, "constexpr ");
         gen_c_type(sb, ty);
         sb_append_char(sb, ' ');
-        gen_ident(sb, name);
+        if (raw_name)
+        {
+            sb_append_str(sb, name);
+        }
+        else
+        {
+            gen_ident(sb, name);
+        }
         return;
     }
 
@@ -1062,7 +1082,14 @@ static void gen_var_decl_head(
     {
         sb_append_char(sb, ' ');
     }
-    gen_ident(sb, name);
+    if (raw_name)
+    {
+        sb_append_str(sb, name);
+    }
+    else
+    {
+        gen_ident(sb, name);
+    }
 }
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
@@ -1079,7 +1106,16 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 static void
 gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 {
-    gen_var_decl_head(sb, node->ty, node->name, node->is_const, node->is_mut);
+    bool has_cname = node->c_name.len > 0;
+    gen_var_decl_head(
+        sb,
+        node->ty,
+        has_cname ? node->c_name : node->name,
+        node->is_const,
+        node->is_mut,
+        has_cname
+    );
+
     sb_append_cstr(sb, " = ");
     if (node->init != nullptr)
     {
@@ -1598,7 +1634,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
             {
                 sb_append_cstr(sb, ", ");
             }
-            gen_var_decl_head(sb, p->ty, p->name, false, false);
+            gen_var_decl_head(sb, p->ty, p->name, false, false, false);
         }
     }
 
@@ -1899,11 +1935,20 @@ Str codegen(Arena *arena, const Program *prog)
     {
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
-            sb_append_cstr(&sb, "typedef struct ");
-            gen_ident(&sb, sd->name);
-            sb_append_char(&sb, ' ');
-            gen_ident(&sb, sd->name);
-            sb_append_cstr(&sb, ";\n");
+            if (sd->ty->is_c_struct)
+            {
+                sb_append_cstr(&sb, "struct ");
+                gen_ident(&sb, sd->name);
+                sb_append_cstr(&sb, ";\n");
+            }
+            else
+            {
+                sb_append_cstr(&sb, "typedef struct ");
+                gen_ident(&sb, sd->name);
+                sb_append_char(&sb, ' ');
+                gen_ident(&sb, sd->name);
+                sb_append_cstr(&sb, ";\n");
+            }
         }
         sb_append_char(&sb, '\n');
     }

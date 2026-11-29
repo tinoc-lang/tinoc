@@ -69,6 +69,7 @@ struct Type
     TypeKind    kind;
     bool        is_mut;  // true for *mut T, &mut T, []mut T
     bool        has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
+    bool        is_c_struct;    // true if TY_STRUCT has #c_struct
     usize       array_len;      // Element count for TY_ARRAY
     usize       align_override; // Explicit #align N for TY_STRUCT (0 = natural)
     u32         type_id;        // Canonical ID for interned TY_ARRAY / TY_SLICE
