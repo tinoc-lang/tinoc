@@ -94,6 +94,11 @@ NODISCARD static inline void *vec_grow_impl(
                 vec_res_v_->cap == 0 ? VEC_INITIAL_CAP : vec_res_v_->cap; \
             while (vec_res_cap_ < vec_res_min_) \
             { \
+                if (vec_res_cap_ > USIZE_MAX_VAL / 2) \
+                { \
+                    (void)fprintf(stderr, "Vec error: capacity overflow\n"); \
+                    abort(); \
+                } \
                 vec_res_cap_ *= 2; \
             } \
             vec_res_v_->items = (typeof(vec_res_v_->items))vec_grow_impl( \

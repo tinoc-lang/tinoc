@@ -1452,6 +1452,16 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         *out = (i64)sz;
                         return true;
                     }
+                case BLT_ALIGN_OF:
+                    {
+                        usize al = ty_align(node->target_ty);
+                        if (al == 0)
+                        {
+                            return false;
+                        }
+                        *out = (i64)al;
+                        return true;
+                    }
 
                 case BLT_CAST:
                     return eval_const_int(scope, node->args, out);
@@ -2538,14 +2548,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         {
                             Span        dsp  = node->lhs->span;
                             const char *dmsg = nullptr;
-                            (void)check_lvalue_mut(
+                            bool        lv   = check_lvalue_mut(
                                 scope,
                                 node->lhs,
                                 &ptr_mut,
                                 &dsp,
                                 &dmsg
                             );
+                            if (!lv)
+                            {
+                                Diag d = {
+                                    .stage       = DIAG_SEMA,
+                                    .primary     = node->lhs->span,
+                                    .primary_msg = "cannot take '.ptr' of a "
+                                                   "temporary array value",
+                                    .help        = "bind the array to a "
+                                                   "variable first",
+                                };
+                                diag_emit(&d);
+                            }
                         }
+
                         node->ty =
                             ty_make_ptr(ctx->arena, obj_ty->base, ptr_mut);
                         return node->ty;
@@ -2671,7 +2694,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     emit_call_arity_err(callee, node);
                 }
 
-                node->ty = callee->ret_ty;
+                node->callee = callee;
+                node->ty     = callee->ret_ty;
                 return node->ty;
             }
 
@@ -4465,6 +4489,108 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
     }
 }
 
+typedef enum
+{
+    TAG_TARGET_PROC = 0,
+    TAG_TARGET_STRUCT,
+    TAG_TARGET_GLOBAL,
+    TAG_TARGET_OTHER,
+} TagTarget;
+
+static void validate_tags(const Tag *tags, TagTarget target, bool is_main)
+{
+    for (const Tag *t = tags; t != nullptr; t = t->next)
+    {
+        switch (t->kind)
+        {
+            case TAG_ALIGN:
+                if (target != TAG_TARGET_STRUCT)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#align' is only valid on struct "
+                                       "declarations",
+                    };
+                    diag_emit(&d);
+                }
+                if (!is_power_of_two((usize)t->int_val) ||
+                    t->int_val > (1ULL << 28))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#align' value must be a power of two "
+                                       "(1..268435456)",
+                    };
+                    diag_emit(&d);
+                }
+                break;
+
+            case TAG_C_STRUCT:
+                if (target != TAG_TARGET_STRUCT)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#c_struct' is only valid on struct "
+                                       "declarations",
+                    };
+                    diag_emit(&d);
+                }
+                break;
+
+            case TAG_EXPORT:
+            case TAG_CNAME:
+                if (target != TAG_TARGET_PROC && target != TAG_TARGET_GLOBAL)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = t->kind == TAG_EXPORT
+                                           ? "'#export' is only valid on "
+                                             "procedures and globals"
+                                           : "'#cname' is only valid on "
+                                             "procedures and globals",
+                    };
+                    diag_emit(&d);
+                }
+                if (is_main)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "cannot apply '#export' or '#cname' to "
+                                       "'main'",
+                    };
+                    diag_emit(&d);
+                }
+                if (t->kind == TAG_CNAME && t->str_val.len == 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#cname' symbol name cannot be empty",
+                    };
+                    diag_emit(&d);
+                }
+                break;
+
+            case TAG_LINK:
+                if (t->str_val.len == 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#link' library name cannot be empty",
+                    };
+                    diag_emit(&d);
+                }
+                break;
+        }
+    }
+}
+
 void sema_analyze(Arena *arena, Program *prog)
 {
     Scope global_scope = scope_create(arena, nullptr);
@@ -4485,6 +4611,7 @@ void sema_analyze(Arena *arena, Program *prog)
     // Pass 0a: register all user-defined types (aliases, enums, structs).
     for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
     {
+        validate_tags(td->tags, TAG_TARGET_OTHER, false);
         TypeEntry *e = arena_push(arena, TypeEntry);
         *e           = (TypeEntry){
                       .kind       = TY_DECL_ALIAS,
@@ -4497,6 +4624,7 @@ void sema_analyze(Arena *arena, Program *prog)
 
     for (EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
     {
+        validate_tags(ed->tags, TAG_TARGET_OTHER, false);
         ed->ty       = ty_make_enum(arena, ed->name, &ty_i32);
         TypeEntry *e = arena_push(arena, TypeEntry);
         *e           = (TypeEntry){
@@ -4511,7 +4639,15 @@ void sema_analyze(Arena *arena, Program *prog)
 
     for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
     {
-        sd->ty       = ty_make_struct(arena, sd->name);
+        validate_tags(sd->tags, TAG_TARGET_STRUCT, false);
+        sd->ty = ty_make_struct(arena, sd->name);
+        for (const Tag *t = sd->tags; t != nullptr; t = t->next)
+        {
+            if (t->kind == TAG_ALIGN)
+            {
+                sd->ty->align_override = (usize)t->int_val;
+            }
+        }
         TypeEntry *e = arena_push(arena, TypeEntry);
         *e           = (TypeEntry){
                       .kind        = TY_DECL_STRUCT,
@@ -4570,14 +4706,17 @@ void sema_analyze(Arena *arena, Program *prog)
     // Pass 1: register all top-level procedures.
     for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        validate_tags(fn->tags, TAG_TARGET_PROC, str_eq_cstr(fn->name, "main"));
         register_proc(&ctx, fn);
     }
 
     // Pass 2: resolve globals with cycle detection and topological sorting.
     for (GlobalEntry *e = entries; e != nullptr; e = e->next)
     {
+        validate_tags(e->decl->tags, TAG_TARGET_GLOBAL, false);
         resolve_global(&ctx, e, e->decl->span);
     }
+
     prog->globals = ctx.resolved_head;
 
     // Pass 3: analyze all procedure bodies with globals in scope.

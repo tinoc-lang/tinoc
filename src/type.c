@@ -64,8 +64,104 @@ usize ty_size(const Type *ty)
             return ty_size(ty->base);
         case TY_ARRAY:
             return ty_size(ty->base) * ty->array_len;
+        case TY_STR:
         case TY_SLICE:
             return sizeof(void *) + sizeof(usize);
+        case TY_STRUCT:
+            {
+                usize struct_align = ty_align(ty);
+                if (struct_align == 0)
+                {
+                    return 0;
+                }
+                if (ty->fields == nullptr)
+                {
+                    return align_up(1, struct_align);
+                }
+                usize offset = 0;
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    usize fa = ty_align(sf->ty);
+                    usize fs = ty_size(sf->ty);
+                    if (fa == 0 || fs == 0)
+                    {
+                        return 0;
+                    }
+                    offset = align_up(offset, fa) + fs;
+                }
+                return align_up(offset, struct_align);
+            }
+        default:
+            return 0;
+    }
+}
+
+usize ty_align(const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return 0;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_BOOL:
+            return alignof(bool);
+        case TY_CHAR:
+            return alignof(char);
+        case TY_I8:
+        case TY_U8:
+            return 1;
+        case TY_I16:
+        case TY_U16:
+            return 2;
+        case TY_I32:
+        case TY_U32:
+        case TY_F32:
+            return 4;
+        case TY_I64:
+        case TY_U64:
+        case TY_F64:
+            return 8;
+        case TY_ISIZE:
+            return alignof(isize);
+        case TY_USIZE:
+            return alignof(usize);
+        case TY_CSTR:
+        case TY_PTR:
+        case TY_REF:
+            return alignof(void *);
+        case TY_STR:
+        case TY_SLICE:
+            return alignof(void *) > alignof(usize) ? alignof(void *)
+                                                    : alignof(usize);
+        case TY_ENUM:
+            return ty_align(ty->base);
+        case TY_ARRAY:
+            return ty_align(ty->base);
+        case TY_STRUCT:
+            {
+                usize max_a = 1;
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    usize fa = ty_align(sf->ty);
+                    if (fa == 0)
+                    {
+                        return 0;
+                    }
+                    if (fa > max_a)
+                    {
+                        max_a = fa;
+                    }
+                }
+                if (ty->align_override > max_a)
+                {
+                    max_a = ty->align_override;
+                }
+                return max_a;
+            }
         default:
             return 0;
     }

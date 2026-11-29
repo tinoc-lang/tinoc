@@ -77,10 +77,21 @@ static const Tag *find_tag(const Tag *tags, TagKind kind)
 
 static void gen_export_name(StrBuilder *sb, const Proc *fn)
 {
-    // Always emit the original Tinoc name so internal calls work.
-    // Custom C names are handled via #define aliases after the function.
+    const Tag *cname = find_tag(fn->tags, TAG_CNAME);
+    if (cname != nullptr && cname->str_val.len > 0)
+    {
+        sb_append_str(sb, cname->str_val);
+        return;
+    }
+
+    const Tag *export_tag = find_tag(fn->tags, TAG_EXPORT);
+    if (export_tag != nullptr && export_tag->str_val.len > 0)
+    {
+        sb_append_str(sb, export_tag->str_val);
+        return;
+    }
+
     gen_ident(sb, fn->name);
-    (void)fn;
 }
 
 static Str map_c_type_from_ty(const Type *ty)
@@ -940,7 +951,14 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_CALL:
             {
-                gen_expr(sb, node->lhs);
+                if (node->callee != nullptr)
+                {
+                    gen_export_name(sb, node->callee);
+                }
+                else
+                {
+                    gen_expr(sb, node->lhs);
+                }
                 sb_append_char(sb, '(');
                 for (const Node *a = node->args; a != nullptr; a = a->next)
                 {
@@ -2078,23 +2096,6 @@ Str codegen(Arena *arena, const Program *prog)
             sb_append_char(&sb, '\n');
         }
         gen_proc(&sb, fn);
-
-        // Emit #define alias for #cname / #export "name" so both names work
-        const Tag *cname      = find_tag(fn->tags, TAG_CNAME);
-        const Tag *export_tag = find_tag(fn->tags, TAG_EXPORT);
-        const Tag *alias_src =
-            (cname != nullptr && cname->str_val.len > 0) ? cname
-            : (export_tag != nullptr && export_tag->str_val.len > 0)
-                ? export_tag
-                : nullptr;
-        if (alias_src != nullptr)
-        {
-            sb_append_cstr(&sb, "#define ");
-            sb_append_str(&sb, alias_src->str_val);
-            sb_append_char(&sb, ' ');
-            gen_ident(&sb, fn->name);
-            sb_append_char(&sb, '\n');
-        }
     }
 
     return sb_as_str(&sb);

@@ -135,7 +135,8 @@ NODISCARD static inline void *arena_realloc_aligned(
     }
 
     byte *old_bytes = (byte *)old_ptr;
-    if (old_bytes == arena->buf + arena->prev_offset)
+    if (old_bytes == arena->buf + arena->prev_offset &&
+        ((uptr)old_bytes & (align - 1)) == 0)
     {
         usize base = arena->prev_offset;
         if (new_size > arena->cap || base > arena->cap - new_size)

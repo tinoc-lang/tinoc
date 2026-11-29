@@ -103,6 +103,7 @@ typedef enum
 } TypeExprKind;
 
 typedef struct Node     Node;
+typedef struct Proc     Proc;
 typedef struct TypeExpr TypeExpr;
 
 struct TypeExpr
@@ -185,6 +186,7 @@ struct Node
     u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`
                         // (filled by sema)
 
+    Proc *callee;    // Resolved callee for ND_CALL (filled by sema)
     Type *ty;        // Resolved type (filled by semantic analysis)
     Type *target_ty; // Explicit type argument (filled by sema for builtins)
     Type *coerce_ty; // Target type for implicit []mut T -> []T downgrade
@@ -202,8 +204,6 @@ struct Param
     Type     *ty;
     Span      span;
 };
-
-typedef struct Proc Proc;
 
 struct Proc
 {

@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "arena.h"
 #include "cli.h"
+#include "arena.h"
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
@@ -9,6 +9,7 @@
 #include "sema.h"
 #include "str.h"
 #include "term.h"
+#include "vec.h"
 #endif
 
 #include <dirent.h>
@@ -895,11 +896,61 @@ static Program load_and_merge(
     return prog;
 }
 
+static void collect_tags_links(Arena *arena, const Tag *tags, StrVec *libs)
+{
+    for (const Tag *t = tags; t != nullptr; t = t->next)
+    {
+        if (t->kind != TAG_LINK || t->str_val.len == 0)
+        {
+            continue;
+        }
+        bool dup = false;
+        for (usize i = 0; i < libs->len; i++)
+        {
+            if (str_eq(libs->items[i], t->str_val))
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+        {
+            vec_push(libs, arena, t->str_val);
+        }
+    }
+}
+
+static void
+collect_program_links(Arena *arena, const Program *prg, StrVec *libs)
+{
+    for (const Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
+    {
+        collect_tags_links(arena, fn->tags, libs);
+    }
+    for (const Node *g = prg->globals; g != nullptr; g = g->next)
+    {
+        collect_tags_links(arena, g->tags, libs);
+    }
+    for (const StructDecl *sd = prg->structs; sd != nullptr; sd = sd->next)
+    {
+        collect_tags_links(arena, sd->tags, libs);
+    }
+    for (const EnumDecl *ed = prg->enums; ed != nullptr; ed = ed->next)
+    {
+        collect_tags_links(arena, ed->tags, libs);
+    }
+    for (const TypeAliasDecl *td = prg->aliases; td != nullptr; td = td->next)
+    {
+        collect_tags_links(arena, td->tags, libs);
+    }
+}
+
 static Str run_frontend(
     Arena      *arena,
     const char *diag_file,
     const char *source,
     bool        do_codegen,
+    StrVec     *link_libs,
     StageTimes *times
 )
 {
@@ -917,6 +968,11 @@ static Str run_frontend(
     double t3 = now_ms();
 
     times->sema_ms = t3 - t2;
+
+    if (link_libs != nullptr)
+    {
+        collect_program_links(arena, &prg, link_libs);
+    }
 
     if (!do_codegen)
     {
@@ -955,6 +1011,7 @@ static const char *build_native_binary(
     const BuildPlan *plan,
     const char      *input_path,
     Str              c_src,
+    const StrVec    *link_libs,
     StageTimes      *times
 )
 {
@@ -977,12 +1034,24 @@ static const char *build_native_binary(
         out_path = sb_to_cstr(&ob, arena);
     }
 
-    // Content hash: generated C23 + CC + profile + output path
+    // Content hash: generated C23 + CC + profile + output path + #link libs
     u64 h = fnv1a_init();
     h     = fnv1a_update(h, c_src.ptr, c_src.len);
     h     = fnv1a_cstr(h, cc);
     h     = fnv1a_cstr(h, profile_name(plan->profile));
     h     = fnv1a_cstr(h, out_path);
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            h = fnv1a_update(
+                h,
+                link_libs->items[i].ptr,
+                link_libs->items[i].len
+            );
+            h = fnv1a_cstr(h, ";");
+        }
+    }
 
     char hex[17] = {};
     (void)snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
@@ -1024,15 +1093,17 @@ static const char *build_native_binary(
     write_file_bytes(gen_c_path, c_src.ptr, c_src.len);
     ensure_parent_dir(out_path);
 
-    char *cc_argv[24] = {};
-    usize ac          = 0;
-    cc_argv[ac++]     = arena_strdup_mut(arena, cc);
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-std=c23");
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-Wall");
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-Wextra");
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-Wno-unused-variable");
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-Wno-unused-const-variable");
-    cc_argv[ac++]     = arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
+    usize  extra_libs = link_libs != nullptr ? link_libs->len : 0;
+    char **cc_argv    = arena_push_array(arena, char *, 24 + extra_libs);
+    usize  ac         = 0;
+
+    cc_argv[ac++] = arena_strdup_mut(arena, cc);
+    cc_argv[ac++] = arena_strdup_mut(arena, "-std=c23");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wall");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wextra");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-const-variable");
+    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
 
     switch (plan->profile)
     {
@@ -1051,6 +1122,16 @@ static const char *build_native_binary(
     }
 
     cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            StrBuilder lb = sb_init(arena);
+            sb_append_cstr(&lb, "-l");
+            sb_append_str(&lb, link_libs->items[i]);
+            cc_argv[ac++] = sb_to_cstr(&lb, arena);
+        }
+    }
     cc_argv[ac++] = arena_strdup_mut(arena, "-o");
     cc_argv[ac++] = arena_strdup_mut(arena, out_path);
     cc_argv[ac]   = nullptr;
@@ -1325,17 +1406,19 @@ int tinoc_cli_main(int argc, char **argv)
         diag_file  = input_path;
     }
 
-    StageTimes times = {};
+    StageTimes times     = {};
+    StrVec     link_libs = {};
 
     if (plan.cmd == CMD_CHECK)
     {
-        (void)run_frontend(&arena, diag_file, source, false, &times);
+        (void)run_frontend(&arena, diag_file, source, false, nullptr, &times);
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);
         return 0;
     }
 
-    Str c_src = run_frontend(&arena, diag_file, source, true, &times);
+    Str c_src =
+        run_frontend(&arena, diag_file, source, true, &link_libs, &times);
 
     if (plan.cmd == CMD_EMIT)
     {
@@ -1351,8 +1434,14 @@ int tinoc_cli_main(int argc, char **argv)
         return 0;
     }
 
-    const char *bin_path =
-        build_native_binary(&arena, &plan, input_path, c_src, &times);
+    const char *bin_path = build_native_binary(
+        &arena,
+        &plan,
+        input_path,
+        c_src,
+        &link_libs,
+        &times
+    );
 
     if (plan.cmd == CMD_BUILD)
     {

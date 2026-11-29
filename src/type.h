@@ -66,17 +66,18 @@ struct EnumVariant
 
 struct Type
 {
-    TypeKind     kind;
-    bool         is_mut;  // true for *mut T, &mut T, []mut T
-    bool         has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
-    usize        array_len; // Element count for TY_ARRAY
-    u32          type_id;   // Canonical ID for interned TY_ARRAY / TY_SLICE
-    Type        *base;      // Pointee/referent/elem or backing int (TY_ENUM)
-    Type        *ro_pair;   // Non-null on []mut T when downgraded to []T
-    const char  *name;      // Cached printable Tinoc name
-    const char  *c_name;    // Canonical C23 typedef name (TY_ARRAY / TY_SLICE)
-    StructField *fields;    // Field list for TY_STRUCT
-    EnumVariant *variants;  // Variant list for TY_ENUM
+    TypeKind    kind;
+    bool        is_mut;  // true for *mut T, &mut T, []mut T
+    bool        has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
+    usize       array_len;      // Element count for TY_ARRAY
+    usize       align_override; // Explicit #align N for TY_STRUCT (0 = natural)
+    u32         type_id;        // Canonical ID for interned TY_ARRAY / TY_SLICE
+    Type       *base;      // Pointee/referent/elem or backing int (TY_ENUM)
+    Type       *ro_pair;   // Non-null on []mut T when downgraded to []T
+    const char *name;      // Cached printable Tinoc name
+    const char *c_name;    // Canonical C23 typedef name (TY_ARRAY / TY_SLICE)
+    StructField *fields;   // Field list for TY_STRUCT
+    EnumVariant *variants; // Variant list for TY_ENUM
 };
 
 typedef struct TypeList TypeList;
@@ -259,6 +260,7 @@ NODISCARD static inline bool ty_is_scalar(const Type *ty)
 }
 
 NODISCARD usize       ty_size(const Type *ty);
+NODISCARD usize       ty_align(const Type *ty);
 NODISCARD Type       *ty_from_kind(TypeKind kind);
 NODISCARD const char *ty_name(const Type *ty);
 
