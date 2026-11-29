@@ -102,6 +102,7 @@ typedef enum
     TYE_SLICE,    // []T or []mut T
 } TypeExprKind;
 
+typedef struct Module   Module;
 typedef struct Node     Node;
 typedef struct Proc     Proc;
 typedef struct TypeExpr TypeExpr;
@@ -110,6 +111,7 @@ struct TypeExpr
 {
     TypeExprKind kind;
     bool         is_mut;   // true for *mut T, &mut T, []mut T
+    Str          mod_name; // Optional namespace qualifier (`vec.Vec2`)
     Str          name;     // For TYE_NAME
     Node        *len_expr; // Compile-time length expression for TYE_ARRAY
     TypeExpr    *inner;    // For TYE_PTR / TYE_REF / TYE_ARRAY / TYE_SLICE
@@ -152,8 +154,8 @@ struct Tag
 
 struct Node
 {
-    Tag *tags; // Tags on variable declarations
-
+    Tag        *tags;      // Tags on variable declarations
+    Visibility  vis;       // Visibility for top-level globals
     NodeKind    kind;      // Node kind
     AssignOp    assign_op; // Operator kind for ND_ASSIGN
     BuiltinKind builtin;   // Builtin kind for ND_BUILTIN
@@ -208,14 +210,17 @@ struct Param
 
 struct Proc
 {
-    Proc     *next;          // Next procedure in translation unit
-    Tag      *tags;          // Attribute tags (#export, #cname, ...)
-    Str       name;          // Procedure name
-    Param    *params;        // Parameter list
-    TypeExpr *ret_type_expr; // Return type AST (nullptr if omitted -> void)
-    Type     *ret_ty;        // Resolved return type (filled by sema)
-    Node     *body;          // ND_BLOCK body
-    Span      span;          // Source span of the procedure
+    Proc      *next;          // Next procedure in translation unit
+    Tag       *tags;          // Attribute tags (#export, #cname, ...)
+    Visibility vis;           // Module visibility
+    bool       is_exported;   // true if #export / #cname / main
+    Str        name;          // Procedure name
+    Str        c_name;        // Emitted C23 symbol name (filled by sema)
+    Param     *params;        // Parameter list
+    TypeExpr  *ret_type_expr; // Return type AST (nullptr if omitted -> void)
+    Type      *ret_ty;        // Resolved return type (filled by sema)
+    Node      *body;          // ND_BLOCK body
+    Span       span;          // Source span of the procedure
 };
 
 typedef struct FieldDecl FieldDecl;
@@ -223,6 +228,7 @@ typedef struct FieldDecl FieldDecl;
 struct FieldDecl
 {
     FieldDecl *next;
+    Visibility vis;
     Str        name;
     TypeExpr  *type_expr;
     Span       span;
@@ -234,6 +240,7 @@ struct StructDecl
 {
     StructDecl *next;
     Tag        *tags; // #c_struct, #align, ...
+    Visibility  vis;
     Str         name;
     FieldDecl  *fields;
     Type       *ty; // Resolved TY_STRUCT (filled by sema)
@@ -254,10 +261,11 @@ typedef struct EnumDecl EnumDecl;
 
 struct EnumDecl
 {
-    EnumDecl *next;
-    Tag      *tags;
-    Str       name;
-    TypeExpr *backing_type; // Optional explicit integer type (nullptr -> i32)
+    EnumDecl  *next;
+    Tag       *tags;
+    Visibility vis;
+    Str        name;
+    TypeExpr  *backing_type; // Optional explicit integer type (nullptr -> i32)
     VariantDecl *variants;
     Type        *ty; // Resolved TY_ENUM (filled by sema)
     Span         span;
@@ -269,9 +277,27 @@ struct TypeAliasDecl
 {
     TypeAliasDecl *next;
     Tag           *tags;
+    Visibility     vis;
     Str            name;
     TypeExpr      *target;
     Span           span;
+};
+
+typedef enum
+{
+    IMP_NAMESPACE = 0, // import a.b; | import a.b as c;
+    IMP_SELECTIVE,     // import a.b : X, y as z;
+    IMP_GLOB,          // import a.b.*;
+} ImportKind;
+
+typedef struct ImportItem ImportItem;
+
+struct ImportItem
+{
+    ImportItem *next;
+    Str         name;  // Original symbol name in target module
+    Str         alias; // Local name (same as `name` if no `as`)
+    Span        span;
 };
 
 typedef struct ImportDecl ImportDecl;
@@ -279,7 +305,13 @@ typedef struct ImportDecl ImportDecl;
 struct ImportDecl
 {
     ImportDecl *next;
-    Str         path; // The import path string
+    ImportKind  kind;
+    Visibility  vis;       // VIS_PRIVATE, VIS_PKG, or VIS_PUB (re-export)
+    u32         rel_depth; // 0 = root/std, 1 = `.`, 2 = `..`, ...
+    Str         path;      // Dot-separated segments (e.g. "math.vec")
+    Str         alias;     // Namespace binding name for IMP_NAMESPACE
+    ImportItem *items;     // Selective items for IMP_SELECTIVE
+    Module     *target;    // Resolved Module* (filled by module loader)
     Span        span;
 };
 
@@ -295,6 +327,16 @@ typedef struct
     Node     *globals; // Top-level `const` and `mut` declarations (ND_VAR_DECL)
     Proc     *procs;   // Top-level procedure definitions
 } Program;
+
+struct Module
+{
+    Module     *next;
+    u32         id;         // 1-based unique module ID
+    PackageKind pkg;        // PKG_USER or PKG_STD
+    Str         path;       // Display path
+    Str         canon_path; // Canonical path key
+    Program     ast;        // Parsed declarations for this module
+};
 
 // Parses a token stream into a Program (globals + procedures) in `arena`.
 Program parse(Arena *arena, Token *tok);

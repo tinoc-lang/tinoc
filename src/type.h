@@ -46,6 +46,19 @@ typedef enum
     TY_COUNT,
 } TypeKind;
 
+typedef enum
+{
+    VIS_PRIVATE = 0, // Module-private (default)
+    VIS_PKG,         // Package-visible (`pkg`)
+    VIS_PUB,         // Public (`pub`)
+} Visibility;
+
+typedef enum
+{
+    PKG_USER = 0, // User project package
+    PKG_STD,      // Standard library package (`-std=`)
+} PackageKind;
+
 typedef struct Type        Type;
 typedef struct StructField StructField;
 typedef struct EnumVariant EnumVariant;
@@ -53,6 +66,7 @@ typedef struct EnumVariant EnumVariant;
 struct StructField
 {
     StructField *next;
+    Visibility   vis;
     Str          name;
     Type        *ty;
 };
@@ -73,6 +87,8 @@ struct Type
     usize       array_len;      // Element count for TY_ARRAY
     usize       align_override; // Explicit #align N for TY_STRUCT (0 = natural)
     u32         type_id;        // Canonical ID for interned TY_ARRAY / TY_SLICE
+    u32         owner_mod_id;   // Defining module ID for TY_STRUCT / TY_ENUM
+    PackageKind owner_pkg;      // Defining package for TY_STRUCT / TY_ENUM
     Type       *base;      // Pointee/referent/elem or backing int (TY_ENUM)
     Type       *ro_pair;   // Non-null on []mut T when downgraded to []T
     const char *name;      // Cached printable Tinoc name

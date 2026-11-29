@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -279,11 +279,23 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
         return te;
     }
 
-    Span sp   = tok_span(tok);
-    Str  name = consume_ident(&tok, tok);
+    Span sp       = tok_span(tok);
+    Str  first    = consume_ident(&tok, tok);
+    Str  mod_name = STR_EMPTY;
+    Str  name     = first;
+
+    if (equal(tok, "."))
+    {
+        tok            = tok->next;
+        Token *rhs_tok = tok;
+        mod_name       = first;
+        name           = consume_ident(&tok, tok);
+        sp             = span_join(sp, tok_span(rhs_tok));
+    }
 
     TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
     te->kind     = TYE_NAME;
+    te->mod_name = mod_name;
     te->name     = name;
     te->span     = sp;
     *rest        = tok;
@@ -1778,6 +1790,20 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
     if (tok->kind == TK_IDENT)
     {
+        if (!g_no_struct_lit && equal(tok->next, ".") &&
+            tok->next->next->kind == TK_IDENT &&
+            equal(tok->next->next->next, "{"))
+        {
+            Token    *type_tok = tok->next->next;
+            Span      sp       = span_join(tok_span(tok), tok_span(type_tok));
+            TypeExpr *te       = arena_push_array(arena, TypeExpr, 1);
+            te->kind           = TYE_NAME;
+            te->mod_name       = tok_str(tok);
+            te->name           = tok_str(type_tok);
+            te->span           = sp;
+            return parse_struct_lit_fields(arena, rest, type_tok->next, te, sp);
+        }
+
         if (!g_no_struct_lit && equal(tok->next, "{"))
         {
             Span      sp = tok_span(tok);
@@ -1919,20 +1945,22 @@ struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
             );
         }
 
+        Visibility fvis = VIS_PRIVATE;
         if ((equal(tok, "pub") || equal(tok, "pkg")) &&
             tok->next->kind == TK_IDENT && equal(tok->next->next, ":"))
         {
-            tok = tok->next;
+            fvis = equal(tok, "pub") ? VIS_PUB : VIS_PKG;
+            tok  = tok->next;
         }
 
-        Span fsp = tok_span(tok);
-        Str  fnm = consume_ident(&tok, tok);
-        tok      = expect_punct(tok, ":");
-
+        Span fsp      = tok_span(tok);
+        Str  fnm      = consume_ident(&tok, tok);
+        tok           = expect_punct(tok, ":");
         TypeExpr *fte = parse_type_expr(arena, &tok, tok);
         tok           = expect_punct(tok, ";");
 
         FieldDecl *f = arena_push_array(arena, FieldDecl, 1);
+        f->vis       = fvis;
         f->name      = fnm;
         f->type_expr = fte;
         f->span      = span_join(fsp, fte->span);
@@ -2036,6 +2064,189 @@ type_alias_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     return td;
 }
 
+static Str last_dot_segment(Str path)
+{
+    usize start = 0;
+    for (usize i = 0; i < path.len; i++)
+    {
+        if (path.ptr[i] == '.')
+        {
+            start = i + 1;
+        }
+    }
+    return str_slice(path, start);
+}
+
+// Parses `ident ("." ident)*` into a dot-separated path string.
+static Str parse_dotted_ident_path(Arena *arena, Token **rest, Token *tok)
+{
+    StrBuilder sb  = sb_init(arena);
+    Str        seg = consume_ident(&tok, tok);
+    sb_append_str(&sb, seg);
+
+    while (equal(tok, "."))
+    {
+        tok = tok->next;
+        seg = consume_ident(&tok, tok);
+        sb_append_char(&sb, '.');
+        sb_append_str(&sb, seg);
+    }
+
+    *rest = tok;
+    return sb_to_str(&sb, arena);
+}
+
+// Parses the tail of an import entry (`.*`, `as alias`, `: a, b as c`, or
+// bare) followed by `;`, producing one ImportDecl.
+static ImportDecl *parse_import_tail(
+    Arena     *arena,
+    Token    **rest,
+    Token     *tok,
+    Visibility vis,
+    u32        rel_depth,
+    Str        full_path,
+    Span       start_sp
+)
+{
+    ImportDecl *imp = arena_push_array(arena, ImportDecl, 1);
+    imp->vis        = vis;
+    imp->rel_depth  = rel_depth;
+    imp->path       = full_path;
+    imp->span       = start_sp;
+
+    if (equal(tok, ".*"))
+    {
+        imp->kind = IMP_GLOB;
+        tok       = tok->next;
+    }
+    else if (equal(tok, ":"))
+    {
+        imp->kind = IMP_SELECTIVE;
+        tok       = tok->next;
+
+        ImportItem  head = {};
+        ImportItem *cur  = &head;
+
+        for (;;)
+        {
+            Span isp   = tok_span(tok);
+            Str  sym   = consume_ident(&tok, tok);
+            Str  alias = sym;
+            if (tok->kind == TK_IDENT && equal(tok, "as"))
+            {
+                tok         = tok->next;
+                Token *atok = tok;
+                alias       = consume_ident(&tok, tok);
+                isp         = span_join(isp, tok_span(atok));
+            }
+
+            ImportItem *item = arena_push_array(arena, ImportItem, 1);
+            item->name       = sym;
+            item->alias      = alias;
+            item->span       = isp;
+            cur = cur->next = item;
+
+            if (!equal(tok, ","))
+            {
+                break;
+            }
+            tok = tok->next;
+            if (equal(tok, ";"))
+            {
+                break;
+            }
+        }
+        imp->items = head.next;
+    }
+    else if (tok->kind == TK_IDENT && equal(tok, "as"))
+    {
+        imp->kind  = IMP_NAMESPACE;
+        tok        = tok->next;
+        imp->alias = consume_ident(&tok, tok);
+    }
+    else
+    {
+        imp->kind  = IMP_NAMESPACE;
+        imp->alias = last_dot_segment(full_path);
+    }
+
+    tok   = expect_punct(tok, ";");
+    *rest = tok;
+    return imp;
+}
+
+// Parses a full `import ...` statement (single or grouped `{ ... }` block),
+// appending one or more ImportDecl nodes to `*icur_io`.
+static Token *parse_import_stmt(
+    Arena       *arena,
+    Token       *tok,
+    Visibility   vis,
+    ImportDecl **icur_io
+)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "import");
+
+    u32 rel_depth = 0;
+    while (equal(tok, ".") || equal(tok, ".."))
+    {
+        rel_depth += equal(tok, "..") ? 2U : 1U;
+        tok = tok->next;
+    }
+
+    Str base_path = parse_dotted_ident_path(arena, &tok, tok);
+
+    if (equal(tok, "{"))
+    {
+        tok = tok->next;
+        while (!equal(tok, "}"))
+        {
+            if (tok->kind == TK_EOF)
+            {
+                diag_error(
+                    DIAG_PARSE,
+                    tok_span(tok),
+                    "expected '}' before end of file in import block"
+                );
+            }
+
+            Span item_sp = tok_span(tok);
+            Str  sub     = parse_dotted_ident_path(arena, &tok, tok);
+
+            StrBuilder fb = sb_init(arena);
+            sb_append_str(&fb, base_path);
+            sb_append_char(&fb, '.');
+            sb_append_str(&fb, sub);
+            Str full_path = sb_to_str(&fb, arena);
+
+            ImportDecl *imp = parse_import_tail(
+                arena,
+                &tok,
+                tok,
+                vis,
+                rel_depth,
+                full_path,
+                item_sp
+            );
+            *icur_io = (*icur_io)->next = imp;
+        }
+        tok = expect_punct(tok, "}");
+        return tok;
+    }
+
+    ImportDecl *imp = parse_import_tail(
+        arena,
+        &tok,
+        tok,
+        vis,
+        rel_depth,
+        base_path,
+        start_sp
+    );
+    *icur_io = (*icur_io)->next = imp;
+    return tok;
+}
+
 Program parse(Arena *arena, Token *tok)
 {
     g_no_struct_lit = false;
@@ -2060,67 +2271,71 @@ Program parse(Arena *arena, Token *tok)
 
     while (tok->kind != TK_EOF)
     {
-        Tag *tags = parse_tags(arena, &tok, tok);
+        Tag       *tags = parse_tags(arena, &tok, tok);
+        Visibility vis  = VIS_PRIVATE;
 
-        if (equal(tok, "pub") || equal(tok, "pkg"))
+        if (equal(tok, "pub"))
         {
+            vis = VIS_PUB;
+            tok = tok->next;
+        }
+        else if (equal(tok, "pkg"))
+        {
+            vis = VIS_PKG;
             tok = tok->next;
         }
 
         if (equal(tok, "proc"))
         {
-            pcur = pcur->next = proc_def(arena, &tok, tok, tags);
+            Proc *fn = proc_def(arena, &tok, tok, tags);
+            fn->vis  = vis;
+            pcur = pcur->next = fn;
             continue;
         }
 
         if (equal(tok, "struct"))
         {
-            scur = scur->next = struct_decl(arena, &tok, tok, tags);
+            StructDecl *sd = struct_decl(arena, &tok, tok, tags);
+            sd->vis        = vis;
+            scur = scur->next = sd;
             continue;
         }
 
         if (equal(tok, "enum"))
         {
-            ecur = ecur->next = enum_decl(arena, &tok, tok, tags);
+            EnumDecl *ed = enum_decl(arena, &tok, tok, tags);
+            ed->vis      = vis;
+            ecur = ecur->next = ed;
             continue;
         }
 
         if (equal(tok, "type"))
         {
-            acur = acur->next = type_alias_decl(arena, &tok, tok, tags);
+            TypeAliasDecl *td = type_alias_decl(arena, &tok, tok, tags);
+            td->vis           = vis;
+            acur = acur->next = td;
             continue;
         }
 
         if (equal(tok, "const") || equal(tok, "mut"))
         {
-            gcur = gcur->next = var_decl_tagged(arena, &tok, tok, tags);
+            Node *g = var_decl_tagged(arena, &tok, tok, tags);
+            g->vis  = vis;
+            gcur = gcur->next = g;
             continue;
         }
 
         if (equal(tok, "import"))
         {
-            Span start_sp = tok_span(tok);
-            tok           = expect_punct(tok, "import");
-
-            char  path_buf[256] = {};
-            usize path_len      = 0;
-            while (tok->kind == TK_IDENT || equal(tok, ".") ||
-                   equal(tok, "..") || equal(tok, "/"))
+            if (tags != nullptr)
             {
-                if (path_len + (usize)tok->len < sizeof(path_buf) - 1)
-                {
-                    memcpy(path_buf + path_len, tok->loc, (size_t)tok->len);
-                    path_len += (usize)tok->len;
-                }
-                tok = tok->next;
+                diag_error(
+                    DIAG_PARSE,
+                    tags->span,
+                    "tags cannot be applied to 'import' declarations"
+                );
             }
-            tok = expect_punct(tok, ";");
-
-            ImportDecl *imp = arena_push_array(arena, ImportDecl, 1);
-            Str         tmp = str_from_parts(path_buf, path_len);
-            imp->path       = arena_push_str(arena, tmp);
-            imp->span       = start_sp;
-            icur = icur->next = imp;
+            tok = parse_import_stmt(arena, tok, vis, &icur);
             continue;
         }
 
