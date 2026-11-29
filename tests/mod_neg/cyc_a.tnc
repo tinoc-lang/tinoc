@@ -1,0 +1,2 @@
+import .cyc_b;
+pub proc a(): i32 { return cyc_b.b(); }

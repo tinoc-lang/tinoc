@@ -1,0 +1,2 @@
+import .lib;
+proc main(): c_int { return lib.secret_fn(); }

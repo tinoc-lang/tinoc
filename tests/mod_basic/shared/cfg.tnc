@@ -1,0 +1,12 @@
+pub const SCALE_FACTOR: i32 = 2;
+
+pkg enum Mode: u8
+{
+    Fast = 1,
+    Safe = 2,
+}
+
+pkg proc default_mode(): Mode
+{
+    return .Safe;
+}

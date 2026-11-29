@@ -1,6 +1,6 @@
-proc add(a: i32, b: i32): i32
+pub proc add(a: i32, b: i32): i32
 {
     return a + b;
 }
 
-const HELPER_CONST: i32 = 100;
+pub const HELPER_CONST: i32 = 100;

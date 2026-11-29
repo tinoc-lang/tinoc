@@ -2,11 +2,11 @@ import helper;
 
 proc main(): c_int
 {
-    if add(10, 20) != 30
+    if helper.add(10, 20) != 30
     {
         return 1;
     }
-    if HELPER_CONST != 100
+    if helper.HELPER_CONST != 100
     {
         return 2;
     }

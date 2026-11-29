@@ -1,0 +1,3 @@
+pub import .a : from_a;
+pkg import .b;
+pub import .common : BASE as COMMON_BASE;

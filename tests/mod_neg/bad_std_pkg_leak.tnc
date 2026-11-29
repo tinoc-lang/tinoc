@@ -1,0 +1,2 @@
+import std.math;
+proc main(): c_int { return math.std_internal_only(); }

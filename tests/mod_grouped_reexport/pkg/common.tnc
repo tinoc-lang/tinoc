@@ -1,0 +1,6 @@
+pub const BASE: i32 = 10;
+
+pub proc bump(x: i32): i32
+{
+    return x + BASE;
+}

@@ -1,0 +1,32 @@
+import pkg
+{
+    a as mod_a;
+    b : from_b;
+    facade : from_a, COMMON_BASE;
+    common.*;
+}
+
+proc main(): c_int
+{
+    if mod_a.from_a() != 13
+    {
+        return 1;
+    }
+    if from_a() != 13
+    {
+        return 2;
+    }
+    if from_b() != 15
+    {
+        return 3;
+    }
+    if COMMON_BASE != 10 or BASE != 10
+    {
+        return 4;
+    }
+    if bump(5) != 15
+    {
+        return 5;
+    }
+    return 0;
+}

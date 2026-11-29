@@ -1,0 +1,13 @@
+import .common;
+
+const LOCAL_SEED: i32 = 5;
+
+proc helper(): i32
+{
+    return common.bump(LOCAL_SEED);
+}
+
+pub proc from_b(): i32
+{
+    return helper();
+}
