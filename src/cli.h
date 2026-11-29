@@ -27,13 +27,14 @@ typedef struct
     const char  *input_path; // Source file path (auto-detected if omitted)
     const char  *eval_code;  // Inline code from `-e <code>`
     const char  *out_path;   // Explicit `-o <path>` (nullptr = default)
-    const char  *cc;         // C23 compiler override (`--cc`, $CC, or "clang")
-    bool         keep_c;     // Keep generated `.c` next to output binary
-    bool         no_cache;   // Bypass `.tinoc/` incremental cache
-    bool         verbose;    // Print exact backend command & stage timings
-    bool         quiet;      // Suppress non-error status output
-    int          run_argc;   // Arguments after `--` for `tinoc run`
-    char       **run_argv;
+    const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
+    const char *cc;       // C23 compiler override (`--cc`, $CC, or "clang")
+    bool        keep_c;   // Keep generated `.c` next to output binary
+    bool        no_cache; // Bypass `.tinoc/` incremental cache
+    bool        verbose;  // Print exact backend command & stage timings
+    bool        quiet;    // Suppress non-error status output
+    int         run_argc; // Arguments after `--` for `tinoc run`
+    char      **run_argv;
 } BuildPlan;
 
 // Entry point for the Tinoc CLI driver and zero-config build system.

@@ -9,4 +9,5 @@
 // Runs semantic analysis, global dependency/cycle resolution, and type
 // checking. Reorders `prog->globals` into topological order so codegen emits
 // valid C.
-void sema_analyze(Arena *arena, Program *prog);
+void    sema_analyze(Arena *arena, Program *prog);
+Program sema_analyze_modules(Arena *arena, Module *entry_mod);

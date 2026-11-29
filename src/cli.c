@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "cli.h"
 #include "arena.h"
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
@@ -349,6 +349,8 @@ static void print_help(void)
         "(default)\n"
         "  %s├─%s %s--release%s           optimized (-O2 -DNDEBUG)\n"
         "  %s├─%s %s--fast%s              max optimization (-O3 -DNDEBUG)\n"
+        "  %s├─%s %s-std=<path>%s         standard library directory "
+        "($TINOC_STD)\n"
         "  %s├─%s %s--cc <compiler>%s     override C23 backend ($CC or clang)\n"
         "  %s├─%s %s--keep-c%s            write generated .c next to binary\n"
         "  %s├─%s %s--no-cache%s          force clean C23 rebuild\n"
@@ -398,6 +400,10 @@ static void print_help(void)
         t.bold,
         t.reset,
         t.dim,
+        t.reset,
+        t.dim,
+        t.reset,
+        t.yellow,
         t.reset,
         t.dim,
         t.reset,
@@ -581,6 +587,29 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.out_path = argv[++i];
             continue;
         }
+        if (strncmp(arg, "-std=", 5) == 0)
+        {
+            plan.std_path = arg + 5;
+            continue;
+        }
+        if (strncmp(arg, "--std=", 6) == 0)
+        {
+            plan.std_path = arg + 6;
+            continue;
+        }
+        if (strcmp(arg, "-std") == 0 || strcmp(arg, "--std") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected std library path after '%s'",
+                    arg
+                );
+            }
+            plan.std_path = argv[++i];
+            continue;
+        }
         if (strcmp(arg, "--cc") == 0)
         {
             if (i + 1 >= argc)
@@ -679,89 +708,19 @@ typedef struct
     bool   cache_hit;
 } StageTimes;
 
-static void merge_program(Program *dst, const Program *src)
+static const char *resolve_std_path(const BuildPlan *plan)
 {
-    // Append lists (simple linear append)
-    if (src->aliases != nullptr)
+    if (plan != nullptr && plan->std_path != nullptr &&
+        plan->std_path[0] != '\0')
     {
-        TypeAliasDecl *tail = dst->aliases;
-        if (tail == nullptr)
-        {
-            dst->aliases = src->aliases;
-        }
-        else
-        {
-            while (tail->next != nullptr)
-            {
-                tail = tail->next;
-            }
-            tail->next = src->aliases;
-        }
+        return plan->std_path;
     }
-    if (src->enums != nullptr)
+    const char *env_std = getenv("TINOC_STD");
+    if (env_std != nullptr && env_std[0] != '\0')
     {
-        EnumDecl *tail = dst->enums;
-        if (tail == nullptr)
-        {
-            dst->enums = src->enums;
-        }
-        else
-        {
-            while (tail->next)
-            {
-                tail = tail->next;
-            }
-            tail->next = src->enums;
-        }
+        return env_std;
     }
-    if (src->structs != nullptr)
-    {
-        StructDecl *tail = dst->structs;
-        if (tail == nullptr)
-        {
-            dst->structs = src->structs;
-        }
-        else
-        {
-            while (tail->next)
-            {
-                tail = tail->next;
-            }
-            tail->next = src->structs;
-        }
-    }
-    if (src->globals != nullptr)
-    {
-        Node *tail = dst->globals;
-        if (tail == nullptr)
-        {
-            dst->globals = src->globals;
-        }
-        else
-        {
-            while (tail->next)
-            {
-                tail = tail->next;
-            }
-            tail->next = src->globals;
-        }
-    }
-    if (src->procs != nullptr)
-    {
-        Proc *tail = dst->procs;
-        if (tail == nullptr)
-        {
-            dst->procs = src->procs;
-        }
-        else
-        {
-            while (tail->next)
-            {
-                tail = tail->next;
-            }
-            tail->next = src->procs;
-        }
-    }
+    return nullptr;
 }
 
 static void dir_of_path(const char *path, char *out, usize out_cap)
@@ -787,53 +746,6 @@ static void dir_of_path(const char *path, char *out, usize out_cap)
     out[len] = '\0';
 }
 
-static void resolve_import_path(
-    Arena      *arena,
-    const char *cur_dir,
-    Str         imp_path,
-    char       *out,
-    usize       out_cap
-)
-{
-    StrBuilder sb = sb_init(arena);
-    sb_append_cstr(&sb, cur_dir);
-    sb_append_char(&sb, '/');
-
-    usize i = 0;
-    if (imp_path.len >= 2 && imp_path.ptr[0] == '.' && imp_path.ptr[1] == '.')
-    {
-        sb_append_cstr(&sb, "../");
-        i = 2;
-        if (i < imp_path.len &&
-            (imp_path.ptr[i] == '.' || imp_path.ptr[i] == '/'))
-        {
-            i++;
-        }
-    }
-    else if (imp_path.len >= 1 && imp_path.ptr[0] == '.')
-    {
-        i = 1;
-        if (i < imp_path.len && imp_path.ptr[i] == '/')
-        {
-            i++;
-        }
-    }
-
-    for (; i < imp_path.len; i++)
-    {
-        char ch = imp_path.ptr[i];
-        sb_append_char(&sb, ch == '.' ? '/' : ch);
-    }
-
-    if (!str_ends_with(sb_as_str(&sb), STR_LIT(".tnc")))
-    {
-        sb_append_cstr(&sb, ".tnc");
-    }
-
-    Str resolved = sb_as_str(&sb);
-    (void)snprintf(out, out_cap, STR_FMT, STR_ARG(resolved));
-}
-
 static Str canonical_module_key(Arena *arena, const char *path)
 {
     char *real = realpath(path, nullptr);
@@ -846,54 +758,227 @@ static Str canonical_module_key(Arena *arena, const char *path)
     return arena_push_str(arena, str_from_cstr(path));
 }
 
-static Program load_and_merge(
-    Arena      *arena,
-    StrMap     *loaded,
-    const char *entry_path,
-    const char *source,
-    StageTimes *times
+static bool try_module_file_candidates(
+    Arena *arena,
+    Str    base_no_ext,
+    char  *out,
+    usize  out_cap
 )
 {
-    const char *saved_path = arena_strdup_mut(arena, entry_path);
-    diag_set_source(saved_path, source);
+    StrBuilder c1 = sb_init(arena);
+    sb_append_str(&c1, base_no_ext);
+    sb_append_cstr(&c1, ".tnc");
+    if (file_exists(sb_as_cstr(&c1)))
+    {
+        (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
+        return true;
+    }
 
-    double  t0   = now_ms();
-    Token  *tok  = lexme(arena, source);
-    double  t1   = now_ms();
-    Program prog = parse(arena, tok);
-    double  t2   = now_ms();
+    StrBuilder c2 = sb_init(arena);
+    sb_append_str(&c2, base_no_ext);
+    sb_append_cstr(&c2, "/mod.tnc");
+    if (file_exists(sb_as_cstr(&c2)))
+    {
+        (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c2));
+        return true;
+    }
 
-    times->lex_ms += t1 - t0;
-    times->parse_ms += t2 - t1;
+    (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
+    return false;
+}
+
+static void resolve_import_target(
+    Arena            *arena,
+    const char       *project_root,
+    const char       *cur_dir,
+    const char       *std_path,
+    PackageKind       importer_pkg,
+    const ImportDecl *imp,
+    char             *out,
+    usize             out_cap,
+    PackageKind      *out_pkg
+)
+{
+    // 1. Standard library import: `import std;` or `import std.xxx;`
+    if (imp->rel_depth == 0 && (str_eq_cstr(imp->path, "std") ||
+                                str_starts_with(imp->path, STR_LIT("std."))))
+    {
+        if (std_path == nullptr || std_path[0] == '\0')
+        {
+            Diag d = {
+                .stage       = DIAG_BUILD,
+                .primary     = imp->span,
+                .primary_msg = "standard library path not configured for "
+                               "'std' import",
+                .help        = "pass '-std=<path>' or set TINOC_STD",
+            };
+            diag_emit(&d);
+        }
+
+        *out_pkg = PKG_STD;
+        if (str_eq_cstr(imp->path, "std"))
+        {
+            StrBuilder c1 = sb_init(arena);
+            sb_append_fmt(&c1, "%s/mod.tnc", std_path);
+            if (file_exists(sb_as_cstr(&c1)))
+            {
+                (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
+                return;
+            }
+            (void)snprintf(out, out_cap, "%s/std.tnc", std_path);
+            return;
+        }
+
+        Str        sub = str_drop(imp->path, 4); // strip "std."
+        StrBuilder sb  = sb_init(arena);
+        sb_append_cstr(&sb, std_path);
+        sb_append_char(&sb, '/');
+        for (usize i = 0; i < sub.len; i++)
+        {
+            sb_append_char(&sb, sub.ptr[i] == '.' ? '/' : sub.ptr[i]);
+        }
+        (void)try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap);
+        return;
+    }
+
+    // 2. Relative import (`.` or `..`)
+    if (imp->rel_depth > 0)
+    {
+        *out_pkg      = importer_pkg;
+        StrBuilder sb = sb_init(arena);
+        sb_append_cstr(&sb, cur_dir);
+        sb_append_char(&sb, '/');
+        for (u32 d = 1; d < imp->rel_depth; d++)
+        {
+            sb_append_cstr(&sb, "../");
+        }
+        for (usize i = 0; i < imp->path.len; i++)
+        {
+            sb_append_char(
+                &sb,
+                imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]
+            );
+        }
+        (void)try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap);
+        return;
+    }
+
+    // 3. Project-root import (`import math.vec;`)
+    *out_pkg      = PKG_USER;
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(&sb, project_root);
+    sb_append_char(&sb, '/');
+    for (usize i = 0; i < imp->path.len; i++)
+    {
+        sb_append_char(&sb, imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]);
+    }
+    (void)try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap);
+}
+
+typedef struct
+{
+    Arena      *arena;
+    const char *project_root;
+    const char *std_path;
+    StrMap      by_canon; // canon_path -> Module*
+    StrMap      state;    // canon_path -> (void*)1 loading, (void*)2 loaded
+    u32         next_id;
+    Module     *head;
+    Module     *tail;
+    StageTimes *times;
+} ModuleLoader;
+
+static Module *load_module_recursive(
+    ModuleLoader *ldr,
+    const char   *path,
+    const char   *source,
+    PackageKind   pkg,
+    Span          import_span
+)
+{
+    Str   canon = canonical_module_key(ldr->arena, path);
+    void *st    = strmap_get_ptr(&ldr->state, canon);
+    if (st == (void *)2)
+    {
+        return (Module *)strmap_get_ptr(&ldr->by_canon, canon);
+    }
+    if (st == (void *)1)
+    {
+        char msg[160] = {};
+        (void)snprintf(
+            msg,
+            sizeof(msg),
+            "cyclic module import involving '%s'",
+            path
+        );
+        Diag d = {
+            .stage       = DIAG_BUILD,
+            .primary     = import_span,
+            .primary_msg = msg,
+        };
+        diag_emit(&d);
+    }
+
+    const char *saved_path = arena_strdup_mut(ldr->arena, path);
+    const char *src_text =
+        source != nullptr ? source : read_file_text(ldr->arena, saved_path);
+    diag_set_source(saved_path, src_text);
+
+    Module *mod     = arena_push(ldr->arena, Module);
+    mod->id         = ++ldr->next_id;
+    mod->pkg        = pkg;
+    mod->path       = str_from_cstr(saved_path);
+    mod->canon_path = canon;
+
+    strmap_put_ptr(&ldr->by_canon, canon, mod);
+    strmap_put_ptr(&ldr->state, canon, (void *)1);
+
+    double t0  = now_ms();
+    Token *tok = lexme(ldr->arena, src_text);
+    double t1  = now_ms();
+    mod->ast   = parse(ldr->arena, tok);
+    double t2  = now_ms();
+
+    ldr->times->lex_ms += t1 - t0;
+    ldr->times->parse_ms += t2 - t1;
 
     char cur_dir[512] = {};
     dir_of_path(saved_path, cur_dir, sizeof(cur_dir));
 
-    for (ImportDecl *imp = prog.imports; imp != nullptr; imp = imp->next)
+    for (ImportDecl *imp = mod->ast.imports; imp != nullptr; imp = imp->next)
     {
-        char import_path[512] = {};
-        resolve_import_path(
-            arena,
+        char        imp_path[512] = {};
+        PackageKind imp_pkg       = PKG_USER;
+        resolve_import_target(
+            ldr->arena,
+            ldr->project_root,
             cur_dir,
-            imp->path,
-            import_path,
-            sizeof(import_path)
+            ldr->std_path,
+            mod->pkg,
+            imp,
+            imp_path,
+            sizeof(imp_path),
+            &imp_pkg
         );
-
-        Str key = canonical_module_key(arena, import_path);
-        if (strmap_get_ptr(loaded, key) != nullptr)
-        {
-            continue;
-        }
-        strmap_put_ptr(loaded, key, (void *)1);
-
-        char   *imp_source = read_file_text(arena, import_path);
-        Program imported =
-            load_and_merge(arena, loaded, import_path, imp_source, times);
-        merge_program(&prog, &imported);
+        imp->target =
+            load_module_recursive(ldr, imp_path, nullptr, imp_pkg, imp->span);
     }
 
-    return prog;
+    strmap_put_ptr(&ldr->state, canon, (void *)2);
+
+    // Append in post-order (dependencies before dependents)
+    mod->next = nullptr;
+    if (ldr->tail == nullptr)
+    {
+        ldr->head = mod;
+        ldr->tail = mod;
+    }
+    else
+    {
+        ldr->tail->next = mod;
+        ldr->tail       = mod;
+    }
+    return mod;
 }
 
 static void collect_tags_links(Arena *arena, const Tag *tags, StrVec *libs)
@@ -946,26 +1031,36 @@ collect_program_links(Arena *arena, const Program *prg, StrVec *libs)
 }
 
 static Str run_frontend(
-    Arena      *arena,
-    const char *diag_file,
-    const char *source,
-    bool        do_codegen,
-    StrVec     *link_libs,
-    StageTimes *times
+    Arena           *arena,
+    const BuildPlan *plan,
+    const char      *diag_file,
+    const char      *source,
+    bool             do_codegen,
+    StrVec          *link_libs,
+    StageTimes      *times
 )
 {
     times->lex_ms   = 0.0;
     times->parse_ms = 0.0;
 
-    StrMap loaded    = strmap_init(arena);
-    Str    entry_key = canonical_module_key(arena, diag_file);
-    strmap_put_ptr(&loaded, entry_key, (void *)1);
+    char project_root[512] = {};
+    dir_of_path(diag_file, project_root, sizeof(project_root));
 
-    Program prg = load_and_merge(arena, &loaded, diag_file, source, times);
+    ModuleLoader ldr = {
+        .arena        = arena,
+        .project_root = project_root,
+        .std_path     = resolve_std_path(plan),
+        .by_canon     = strmap_init(arena),
+        .state        = strmap_init(arena),
+        .next_id      = 0,
+        .times        = times,
+    };
 
-    double t2 = now_ms();
-    sema_analyze(arena, &prg);
-    double t3 = now_ms();
+    (void)load_module_recursive(&ldr, diag_file, source, PKG_USER, (Span){});
+
+    double  t2  = now_ms();
+    Program prg = sema_analyze_modules(arena, ldr.head);
+    double  t3  = now_ms();
 
     times->sema_ms = t3 - t2;
 
@@ -1388,7 +1483,7 @@ int tinoc_cli_main(int argc, char **argv)
         return 0;
     }
 
-    Arena       arena      = arena_create(mb(2));
+    Arena       arena      = arena_create(mb(16));
     const char *input_path = nullptr;
     const char *source     = nullptr;
     const char *diag_file  = nullptr;
@@ -1411,14 +1506,23 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_CHECK)
     {
-        (void)run_frontend(&arena, diag_file, source, false, nullptr, &times);
+        (
+            void
+        )run_frontend(&arena, &plan, diag_file, source, false, nullptr, &times);
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);
         return 0;
     }
 
-    Str c_src =
-        run_frontend(&arena, diag_file, source, true, &link_libs, &times);
+    Str c_src = run_frontend(
+        &arena,
+        &plan,
+        diag_file,
+        source,
+        true,
+        &link_libs,
+        &times
+    );
 
     if (plan.cmd == CMD_EMIT)
     {

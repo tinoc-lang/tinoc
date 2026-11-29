@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
-#include "sema.h"
 #include "diag.h"
 #include "map.h"
+#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -20,6 +20,7 @@ typedef enum
 } ResolveState;
 
 typedef struct GlobalEntry GlobalEntry;
+typedef struct ModInfo     ModInfo;
 typedef struct Symbol      Symbol;
 
 struct Symbol
@@ -30,6 +31,8 @@ struct Symbol
     bool  is_mut;
     bool  is_const;
     bool  is_param;
+    bool  has_const_val;
+    i64   const_val;
     Span  span;
     const Node
         *const_init; // Initializer AST for `const` bindings (for const eval)
@@ -39,9 +42,10 @@ struct Symbol
 struct GlobalEntry
 {
     GlobalEntry
-           *next; // Original registration list (safe to iterate during DFS)
-    Node   *decl; // ND_VAR_DECL AST node
-    Symbol *sym;  // Bound symbol in global_scope
+            *next;  // Original registration list (safe to iterate during DFS)
+    ModInfo *owner; // Defining module
+    Node    *decl;  // ND_VAR_DECL AST node
+    Symbol  *sym;   // Bound symbol in owner->scope
     ResolveState state; // 3-state DFS marker for cycle detection
 };
 
@@ -78,6 +82,8 @@ typedef struct TypeEntry TypeEntry;
 struct TypeEntry
 {
     TypeDeclKind kind;
+    Visibility   vis;
+    ModInfo     *owner;
     Str          name;
     Span         span;
     Type        *resolved; // Canonical Type* once resolved
@@ -91,12 +97,48 @@ struct TypeEntry
     };
 };
 
+typedef enum
+{
+    EXP_TYPE = 0,
+    EXP_PROC,
+    EXP_GLOBAL,
+    EXP_NAMESPACE,
+} ExportKind;
+
 typedef struct
 {
-    Arena *arena;
-    Scope *global_scope; // Root scope holding all top-level globals
-    StrMap types;        // name -> TypeEntry*
-    StrMap procs;        // name -> Proc*
+    ExportKind kind;
+    Visibility vis;
+    ModInfo   *source_mod; // Module that exported/re-exported this binding
+    Span       span;
+
+    union
+    {
+        TypeEntry   *type_entry;
+        Proc        *proc;
+        GlobalEntry *global;
+        ModInfo     *ns_mod;
+    };
+} ExportEntry;
+
+struct ModInfo
+{
+    ModInfo     *next;
+    Module      *mod;
+    Scope        scope;      // Module-level globals + imported globals
+    StrMap       types;      // Local + imported: name -> TypeEntry*
+    StrMap       procs;      // Local + imported: name -> Proc*
+    StrMap       namespaces; // Bound namespaces: alias -> ModInfo*
+    StrMap       exports;    // Exported/re-exported: name -> ExportEntry*
+    GlobalEntry *global_entries;
+};
+
+typedef struct
+{
+    Arena   *arena;
+    ModInfo *cur_mod; // Active module during analysis
+    ModInfo *mods_head;
+    ModInfo *mods_tail;
     Proc
         *cur_proc; // Procedure currently being analyzed (nullptr at file scope)
     LoopInfo    loop_stack[MAX_LOOP_DEPTH];
@@ -111,6 +153,138 @@ typedef struct
     Node       *resolved_head;         // Topologically sorted globals head
     Node       *resolved_tail;         // Topologically sorted globals tail
 } SemaCtx;
+
+static bool
+is_vis_allowed(const ModInfo *user_mod, const ModInfo *def_mod, Visibility vis)
+{
+    if (user_mod == def_mod)
+    {
+        return true;
+    }
+    if (vis == VIS_PUB)
+    {
+        return true;
+    }
+    if (vis == VIS_PKG && user_mod->mod->pkg == def_mod->mod->pkg)
+    {
+        return true;
+    }
+    return false;
+}
+
+static void check_field_visible(
+    const SemaCtx     *ctx,
+    const Type        *st_ty,
+    const StructField *sf,
+    Span               span
+)
+{
+    if (st_ty->owner_mod_id == 0 ||
+        ctx->cur_mod->mod->id == st_ty->owner_mod_id)
+    {
+        return;
+    }
+    if (sf->vis == VIS_PUB)
+    {
+        return;
+    }
+    if (sf->vis == VIS_PKG && ctx->cur_mod->mod->pkg == st_ty->owner_pkg)
+    {
+        return;
+    }
+
+    char title_buf[128] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "field '" STR_FMT "' of struct '%s' is %s",
+        STR_ARG(sf->name),
+        ty_name(st_ty),
+        sf->vis == VIS_PKG ? "package-private ('pkg')" : "private"
+    );
+    Diag d = {
+        .stage       = DIAG_SEMA,
+        .title       = title_buf,
+        .primary     = span,
+        .primary_msg = "inaccessible struct field",
+        .help        = "mark the field 'pub' in the struct definition to "
+                       "expose it",
+    };
+    diag_emit(&d);
+}
+
+static ModInfo *find_mod_info(const SemaCtx *ctx, const Module *mod)
+{
+    for (ModInfo *mi = ctx->mods_head; mi != nullptr; mi = mi->next)
+    {
+        if (mi->mod == mod)
+        {
+            return mi;
+        }
+    }
+    return nullptr;
+}
+
+static ExportEntry *lookup_mod_export(
+    const SemaCtx *ctx,
+    const ModInfo *target,
+    Str            name,
+    Span           use_span
+)
+{
+    ExportEntry *exp = (ExportEntry *)strmap_get_ptr(&target->exports, name);
+    if (exp == nullptr)
+    {
+        char title_buf[128] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "symbol '" STR_FMT "' not found in module '" STR_FMT "'",
+            STR_ARG(name),
+            STR_ARG(target->mod->path)
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .title       = title_buf,
+            .primary     = use_span,
+            .primary_msg = "unknown exported symbol",
+        };
+        diag_emit(&d);
+    }
+
+    if (!is_vis_allowed(ctx->cur_mod, exp->source_mod, exp->vis))
+    {
+        char title_buf[128] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "symbol '" STR_FMT "' in module '" STR_FMT "' is %s",
+            STR_ARG(name),
+            STR_ARG(target->mod->path),
+            exp->vis == VIS_PKG ? "package-private ('pkg')" : "private"
+        );
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .title         = title_buf,
+            .primary       = use_span,
+            .primary_msg   = "cannot access non-public symbol",
+            .secondary     = exp->span,
+            .secondary_msg = "declared here",
+            .help          = "add 'pub' to make it visible across modules",
+        };
+        diag_emit(&d);
+    }
+
+    return exp;
+}
+
+static Str make_mangled_name(Arena *arena, u32 mod_id, Str name)
+{
+    StrBuilder sb = sb_init(arena);
+    sb_append_fmt(&sb, "tnc_m%u__", mod_id);
+    sb_append_str(&sb, name);
+    return sb_to_str(&sb, arena);
+}
 
 static Type *intern_array_type(SemaCtx *ctx, Type *elem, usize len)
 {
@@ -498,16 +672,22 @@ static bool is_const_expr(Scope *scope, const Node *node)
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
-                if (sym == nullptr || !sym->is_const || sym->ty == nullptr)
+                if (sym != nullptr)
                 {
-                    return false;
+                    if (!sym->is_const || sym->ty == nullptr)
+                    {
+                        return false;
+                    }
+                    return ty_is_scalar(sym->ty) || sym->ty->kind == TY_ENUM ||
+                           sym->ty->kind == TY_NULL;
                 }
-                if (!ty_is_scalar(sym->ty) && sym->ty->kind != TY_ENUM &&
-                    sym->ty->kind != TY_NULL)
+                if (node->is_const && node->ty != nullptr)
                 {
-                    return false;
+                    return ty_is_scalar(node->ty) ||
+                           node->ty->kind == TY_ENUM ||
+                           node->ty->kind == TY_NULL;
                 }
-                return true;
+                return false;
             }
 
         case ND_POS:
@@ -747,7 +927,7 @@ NORETURN static void emit_undeclared_ident_err(
     );
 
     const char *help = nullptr;
-    if (!is_assign && strmap_get_ptr(&ctx->procs, name) != nullptr)
+    if (!is_assign && strmap_get_ptr(&ctx->cur_mod->procs, name) != nullptr)
     {
         (void)snprintf(
             help_buf,
@@ -973,7 +1153,8 @@ static Type *resolve_type_name(
     Type *ty = ty_from_name(name);
     if (ty == nullptr && ctx != nullptr)
     {
-        TypeEntry *entry = (TypeEntry *)strmap_get_ptr(&ctx->types, name);
+        TypeEntry *entry =
+            (TypeEntry *)strmap_get_ptr(&ctx->cur_mod->types, name);
         if (entry != nullptr)
         {
             ty = resolve_type_entry(ctx, entry, span);
@@ -1060,7 +1241,63 @@ static Type *resolve_type_expr(
     switch (te->kind)
     {
         case TYE_NAME:
-            return resolve_type_name(ctx, te->name, te->span, msg, allow_void);
+            {
+                if (te->mod_name.len > 0)
+                {
+                    ModInfo *ns = (ModInfo *)
+                        strmap_get_ptr(&ctx->cur_mod->namespaces, te->mod_name);
+                    if (ns == nullptr)
+                    {
+                        char title_buf[96] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "unknown module namespace '" STR_FMT "'",
+                            STR_ARG(te->mod_name)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .title       = title_buf,
+                            .primary     = te->span,
+                            .primary_msg = "namespace not imported",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    ExportEntry *exp =
+                        lookup_mod_export(ctx, ns, te->name, te->span);
+                    if (exp->kind != EXP_TYPE)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = te->span,
+                            .primary_msg = "expected a type in module "
+                                           "namespace",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    Type *ty =
+                        resolve_type_entry(ctx, exp->type_entry, te->span);
+                    if (!allow_void && ty->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = te->span,
+                            .primary_msg = "'void' is not a valid value type",
+                        };
+                        diag_emit(&d);
+                    }
+                    return ty;
+                }
+                return resolve_type_name(
+                    ctx,
+                    te->name,
+                    te->span,
+                    msg,
+                    allow_void
+                );
+            }
 
         case TYE_PTR:
             {
@@ -1085,14 +1322,18 @@ static Type *resolve_type_expr(
                 Type *elem = resolve_type_expr(ctx, te->inner, msg, false);
                 Type *lty  = analyze_expr_expected(
                     ctx,
-                    ctx->global_scope,
+                    &ctx->cur_mod->scope,
                     te->len_expr,
                     &ty_usize
                 );
                 i64 len_val = 0;
                 if (!ty_is_integer(lty) ||
-                    !is_const_expr(ctx->global_scope, te->len_expr) ||
-                    !eval_const_int(ctx->global_scope, te->len_expr, &len_val))
+                    !is_const_expr(&ctx->cur_mod->scope, te->len_expr) ||
+                    !eval_const_int(
+                        &ctx->cur_mod->scope,
+                        te->len_expr,
+                        &len_val
+                    ))
                 {
                     Diag d = {
                         .stage       = DIAG_SEMA,
@@ -1290,12 +1531,29 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
-                if (sym == nullptr || !sym->is_const ||
-                    sym->const_init == nullptr)
+                if (sym != nullptr)
                 {
-                    return false;
+                    if (!sym->is_const)
+                    {
+                        return false;
+                    }
+                    if (sym->has_const_val)
+                    {
+                        *out = sym->const_val;
+                        return true;
+                    }
+                    if (sym->const_init == nullptr)
+                    {
+                        return false;
+                    }
+                    return eval_const_int(scope, sym->const_init, out);
                 }
-                return eval_const_int(scope, sym->const_init, out);
+                if (node->is_const && node->bool_val)
+                {
+                    *out = node->val;
+                    return true;
+                }
+                return false;
             }
 
         case ND_POS:
@@ -1892,6 +2150,13 @@ static bool check_lvalue_mut(
                 Symbol *sym = scope_lookup(scope, node->name);
                 if (sym == nullptr)
                 {
+                    if (node->c_name.len > 0)
+                    {
+                        *out_is_mut   = node->is_mut;
+                        *out_decl_sp  = node->span;
+                        *out_decl_msg = "imported global here";
+                        return true;
+                    }
                     return false;
                 }
                 *out_is_mut   = sym->is_mut;
@@ -2079,6 +2344,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         };
                         diag_emit(&d);
                     }
+
+                    check_field_visible(ctx, st_ty, sf, fi->span);
 
                     for (SeenField *s = seen; s != nullptr; s = s->next)
                     {
@@ -2464,12 +2731,120 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_FIELD:
             {
-                // Check for scoped enum variant access: `EnumName.Variant`
+                // Qualified enum variant: `ns.EnumName.Variant`
+                if (node->lhs->kind == ND_FIELD &&
+                    node->lhs->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->lhs->name) == nullptr)
+                {
+                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
+                        &ctx->cur_mod->namespaces,
+                        node->lhs->lhs->name
+                    );
+                    if (ns != nullptr)
+                    {
+                        ExportEntry *exp = lookup_mod_export(
+                            ctx,
+                            ns,
+                            node->lhs->name,
+                            node->lhs->span
+                        );
+                        if (exp->kind == EXP_TYPE)
+                        {
+                            Type *et = resolve_type_entry(
+                                ctx,
+                                exp->type_entry,
+                                node->lhs->span
+                            );
+                            if (et->kind == TY_ENUM)
+                            {
+                                const EnumVariant *v =
+                                    ty_find_variant(et, node->name);
+                                if (v == nullptr)
+                                {
+                                    char title_buf[96] = {};
+                                    (void)snprintf(
+                                        title_buf,
+                                        sizeof(title_buf),
+                                        "unknown variant '" STR_FMT
+                                        "' on enum '%s'",
+                                        STR_ARG(node->name),
+                                        ty_name(et)
+                                    );
+                                    Diag d = {
+                                        .stage   = DIAG_TYPE,
+                                        .title   = title_buf,
+                                        .primary = node->span,
+                                        .primary_msg =
+                                            "no such variant on enum",
+                                    };
+                                    diag_emit(&d);
+                                }
+                                node->kind = ND_ENUM_LIT;
+                                node->val  = v->val;
+                                node->ty   = et;
+                                return node->ty;
+                            }
+                        }
+                    }
+                }
+
+                // Qualified namespace global (`ns.GLOBAL`) or local
+                // `Enum.Variant`
                 if (node->lhs->kind == ND_IDENT &&
                     scope_lookup(scope, node->lhs->name) == nullptr)
                 {
+                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
+                        &ctx->cur_mod->namespaces,
+                        node->lhs->name
+                    );
+                    if (ns != nullptr)
+                    {
+                        ExportEntry *exp =
+                            lookup_mod_export(ctx, ns, node->name, node->span);
+                        if (exp->kind == EXP_GLOBAL)
+                        {
+                            GlobalEntry *ge = exp->global;
+                            if (ge->state != RES_RESOLVED)
+                            {
+                                resolve_global(ctx, ge, node->span);
+                            }
+                            node->kind     = ND_IDENT;
+                            node->name     = ge->sym->name;
+                            node->c_name   = ge->sym->c_name;
+                            node->is_mut   = ge->sym->is_mut;
+                            node->is_const = ge->sym->is_const;
+                            node->bool_val = ge->sym->has_const_val;
+                            node->val      = ge->sym->const_val;
+                            node->ty       = ge->sym->ty;
+                            return node->ty;
+                        }
+
+                        char        help_buf[96] = {};
+                        const char *help         = nullptr;
+                        if (exp->kind == EXP_PROC)
+                        {
+                            (void)snprintf(
+                                help_buf,
+                                sizeof(help_buf),
+                                "did you mean to call '" STR_FMT "." STR_FMT
+                                "()'?",
+                                STR_ARG(node->lhs->name),
+                                STR_ARG(node->name)
+                            );
+                            help = help_buf;
+                        }
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->span,
+                            .primary_msg = "expected a value in module "
+                                           "namespace",
+                            .help        = help,
+                        };
+                        diag_emit(&d);
+                    }
+
                     TypeEntry *te = (TypeEntry *)
-                        strmap_get_ptr(&ctx->types, node->lhs->name);
+                        strmap_get_ptr(&ctx->cur_mod->types, node->lhs->name);
                     if (te != nullptr)
                     {
                         Type *et = resolve_type_entry(ctx, te, node->lhs->span);
@@ -2615,6 +2990,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         };
                         diag_emit(&d);
                     }
+                    check_field_visible(ctx, obj_ty, sf, node->span);
                     node->ty = sf->ty;
                     return node->ty;
                 }
@@ -2630,18 +3006,55 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_CALL:
             {
-                if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
+                Proc *callee = nullptr;
+
+                if (node->lhs != nullptr && node->lhs->kind == ND_FIELD &&
+                    node->lhs->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->lhs->name) == nullptr)
                 {
-                    Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->span,
-                        .primary_msg = "call target must be a procedure name",
-                    };
-                    diag_emit(&d);
+                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
+                        &ctx->cur_mod->namespaces,
+                        node->lhs->lhs->name
+                    );
+                    if (ns != nullptr)
+                    {
+                        ExportEntry *exp = lookup_mod_export(
+                            ctx,
+                            ns,
+                            node->lhs->name,
+                            node->lhs->span
+                        );
+                        if (exp->kind != EXP_PROC)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_SEMA,
+                                .primary     = node->lhs->span,
+                                .primary_msg = "symbol in module namespace is "
+                                               "not a procedure",
+                            };
+                            diag_emit(&d);
+                        }
+                        callee = exp->proc;
+                    }
                 }
 
-                Proc *callee =
-                    (Proc *)strmap_get_ptr(&ctx->procs, node->lhs->name);
+                if (callee == nullptr)
+                {
+                    if (node->lhs == nullptr || node->lhs->kind != ND_IDENT)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->span,
+                            .primary_msg = "call target must be a procedure "
+                                           "name",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    callee = (Proc *)
+                        strmap_get_ptr(&ctx->cur_mod->procs, node->lhs->name);
+                }
+
                 if (callee == nullptr)
                 {
                     char title_buf[96] = {};
@@ -2652,8 +3065,11 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         "call to undeclared procedure '" STR_FMT "'",
                         STR_ARG(node->lhs->name)
                     );
-                    Str closest =
-                        find_closest_in_map(&ctx->procs, node->lhs->name, 2);
+                    Str closest = find_closest_in_map(
+                        &ctx->cur_mod->procs,
+                        node->lhs->name,
+                        2
+                    );
                     if (closest.len > 0)
                     {
                         (void)snprintf(
@@ -3315,7 +3731,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 };
 
                 Proc *proc_clash =
-                    (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                    (Proc *)strmap_get_ptr(&ctx->cur_mod->procs, node->name);
                 if (proc_clash != nullptr)
                 {
                     Diag d = {
@@ -3677,8 +4093,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 Scope loop_scope = scope_create(ctx->arena, scope);
                 if (!str_eq_cstr(node->name, "_"))
                 {
-                    Proc *proc_clash =
-                        (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                    Proc *proc_clash = (Proc *)
+                        strmap_get_ptr(&ctx->cur_mod->procs, node->name);
                     if (proc_clash != nullptr)
                     {
                         Diag d = {
@@ -3740,8 +4156,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 Scope loop_scope = scope_create(ctx->arena, scope);
                 if (!str_eq_cstr(node->name, "_"))
                 {
-                    Proc *proc_clash =
-                        (Proc *)strmap_get_ptr(&ctx->procs, node->name);
+                    Proc *proc_clash = (Proc *)
+                        strmap_get_ptr(&ctx->cur_mod->procs, node->name);
                     if (proc_clash != nullptr)
                     {
                         Diag d = {
@@ -3974,7 +4390,9 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         diag_emit(&d);
     }
 
-    entry->state = RES_VISITING;
+    entry->state       = RES_VISITING;
+    ModInfo *saved_mod = ctx->cur_mod;
+    ctx->cur_mod       = entry->owner;
 
     Node *decl = entry->decl;
     Type *ty   = nullptr;
@@ -3995,7 +4413,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     }
 
     Type *init_ty =
-        analyze_expr_expected(ctx, ctx->global_scope, decl->init, ty);
+        analyze_expr_expected(ctx, &entry->owner->scope, decl->init, ty);
 
     if (init_ty->kind == TY_VOID)
     {
@@ -4009,7 +4427,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         diag_emit(&d);
     }
 
-    if (!is_const_expr(ctx->global_scope, decl->init))
+    if (!is_const_expr(&entry->owner->scope, decl->init))
     {
         Diag d = {
             .stage   = DIAG_SEMA,
@@ -4041,7 +4459,16 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     decl->ty               = ty;
     entry->sym->ty         = ty;
     entry->sym->const_init = decl->is_const ? decl->init : nullptr;
-    entry->state           = RES_RESOLVED;
+    if (decl->is_const)
+    {
+        entry->sym->has_const_val = eval_const_int(
+            &entry->owner->scope,
+            decl->init,
+            &entry->sym->const_val
+        );
+    }
+    entry->state = RES_RESOLVED;
+    ctx->cur_mod = saved_mod;
 
     // Append in post-order so dependencies are always emitted before
     // dependents.
@@ -4055,457 +4482,6 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     {
         ctx->resolved_tail->next = decl;
         ctx->resolved_tail       = decl;
-    }
-}
-
-// Pass 1a: registers all top-level globals in global_scope before resolution.
-static GlobalEntry *register_globals(SemaCtx *ctx, Node *globals)
-{
-    GlobalEntry  head = {};
-    GlobalEntry *cur  = &head;
-
-    for (Node *decl = globals; decl != nullptr; decl = decl->next)
-    {
-        Str custom_c_name = STR_EMPTY;
-        for (const Tag *t = decl->tags; t != nullptr; t = t->next)
-        {
-            if (t->kind == TAG_CNAME && t->str_val.len > 0)
-            {
-                custom_c_name = t->str_val;
-                break;
-            }
-            if (t->kind == TAG_EXPORT && t->str_val.len > 0 &&
-                custom_c_name.len == 0)
-            {
-                custom_c_name = t->str_val;
-            }
-        }
-        decl->c_name = custom_c_name;
-
-        Symbol *sym = arena_push(ctx->arena, Symbol);
-        *sym        = (Symbol){
-                   .name         = decl->name,
-                   .c_name       = custom_c_name,
-                   .ty           = nullptr,
-                   .is_mut       = decl->is_mut,
-                   .is_const     = decl->is_const,
-                   .span         = decl->span,
-                   .global_entry = nullptr,
-        };
-
-        scope_define_or_error(ctx->global_scope, sym);
-
-        GlobalEntry *entry = arena_push(ctx->arena, GlobalEntry);
-        *entry             = (GlobalEntry){
-                        .next  = nullptr,
-                        .decl  = decl,
-                        .sym   = sym,
-                        .state = RES_UNVISITED,
-        };
-
-        sym->global_entry = entry;
-        cur = cur->next = entry;
-    }
-
-    return head.next;
-}
-
-// Pass 1b: registers every procedure signature so calls work regardless of
-// order.
-static void register_proc(SemaCtx *ctx, Proc *fn)
-{
-    Symbol *global_clash = scope_lookup_local(ctx->global_scope, fn->name);
-    if (global_clash != nullptr)
-    {
-        Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = fn->span,
-            .primary_msg   = "procedure name conflicts with a global variable",
-            .secondary     = global_clash->span,
-            .secondary_msg = "global declared here",
-        };
-        diag_emit(&d);
-    }
-
-    Proc *existing = (Proc *)strmap_get_ptr(&ctx->procs, fn->name);
-    if (existing != nullptr)
-    {
-        Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = fn->span,
-            .primary_msg   = "duplicate procedure definition",
-            .secondary     = existing->span,
-            .secondary_msg = "previously defined here",
-        };
-        diag_emit(&d);
-    }
-
-    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
-    {
-        Diag d = {
-            .stage       = DIAG_SEMA,
-            .primary     = fn->params->span,
-            .primary_msg = "'main' cannot take parameters yet",
-            .fix_text    = "proc main(): c_int",
-        };
-        diag_emit(&d);
-    }
-
-    if (fn->ret_type_expr == nullptr)
-    {
-        fn->ret_ty = &ty_void;
-    }
-    else
-    {
-        fn->ret_ty = resolve_type_expr(
-            ctx,
-            fn->ret_type_expr,
-            "unknown return type",
-            true
-        );
-    }
-
-    for (Param *p = fn->params; p != nullptr; p = p->next)
-    {
-        p->ty = resolve_type_expr(
-            ctx,
-            p->type_expr,
-            "unknown parameter type",
-            false
-        );
-    }
-
-    strmap_put_ptr(&ctx->procs, fn->name, fn);
-}
-
-// Pass 3: binds parameters and type-checks the procedure body.
-static void analyze_proc(SemaCtx *ctx, Proc *fn)
-{
-    ctx->cur_proc     = fn;
-    ctx->loop_depth   = 0;
-    ctx->switch_depth = 0;
-
-    Scope scope = scope_create(ctx->arena, ctx->global_scope);
-
-    for (Param *p = fn->params; p != nullptr; p = p->next)
-    {
-        Proc *proc_clash = (Proc *)strmap_get_ptr(&ctx->procs, p->name);
-        if (proc_clash != nullptr)
-        {
-            Diag d = {
-                .stage         = DIAG_SEMA,
-                .primary       = p->span,
-                .primary_msg   = "parameter name conflicts with a procedure",
-                .secondary     = proc_clash->span,
-                .secondary_msg = "procedure defined here",
-            };
-            diag_emit(&d);
-        }
-
-        Symbol *sym = arena_push(ctx->arena, Symbol);
-        *sym        = (Symbol){
-                   .name         = p->name,
-                   .ty           = p->ty,
-                   .is_mut       = false,
-                   .is_const     = false,
-                   .is_param     = true,
-                   .span         = p->span,
-                   .global_entry = nullptr,
-        };
-        scope_define_or_error(&scope, sym);
-    }
-
-    if (fn->body != nullptr)
-    {
-        analyze_block_stmts(ctx, &scope, fn->body);
-    }
-
-    if (fn->ret_ty->kind != TY_VOID && !stmt_always_returns(fn->body))
-    {
-        char title_buf[96] = {};
-        char help_buf[96]  = {};
-        (void)snprintf(
-            title_buf,
-            sizeof(title_buf),
-            "not all control paths return a value in '" STR_FMT "'",
-            STR_ARG(fn->name)
-        );
-        (void)snprintf(
-            help_buf,
-            sizeof(help_buf),
-            "add a 'return' statement returning '%s' at the end of '" STR_FMT
-            "'",
-            ty_name(fn->ret_ty),
-            STR_ARG(fn->name)
-        );
-        Diag d = {
-            .stage       = DIAG_SEMA,
-            .title       = title_buf,
-            .primary     = fn->span,
-            .primary_msg = "procedure can reach end without returning",
-            .expected    = ty_name(fn->ret_ty),
-            .help        = help_buf,
-        };
-        diag_emit(&d);
-    }
-}
-
-static void register_type_entry(SemaCtx *ctx, TypeEntry *entry)
-{
-    if (ty_from_name(entry->name) != nullptr)
-    {
-        Diag d = {
-            .stage       = DIAG_SEMA,
-            .primary     = entry->span,
-            .primary_msg = "cannot redefine built-in type name",
-        };
-        diag_emit(&d);
-    }
-
-    TypeEntry *existing = (TypeEntry *)strmap_get_ptr(&ctx->types, entry->name);
-    if (existing != nullptr)
-    {
-        Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = entry->span,
-            .primary_msg   = "duplicate type declaration",
-            .secondary     = existing->span,
-            .secondary_msg = "previously declared here",
-        };
-        diag_emit(&d);
-    }
-
-    strmap_put_ptr(&ctx->types, entry->name, entry);
-}
-
-static Type *resolve_type_entry(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
-{
-    if (entry->kind == TY_DECL_STRUCT || entry->kind == TY_DECL_ENUM)
-    {
-        return entry->resolved;
-    }
-
-    if (entry->state == RES_RESOLVED)
-    {
-        return entry->resolved;
-    }
-
-    if (entry->state == RES_VISITING)
-    {
-        Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = ref_span,
-            .primary_msg   = "cyclic type alias definition",
-            .secondary     = entry->span,
-            .secondary_msg = "alias cycle starts here",
-        };
-        diag_emit(&d);
-    }
-
-    entry->state    = RES_VISITING;
-    entry->resolved = resolve_type_expr(
-        ctx,
-        entry->alias_decl->target,
-        "unknown target type in alias",
-        true
-    );
-    entry->state = RES_RESOLVED;
-    return entry->resolved;
-}
-
-static void resolve_enum_decl(SemaCtx *ctx, EnumDecl *ed)
-{
-    Type *backing = &ty_i32;
-    if (ed->backing_type != nullptr)
-    {
-        backing = resolve_type_expr(
-            ctx,
-            ed->backing_type,
-            "unknown enum backing type",
-            false
-        );
-        if (!ty_is_integer(backing) || backing->kind == TY_CHAR)
-        {
-            Diag d = {
-                .stage       = DIAG_TYPE,
-                .primary     = ed->backing_type->span,
-                .primary_msg = "enum backing type must be an integer type",
-                .found       = ty_name(backing),
-                .expected    = "i8..i64, isize, u8..u64, or usize",
-            };
-            diag_emit(&d);
-        }
-    }
-
-    ed->ty->base = backing;
-
-    EnumVariant  vhead    = {};
-    EnumVariant *vcur     = &vhead;
-    i64          next_val = 0;
-
-    for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
-    {
-        for (EnumVariant *prev = vhead.next; prev != nullptr; prev = prev->next)
-        {
-            if (str_eq(prev->name, vd->name))
-            {
-                Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = vd->span,
-                    .primary_msg = "duplicate variant in enum",
-                };
-                diag_emit(&d);
-            }
-        }
-
-        i64 val = next_val;
-        if (vd->init != nullptr)
-        {
-            analyze_expr_expected(ctx, ctx->global_scope, vd->init, backing);
-            if (!is_const_expr(ctx->global_scope, vd->init) ||
-                !eval_const_int(ctx->global_scope, vd->init, &val))
-            {
-                Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = vd->init->span,
-                    .primary_msg = "enum variant value must be a compile-time "
-                                   "integer constant",
-                };
-                diag_emit(&d);
-            }
-            check_init_type(
-                vd->init->span,
-                vd->span,
-                "variant declared here",
-                backing,
-                vd->init,
-                "enum variant value does not fit backing type"
-            );
-        }
-
-        EnumVariant *ev = arena_push(ctx->arena, EnumVariant);
-        *ev             = (EnumVariant){
-                        .next = nullptr,
-                        .name = vd->name,
-                        .val  = val,
-        };
-        vcur = vcur->next = ev;
-        next_val          = (i64)((u64)val + 1ULL);
-    }
-
-    ed->ty->variants = vhead.next;
-}
-
-static void resolve_struct_fields(SemaCtx *ctx, StructDecl *sd)
-{
-    StructField  fhead = {};
-    StructField *fcur  = &fhead;
-
-    for (FieldDecl *fd = sd->fields; fd != nullptr; fd = fd->next)
-    {
-        for (StructField *prev = fhead.next; prev != nullptr; prev = prev->next)
-        {
-            if (str_eq(prev->name, fd->name))
-            {
-                Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = fd->span,
-                    .primary_msg = "duplicate field name in struct",
-                };
-                diag_emit(&d);
-            }
-        }
-
-        Type *fty =
-            resolve_type_expr(ctx, fd->type_expr, "unknown field type", false);
-
-        StructField *sf = arena_push(ctx->arena, StructField);
-        *sf             = (StructField){
-                        .next = nullptr,
-                        .name = fd->name,
-                        .ty   = fty,
-        };
-        fcur = fcur->next = sf;
-    }
-
-    sd->ty->fields = fhead.next;
-}
-
-// Topologically sorts structs by by-value field dependencies and detects
-// infinite-size recursive struct cycles (e.g. `struct Bad { next: Bad; }`).
-static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
-{
-    if (entry->state == RES_RESOLVED)
-    {
-        return;
-    }
-
-    if (entry->state == RES_VISITING)
-    {
-        Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = ref_span,
-            .primary_msg   = "recursive struct has infinite size",
-            .secondary     = entry->span,
-            .secondary_msg = "struct defined here",
-            .help          = "use a raw pointer ('*T' or '*mut T') for "
-                             "self-referential fields",
-        };
-        diag_emit(&d);
-    }
-
-    entry->state = RES_VISITING;
-
-    StructDecl *sd      = entry->struct_decl;
-    bool        has_ref = false;
-
-    const FieldDecl   *fd = sd->fields;
-    const StructField *sf = sd->ty->fields;
-    while (fd != nullptr && sf != nullptr)
-    {
-        Type *inner = sf->ty;
-        while (inner->kind == TY_ARRAY)
-        {
-            inner = inner->base;
-        }
-
-        if (inner->kind == TY_REF)
-        {
-            has_ref = true;
-        }
-        else if (inner->kind == TY_STRUCT)
-        {
-            Str dep_name = {
-                .ptr = inner->name,
-                .len = strlen(inner->name),
-            };
-            TypeEntry *dep = (TypeEntry *)strmap_get_ptr(&ctx->types, dep_name);
-            if (dep != nullptr)
-            {
-                topo_sort_struct(ctx, dep, fd->span);
-            }
-            if (inner->has_ref)
-            {
-                has_ref = true;
-            }
-        }
-        fd = fd->next;
-        sf = sf->next;
-    }
-
-    sd->ty->has_ref = has_ref;
-    entry->state    = RES_RESOLVED;
-
-    sd->next = nullptr;
-    if (ctx->resolved_structs_tail == nullptr)
-    {
-        ctx->resolved_structs_head = sd;
-        ctx->resolved_structs_tail = sd;
-    }
-    else
-    {
-        ctx->resolved_structs_tail->next = sd;
-        ctx->resolved_structs_tail       = sd;
     }
 }
 
@@ -4611,15 +4587,711 @@ static void validate_tags(const Tag *tags, TagTarget target, bool is_main)
     }
 }
 
-void sema_analyze(Arena *arena, Program *prog)
+static GlobalEntry *register_globals(SemaCtx *ctx, ModInfo *mi, Node *globals)
 {
-    Scope global_scope = scope_create(arena, nullptr);
+    GlobalEntry  head = {};
+    GlobalEntry *cur  = &head;
 
+    for (Node *decl = globals; decl != nullptr; decl = decl->next)
+    {
+        validate_tags(decl->tags, TAG_TARGET_GLOBAL, false);
+
+        Str  custom_c_name = STR_EMPTY;
+        bool has_export    = false;
+        for (const Tag *t = decl->tags; t != nullptr; t = t->next)
+        {
+            if (t->kind == TAG_CNAME && t->str_val.len > 0)
+            {
+                custom_c_name = t->str_val;
+                has_export    = true;
+                break;
+            }
+            if (t->kind == TAG_EXPORT)
+            {
+                has_export = true;
+                if (t->str_val.len > 0 && custom_c_name.len == 0)
+                {
+                    custom_c_name = t->str_val;
+                }
+            }
+        }
+
+        if (custom_c_name.len == 0)
+        {
+            custom_c_name =
+                has_export
+                    ? decl->name
+                    : make_mangled_name(ctx->arena, mi->mod->id, decl->name);
+        }
+        decl->c_name = custom_c_name;
+
+        Symbol *sym = arena_push(ctx->arena, Symbol);
+        *sym        = (Symbol){
+                   .name         = decl->name,
+                   .c_name       = custom_c_name,
+                   .ty           = nullptr,
+                   .is_mut       = decl->is_mut,
+                   .is_const     = decl->is_const,
+                   .span         = decl->span,
+                   .global_entry = nullptr,
+        };
+
+        scope_define_or_error(&mi->scope, sym);
+
+        GlobalEntry *entry = arena_push(ctx->arena, GlobalEntry);
+        *entry             = (GlobalEntry){
+                        .next  = nullptr,
+                        .owner = mi,
+                        .decl  = decl,
+                        .sym   = sym,
+                        .state = RES_UNVISITED,
+        };
+
+        sym->global_entry = entry;
+        cur = cur->next = entry;
+
+        ExportEntry *exp = arena_push(ctx->arena, ExportEntry);
+        *exp             = (ExportEntry){
+                        .kind       = EXP_GLOBAL,
+                        .vis        = decl->vis,
+                        .source_mod = mi,
+                        .span       = decl->span,
+                        .global     = entry,
+        };
+        strmap_put_ptr(&mi->exports, decl->name, exp);
+    }
+
+    return head.next;
+}
+
+static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
+{
+    bool is_main = str_eq_cstr(fn->name, "main");
+    validate_tags(fn->tags, TAG_TARGET_PROC, is_main);
+
+    Symbol *global_clash = scope_lookup_local(&mi->scope, fn->name);
+    if (global_clash != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = fn->span,
+            .primary_msg   = "procedure name conflicts with a global variable",
+            .secondary     = global_clash->span,
+            .secondary_msg = "global declared here",
+        };
+        diag_emit(&d);
+    }
+
+    Proc *existing = (Proc *)strmap_get_ptr(&mi->procs, fn->name);
+    if (existing != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = fn->span,
+            .primary_msg   = "duplicate procedure definition",
+            .secondary     = existing->span,
+            .secondary_msg = "previously defined here",
+        };
+        diag_emit(&d);
+    }
+
+    if (is_main && fn->params != nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = fn->params->span,
+            .primary_msg = "'main' cannot take parameters yet",
+            .fix_text    = "proc main(): c_int",
+        };
+        diag_emit(&d);
+    }
+
+    Str  c_name      = STR_EMPTY;
+    bool is_exported = is_main;
+    for (const Tag *t = fn->tags; t != nullptr; t = t->next)
+    {
+        if (t->kind == TAG_CNAME && t->str_val.len > 0)
+        {
+            c_name      = t->str_val;
+            is_exported = true;
+            break;
+        }
+        if (t->kind == TAG_EXPORT)
+        {
+            is_exported = true;
+            if (t->str_val.len > 0 && c_name.len == 0)
+            {
+                c_name = t->str_val;
+            }
+        }
+    }
+
+    if (is_main)
+    {
+        c_name = STR_LIT("main");
+    }
+    else if (c_name.len == 0)
+    {
+        c_name = is_exported
+                     ? fn->name
+                     : make_mangled_name(ctx->arena, mi->mod->id, fn->name);
+    }
+
+    fn->is_exported = is_exported;
+    fn->c_name      = c_name;
+
+    strmap_put_ptr(&mi->procs, fn->name, fn);
+
+    ExportEntry *exp = arena_push(ctx->arena, ExportEntry);
+    *exp             = (ExportEntry){
+                    .kind       = EXP_PROC,
+                    .vis        = fn->vis,
+                    .source_mod = mi,
+                    .span       = fn->span,
+                    .proc       = fn,
+    };
+    strmap_put_ptr(&mi->exports, fn->name, exp);
+}
+
+static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
+{
+    ctx->cur_mod = mi;
+
+    if (fn->ret_type_expr == nullptr)
+    {
+        fn->ret_ty = &ty_void;
+    }
+    else
+    {
+        fn->ret_ty = resolve_type_expr(
+            ctx,
+            fn->ret_type_expr,
+            "unknown return type",
+            true
+        );
+    }
+
+    for (Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        p->ty = resolve_type_expr(
+            ctx,
+            p->type_expr,
+            "unknown parameter type",
+            false
+        );
+    }
+}
+
+static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
+{
+    ctx->cur_mod      = mi;
+    ctx->cur_proc     = fn;
+    ctx->loop_depth   = 0;
+    ctx->switch_depth = 0;
+
+    Scope scope = scope_create(ctx->arena, &mi->scope);
+
+    for (Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        Proc *proc_clash = (Proc *)strmap_get_ptr(&mi->procs, p->name);
+        if (proc_clash != nullptr)
+        {
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .primary       = p->span,
+                .primary_msg   = "parameter name conflicts with a procedure",
+                .secondary     = proc_clash->span,
+                .secondary_msg = "procedure defined here",
+            };
+            diag_emit(&d);
+        }
+
+        Symbol *sym = arena_push(ctx->arena, Symbol);
+        *sym        = (Symbol){
+                   .name         = p->name,
+                   .ty           = p->ty,
+                   .is_mut       = false,
+                   .is_const     = false,
+                   .is_param     = true,
+                   .span         = p->span,
+                   .global_entry = nullptr,
+        };
+        scope_define_or_error(&scope, sym);
+    }
+
+    if (fn->body != nullptr)
+    {
+        analyze_block_stmts(ctx, &scope, fn->body);
+    }
+
+    if (fn->ret_ty->kind != TY_VOID && !stmt_always_returns(fn->body))
+    {
+        char title_buf[96] = {};
+        char help_buf[96]  = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "not all control paths return a value in '" STR_FMT "'",
+            STR_ARG(fn->name)
+        );
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "add a 'return' statement returning '%s' at the end of '" STR_FMT
+            "'",
+            ty_name(fn->ret_ty),
+            STR_ARG(fn->name)
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .title       = title_buf,
+            .primary     = fn->span,
+            .primary_msg = "procedure can reach end without returning",
+            .expected    = ty_name(fn->ret_ty),
+            .help        = help_buf,
+        };
+        diag_emit(&d);
+    }
+}
+
+static void register_type_entry(SemaCtx *ctx, ModInfo *mi, TypeEntry *entry)
+{
+    if (ty_from_name(entry->name) != nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = entry->span,
+            .primary_msg = "cannot redefine built-in type name",
+        };
+        diag_emit(&d);
+    }
+
+    TypeEntry *existing = (TypeEntry *)strmap_get_ptr(&mi->types, entry->name);
+    if (existing != nullptr)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = entry->span,
+            .primary_msg   = "duplicate type declaration",
+            .secondary     = existing->span,
+            .secondary_msg = "previously declared here",
+        };
+        diag_emit(&d);
+    }
+
+    strmap_put_ptr(&mi->types, entry->name, entry);
+
+    ExportEntry *exp = arena_push(ctx->arena, ExportEntry);
+    *exp             = (ExportEntry){
+                    .kind       = EXP_TYPE,
+                    .vis        = entry->vis,
+                    .source_mod = mi,
+                    .span       = entry->span,
+                    .type_entry = entry,
+    };
+    strmap_put_ptr(&mi->exports, entry->name, exp);
+}
+
+static Type *resolve_type_entry(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
+{
+    if (entry->kind == TY_DECL_STRUCT || entry->kind == TY_DECL_ENUM)
+    {
+        return entry->resolved;
+    }
+
+    if (entry->state == RES_RESOLVED)
+    {
+        return entry->resolved;
+    }
+
+    if (entry->state == RES_VISITING)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = ref_span,
+            .primary_msg   = "cyclic type alias definition",
+            .secondary     = entry->span,
+            .secondary_msg = "alias cycle starts here",
+        };
+        diag_emit(&d);
+    }
+
+    entry->state       = RES_VISITING;
+    ModInfo *saved_mod = ctx->cur_mod;
+    ctx->cur_mod       = entry->owner;
+    entry->resolved    = resolve_type_expr(
+        ctx,
+        entry->alias_decl->target,
+        "unknown target type in alias",
+        true
+    );
+    ctx->cur_mod = saved_mod;
+    entry->state = RES_RESOLVED;
+    return entry->resolved;
+}
+
+static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
+{
+    ctx->cur_mod = mi;
+
+    Type *backing = &ty_i32;
+    if (ed->backing_type != nullptr)
+    {
+        backing = resolve_type_expr(
+            ctx,
+            ed->backing_type,
+            "unknown enum backing type",
+            false
+        );
+        if (!ty_is_integer(backing) || backing->kind == TY_CHAR)
+        {
+            Diag d = {
+                .stage       = DIAG_TYPE,
+                .primary     = ed->backing_type->span,
+                .primary_msg = "enum backing type must be an integer type",
+                .found       = ty_name(backing),
+                .expected    = "i8..i64, isize, u8..u64, or usize",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    ed->ty->base = backing;
+
+    EnumVariant  vhead    = {};
+    EnumVariant *vcur     = &vhead;
+    i64          next_val = 0;
+
+    for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
+    {
+        for (EnumVariant *prev = vhead.next; prev != nullptr; prev = prev->next)
+        {
+            if (str_eq(prev->name, vd->name))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = vd->span,
+                    .primary_msg = "duplicate variant in enum",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        i64 val = next_val;
+        if (vd->init != nullptr)
+        {
+            analyze_expr_expected(ctx, &mi->scope, vd->init, backing);
+            if (!is_const_expr(&mi->scope, vd->init) ||
+                !eval_const_int(&mi->scope, vd->init, &val))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = vd->init->span,
+                    .primary_msg = "enum variant value must be a compile-time "
+                                   "integer constant",
+                };
+                diag_emit(&d);
+            }
+            check_init_type(
+                vd->init->span,
+                vd->span,
+                "variant declared here",
+                backing,
+                vd->init,
+                "enum variant value does not fit backing type"
+            );
+        }
+
+        EnumVariant *ev = arena_push(ctx->arena, EnumVariant);
+        *ev             = (EnumVariant){
+                        .next = nullptr,
+                        .name = vd->name,
+                        .val  = val,
+        };
+        vcur = vcur->next = ev;
+        next_val          = (i64)((u64)val + 1ULL);
+    }
+
+    ed->ty->variants = vhead.next;
+}
+
+static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
+{
+    ctx->cur_mod = mi;
+
+    StructField  fhead = {};
+    StructField *fcur  = &fhead;
+
+    for (FieldDecl *fd = sd->fields; fd != nullptr; fd = fd->next)
+    {
+        for (StructField *prev = fhead.next; prev != nullptr; prev = prev->next)
+        {
+            if (str_eq(prev->name, fd->name))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = fd->span,
+                    .primary_msg = "duplicate field name in struct",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        Type *fty =
+            resolve_type_expr(ctx, fd->type_expr, "unknown field type", false);
+
+        StructField *sf = arena_push(ctx->arena, StructField);
+        *sf             = (StructField){
+                        .next = nullptr,
+                        .vis  = fd->vis,
+                        .name = fd->name,
+                        .ty   = fty,
+        };
+        fcur = fcur->next = sf;
+    }
+
+    sd->ty->fields = fhead.next;
+}
+
+static ModInfo *find_mod_by_id(const SemaCtx *ctx, u32 mod_id)
+{
+    for (ModInfo *mi = ctx->mods_head; mi != nullptr; mi = mi->next)
+    {
+        if (mi->mod->id == mod_id)
+        {
+            return mi;
+        }
+    }
+    return nullptr;
+}
+
+// Topologically sorts structs by by-value field dependencies across all
+// modules and detects infinite-size recursive struct cycles.
+static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
+{
+    if (entry->state == RES_RESOLVED)
+    {
+        return;
+    }
+
+    if (entry->state == RES_VISITING)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = ref_span,
+            .primary_msg   = "recursive struct has infinite size",
+            .secondary     = entry->span,
+            .secondary_msg = "struct defined here",
+            .help          = "use a raw pointer ('*T' or '*mut T') for "
+                             "self-referential fields",
+        };
+        diag_emit(&d);
+    }
+
+    entry->state = RES_VISITING;
+
+    StructDecl *sd      = entry->struct_decl;
+    bool        has_ref = false;
+
+    const FieldDecl   *fd = sd->fields;
+    const StructField *sf = sd->ty->fields;
+    while (fd != nullptr && sf != nullptr)
+    {
+        Type *inner = sf->ty;
+        while (inner->kind == TY_ARRAY)
+        {
+            inner = inner->base;
+        }
+
+        if (inner->kind == TY_REF)
+        {
+            has_ref = true;
+        }
+        else if (inner->kind == TY_STRUCT)
+        {
+            Str dep_name = {
+                .ptr = inner->name,
+                .len = strlen(inner->name),
+            };
+            ModInfo   *dep_mod = find_mod_by_id(ctx, inner->owner_mod_id);
+            TypeEntry *dep =
+                dep_mod != nullptr
+                    ? (TypeEntry *)strmap_get_ptr(&dep_mod->types, dep_name)
+                    : nullptr;
+            if (dep != nullptr)
+            {
+                topo_sort_struct(ctx, dep, fd->span);
+            }
+            if (inner->has_ref)
+            {
+                has_ref = true;
+            }
+        }
+        fd = fd->next;
+        sf = sf->next;
+    }
+
+    sd->ty->has_ref = has_ref;
+    entry->state    = RES_RESOLVED;
+
+    sd->next = nullptr;
+    if (ctx->resolved_structs_tail == nullptr)
+    {
+        ctx->resolved_structs_head = sd;
+        ctx->resolved_structs_tail = sd;
+    }
+    else
+    {
+        ctx->resolved_structs_tail->next = sd;
+        ctx->resolved_structs_tail       = sd;
+    }
+}
+
+static void bind_imported_export(
+    SemaCtx           *ctx,
+    ModInfo           *mi,
+    Str                local_name,
+    const ExportEntry *exp,
+    Visibility         reexport_vis,
+    Span               import_span
+)
+{
+    switch (exp->kind)
+    {
+        case EXP_TYPE:
+            if (strmap_get_ptr(&mi->types, local_name) == nullptr)
+            {
+                strmap_put_ptr(&mi->types, local_name, exp->type_entry);
+            }
+            break;
+
+        case EXP_PROC:
+            if (strmap_get_ptr(&mi->procs, local_name) == nullptr)
+            {
+                strmap_put_ptr(&mi->procs, local_name, exp->proc);
+            }
+            break;
+
+        case EXP_GLOBAL:
+            if (scope_lookup_local(&mi->scope, local_name) == nullptr)
+            {
+                strmap_put_ptr(
+                    &mi->scope.symbols,
+                    local_name,
+                    exp->global->sym
+                );
+            }
+            break;
+
+        case EXP_NAMESPACE:
+            if (strmap_get_ptr(&mi->namespaces, local_name) == nullptr)
+            {
+                strmap_put_ptr(&mi->namespaces, local_name, exp->ns_mod);
+            }
+            break;
+    }
+
+    if (reexport_vis != VIS_PRIVATE &&
+        strmap_get_ptr(&mi->exports, local_name) == nullptr)
+    {
+        ExportEntry *re = arena_push(ctx->arena, ExportEntry);
+        *re             = *exp;
+        re->vis         = reexport_vis;
+        re->source_mod  = mi;
+        re->span        = import_span;
+        strmap_put_ptr(&mi->exports, local_name, re);
+    }
+}
+
+static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
+{
+    ctx->cur_mod = mi;
+
+    for (const ImportDecl *imp = mi->mod->ast.imports; imp != nullptr;
+         imp                   = imp->next)
+    {
+        ModInfo *target = find_mod_info(ctx, imp->target);
+        if (target == nullptr)
+        {
+            continue;
+        }
+
+        switch (imp->kind)
+        {
+            case IMP_NAMESPACE:
+                {
+                    strmap_put_ptr(&mi->namespaces, imp->alias, target);
+                    if (imp->vis != VIS_PRIVATE)
+                    {
+                        ExportEntry *re = arena_push(ctx->arena, ExportEntry);
+                        *re             = (ExportEntry){
+                                        .kind       = EXP_NAMESPACE,
+                                        .vis        = imp->vis,
+                                        .source_mod = mi,
+                                        .span       = imp->span,
+                                        .ns_mod     = target,
+                        };
+                        strmap_put_ptr(&mi->exports, imp->alias, re);
+                    }
+                    break;
+                }
+
+            case IMP_SELECTIVE:
+                {
+                    for (const ImportItem *it = imp->items; it != nullptr;
+                         it                   = it->next)
+                    {
+                        ExportEntry *exp =
+                            lookup_mod_export(ctx, target, it->name, it->span);
+                        bind_imported_export(
+                            ctx,
+                            mi,
+                            it->alias,
+                            exp,
+                            imp->vis,
+                            it->span
+                        );
+                    }
+                    break;
+                }
+
+            case IMP_GLOB:
+                {
+                    for (usize i = 0; i < target->exports.cap; i++)
+                    {
+                        if (!target->exports.slots[i].occupied)
+                        {
+                            continue;
+                        }
+                        Str          sym_name = target->exports.slots[i].key;
+                        ExportEntry *exp =
+                            (ExportEntry *)target->exports.slots[i].val;
+                        if (!is_vis_allowed(mi, exp->source_mod, exp->vis))
+                        {
+                            continue;
+                        }
+                        bind_imported_export(
+                            ctx,
+                            mi,
+                            sym_name,
+                            exp,
+                            imp->vis,
+                            imp->span
+                        );
+                    }
+                    break;
+                }
+        }
+    }
+}
+
+Program sema_analyze_modules(Arena *arena, Module *first_mod)
+{
     SemaCtx ctx = {
         .arena                 = arena,
-        .global_scope          = &global_scope,
-        .types                 = strmap_init(arena),
-        .procs                 = strmap_init(arena),
+        .cur_mod               = nullptr,
+        .mods_head             = nullptr,
+        .mods_tail             = nullptr,
         .cur_proc              = nullptr,
         .loop_depth            = 0,
         .resolved_structs_head = nullptr,
@@ -4628,128 +5300,260 @@ void sema_analyze(Arena *arena, Program *prog)
         .resolved_tail         = nullptr,
     };
 
-    // Pass 0a: register all user-defined types (aliases, enums, structs).
-    for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
+    // Build ModInfo list (in post-order: dependencies before dependents).
+    for (Module *m = first_mod; m != nullptr; m = m->next)
     {
-        validate_tags(td->tags, TAG_TARGET_OTHER, false);
-        TypeEntry *e = arena_push(arena, TypeEntry);
-        *e           = (TypeEntry){
-                      .kind       = TY_DECL_ALIAS,
-                      .name       = td->name,
-                      .span       = td->span,
-                      .alias_decl = td,
+        ModInfo *mi = arena_push(arena, ModInfo);
+        *mi         = (ModInfo){
+                    .next       = nullptr,
+                    .mod        = m,
+                    .scope      = scope_create(arena, nullptr),
+                    .types      = strmap_init(arena),
+                    .procs      = strmap_init(arena),
+                    .namespaces = strmap_init(arena),
+                    .exports    = strmap_init(arena),
         };
-        register_type_entry(&ctx, e);
-    }
-
-    for (EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
-    {
-        validate_tags(ed->tags, TAG_TARGET_OTHER, false);
-        ed->ty       = ty_make_enum(arena, ed->name, &ty_i32);
-        TypeEntry *e = arena_push(arena, TypeEntry);
-        *e           = (TypeEntry){
-                      .kind      = TY_DECL_ENUM,
-                      .name      = ed->name,
-                      .span      = ed->span,
-                      .resolved  = ed->ty,
-                      .enum_decl = ed,
-        };
-        register_type_entry(&ctx, e);
-    }
-
-    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
-    {
-        validate_tags(sd->tags, TAG_TARGET_STRUCT, false);
-        sd->ty = ty_make_struct(arena, sd->name);
-        for (const Tag *t = sd->tags; t != nullptr; t = t->next)
+        if (ctx.mods_tail == nullptr)
         {
-            if (t->kind == TAG_ALIGN)
+            ctx.mods_head = mi;
+            ctx.mods_tail = mi;
+        }
+        else
+        {
+            ctx.mods_tail->next = mi;
+            ctx.mods_tail       = mi;
+        }
+    }
+
+    // Pass 0a: register all local types, globals, and procedure shells per
+    // module.
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    {
+        ctx.cur_mod  = mi;
+        Program *prg = &mi->mod->ast;
+
+        for (TypeAliasDecl *td = prg->aliases; td != nullptr; td = td->next)
+        {
+            validate_tags(td->tags, TAG_TARGET_OTHER, false);
+            TypeEntry *e = arena_push(arena, TypeEntry);
+            *e           = (TypeEntry){
+                          .kind       = TY_DECL_ALIAS,
+                          .vis        = td->vis,
+                          .owner      = mi,
+                          .name       = td->name,
+                          .span       = td->span,
+                          .alias_decl = td,
+            };
+            register_type_entry(&ctx, mi, e);
+        }
+
+        for (EnumDecl *ed = prg->enums; ed != nullptr; ed = ed->next)
+        {
+            validate_tags(ed->tags, TAG_TARGET_OTHER, false);
+            ed->ty               = ty_make_enum(arena, ed->name, &ty_i32);
+            ed->ty->owner_mod_id = mi->mod->id;
+            ed->ty->owner_pkg    = mi->mod->pkg;
+            ed->ty->c_name       = arena_push_cstr(
+                arena,
+                make_mangled_name(arena, mi->mod->id, ed->name)
+            );
+            TypeEntry *e = arena_push(arena, TypeEntry);
+            *e           = (TypeEntry){
+                          .kind      = TY_DECL_ENUM,
+                          .vis       = ed->vis,
+                          .owner     = mi,
+                          .name      = ed->name,
+                          .span      = ed->span,
+                          .resolved  = ed->ty,
+                          .enum_decl = ed,
+            };
+            register_type_entry(&ctx, mi, e);
+        }
+
+        for (StructDecl *sd = prg->structs; sd != nullptr; sd = sd->next)
+        {
+            validate_tags(sd->tags, TAG_TARGET_STRUCT, false);
+            sd->ty               = ty_make_struct(arena, sd->name);
+            sd->ty->owner_mod_id = mi->mod->id;
+            sd->ty->owner_pkg    = mi->mod->pkg;
+            for (const Tag *t = sd->tags; t != nullptr; t = t->next)
             {
-                sd->ty->align_override = (usize)t->int_val;
+                if (t->kind == TAG_ALIGN)
+                {
+                    sd->ty->align_override = (usize)t->int_val;
+                }
+                else if (t->kind == TAG_C_STRUCT)
+                {
+                    sd->ty->is_c_struct = true;
+                }
             }
-            else if (t->kind == TAG_C_STRUCT)
+            if (!sd->ty->is_c_struct)
             {
-                sd->ty->is_c_struct = true;
+                sd->ty->c_name = arena_push_cstr(
+                    arena,
+                    make_mangled_name(arena, mi->mod->id, sd->name)
+                );
+            }
+            TypeEntry *e = arena_push(arena, TypeEntry);
+            *e           = (TypeEntry){
+                          .kind        = TY_DECL_STRUCT,
+                          .vis         = sd->vis,
+                          .owner       = mi,
+                          .name        = sd->name,
+                          .span        = sd->span,
+                          .resolved    = sd->ty,
+                          .struct_decl = sd,
+            };
+            register_type_entry(&ctx, mi, e);
+        }
+
+        mi->global_entries = register_globals(&ctx, mi, prg->globals);
+
+        for (Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
+        {
+            register_proc_shell(&ctx, mi, fn);
+        }
+    }
+
+    // Pass 0b: bind imports and re-exports in post-order.
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    {
+        bind_module_imports(&ctx, mi);
+    }
+
+    // Pass 0c: resolve type aliases, enum variants, struct fields, and proc
+    // signatures.
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    {
+        ctx.cur_mod  = mi;
+        Program *prg = &mi->mod->ast;
+
+        for (TypeAliasDecl *td = prg->aliases; td != nullptr; td = td->next)
+        {
+            TypeEntry *e = (TypeEntry *)strmap_get_ptr(&mi->types, td->name);
+            (void)resolve_type_entry(&ctx, e, td->span);
+        }
+
+        for (EnumDecl *ed = prg->enums; ed != nullptr; ed = ed->next)
+        {
+            resolve_enum_decl(&ctx, mi, ed);
+        }
+
+        for (StructDecl *sd = prg->structs; sd != nullptr; sd = sd->next)
+        {
+            resolve_struct_fields(&ctx, mi, sd);
+        }
+
+        for (Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
+        {
+            resolve_proc_sig(&ctx, mi, fn);
+        }
+    }
+
+    // Pass 0d: snapshot & topologically sort all structs across all modules.
+    usize total_structs = 0;
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    {
+        for (StructDecl *sd = mi->mod->ast.structs; sd != nullptr;
+             sd             = sd->next)
+        {
+            total_structs++;
+        }
+    }
+
+    if (total_structs > 0)
+    {
+        TypeEntry **entries =
+            arena_push_array(arena, TypeEntry *, total_structs);
+        usize idx = 0;
+        for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+        {
+            for (StructDecl *sd = mi->mod->ast.structs; sd != nullptr;
+                 sd             = sd->next)
+            {
+                entries[idx++] =
+                    (TypeEntry *)strmap_get_ptr(&mi->types, sd->name);
             }
         }
-
-        TypeEntry *e = arena_push(arena, TypeEntry);
-        *e           = (TypeEntry){
-                      .kind        = TY_DECL_STRUCT,
-                      .name        = sd->name,
-                      .span        = sd->span,
-                      .resolved    = sd->ty,
-                      .struct_decl = sd,
-        };
-        register_type_entry(&ctx, e);
-    }
-
-    // Register global shells early so `const N` works inside `[N]T` types.
-    GlobalEntry *entries = register_globals(&ctx, prog->globals);
-
-    // Pass 0b: resolve type aliases, enum variants, and struct fields.
-    for (TypeAliasDecl *td = prog->aliases; td != nullptr; td = td->next)
-    {
-        TypeEntry *e = (TypeEntry *)strmap_get_ptr(&ctx.types, td->name);
-        (void)resolve_type_entry(&ctx, e, td->span);
-    }
-
-    for (EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
-    {
-        resolve_enum_decl(&ctx, ed);
-    }
-
-    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
-    {
-        resolve_struct_fields(&ctx, sd);
-    }
-
-    // Snapshot struct list before topo_sort_struct rewires `sd->next`.
-    StructDecl **struct_list  = nullptr;
-    usize        struct_count = 0;
-    for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
-    {
-        struct_count++;
-    }
-    if (struct_count > 0)
-    {
-        struct_list = arena_push_array(arena, StructDecl *, struct_count);
-        usize idx   = 0;
-        for (StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+        for (usize i = 0; i < total_structs; i++)
         {
-            struct_list[idx++] = sd;
+            topo_sort_struct(&ctx, entries[i], entries[i]->span);
         }
-        for (usize i = 0; i < struct_count; i++)
+    }
+
+    // Pass 1: resolve all globals across all modules with cycle detection and
+    // topological sorting.
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    {
+        for (GlobalEntry *e = mi->global_entries; e != nullptr; e = e->next)
         {
-            TypeEntry *e =
-                (TypeEntry *)strmap_get_ptr(&ctx.types, struct_list[i]->name);
-            topo_sort_struct(&ctx, e, struct_list[i]->span);
+            resolve_global(&ctx, e, e->decl->span);
         }
-        prog->structs = ctx.resolved_structs_head;
     }
 
-    // Pass 1: register all top-level procedures.
-    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    // Pass 2: analyze all procedure bodies.
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
-        validate_tags(fn->tags, TAG_TARGET_PROC, str_eq_cstr(fn->name, "main"));
-        register_proc(&ctx, fn);
+        for (Proc *fn = mi->mod->ast.procs; fn != nullptr; fn = fn->next)
+        {
+            analyze_proc(&ctx, mi, fn);
+        }
     }
 
-    // Pass 2: resolve globals with cycle detection and topological sorting.
-    for (GlobalEntry *e = entries; e != nullptr; e = e->next)
+    // Pass 3: assemble unified Program for C23 codegen.
+    TypeAliasDecl  ahead = {};
+    TypeAliasDecl *acur  = &ahead;
+    EnumDecl       ehead = {};
+    EnumDecl      *ecur  = &ehead;
+    Proc           phead = {};
+    Proc          *pcur  = &phead;
+
+    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
-        validate_tags(e->decl->tags, TAG_TARGET_GLOBAL, false);
-        resolve_global(&ctx, e, e->decl->span);
+        Program *prg = &mi->mod->ast;
+
+        for (TypeAliasDecl *td = prg->aliases; td != nullptr;)
+        {
+            TypeAliasDecl *next = td->next;
+            td->next            = nullptr;
+            acur = acur->next = td;
+            td                = next;
+        }
+        for (EnumDecl *ed = prg->enums; ed != nullptr;)
+        {
+            EnumDecl *next = ed->next;
+            ed->next       = nullptr;
+            ecur = ecur->next = ed;
+            ed                = next;
+        }
+        for (Proc *fn = prg->procs; fn != nullptr;)
+        {
+            Proc *next = fn->next;
+            fn->next   = nullptr;
+            pcur = pcur->next = fn;
+            fn                = next;
+        }
     }
 
-    prog->globals = ctx.resolved_head;
+    return (Program){
+        .aliases    = ahead.next,
+        .enums      = ehead.next,
+        .structs    = ctx.resolved_structs_head,
+        .anon_types = ctx.anon_types_head,
+        .anon_count = ctx.next_anon_id,
+        .globals    = ctx.resolved_head,
+        .procs      = phead.next,
+    };
+}
 
-    // Pass 3: analyze all procedure bodies with globals in scope.
-    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
-    {
-        analyze_proc(&ctx, fn);
-    }
-
-    prog->anon_types = ctx.anon_types_head;
-    prog->anon_count = ctx.next_anon_id;
+void sema_analyze(Arena *arena, Program *prog)
+{
+    Module *single = arena_push(arena, Module);
+    *single        = (Module){
+               .id   = 1,
+               .pkg  = PKG_USER,
+               .path = STR_LIT("<input>"),
+               .ast  = *prog,
+    };
+    *prog = sema_analyze_modules(arena, single);
 }

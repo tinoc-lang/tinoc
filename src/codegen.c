@@ -77,20 +77,11 @@ static const Tag *find_tag(const Tag *tags, TagKind kind)
 
 static void gen_export_name(StrBuilder *sb, const Proc *fn)
 {
-    const Tag *cname = find_tag(fn->tags, TAG_CNAME);
-    if (cname != nullptr && cname->str_val.len > 0)
+    if (fn->c_name.len > 0)
     {
-        sb_append_str(sb, cname->str_val);
+        sb_append_str(sb, fn->c_name);
         return;
     }
-
-    const Tag *export_tag = find_tag(fn->tags, TAG_EXPORT);
-    if (export_tag != nullptr && export_tag->str_val.len > 0)
-    {
-        sb_append_str(sb, export_tag->str_val);
-        return;
-    }
-
     gen_ident(sb, fn->name);
 }
 
@@ -173,8 +164,16 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
         {
             sb_append_cstr(sb, "struct ");
         }
-        Str nm = { .ptr = ty->name, .len = strlen(ty->name) };
-        gen_ident(sb, nm);
+        const char *cname = ty->c_name != nullptr ? ty->c_name : ty->name;
+        Str         nm    = { .ptr = cname, .len = strlen(cname) };
+        if (ty->c_name != nullptr)
+        {
+            sb_append_str(sb, nm);
+        }
+        else
+        {
+            gen_ident(sb, nm);
+        }
         return;
     }
 
@@ -597,7 +596,10 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_ENUM_LIT:
             {
-                sb_append_cstr(sb, node->ty->name);
+                const char *cname = node->ty->c_name != nullptr
+                                        ? node->ty->c_name
+                                        : node->ty->name;
+                sb_append_cstr(sb, cname);
                 sb_append_char(sb, '_');
                 sb_append_str(sb, node->name);
                 return;
@@ -1143,6 +1145,11 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
 {
     sb_append_indent(sb, indent);
+    if (indent == 0 && find_tag(node->tags, TAG_EXPORT) == nullptr &&
+        find_tag(node->tags, TAG_CNAME) == nullptr)
+    {
+        sb_append_cstr(sb, "static ");
+    }
     gen_var_decl_inline(sb, node, indent == 0);
     sb_append_cstr(sb, ";\n");
 }
@@ -1609,6 +1616,10 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
+    if (!fn->is_exported && !str_eq_cstr(fn->name, "main"))
+    {
+        sb_append_cstr(sb, "[[maybe_unused]] static ");
+    }
     if (str_eq_cstr(fn->name, "main"))
     {
         sb_append_cstr(sb, "int");
@@ -1900,6 +1911,7 @@ Str codegen(Arena *arena, const Program *prog)
     {
         for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
         {
+            const char *ecname = ed->ty->c_name;
             sb_append_cstr(&sb, "typedef enum : ");
             gen_c_type(&sb, ed->ty->base);
             sb_append_cstr(&sb, "\n{\n");
@@ -1907,7 +1919,14 @@ Str codegen(Arena *arena, const Program *prog)
                  v                    = v->next)
             {
                 sb_append_cstr(&sb, "    ");
-                sb_append_str(&sb, ed->name);
+                if (ecname != nullptr)
+                {
+                    sb_append_cstr(&sb, ecname);
+                }
+                else
+                {
+                    sb_append_str(&sb, ed->name);
+                }
                 sb_append_char(&sb, '_');
                 sb_append_str(&sb, v->name);
                 if (ty_is_unsigned(ed->ty->base))
@@ -1924,7 +1943,14 @@ Str codegen(Arena *arena, const Program *prog)
                 }
             }
             sb_append_cstr(&sb, "} ");
-            gen_ident(&sb, ed->name);
+            if (ecname != nullptr)
+            {
+                sb_append_cstr(&sb, ecname);
+            }
+            else
+            {
+                gen_ident(&sb, ed->name);
+            }
             sb_append_cstr(&sb, ";\n\n");
         }
     }
@@ -1935,18 +1961,35 @@ Str codegen(Arena *arena, const Program *prog)
     {
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
+            const char *scname = sd->ty->c_name;
             if (sd->ty->is_c_struct)
             {
                 sb_append_cstr(&sb, "struct ");
-                gen_ident(&sb, sd->name);
+                if (scname != nullptr)
+                {
+                    sb_append_cstr(&sb, scname);
+                }
+                else
+                {
+                    gen_ident(&sb, sd->name);
+                }
                 sb_append_cstr(&sb, ";\n");
             }
             else
             {
                 sb_append_cstr(&sb, "typedef struct ");
-                gen_ident(&sb, sd->name);
-                sb_append_char(&sb, ' ');
-                gen_ident(&sb, sd->name);
+                if (scname != nullptr)
+                {
+                    sb_append_cstr(&sb, scname);
+                    sb_append_char(&sb, ' ');
+                    sb_append_cstr(&sb, scname);
+                }
+                else
+                {
+                    gen_ident(&sb, sd->name);
+                    sb_append_char(&sb, ' ');
+                    gen_ident(&sb, sd->name);
+                }
                 sb_append_cstr(&sb, ";\n");
             }
         }
@@ -2047,9 +2090,15 @@ Str codegen(Arena *arena, const Program *prog)
             }
 
             const Tag *align_tag = find_tag(sd->tags, TAG_ALIGN);
-            // #c_struct stored for future use
             sb_append_cstr(&sb, "struct ");
-            gen_ident(&sb, sd->name);
+            if (sd->ty->c_name != nullptr)
+            {
+                sb_append_cstr(&sb, sd->ty->c_name);
+            }
+            else
+            {
+                gen_ident(&sb, sd->name);
+            }
             sb_append_cstr(&sb, "\n{\n");
             if (sd->ty->fields == nullptr)
             {
