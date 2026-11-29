@@ -97,24 +97,29 @@ typedef enum
 {
     TYE_NAME = 0, // Primitive or named type (e.g. i32, str, void)
     TYE_PTR,      // *T or *mut T
+    TYE_MPTR,     // [*]T or [*]mut T
     TYE_REF,      // &T or &mut T
     TYE_ARRAY,    // [N]T
     TYE_SLICE,    // []T or []mut T
+    TYE_FN,       // proc(a: T, ...): R
 } TypeExprKind;
 
 typedef struct Module   Module;
 typedef struct Node     Node;
+typedef struct Param    Param;
 typedef struct Proc     Proc;
 typedef struct TypeExpr TypeExpr;
 
 struct TypeExpr
 {
     TypeExprKind kind;
-    bool         is_mut;   // true for *mut T, &mut T, []mut T
-    Str          mod_name; // Optional namespace qualifier (`vec.Vec2`)
-    Str          name;     // For TYE_NAME
-    Node        *len_expr; // Compile-time length expression for TYE_ARRAY
-    TypeExpr    *inner;    // For TYE_PTR / TYE_REF / TYE_ARRAY / TYE_SLICE
+    bool         is_mut;      // true for *mut T, [*]mut T, &mut T, []mut T
+    bool         is_variadic; // true for variadic TYE_FN
+    Str          mod_name;    // Optional namespace qualifier (`vec.Vec2`)
+    Str          name;        // For TYE_NAME
+    Node        *len_expr;    // Compile-time length expression for TYE_ARRAY
+    TypeExpr    *inner;       // Pointee/elem or return type (TYE_FN)
+    Param       *params;      // Parameter list for TYE_FN
     Span         span;
 };
 
@@ -178,12 +183,14 @@ struct Node
     Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
     TypeExpr *type_expr; // Explicit type annotation or builtin type argument
 
-    bool bool_val;     // Value if kind == ND_BOOL
-    bool is_mut;       // true for `mut` declarations and `&mut`/`&raw mut`
-    bool is_const;     // true for `const` declarations
-    bool is_raw;       // true for `&raw` / `&raw mut` in ND_ADDR
-    bool is_inclusive; // true for `..=` in ND_FOR_RANGE
-    bool is_default;   // true for `else =>` arm in ND_CASE
+    bool bool_val;         // Value if kind == ND_BOOL
+    bool is_mut;           // true for `mut` declarations and `&mut`/`&raw mut`
+    bool is_const;         // true for `const` declarations
+    bool is_extern;        // true for `extern` global declaration
+    bool is_header_extern; // true if declared inside `extern <hdr> { ... }`
+    bool is_raw;           // true for `&raw` / `&raw mut` in ND_ADDR
+    bool is_inclusive;     // true for `..=` in ND_FOR_RANGE
+    bool is_default;       // true for `else =>` arm in ND_CASE
     bool has_break; // true if any `break;` targets this loop (filled by sema)
 
     u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`
@@ -197,8 +204,6 @@ struct Node
     Span annot_span; // Source span of explicit type annotation or range capture
 };
 
-typedef struct Param Param;
-
 struct Param
 {
     Param    *next;
@@ -210,17 +215,20 @@ struct Param
 
 struct Proc
 {
-    Proc      *next;          // Next procedure in translation unit
-    Tag       *tags;          // Attribute tags (#export, #cname, ...)
-    Visibility vis;           // Module visibility
-    bool       is_exported;   // true if #export / #cname / main
-    Str        name;          // Procedure name
-    Str        c_name;        // Emitted C23 symbol name (filled by sema)
-    Param     *params;        // Parameter list
-    TypeExpr  *ret_type_expr; // Return type AST (nullptr if omitted -> void)
-    Type      *ret_ty;        // Resolved return type (filled by sema)
-    Node      *body;          // ND_BLOCK body
-    Span       span;          // Source span of the procedure
+    Proc      *next;             // Next procedure in translation unit
+    Tag       *tags;             // Attribute tags (#export, #cname, ...)
+    Visibility vis;              // Module visibility
+    bool       is_exported;      // true if #export / #cname / main
+    bool       is_variadic;      // true if parameter list ends with `...`
+    bool       is_extern;        // true if `extern proc`
+    bool       is_header_extern; // true if inside `extern <hdr> { ... }`
+    Str        name;             // Procedure name
+    Str        c_name;           // Emitted C23 symbol name (filled by sema)
+    Param     *params;           // Parameter list
+    TypeExpr  *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
+    Type      *ret_ty;           // Resolved return type (filled by sema)
+    Node      *body;             // ND_BLOCK body (nullptr for extern)
+    Span       span;             // Source span of the procedure
 };
 
 typedef struct FieldDecl FieldDecl;
@@ -241,9 +249,12 @@ struct StructDecl
     StructDecl *next;
     Tag        *tags; // #c_struct, #align, ...
     Visibility  vis;
+    bool        is_union;         // true for `union Name { ... }`
+    bool        is_opaque;        // true for `struct Name;`
+    bool        is_header_extern; // true if inside `extern <hdr> { ... }`
     Str         name;
     FieldDecl  *fields;
-    Type       *ty; // Resolved TY_STRUCT (filled by sema)
+    Type       *ty; // Resolved TY_STRUCT / TY_UNION (filled by sema)
     Span        span;
 };
 
@@ -315,11 +326,34 @@ struct ImportDecl
     Span        span;
 };
 
+typedef struct ExternHeader ExternHeader;
+
+struct ExternHeader
+{
+    ExternHeader *next;
+    Tag          *tags;      // #link tags attached to extern block
+    Str           path;      // e.g. "stdio.h" or "native_gfx.h"
+    bool          is_system; // true for <...>, false for "..."
+    Span          span;
+};
+
+typedef struct ExternImport ExternImport;
+
+struct ExternImport
+{
+    ExternImport *next;
+    Visibility    vis;
+    Str           ns_name; // Namespace identifier (e.g. `c`)
+    Span          span;
+};
+
 typedef struct
 {
-    ImportDecl    *imports; // Top-level import declarations
-    TypeAliasDecl *aliases; // Top-level `type Name = ...;` declarations
-    EnumDecl      *enums;   // Top-level `enum Name { ... }` declarations
+    ExternHeader  *extern_headers; // #include headers from extern blocks
+    ExternImport  *extern_imports; // `extern import c { ... }` namespaces
+    ImportDecl    *imports;        // Top-level import declarations
+    TypeAliasDecl *aliases;        // Top-level `type Name = ...;` declarations
+    EnumDecl      *enums;          // Top-level `enum Name { ... }` declarations
     StructDecl
              *structs; // Top-level `struct Name { ... }` (topo-sorted by sema)
     TypeList *anon_types; // Interned TY_ARRAY & TY_SLICE types (filled by sema)

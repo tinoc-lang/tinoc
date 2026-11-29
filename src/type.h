@@ -36,11 +36,15 @@ typedef enum
 
     // Compound & user-defined types
     TY_PTR,    // Raw nullable pointer: *T or *mut T
+    TY_MPTR,   // C multi-pointer: [*]T or [*]mut T
     TY_REF,    // Non-null reference: &T or &mut T
     TY_ARRAY,  // Fixed-size value array: [N]T
     TY_SLICE,  // Fat pointer slice: []T or []mut T
-    TY_STRUCT, // User-defined value struct
+    TY_STRUCT, // User-defined value struct (or opaque C struct)
+    TY_UNION,  // C-ABI union
     TY_ENUM,   // User-defined integer-backed enum
+    TY_FN,     // Non-capturing C function pointer: proc(...): R
+    TY_C_RAW,  // Untyped C expression from `extern import`
 
     TY_ERROR, // Error recovery
     TY_COUNT,
@@ -80,21 +84,24 @@ struct EnumVariant
 
 struct Type
 {
-    TypeKind    kind;
-    bool        is_mut;  // true for *mut T, &mut T, []mut T
-    bool        has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
-    bool        is_c_struct;    // true if TY_STRUCT has #c_struct
-    usize       array_len;      // Element count for TY_ARRAY
-    usize       align_override; // Explicit #align N for TY_STRUCT (0 = natural)
-    u32         type_id;        // Canonical ID for interned TY_ARRAY / TY_SLICE
-    u32         owner_mod_id;   // Defining module ID for TY_STRUCT / TY_ENUM
-    PackageKind owner_pkg;      // Defining package for TY_STRUCT / TY_ENUM
-    Type       *base;      // Pointee/referent/elem or backing int (TY_ENUM)
-    Type       *ro_pair;   // Non-null on []mut T when downgraded to []T
-    const char *name;      // Cached printable Tinoc name
-    const char *c_name;    // Canonical C23 typedef name (TY_ARRAY / TY_SLICE)
-    StructField *fields;   // Field list for TY_STRUCT
-    EnumVariant *variants; // Variant list for TY_ENUM
+    TypeKind     kind;
+    bool         is_mut;  // true for *mut T, [*]mut T, &mut T, []mut T
+    bool         has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
+    bool         is_c_struct;    // true if TY_STRUCT/TY_UNION has #c_struct
+    bool         is_opaque;      // true for opaque `struct FILE;`
+    bool         is_variadic;    // true for variadic TY_FN
+    usize        array_len;      // Element count for TY_ARRAY
+    usize        align_override; // Explicit #align N for TY_STRUCT/TY_UNION
+    u32          type_id;        // Canonical ID for interned array/slice/fn
+    u32          owner_mod_id;   // Defining module ID for nominal types
+    PackageKind  owner_pkg;      // Defining package for nominal types
+    Type        *base; // Pointee/elem, backing int (TY_ENUM), or return (TY_FN)
+    Type        *ro_pair;    // Non-null on []mut T when downgraded to []T
+    const char  *name;       // Cached printable Tinoc name
+    const char  *c_name;     // Canonical C23 typedef/tag name
+    StructField *fields;     // Field list for TY_STRUCT / TY_UNION
+    EnumVariant *variants;   // Variant list for TY_ENUM
+    struct TypeList *params; // Parameter types for TY_FN
 };
 
 typedef struct TypeList TypeList;
@@ -216,6 +223,16 @@ NODISCARD static inline bool ty_is_ptr(const Type *ty)
     return ty != nullptr && ty->kind == TY_PTR;
 }
 
+NODISCARD static inline bool ty_is_mptr(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_MPTR;
+}
+
+NODISCARD static inline bool ty_is_any_ptr(const Type *ty)
+{
+    return ty_is_ptr(ty) || ty_is_mptr(ty);
+}
+
 NODISCARD static inline bool ty_is_ref(const Type *ty)
 {
     return ty != nullptr && ty->kind == TY_REF;
@@ -223,7 +240,7 @@ NODISCARD static inline bool ty_is_ref(const Type *ty)
 
 NODISCARD static inline bool ty_is_ptr_or_ref(const Type *ty)
 {
-    return ty_is_ptr(ty) || ty_is_ref(ty);
+    return ty_is_ptr(ty) || ty_is_mptr(ty) || ty_is_ref(ty);
 }
 
 NODISCARD static inline bool ty_is_struct(const Type *ty)
@@ -231,9 +248,19 @@ NODISCARD static inline bool ty_is_struct(const Type *ty)
     return ty != nullptr && ty->kind == TY_STRUCT;
 }
 
+NODISCARD static inline bool ty_is_union(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_UNION;
+}
+
 NODISCARD static inline bool ty_is_enum(const Type *ty)
 {
     return ty != nullptr && ty->kind == TY_ENUM;
+}
+
+NODISCARD static inline bool ty_is_fn(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_FN;
 }
 
 NODISCARD static inline bool ty_is_array(const Type *ty)
@@ -256,17 +283,37 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     {
         return false;
     }
-    if (a->kind == TY_STRUCT || a->kind == TY_ENUM)
+    if (a->kind == TY_STRUCT || a->kind == TY_UNION || a->kind == TY_ENUM)
     {
         return a == b;
     }
-    if (a->kind == TY_PTR || a->kind == TY_REF || a->kind == TY_SLICE)
+    if (a->kind == TY_PTR || a->kind == TY_MPTR || a->kind == TY_REF ||
+        a->kind == TY_SLICE)
     {
         return a->is_mut == b->is_mut && ty_eq(a->base, b->base);
     }
     if (a->kind == TY_ARRAY)
     {
         return a->array_len == b->array_len && ty_eq(a->base, b->base);
+    }
+    if (a->kind == TY_FN)
+    {
+        if (a->is_variadic != b->is_variadic || !ty_eq(a->base, b->base))
+        {
+            return false;
+        }
+        const TypeList *pa = a->params;
+        const TypeList *pb = b->params;
+        while (pa != nullptr && pb != nullptr)
+        {
+            if (!ty_eq(pa->ty, pb->ty))
+            {
+                return false;
+            }
+            pa = pa->next;
+            pb = pb->next;
+        }
+        return pa == nullptr && pb == nullptr;
     }
     return true;
 }
@@ -284,11 +331,26 @@ NODISCARD const char *ty_name(const Type *ty);
 // Constructs a raw pointer type (`*T` or `*mut T`) in `arena`.
 NODISCARD Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut);
 
+// Constructs a multi-pointer type (`[*]T` or `[*]mut T`) in `arena`.
+NODISCARD Type *ty_make_mptr(Arena *arena, Type *base, bool is_mut);
+
 // Constructs a non-null reference type (`&T` or `&mut T`) in `arena`.
 NODISCARD Type *ty_make_ref(Arena *arena, Type *base, bool is_mut);
 
 // Constructs a nominal struct type shell in `arena` (fields populated by sema).
 NODISCARD Type *ty_make_struct(Arena *arena, Str name);
+
+// Constructs a nominal union type shell in `arena` (fields populated by sema).
+NODISCARD Type *ty_make_union(Arena *arena, Str name);
+
+// Constructs a function pointer type (`proc(...): R`) with canonical C typedef.
+NODISCARD Type *ty_make_fn(
+    Arena    *arena,
+    TypeList *params,
+    Type     *ret,
+    bool      is_variadic,
+    u32       type_id
+);
 
 // Constructs a nominal enum type with backing integer type in `arena`.
 NODISCARD Type *ty_make_enum(Arena *arena, Str name, Type *backing);

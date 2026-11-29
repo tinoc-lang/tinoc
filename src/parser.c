@@ -189,6 +189,28 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
         Span start_sp = tok_span(tok);
         tok           = tok->next;
 
+        if (equal(tok, "*"))
+        {
+            tok = expect_punct(tok->next, "]");
+
+            bool is_mut = false;
+            if (equal(tok, "mut"))
+            {
+                is_mut = true;
+                tok    = tok->next;
+            }
+
+            TypeExpr *inner = parse_type_expr(arena, &tok, tok);
+
+            TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+            te->kind     = TYE_MPTR;
+            te->is_mut   = is_mut;
+            te->inner    = inner;
+            te->span     = span_join(start_sp, inner->span);
+            *rest        = tok;
+            return te;
+        }
+
         if (equal(tok, "]"))
         {
             tok = tok->next;
@@ -276,6 +298,70 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
         te->inner    = inner;
         te->span     = span_join(start_sp, inner->span);
         *rest        = tok;
+        return te;
+    }
+
+    if (equal(tok, "proc"))
+    {
+        Span start_sp = tok_span(tok);
+        tok           = expect_punct(tok->next, "(");
+
+        Param  phead       = {};
+        Param *pcur        = &phead;
+        bool   is_variadic = false;
+
+        if (!equal(tok, ")"))
+        {
+            for (;;)
+            {
+                if (equal(tok, "..."))
+                {
+                    is_variadic = true;
+                    tok         = tok->next;
+                    break;
+                }
+
+                Span psp = tok_span(tok);
+                Str  pnm = STR_EMPTY;
+                if (tok->kind == TK_IDENT && equal(tok->next, ":"))
+                {
+                    pnm = tok_str(tok);
+                    tok = tok->next->next;
+                }
+                TypeExpr *pte = parse_type_expr(arena, &tok, tok);
+
+                Param *p     = arena_push_array(arena, Param, 1);
+                p->name      = pnm;
+                p->type_expr = pte;
+                p->span      = span_join(psp, pte->span);
+                pcur = pcur->next = p;
+
+                if (!equal(tok, ","))
+                {
+                    break;
+                }
+                tok = tok->next;
+            }
+        }
+
+        Span end_sp = tok_span(tok);
+        tok         = expect_punct(tok, ")");
+
+        TypeExpr *ret_te = nullptr;
+        if (equal(tok, ":"))
+        {
+            tok    = tok->next;
+            ret_te = parse_type_expr(arena, &tok, tok);
+            end_sp = ret_te->span;
+        }
+
+        TypeExpr *te    = arena_push_array(arena, TypeExpr, 1);
+        te->kind        = TYE_FN;
+        te->params      = phead.next;
+        te->inner       = ret_te;
+        te->is_variadic = is_variadic;
+        te->span        = span_join(start_sp, end_sp);
+        *rest           = tok;
         return te;
     }
 
@@ -409,7 +495,14 @@ static Tag *parse_tags(Arena *arena, Token **rest, Token *tok)
     return head.next;
 }
 
-static Node *var_decl_tagged(Arena *arena, Token **rest, Token *tok, Tag *tags)
+static Node *var_decl_ext(
+    Arena  *arena,
+    Token **rest,
+    Token  *tok,
+    Tag    *tags,
+    bool    is_extern,
+    bool    is_header_extern
+)
 {
     Span start_sp = tok_span(tok);
     bool is_mut   = equal(tok, "mut");
@@ -426,10 +519,12 @@ static Node *var_decl_tagged(Arena *arena, Token **rest, Token *tok, Tag *tags)
 
     tok = tok->next;
 
-    Node *node     = new_node(arena, ND_VAR_DECL);
-    node->tags     = tags;
-    node->is_mut   = is_mut;
-    node->is_const = is_const;
+    Node *node             = new_node(arena, ND_VAR_DECL);
+    node->tags             = tags;
+    node->is_mut           = is_mut;
+    node->is_const         = is_const;
+    node->is_extern        = is_extern;
+    node->is_header_extern = is_header_extern;
 
     Token *name_tok = tok;
     node->name      = consume_ident(&tok, tok);
@@ -441,6 +536,20 @@ static Node *var_decl_tagged(Arena *arena, Token **rest, Token *tok, Tag *tags)
         node->type_expr  = parse_type_expr(arena, &tok, tok);
         node->annot_span = node->type_expr->span;
         node->span       = span_join(node->span, node->annot_span);
+    }
+
+    if (is_extern)
+    {
+        if (node->type_expr == nullptr)
+        {
+            diag_error(
+                DIAG_PARSE,
+                node->span,
+                "extern variable declaration requires an explicit type"
+            );
+        }
+        *rest = expect_punct(tok, ";");
+        return node;
     }
 
     if (equal(tok, ".="))
@@ -478,6 +587,11 @@ static Node *var_decl_tagged(Arena *arena, Token **rest, Token *tok, Tag *tags)
 
     *rest = expect_punct(tok, ";");
     return node;
+}
+
+static Node *var_decl_tagged(Arena *arena, Token **rest, Token *tok, Tag *tags)
+{
+    return var_decl_ext(arena, rest, tok, tags, false, false);
 }
 
 static Node *var_decl(Arena *arena, Token **rest, Token *tok)
@@ -1844,15 +1958,24 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 }
 
 // proc_def = "proc" ident "(" ")" (":" ident)? compound_stmt
-static Proc *proc_def(Arena *arena, Token **rest, Token *tok, Tag *tags)
+static Proc *proc_def_ext(
+    Arena  *arena,
+    Token **rest,
+    Token  *tok,
+    Tag    *tags,
+    bool    is_extern,
+    bool    is_header_extern
+)
 {
     Span proc_sp = tok_span(tok);
     tok          = expect_punct(tok, "proc");
 
-    Proc *fn = arena_push_array(arena, Proc, 1);
-    fn->tags = tags;
-    fn->name = consume_ident(&tok, tok);
-    fn->span = proc_sp;
+    Proc *fn             = arena_push_array(arena, Proc, 1);
+    fn->tags             = tags;
+    fn->is_extern        = is_extern;
+    fn->is_header_extern = is_header_extern;
+    fn->name             = consume_ident(&tok, tok);
+    fn->span             = proc_sp;
 
     tok = expect_punct(tok, "(");
 
@@ -1863,6 +1986,22 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok, Tag *tags)
     {
         for (;;)
         {
+            if (equal(tok, "..."))
+            {
+                if (!is_extern)
+                {
+                    diag_error(
+                        DIAG_PARSE,
+                        tok_span(tok),
+                        "variadic '...' parameters are only allowed on extern "
+                        "procedures"
+                    );
+                }
+                fn->is_variadic = true;
+                tok             = tok->next;
+                break;
+            }
+
             Span psp      = tok_span(tok);
             Str  pnm      = consume_ident(&tok, tok);
             tok           = expect_punct(tok, ":");
@@ -1893,6 +2032,12 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok, Tag *tags)
         ret_sp            = fn->ret_type_expr->span;
     }
 
+    if (is_extern)
+    {
+        *rest = expect_punct(tok, ";");
+        return fn;
+    }
+
     if (str_eq_cstr(fn->name, "main"))
     {
         bool main_ret_ok = fn->ret_type_expr != nullptr &&
@@ -1920,16 +2065,41 @@ static Proc *proc_def(Arena *arena, Token **rest, Token *tok, Tag *tags)
     return fn;
 }
 
-// tag = "#" ident (string | number)?
-// struct_decl = "struct" ident "{" (ident ":" type_expr ";")* "}"
-static StructDecl *
-struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
+static Proc *proc_def(Arena *arena, Token **rest, Token *tok, Tag *tags)
 {
-    Span start_sp   = tok_span(tok);
-    tok             = expect_punct(tok, "struct");
+    return proc_def_ext(arena, rest, tok, tags, false, false);
+}
+
+// struct_decl = ("struct" | "union") ident (";" | "{" field* "}")
+static StructDecl *struct_decl_ext(
+    Arena  *arena,
+    Token **rest,
+    Token  *tok,
+    Tag    *tags,
+    bool    is_header_extern
+)
+{
+    Span start_sp = tok_span(tok);
+    bool is_union = equal(tok, "union");
+    tok           = expect_punct(tok, is_union ? "union" : "struct");
+
     Token *name_tok = tok;
     Str    name     = consume_ident(&tok, tok);
-    tok             = expect_punct(tok, "{");
+
+    if (!is_union && equal(tok, ";"))
+    {
+        tok                  = tok->next;
+        StructDecl *sd       = arena_push_array(arena, StructDecl, 1);
+        sd->tags             = tags;
+        sd->is_opaque        = true;
+        sd->is_header_extern = is_header_extern;
+        sd->name             = name;
+        sd->span             = span_join(start_sp, tok_span(name_tok));
+        *rest                = tok;
+        return sd;
+    }
+
+    tok = expect_punct(tok, "{");
 
     FieldDecl  fhead = {};
     FieldDecl *fcur  = &fhead;
@@ -1945,7 +2115,7 @@ struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
             );
         }
 
-        Visibility fvis = VIS_PRIVATE;
+        Visibility fvis = is_header_extern ? VIS_PUB : VIS_PRIVATE;
         if ((equal(tok, "pub") || equal(tok, "pkg")) &&
             tok->next->kind == TK_IDENT && equal(tok->next->next, ":"))
         {
@@ -1969,13 +2139,21 @@ struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 
     tok = expect_punct(tok, "}");
 
-    StructDecl *sd = arena_push_array(arena, StructDecl, 1);
-    sd->tags       = tags;
-    sd->name       = name;
-    sd->fields     = fhead.next;
-    sd->span       = span_join(start_sp, tok_span(name_tok));
-    *rest          = tok;
+    StructDecl *sd       = arena_push_array(arena, StructDecl, 1);
+    sd->tags             = tags;
+    sd->is_union         = is_union;
+    sd->is_header_extern = is_header_extern;
+    sd->name             = name;
+    sd->fields           = fhead.next;
+    sd->span             = span_join(start_sp, tok_span(name_tok));
+    *rest                = tok;
     return sd;
+}
+
+static StructDecl *
+struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
+{
+    return struct_decl_ext(arena, rest, tok, tags, false);
 }
 
 // enum_decl = "enum" ident (":" type_expr)?
@@ -2251,6 +2429,12 @@ Program parse(Arena *arena, Token *tok)
 {
     g_no_struct_lit = false;
 
+    ExternHeader  ehhead = {};
+    ExternHeader *ehcur  = &ehhead;
+
+    ExternImport  eihead = {};
+    ExternImport *eicur  = &eihead;
+
     ImportDecl  ihead = {};
     ImportDecl *icur  = &ihead;
 
@@ -2293,12 +2477,185 @@ Program parse(Arena *arena, Token *tok)
             continue;
         }
 
-        if (equal(tok, "struct"))
+        if (equal(tok, "struct") || equal(tok, "union"))
         {
             StructDecl *sd = struct_decl(arena, &tok, tok, tags);
             sd->vis        = vis;
             scur = scur->next = sd;
             continue;
+        }
+
+        if (equal(tok, "extern"))
+        {
+            Span ext_sp = tok_span(tok);
+            tok         = tok->next;
+
+            // 1. `extern import c { <errno.h>; "local.h"; }`
+            if (equal(tok, "import"))
+            {
+                tok       = tok->next;
+                Str ns_nm = consume_ident(&tok, tok);
+                tok       = expect_punct(tok, "{");
+
+                while (!equal(tok, "}"))
+                {
+                    if (tok->kind == TK_EOF)
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "expected '}' before end of file in extern import"
+                        );
+                    }
+
+                    ExternHeader *eh = arena_push_array(arena, ExternHeader, 1);
+                    eh->tags         = tags;
+                    eh->span         = tok_span(tok);
+                    tags             = nullptr;
+
+                    if (equal(tok, "<"))
+                    {
+                        eh->is_system = true;
+                        tok           = tok->next;
+                        const char *s = tok->loc;
+                        const char *e = s;
+                        while (!equal(tok, ">") && tok->kind != TK_EOF)
+                        {
+                            e   = tok->loc + tok->len;
+                            tok = tok->next;
+                        }
+                        tok      = expect_punct(tok, ">");
+                        eh->path = str_from_parts(s, (usize)(e - s));
+                    }
+                    else if (tok->kind == TK_STR)
+                    {
+                        eh->is_system = false;
+                        eh->path      = tok->str;
+                        tok           = tok->next;
+                    }
+                    else
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "expected '<header.h>' or '\"header.h\"' in extern "
+                            "import"
+                        );
+                    }
+
+                    tok   = expect_punct(tok, ";");
+                    ehcur = ehcur->next = eh;
+                }
+                tok = expect_punct(tok, "}");
+
+                ExternImport *ei = arena_push_array(arena, ExternImport, 1);
+                ei->vis          = vis;
+                ei->ns_name      = ns_nm;
+                ei->span         = ext_sp;
+                eicur = eicur->next = ei;
+                continue;
+            }
+
+            // 2. Header-backed `extern <stdio.h> { ... }` or `extern "foo.h" {
+            // ... }`
+            if (equal(tok, "<") || tok->kind == TK_STR)
+            {
+                ExternHeader *eh = arena_push_array(arena, ExternHeader, 1);
+                eh->tags         = tags;
+                eh->span         = tok_span(tok);
+
+                if (equal(tok, "<"))
+                {
+                    eh->is_system = true;
+                    tok           = tok->next;
+                    const char *s = tok->loc;
+                    const char *e = s;
+                    while (!equal(tok, ">") && tok->kind != TK_EOF)
+                    {
+                        e   = tok->loc + tok->len;
+                        tok = tok->next;
+                    }
+                    tok      = expect_punct(tok, ">");
+                    eh->path = str_from_parts(s, (usize)(e - s));
+                }
+                else
+                {
+                    eh->is_system = false;
+                    eh->path      = tok->str;
+                    tok           = tok->next;
+                }
+                ehcur = ehcur->next = eh;
+
+                tok = expect_punct(tok, "{");
+                while (!equal(tok, "}"))
+                {
+                    if (tok->kind == TK_EOF)
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "expected '}' before end of file in extern block"
+                        );
+                    }
+                    Tag *mtags = parse_tags(arena, &tok, tok);
+                    if (equal(tok, "proc"))
+                    {
+                        Proc *fn =
+                            proc_def_ext(arena, &tok, tok, mtags, true, true);
+                        fn->vis = vis;
+                        pcur = pcur->next = fn;
+                    }
+                    else if (equal(tok, "struct") || equal(tok, "union"))
+                    {
+                        StructDecl *sd =
+                            struct_decl_ext(arena, &tok, tok, mtags, true);
+                        sd->vis = vis;
+                        scur = scur->next = sd;
+                    }
+                    else if (equal(tok, "const") || equal(tok, "mut"))
+                    {
+                        Node *g =
+                            var_decl_ext(arena, &tok, tok, mtags, true, true);
+                        g->vis = vis;
+                        gcur = gcur->next = g;
+                    }
+                    else
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "expected 'proc', 'struct', 'union', 'const', or "
+                            "'mut' inside extern block"
+                        );
+                    }
+                }
+                tok = expect_punct(tok, "}");
+                continue;
+            }
+
+            // 3. Headerless `extern proc ...;` / `extern mut ...;` / `extern
+            // const ...;`
+            if (equal(tok, "proc"))
+            {
+                Proc *fn = proc_def_ext(arena, &tok, tok, tags, true, false);
+                fn->vis  = vis;
+                pcur = pcur->next = fn;
+                continue;
+            }
+            if (equal(tok, "const") || equal(tok, "mut"))
+            {
+                Node *g = var_decl_ext(arena, &tok, tok, tags, true, false);
+                g->vis  = vis;
+                gcur = gcur->next = g;
+                continue;
+            }
+
+            diag_error(
+                DIAG_PARSE,
+                tok_span(tok),
+                "expected '<header>', '\"header\"', 'import', 'proc', 'const', "
+                "or 'mut' after 'extern'"
+            );
         }
 
         if (equal(tok, "enum"))
@@ -2387,11 +2744,13 @@ Program parse(Arena *arena, Token *tok)
     }
 
     return (Program){
-        .imports = ihead.next,
-        .aliases = ahead.next,
-        .enums   = ehead.next,
-        .structs = shead.next,
-        .globals = ghead.next,
-        .procs   = phead.next,
+        .extern_headers = ehhead.next,
+        .extern_imports = eihead.next,
+        .imports        = ihead.next,
+        .aliases        = ahead.next,
+        .enums          = ehead.next,
+        .structs        = shead.next,
+        .globals        = ghead.next,
+        .procs          = phead.next,
     };
 }

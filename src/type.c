@@ -58,7 +58,9 @@ usize ty_size(const Type *ty)
             return sizeof(usize);
         case TY_CSTR:
         case TY_PTR:
+        case TY_MPTR:
         case TY_REF:
+        case TY_FN:
             return sizeof(void *);
         case TY_ENUM:
             return ty_size(ty->base);
@@ -69,6 +71,10 @@ usize ty_size(const Type *ty)
             return sizeof(void *) + sizeof(usize);
         case TY_STRUCT:
             {
+                if (ty->is_opaque)
+                {
+                    return 0;
+                }
                 usize struct_align = ty_align(ty);
                 if (struct_align == 0)
                 {
@@ -91,6 +97,29 @@ usize ty_size(const Type *ty)
                     offset = align_up(offset, fa) + fs;
                 }
                 return align_up(offset, struct_align);
+            }
+        case TY_UNION:
+            {
+                usize ualign = ty_align(ty);
+                if (ualign == 0)
+                {
+                    return 0;
+                }
+                usize max_sz = 1;
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    usize fs = ty_size(sf->ty);
+                    if (fs == 0)
+                    {
+                        return 0;
+                    }
+                    if (fs > max_sz)
+                    {
+                        max_sz = fs;
+                    }
+                }
+                return align_up(max_sz, ualign);
             }
         default:
             return 0;
@@ -130,7 +159,9 @@ usize ty_align(const Type *ty)
             return alignof(usize);
         case TY_CSTR:
         case TY_PTR:
+        case TY_MPTR:
         case TY_REF:
+        case TY_FN:
             return alignof(void *);
         case TY_STR:
         case TY_SLICE:
@@ -141,7 +172,12 @@ usize ty_align(const Type *ty)
         case TY_ARRAY:
             return ty_align(ty->base);
         case TY_STRUCT:
+        case TY_UNION:
             {
+                if (ty->is_opaque)
+                {
+                    return 0;
+                }
                 usize max_a = 1;
                 for (const StructField *sf = ty->fields; sf != nullptr;
                      sf                    = sf->next)
@@ -258,12 +294,17 @@ const char *ty_name(const Type *ty)
         case TY_NULL:
             return "nullptr";
         case TY_PTR:
+        case TY_MPTR:
         case TY_REF:
         case TY_ARRAY:
         case TY_SLICE:
         case TY_STRUCT:
+        case TY_UNION:
         case TY_ENUM:
+        case TY_FN:
             return ty->name != nullptr ? ty->name : "<type>";
+        case TY_C_RAW:
+            return "<c_expr>";
 
         case TY_ERROR:
             return "<error>";
@@ -276,7 +317,14 @@ static Type *
 ty_make_indirection(Arena *arena, TypeKind kind, Type *base, bool is_mut)
 {
     StrBuilder sb = sb_init(arena);
-    sb_append_char(&sb, kind == TY_PTR ? '*' : '&');
+    if (kind == TY_MPTR)
+    {
+        sb_append_cstr(&sb, "[*]");
+    }
+    else
+    {
+        sb_append_char(&sb, kind == TY_PTR ? '*' : '&');
+    }
     if (is_mut)
     {
         sb_append_cstr(&sb, "mut ");
@@ -297,6 +345,11 @@ Type *ty_make_ptr(Arena *arena, Type *base, bool is_mut)
     return ty_make_indirection(arena, TY_PTR, base, is_mut);
 }
 
+Type *ty_make_mptr(Arena *arena, Type *base, bool is_mut)
+{
+    return ty_make_indirection(arena, TY_MPTR, base, is_mut);
+}
+
 Type *ty_make_ref(Arena *arena, Type *base, bool is_mut)
 {
     return ty_make_indirection(arena, TY_REF, base, is_mut);
@@ -314,6 +367,57 @@ Type *ty_make_struct(Arena *arena, Str name)
     Type *ty = arena_push(arena, Type);
     ty->kind = TY_STRUCT;
     ty->name = copy_str_cstr(arena, name);
+    return ty;
+}
+
+Type *ty_make_union(Arena *arena, Str name)
+{
+    Type *ty = arena_push(arena, Type);
+    ty->kind = TY_UNION;
+    ty->name = copy_str_cstr(arena, name);
+    return ty;
+}
+
+Type *ty_make_fn(
+    Arena    *arena,
+    TypeList *params,
+    Type     *ret,
+    bool      is_variadic,
+    u32       type_id
+)
+{
+    StrBuilder nb = sb_init(arena);
+    sb_append_cstr(&nb, "proc(");
+    for (const TypeList *p = params; p != nullptr; p = p->next)
+    {
+        if (p != params)
+        {
+            sb_append_cstr(&nb, ", ");
+        }
+        sb_append_cstr(&nb, ty_name(p->ty));
+    }
+    if (is_variadic)
+    {
+        if (params != nullptr)
+        {
+            sb_append_cstr(&nb, ", ");
+        }
+        sb_append_cstr(&nb, "...");
+    }
+    sb_append_cstr(&nb, "): ");
+    sb_append_cstr(&nb, ty_name(ret));
+
+    StrBuilder cb = sb_init(arena);
+    sb_append_fmt(&cb, "tnc_fn_%u", type_id);
+
+    Type *ty        = arena_push(arena, Type);
+    ty->kind        = TY_FN;
+    ty->params      = params;
+    ty->base        = ret;
+    ty->is_variadic = is_variadic;
+    ty->type_id     = type_id;
+    ty->name        = sb_to_cstr(&nb, arena);
+    ty->c_name      = sb_to_cstr(&cb, arena);
     return ty;
 }
 
@@ -366,10 +470,11 @@ Type *ty_make_slice(Arena *arena, Type *elem, bool is_mut, u32 type_id)
 
 const StructField *ty_find_field(const Type *ty, Str name)
 {
-    if (ty == nullptr || ty->kind != TY_STRUCT)
+    if (ty == nullptr || (ty->kind != TY_STRUCT && ty->kind != TY_UNION))
     {
         return nullptr;
     }
+
     for (const StructField *f = ty->fields; f != nullptr; f = f->next)
     {
         if (str_eq(f->name, name))
@@ -406,7 +511,7 @@ Type *ty_from_name(Str name)
     {
         return &ty_bool;
     }
-    if (str_eq_cstr(name, "char"))
+    if (str_eq_cstr(name, "char") || str_eq_cstr(name, "c_char"))
     {
         return &ty_char;
     }
@@ -414,7 +519,7 @@ Type *ty_from_name(Str name)
     {
         return &ty_i8;
     }
-    if (str_eq_cstr(name, "i16"))
+    if (str_eq_cstr(name, "i16") || str_eq_cstr(name, "c_short"))
     {
         return &ty_i16;
     }
@@ -426,7 +531,7 @@ Type *ty_from_name(Str name)
     {
         return &ty_i64;
     }
-    if (str_eq_cstr(name, "isize"))
+    if (str_eq_cstr(name, "isize") || str_eq_cstr(name, "c_long"))
     {
         return &ty_isize;
     }
@@ -434,11 +539,11 @@ Type *ty_from_name(Str name)
     {
         return &ty_u8;
     }
-    if (str_eq_cstr(name, "u16"))
+    if (str_eq_cstr(name, "u16") || str_eq_cstr(name, "c_ushort"))
     {
         return &ty_u16;
     }
-    if (str_eq_cstr(name, "u32"))
+    if (str_eq_cstr(name, "u32") || str_eq_cstr(name, "c_uint"))
     {
         return &ty_u32;
     }
@@ -446,7 +551,7 @@ Type *ty_from_name(Str name)
     {
         return &ty_u64;
     }
-    if (str_eq_cstr(name, "usize"))
+    if (str_eq_cstr(name, "usize") || str_eq_cstr(name, "c_ulong"))
     {
         return &ty_usize;
     }

@@ -85,9 +85,10 @@ static bool is_ident_cont(char ch)
 static bool is_keyword(const Token *tok)
 {
     static const char *const KEYWORDS[] = {
-        "proc", "return", "true",  "false",    "and",    "or",    "nullptr",
-        "let",  "mut",    "const", "if",       "else",   "while", "loop",
-        "for",  "switch", "break", "continue", "struct", "enum",  "type",
+        "proc",    "return", "true", "false",  "and",    "or",
+        "nullptr", "let",    "mut",  "const",  "if",     "else",
+        "while",   "loop",   "for",  "switch", "break",  "continue",
+        "struct",  "union",  "enum", "type",   "extern",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
@@ -429,6 +430,7 @@ static int read_punct_len(const char *p)
         "<<=",
         ">>=",
         "..=",
+        "...",
     };
 
     for (usize i = 0; i < sizeof(MULTI3) / sizeof(MULTI3[0]); i++)
