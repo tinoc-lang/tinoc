@@ -76,6 +76,7 @@ typedef enum
     ND_CASE,      // val1, val2 => stmt / else => stmt
     ND_BREAK,     // break;
     ND_CONTINUE,  // continue;
+    ND_DEFER,     // defer stmt; | defer { ... }
 } NodeKind;
 
 typedef enum

@@ -293,6 +293,34 @@ run_diag_test "habit_fn" "fn main(): c_int { return 0; }" "use 'proc' instead of
 run_diag_test "mut_param" "proc f(a: i32): i32 { a = 2; return a; } proc main(): c_int { return f(1); }" "parameters are immutable"
 run_diag_test "cast_help" "proc main(): c_int { let n: usize = 5; let x: i32 = n; return x; }" "@cast(i32, ...)"
 
+# === defer tests ===
+run_pass_test "tests/defer_test.tnc" 0
+run_diag_test "defer_return" "proc main(): i32 { defer { return 1; } return 0; }" "'return' is not allowed inside 'defer'"
+run_diag_test "defer_break" "proc main(): i32 { loop { defer { break; } break; } return 0; }" "'break' outside of loop"
+run_diag_test "defer_continue" "proc main(): i32 { loop { defer { continue; } break; } return 0; }" "cannot 'continue' out of a 'defer' block"
+
+# === formatter idempotency tests ===
+run_fmt_test() {
+    name="$1"
+    src="$2"
+    style="$3"
+    fmt_out="$TMP_DIR/fmt_${name}_${style}.tnc"
+
+    if "$TINOC" fmt --style="$style" --stdin < "$src" > "$fmt_out" 2> "$TMP_DIR/fmt_${name}.err" &&
+        "$TINOC" fmt --style="$style" --stdin --check < "$fmt_out" > /dev/null 2>> "$TMP_DIR/fmt_${name}.err"; then
+        printf "  %s✓%s %-34s %s%s ok%s\n" "$C_GREEN" "$C_RESET" "fmt:$name" "$C_DIM" "$style" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s%s failed%s\n" "$C_RED" "$C_RESET" "fmt:$name" "$C_DIM" "$style" "$C_RESET"
+        cat "$TMP_DIR/fmt_${name}.err" >&2
+        failed=$((failed + 1))
+    fi
+}
+
+run_fmt_test "defer_modern" "tests/defer_test.tnc" "modern"
+run_fmt_test "defer_classic" "tests/defer_test.tnc" "classic"
+run_fmt_test "std_string_modern" "std/string.tnc" "modern"
+
 total=$((passed + failed))
 printf "%s\n" "$RULE"
 if [ "$failed" -eq 0 ]; then

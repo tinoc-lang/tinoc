@@ -1,0 +1,72 @@
+mut g_trace: i32 = 0;
+
+proc push_digit(d: i32): void {
+    g_trace = g_trace * 10 + d;
+}
+
+// 1. LIFO order + inner block scope
+proc test_lifo_and_scope(): void {
+    g_trace = 0;
+    defer push_digit(1);
+    {
+        defer push_digit(2);
+        defer push_digit(3);
+        push_digit(4);
+    }
+    push_digit(5);
+    // Expected order: 4 -> 3 -> 2 -> 5 -> 1 => 43251
+}
+
+// 2. Return expression evaluates BEFORE defer mutates state
+proc test_return_eval_order(): i32 {
+    mut x: i32 = 10;
+    defer {
+        x = 999;
+    }
+    return x; // Must return 10, not 999
+}
+
+// 3. Only reached defers run on early return
+proc test_early_return(flag: bool): void {
+    g_trace = 0;
+    defer push_digit(1);
+    if flag {
+        return;
+    }
+    defer push_digit(2);
+}
+
+// 4. Loop break & continue only run loop-local defers
+proc test_loop_defers(): void {
+    g_trace = 0;
+    defer push_digit(9); // Must run ONCE at function exit
+    for 1..4 -> i {
+        defer push_digit(i);
+        if i == 2 {
+            continue;
+        }
+        if i == 3 {
+            break;
+        }
+    }
+    // Expected: i=1 (defer 1), i=2 (continue -> defer 2), i=3 (break -> defer 3), exit -> defer 9 => 1239
+}
+
+proc main(): i32 {
+    test_lifo_and_scope();
+    @assert(g_trace == 43251);
+
+    let r: i32 = test_return_eval_order();
+    @assert(r == 10);
+
+    test_early_return(true);
+    @assert(g_trace == 1);
+
+    test_early_return(false);
+    @assert(g_trace == 21);
+
+    test_loop_defers();
+    @assert(g_trace == 1239);
+
+    return 0;
+}

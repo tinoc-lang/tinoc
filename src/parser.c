@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -971,6 +971,22 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
         Node *node = new_node(arena, ND_CONTINUE);
         node->span = tok_span(tok);
         *rest      = expect_punct(tok->next, ";");
+        return node;
+    }
+
+    if (equal(tok, "defer"))
+    {
+        Node *node = new_node(arena, ND_DEFER);
+        node->span = tok_span(tok);
+        tok        = tok->next;
+        if (equal(tok, "{"))
+        {
+            node->body = compound_stmt(arena, rest, tok);
+        }
+        else
+        {
+            node->body = stmt(arena, rest, tok);
+        }
         return node;
     }
 

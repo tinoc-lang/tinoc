@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
-#include "sema.h"
 #include "diag.h"
 #include "map.h"
+#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -145,6 +145,7 @@ typedef struct
     LoopInfo    loop_stack[MAX_LOOP_DEPTH];
     u32         loop_depth;    // Active enclosing loop count for break/continue
     u32         switch_depth;  // Active enclosing switch count
+    u32         defer_depth;   // Active enclosing defer count (forbids escape)
     u32         next_label_id; // Counter for `goto` exit labels across switches
     StructDecl *resolved_structs_head; // Topologically sorted structs head
     StructDecl *resolved_structs_tail; // Topologically sorted structs tail
@@ -4239,6 +4240,16 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
         case ND_RETURN:
             {
+                if (ctx->defer_depth > 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'return' is not allowed inside 'defer'",
+                    };
+                    diag_emit(&d);
+                }
+
                 Type *ret_ty = ctx->cur_proc->ret_ty;
 
                 if (node->lhs == nullptr)
@@ -4670,9 +4681,36 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         .stage       = DIAG_SEMA,
                         .primary     = node->span,
                         .primary_msg = "'continue' outside of loop",
+                        .note        = ctx->defer_depth > 0
+                                           ? "cannot 'continue' out of a 'defer' block"
+                                           : nullptr,
                     };
                     diag_emit(&d);
                 }
+                break;
+            }
+
+        case ND_DEFER:
+            {
+                u32 saved_loop    = ctx->loop_depth;
+                u32 saved_switch  = ctx->switch_depth;
+                ctx->loop_depth   = 0;
+                ctx->switch_depth = 0;
+                ctx->defer_depth++;
+
+                if (node->body->kind == ND_BLOCK)
+                {
+                    analyze_stmt(ctx, scope, node->body);
+                }
+                else
+                {
+                    Scope child = scope_create(ctx->arena, scope);
+                    analyze_stmt(ctx, &child, node->body);
+                }
+
+                ctx->defer_depth--;
+                ctx->loop_depth   = saved_loop;
+                ctx->switch_depth = saved_switch;
                 break;
             }
 

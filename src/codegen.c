@@ -1091,6 +1091,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_CASE:
         case ND_BREAK:
         case ND_CONTINUE:
+        case ND_DEFER:
             {
                 break;
             }
@@ -1178,15 +1179,131 @@ static void gen_var_decl_head(
     }
 }
 
+// === defer scope stack ===
+
+enum
+{
+    MAX_DEFER_SCOPES   = 64,
+    MAX_DEFERS_PER_BLK = 64,
+};
+
+typedef struct
+{
+    const Node *items[MAX_DEFERS_PER_BLK];
+    u32         count;
+    bool        is_loop;
+} DeferScope;
+
+typedef struct
+{
+    const Proc *cur_proc;
+    DeferScope  scopes[MAX_DEFER_SCOPES];
+    u32         depth;
+    bool        next_is_loop;
+} DeferCtx;
+
+static DeferCtx g_defer = {};
+
+static void defer_reset(const Proc *fn)
+{
+    g_defer          = (DeferCtx){};
+    g_defer.cur_proc = fn;
+}
+
+static void defer_push_scope(void)
+{
+    if (g_defer.depth >= MAX_DEFER_SCOPES)
+    {
+        diag_fatal(DIAG_CODEGEN, "defer scope nesting limit exceeded");
+    }
+    DeferScope *s        = &g_defer.scopes[g_defer.depth++];
+    s->count             = 0;
+    s->is_loop           = g_defer.next_is_loop;
+    g_defer.next_is_loop = false;
+}
+
+static void defer_pop_scope(void)
+{
+    if (g_defer.depth > 0)
+    {
+        g_defer.depth--;
+    }
+}
+
+static void defer_register(const Node *body)
+{
+    if (g_defer.depth == 0)
+    {
+        return;
+    }
+    DeferScope *s = &g_defer.scopes[g_defer.depth - 1];
+    if (s->count >= MAX_DEFERS_PER_BLK)
+    {
+        diag_fatal(DIAG_CODEGEN, "too many defer statements in one block");
+    }
+    s->items[s->count++] = body;
+}
+
+static bool defer_has_any_from(u32 min_scope)
+{
+    for (u32 i = g_defer.depth; i > min_scope; i--)
+    {
+        if (g_defer.scopes[i - 1].count > 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static u32 defer_innermost_loop_scope(void)
+{
+    for (u32 i = g_defer.depth; i > 0; i--)
+    {
+        if (g_defer.scopes[i - 1].is_loop)
+        {
+            return i - 1;
+        }
+    }
+    return g_defer.depth;
+}
+
+static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
+
+static void
+defer_emit_range(StrBuilder *sb, u32 min_scope, u32 indent, u32 *tmp_id)
+{
+    for (u32 s = g_defer.depth; s > min_scope; s--)
+    {
+        const DeferScope *sc = &g_defer.scopes[s - 1];
+        for (u32 i = sc->count; i > 0; i--)
+        {
+            gen_stmt(sb, sc->items[i - 1], indent, tmp_id);
+        }
+    }
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
 static void
 gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 {
+    defer_push_scope();
+    const Node *last = nullptr;
     for (const Node *s = block->body; s != nullptr; s = s->next)
     {
         gen_stmt(sb, s, indent, tmp_id);
+        last = s;
     }
+
+    bool terminated =
+        last != nullptr && (last->kind == ND_RETURN || last->kind == ND_BREAK ||
+                            last->kind == ND_CONTINUE);
+    if (!terminated && g_defer.depth > 0)
+    {
+        defer_emit_range(sb, g_defer.depth - 1, indent, tmp_id);
+    }
+    defer_pop_scope();
 }
 
 static void
@@ -1320,6 +1437,29 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_RETURN:
             {
+                if (defer_has_any_from(0))
+                {
+                    if (node->lhs != nullptr)
+                    {
+                        u32 id = ++(*tmp_id);
+                        sb_append_indent(sb, indent);
+                        gen_c_type(sb, g_defer.cur_proc->ret_ty);
+                        sb_append_fmt(sb, " _tnc_ret_%u = ", id);
+                        gen_expr_top(sb, node->lhs);
+                        sb_append_cstr(sb, ";\n");
+                        defer_emit_range(sb, 0, indent, tmp_id);
+                        sb_append_indent(sb, indent);
+                        sb_append_fmt(sb, "return _tnc_ret_%u;\n", id);
+                    }
+                    else
+                    {
+                        defer_emit_range(sb, 0, indent, tmp_id);
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "return;\n");
+                    }
+                    return;
+                }
+
                 sb_append_indent(sb, indent);
                 if (node->lhs != nullptr)
                 {
@@ -1404,6 +1544,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
+                g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
@@ -1416,6 +1557,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_cstr(sb, "for (;;)\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
+                g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
@@ -1442,6 +1584,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_cstr(sb, ")\n");
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
+                g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
@@ -1540,6 +1683,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     sb_append_fmt(sb, " = _tnc_it_%u;\n", id);
                 }
 
+                g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 2, tmp_id);
 
                 sb_append_indent(sb, indent + 1);
@@ -1620,6 +1764,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     }
                 }
 
+                g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 2, tmp_id);
 
                 sb_append_indent(sb, indent + 1);
@@ -1683,6 +1828,11 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_BREAK:
             {
+                u32 loop_scope = defer_innermost_loop_scope();
+                if (loop_scope < g_defer.depth)
+                {
+                    defer_emit_range(sb, loop_scope, indent, tmp_id);
+                }
                 sb_append_indent(sb, indent);
                 if (node->break_label_id != 0)
                 {
@@ -1700,8 +1850,18 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_CONTINUE:
             {
+                u32 loop_scope = defer_innermost_loop_scope();
+                if (loop_scope < g_defer.depth)
+                {
+                    defer_emit_range(sb, loop_scope, indent, tmp_id);
+                }
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "continue;\n");
+                return;
+            }
+        case ND_DEFER:
+            {
+                defer_register(node->body);
                 return;
             }
         default:
@@ -1776,6 +1936,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 static void gen_proc(StrBuilder *sb, const Proc *fn)
 {
     u32 tmp_id = 0;
+    defer_reset(fn);
     gen_proc_sig(sb, fn);
     sb_append_cstr(sb, "\n{\n");
     if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)

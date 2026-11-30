@@ -1,0 +1,105 @@
+// Tinoc Syntax Spec: Error Handling (E!T, try, catch) & defer / errdefer
+
+// Error enums are marked with `: error`.
+// Compiler starts discriminants at 1 (0 is reserved for OK in E!void).
+enum IoError : error {
+    NotFound,
+    PermissionDenied,
+    UnexpectedEof,
+}
+
+extern <stdlib.h> {
+    proc malloc(size: usize): *mut void;
+    proc free(ptr: *mut void): void;
+}
+
+// 1. Returning ok vs err from E!T
+proc open_mock(id: i32): IoError!i32 {
+    if id < 0 {
+        return .NotFound;
+    }
+    if id == 0 {
+        return .PermissionDenied;
+    }
+    return id * 10;
+}
+
+// 2. Fallible void procedure (E!void — lowers to a single integer in C23)
+proc validate(id: i32): IoError!void {
+    if id < 0 {
+        return .NotFound;
+    }
+    return; // implicit ok
+}
+
+// Helper for single-expression `catch -> e fallback_expr`
+proc fallback_for(err: IoError): i32 {
+    switch err {
+        .NotFound => return -1,
+        .PermissionDenied => return -2,
+        .UnexpectedEof => return -3,
+    }
+}
+
+// 3. try propagation + defer + errdefer (strict LIFO order)
+proc load_buffer(id: i32): IoError!*mut void {
+    let mem: *mut void = malloc(64);
+    // Runs ONLY if a later `try` or `return .Err` exits with an error.
+    // On success, ownership transfers to the caller.
+    errdefer free(mem);
+
+    let handle: i32 = try open_mock(id);
+    defer {
+        // Always runs on scope exit (both ok and err)
+        let _closed: i32 = handle;
+    }
+
+    try validate(id);
+    return mem;
+}
+
+// 4. errdefer with error capture + @error_name(e)
+proc traced_load(id: i32): IoError!i32 {
+    errdefer -> err {
+        let _name: str = @error_name(err);
+    }
+
+    let val: i32 = try open_mock(id);
+    return val;
+}
+
+// 5. All catch forms + mandatory error handling
+proc main(): i32 {
+    // (a) Inline fallback value
+    let a: i32 = open_mock(-1) catch 99;
+
+    // (b) Inline fallback expression with error capture
+    let b: i32 = open_mock(0) catch -> e fallback_for(e);
+
+    // (c) Multi-statement catch block with capture (diverges on error)
+    let c: i32 = open_mock(2) catch -> e {
+        let _msg: str = @error_name(e);
+        switch e {
+            .NotFound => return 1,
+            .PermissionDenied => return 2,
+            .UnexpectedEof => return 3,
+        }
+    };
+
+    // (d) Multi-statement catch block without capture
+    let buf: *mut void = load_buffer(5) catch {
+        return 4;
+    };
+    defer free(buf);
+
+    // (e) Handling E!void — bare `validate(-1);` is a compile error!
+    validate(-1) catch -> err {
+        let _name: str = @error_name(err);
+    };
+
+    // (f) Explicitly ignoring an E!void error
+    validate(-1) catch {};
+
+    let d: i32 = traced_load(3) catch 0;
+    return a + b + c + d;
+}

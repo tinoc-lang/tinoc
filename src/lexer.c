@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "lexer.h"
 #include "diag.h"
+#include "lexer.h"
 #include "str.h"
 #endif
 
@@ -88,7 +88,7 @@ static bool is_keyword(const Token *tok)
         "proc",    "return", "true", "false",  "and",   "or",
         "nullptr", "let",    "mut",  "const",  "if",    "else",
         "while",   "loop",   "for",  "switch", "break", "continue",
-        "struct",  "enum",   "type", "extern",
+        "struct",  "enum",   "type", "extern", "defer",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
