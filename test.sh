@@ -151,6 +151,7 @@ run_build_test() {
 }
 
 run_build_test "tests/c_interop/main.tnc" 0
+run_build_test "examples/std_fs.tnc" 0 -std=std
 run_build_test "examples/std_mem.tnc" 0 -std=std
 run_build_test "examples/std_string.tnc" 0 -std=std
 run_build_test "examples/std_io.tnc" 0 -std=std

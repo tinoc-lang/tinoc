@@ -1,0 +1,378 @@
+// ============================================================================
+// std.fs - File reading, writing, directories, and path helpers
+// ============================================================================
+// This module handles everyday file and directory tasks using standard C and
+// POSIX calls. File reads allocate directly inside your Arena, and path
+// helpers return slices of the original string without allocating anything.
+
+import .mem;
+import .string;
+
+#link "c"
+extern <stdio.h>
+{
+    struct FILE;
+    const SEEK_SET: c_int;
+    const SEEK_END: c_int;
+
+    proc fopen(path: c_str, mode: c_str): *mut FILE;
+    proc fclose(stream: *mut FILE): c_int;
+    proc fseek(stream: *mut FILE, offset: c_long, whence: c_int): c_int;
+    proc ftell(stream: *mut FILE): c_long;
+    proc fread(ptr: *mut void, size: usize, nmemb: usize, stream: *mut FILE): usize;
+    proc fwrite(ptr: *void, size: usize, nmemb: usize, stream: *mut FILE): usize;
+    proc remove(path: c_str): c_int;
+}
+
+#link "c"
+extern <unistd.h>
+{
+    proc access(path: c_str, mode: c_int): c_int;
+    proc rmdir(path: c_str): c_int;
+}
+
+#link "c"
+extern <sys/stat.h>
+{
+    proc mkdir(path: c_str, mode: c_uint): c_int;
+}
+
+#link "c"
+extern <dirent.h>
+{
+    struct DIR;
+    proc opendir(name: c_str): *mut DIR;
+    proc closedir(dirp: *mut DIR): c_int;
+}
+
+// Result of reading a file as a `str`.
+// When `ok` is true, `data` is also null-terminated in the Arena so `data.ptr`
+// can be passed to C APIs safely.
+pub struct ReadResult
+{
+    pub data: str;
+    pub ok: bool;
+}
+
+// Result of reading a file as raw mutable bytes.
+pub struct ReadBytesResult
+{
+    pub data: []mut u8;
+    pub ok: bool;
+}
+
+// === Existence and metadata ===
+
+// Returns true if a file or directory exists at `path`.
+pub proc exists(path: c_str): bool
+{
+    if path == nullptr
+    {
+        return false;
+    }
+    return access(path, 0) == 0;
+}
+
+// Returns true if `path` exists and is a directory.
+pub proc dir_exists(path: c_str): bool
+{
+    if path == nullptr
+    {
+        return false;
+    }
+    let d: *mut DIR = opendir(path);
+    if d == nullptr
+    {
+        return false;
+    }
+    closedir(d);
+    return true;
+}
+
+// Returns true if `path` exists and is a regular file (not a directory).
+pub proc file_exists(path: c_str): bool
+{
+    return exists(path) and !dir_exists(path);
+}
+
+// Returns the size of a file in bytes, or -1 if it cannot be opened.
+pub proc file_size(path: c_str): isize
+{
+    if path == nullptr or dir_exists(path)
+    {
+        return -1;
+    }
+
+    let f: *mut FILE = fopen(path, "rb");
+    if f == nullptr
+    {
+        return -1;
+    }
+
+    if fseek(f, 0, SEEK_END) != 0
+    {
+        fclose(f);
+        return -1;
+    }
+
+    let sz: c_long = ftell(f);
+    fclose(f);
+    if sz < 0
+    {
+        return -1;
+    }
+
+    return @cast(isize, sz);
+}
+
+// === Reading and writing files ===
+
+// Reads an entire file into `a` as a mutable byte slice.
+// Check `.ok` before using `.data`.
+pub proc read_bytes(a: &mut mem.Arena, path: c_str): ReadBytesResult
+{
+    if path == nullptr or dir_exists(path)
+    {
+        return .{};
+    }
+
+    let f: *mut FILE = fopen(path, "rb");
+    if f == nullptr
+    {
+        return .{};
+    }
+
+    if fseek(f, 0, SEEK_END) != 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    let sz: c_long = ftell(f);
+    if sz < 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    if fseek(f, 0, SEEK_SET) != 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    let len: usize = @cast(usize, sz);
+    let buf: []mut u8 = mem.arena_alloc_bytes(a, len);
+
+    mut got: usize = 0;
+    if len > 0
+    {
+        got = fread(@cast(*mut void, buf.ptr), 1, len, f);
+    }
+    fclose(f);
+
+    if got != len
+    {
+        return .{};
+    }
+
+    return .{
+        .data = buf,
+        .ok = true,
+    };
+}
+
+// Reads an entire file into `a` as a `str`.
+// Allocates one extra zero byte at the end so the buffer is C-string safe.
+pub proc read_file(a: &mut mem.Arena, path: c_str): ReadResult
+{
+    if path == nullptr or dir_exists(path)
+    {
+        return .{};
+    }
+
+    let f: *mut FILE = fopen(path, "rb");
+    if f == nullptr
+    {
+        return .{};
+    }
+
+    if fseek(f, 0, SEEK_END) != 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    let sz: c_long = ftell(f);
+    if sz < 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    if fseek(f, 0, SEEK_SET) != 0
+    {
+        fclose(f);
+        return .{};
+    }
+
+    let len: usize = @cast(usize, sz);
+    // Arena memory is zeroed, so buf[len] is automatically '\0'.
+    let buf: []mut u8 = mem.arena_alloc_bytes(a, len + 1);
+
+    mut got: usize = 0;
+    if len > 0
+    {
+        got = fread(@cast(*mut void, buf.ptr), 1, len, f);
+    }
+    fclose(f);
+
+    if got != len
+    {
+        return .{};
+    }
+
+    return .{
+        .data = @cast(str, buf[0..len]),
+        .ok = true,
+    };
+}
+
+// Writes raw bytes to `path`, creating or replacing the file.
+// Returns true if all bytes were written.
+pub proc write_bytes(path: c_str, data: []u8): bool
+{
+    if path == nullptr
+    {
+        return false;
+    }
+
+    let f: *mut FILE = fopen(path, "wb");
+    if f == nullptr
+    {
+        return false;
+    }
+
+    mut wrote: usize = 0;
+    if data.len > 0
+    {
+        wrote = fwrite(@cast(*void, data.ptr), 1, data.len, f);
+    }
+    fclose(f);
+
+    return wrote == data.len;
+}
+
+// Writes `data` to `path`, creating or replacing the file.
+pub proc write_file(path: c_str, data: str): bool
+{
+    return write_bytes(path, @cast([]u8, data));
+}
+
+// === Directories and deletion ===
+
+// Creates a directory and any missing parent directories (like `mkdir -p`).
+// Returns true if the directory exists after the call.
+pub proc mkdir_p(path: c_str): bool
+{
+    let len: usize = string.cstr_len(path);
+    if len == 0 or len >= 1024
+    {
+        return false;
+    }
+
+    mut buf: [1024]u8 = .{};
+    mem.copy(@cast(*mut void, buf.ptr), @cast(*void, path), len);
+    buf[len] = 0;
+
+    // Walk through each '/' and create parent folders one by one.
+    mut i: usize = 1;
+    while i < len
+    {
+        if buf[i] == 47 // '/'
+        {
+            buf[i] = 0;
+            mkdir(@cast(c_str, buf.ptr), 493); // 0755 permissions
+            buf[i] = 47;
+        }
+        i += 1;
+    }
+
+    mkdir(@cast(c_str, buf.ptr), 493);
+    return dir_exists(path);
+}
+
+// Deletes a file at `path`. Returns true on success.
+pub proc remove_file(path: c_str): bool
+{
+    if path == nullptr
+    {
+        return false;
+    }
+    return remove(path) == 0;
+}
+
+// Deletes an empty directory at `path`. Returns true on success.
+pub proc remove_dir(path: c_str): bool
+{
+    if path == nullptr
+    {
+        return false;
+    }
+    return rmdir(path) == 0;
+}
+
+// === Path helpers (zero allocation) ===
+
+// Returns the parent directory of `path` (for example "src/main.tnc" -> "src").
+// Returns "." if there is no '/', or "/" if it is at the root.
+pub proc path_dir(path: str): str
+{
+    let slash: isize = string.find_last_byte(path, 47); // '/'
+    if slash < 0
+    {
+        return ".";
+    }
+    if slash == 0
+    {
+        return "/";
+    }
+    return path[0..@cast(usize, slash)];
+}
+
+// Returns the file name part of `path` (for example "src/main.tnc" -> "main.tnc").
+pub proc path_base(path: str): str
+{
+    let slash: isize = string.find_last_byte(path, 47); // '/'
+    if slash < 0
+    {
+        return path;
+    }
+    let start: usize = @cast(usize, slash) + 1;
+    return path[start..path.len];
+}
+
+// Returns the file extension including the dot (for example "main.tnc" -> ".tnc").
+// Returns "" if there is no extension or for dotfiles like ".gitignore".
+pub proc path_ext(path: str): str
+{
+    let base: str = path_base(path);
+    let dot: isize = string.find_last_byte(base, 46); // '.'
+    if dot <= 0
+    {
+        return "";
+    }
+    return base[@cast(usize, dot)..base.len];
+}
+
+// Returns the file name without its extension (for example "src/main.tnc" -> "main").
+pub proc path_stem(path: str): str
+{
+    let base: str = path_base(path);
+    let dot: isize = string.find_last_byte(base, 46); // '.'
+    if dot <= 0
+    {
+        return base;
+    }
+    return base[0..@cast(usize, dot)];
+}
