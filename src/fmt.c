@@ -77,7 +77,8 @@ static bool has_same_line_comment(const char *start, const char *end)
 
 static BraceKind current_brace_kind(const Fmt *f)
 {
-    return f->brace_depth > 0 ? f->brace_stack[f->brace_depth - 1] : BRACE_BLOCK;
+    return f->brace_depth > 0 ? f->brace_stack[f->brace_depth - 1]
+                              : BRACE_BLOCK;
 }
 
 static bool is_primitive_type_tok(const Token *t)
@@ -100,8 +101,8 @@ static bool is_primitive_type_tok(const Token *t)
 
 static void fmt_newline(Fmt *f)
 {
-    while (f->sb.len > 0 &&
-           (f->sb.items[f->sb.len - 1] == ' ' || f->sb.items[f->sb.len - 1] == '\t'))
+    while (f->sb.len > 0 && (f->sb.items[f->sb.len - 1] == ' ' ||
+                             f->sb.items[f->sb.len - 1] == '\t'))
     {
         f->sb.len--;
         f->sb.items[f->sb.len] = '\0';
@@ -134,8 +135,8 @@ static void fmt_emit_raw(Fmt *f, const char *ptr, usize len)
     f->just_opened_block = false;
 }
 
-// Emits comments and preserves at most 1 intentional blank line in [start, end).
-// Returns true if at least one newline was present in the gap.
+// Emits comments and preserves at most 1 intentional blank line in [start,
+// end). Returns true if at least one newline was present in the gap.
 static bool fmt_emit_gap(
     Fmt        *f,
     const char *start,
@@ -165,7 +166,8 @@ static bool fmt_emit_gap(
                 c_end++;
             }
             const char *trim = c_end;
-            while (trim > q && (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
+            while (trim > q &&
+                   (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
             {
                 trim--;
             }
@@ -188,9 +190,10 @@ static bool fmt_emit_gap(
             }
             sb_append_char(&f->sb, ' ');
             fmt_emit_raw(f, q, (usize)(c_end - q));
-            p = c_end;
+            p                 = c_end;
             const char *after = p;
-            while (after < end && (*after == ' ' || *after == '\t' || *after == '\r'))
+            while (after < end &&
+                   (*after == ' ' || *after == '\t' || *after == '\r'))
             {
                 after++;
             }
@@ -230,7 +233,8 @@ static bool fmt_emit_gap(
                 c_end++;
             }
             const char *trim = c_end;
-            while (trim > p && (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
+            while (trim > p &&
+                   (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
             {
                 trim--;
             }
@@ -249,8 +253,8 @@ static bool fmt_emit_gap(
             fmt_ensure_indent(f, wrap_extra);
             fmt_emit_raw(f, p, (usize)(trim - p));
             fmt_newline(f);
-            p              = (c_end < end && *c_end == '\n') ? c_end + 1 : c_end;
-            saw_newline    = true;
+            p           = (c_end < end && *c_end == '\n') ? c_end + 1 : c_end;
+            saw_newline = true;
             blank_newlines = 1;
             continue;
         }
@@ -310,9 +314,10 @@ static bool is_unary_prev(const Token *prev)
     }
     if (prev->kind == TK_KEYWORD)
     {
-        return equal(prev, "return") || equal(prev, "if") || equal(prev, "while") ||
-               equal(prev, "switch") || equal(prev, "and") || equal(prev, "or") ||
-               equal(prev, "for") || equal(prev, "break") || equal(prev, "mut");
+        return equal(prev, "return") || equal(prev, "if") ||
+               equal(prev, "while") || equal(prev, "switch") ||
+               equal(prev, "and") || equal(prev, "or") || equal(prev, "for") ||
+               equal(prev, "break") || equal(prev, "mut");
     }
     if (prev->kind != TK_PUNCT)
     {
@@ -340,17 +345,19 @@ static bool is_binary_op(const Token *t)
     {
         return false;
     }
-    return equal(t, "=") || equal(t, ".=") || equal(t, "+=") || equal(t, "-=") ||
-           equal(t, "*=") || equal(t, "/=") || equal(t, "%=") || equal(t, "&=") ||
-           equal(t, "^=") || equal(t, "|=") || equal(t, "<<=") || equal(t, ">>=") ||
-           equal(t, "==") || equal(t, "!=") || equal(t, "<") || equal(t, "<=") ||
-           equal(t, ">") || equal(t, ">=") || equal(t, "+") || equal(t, "-") ||
-           equal(t, "*") || equal(t, "/") || equal(t, "%") || equal(t, "&") ||
-           equal(t, "|") || equal(t, "^") || equal(t, "<<") || equal(t, ">>") ||
-           equal(t, "=>") || equal(t, "->");
+    return equal(t, "=") || equal(t, ".=") || equal(t, "+=") ||
+           equal(t, "-=") || equal(t, "*=") || equal(t, "/=") ||
+           equal(t, "%=") || equal(t, "&=") || equal(t, "^=") ||
+           equal(t, "|=") || equal(t, "<<=") || equal(t, ">>=") ||
+           equal(t, "==") || equal(t, "!=") || equal(t, "<") ||
+           equal(t, "<=") || equal(t, ">") || equal(t, ">=") || equal(t, "+") ||
+           equal(t, "-") || equal(t, "*") || equal(t, "/") || equal(t, "%") ||
+           equal(t, "&") || equal(t, "|") || equal(t, "^") || equal(t, "<<") ||
+           equal(t, ">>") || equal(t, "=>") || equal(t, "->");
 }
 
-static bool is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
+static bool
+is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
 {
     if (tok_is(prev, "."))
     {
@@ -444,7 +451,8 @@ static bool need_space_between(
         return false;
     }
 
-    // Always put a space right after `import` (handles `import .mem;` and `import ..shared;`)
+    // Always put a space right after `import` (handles `import .mem;` and
+    // `import ..shared;`)
     if (equal(prev, "import"))
     {
         return true;
@@ -472,7 +480,8 @@ static bool need_space_between(
         return false;
     }
 
-    // Colon: `import a.b : X;` and grouped imports `time : Instant, now;` have space before `:`
+    // Colon: `import a.b : X;` and grouped imports `time : Instant, now;` have
+    // space before `:`
     if (equal(tok, ":"))
     {
         return f->in_import_stmt || current_brace_kind(f) == BRACE_IMPORT_GROUP;
@@ -484,7 +493,8 @@ static bool need_space_between(
 
     // Dot handling:
     // - `a.b`, `a.&.b`, `std.io`, `.mem` -> no space after `.`
-    // - `= .Normal`, `= .{` -> space before `.` when prev is not postfix-capable
+    // - `= .Normal`, `= .{` -> space before `.` when prev is not
+    // postfix-capable
     if (equal(prev, "."))
     {
         return false;
@@ -522,7 +532,8 @@ static bool need_space_between(
         return true;
     }
 
-    // After `]`: `[]u8`, `[16]u8`, `[]mut u8`, `[*]u8` have no space before element type
+    // After `]`: `[]u8`, `[16]u8`, `[]mut u8`, `[*]u8` have no space before
+    // element type
     if (equal(prev, "]"))
     {
         if (tok->kind == TK_IDENT || is_primitive_type_tok(tok) ||
@@ -534,14 +545,17 @@ static bool need_space_between(
         return true;
     }
 
-    // After `.*` or `.&`: space before binary ops / keywords (`.` / `[` / `(` handled above)
+    // After `.*` or `.&`: space before binary ops / keywords (`.` / `[` / `(`
+    // handled above)
     if (equal(prev, ".*") || equal(prev, ".&"))
     {
         return true;
     }
 
-    // Unary / pointer / reference prefix (`*i32`, `&mut App`, `-1`, `+1`, `[*]u8`)
-    if ((equal(prev, "*") || equal(prev, "&") || equal(prev, "-") || equal(prev, "+")) &&
+    // Unary / pointer / reference prefix (`*i32`, `&mut App`, `-1`, `+1`,
+    // `[*]u8`)
+    if ((equal(prev, "*") || equal(prev, "&") || equal(prev, "-") ||
+         equal(prev, "+")) &&
         is_unary_prev(prev2))
     {
         return false;
@@ -550,7 +564,8 @@ static bool need_space_between(
     // Binary operators always take spaces (when not unary)
     if (is_binary_op(tok))
     {
-        if ((equal(tok, "*") || equal(tok, "&") || equal(tok, "-") || equal(tok, "+")) &&
+        if ((equal(tok, "*") || equal(tok, "&") || equal(tok, "-") ||
+             equal(tok, "+")) &&
             is_unary_prev(prev))
         {
             if (equal(prev, "*") || equal(prev, "&") || equal(prev, "["))
@@ -611,13 +626,15 @@ Str tinoc_format_source(
     for (const Token *tok = tokens; tok != nullptr && tok->kind != TK_EOF;
          prev2 = prev, prev = tok, tok = tok->next)
     {
-        const char *gap_start = prev != nullptr ? (prev->loc + prev->len) : source;
-        const char *gap_end   = tok->loc;
+        const char *gap_start =
+            prev != nullptr ? (prev->loc + prev->len) : source;
+        const char *gap_end = tok->loc;
 
         bool is_rbrace = equal(tok, "}");
         bool is_lbrace = equal(tok, "{");
 
-        // Handle closing brace before emitting gap so comments inside block stay indented
+        // Handle closing brace before emitting gap so comments inside block
+        // stay indented
         if (is_rbrace)
         {
             BraceKind bk = current_brace_kind(&f);
@@ -637,7 +654,9 @@ Str tinoc_format_source(
                 continue;
             }
 
-            (void)fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, true, 0);
+            (
+                void
+            )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, true, 0);
 
             if (f.brace_depth > 0)
             {
@@ -691,12 +710,22 @@ Str tinoc_format_source(
 
         // Track extra indent for wrapped lines inside `(...)` or `[...]`
         bool is_closing_delim = equal(tok, ")") || equal(tok, "]");
-        u32  wrap_extra       = (!is_closing_delim && (f.paren_depth > 0 || f.bracket_depth > 0)) ? 1 : 0;
+        u32  wrap_extra =
+            (!is_closing_delim && (f.paren_depth > 0 || f.bracket_depth > 0))
+                 ? 1
+                 : 0;
 
-        bool saw_nl = fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, false, wrap_extra);
+        bool saw_nl = fmt_emit_gap(
+            &f,
+            gap_start,
+            gap_end,
+            prev == nullptr,
+            false,
+            wrap_extra
+        );
 
-        // Preserve intentional line breaks inside `(...)`, `[...]`, multiline struct literals,
-        // enums, and switch arms.
+        // Preserve intentional line breaks inside `(...)`, `[...]`, multiline
+        // struct literals, enums, and switch arms.
         if (saw_nl && !f.at_line_start)
         {
             bool preserve_nl = false;
@@ -806,9 +835,10 @@ Str tinoc_format_source(
                       !has_comment_between(tok->loc + 1, tok->next->loc)))
                 {
                     const char *after = tok->loc + tok->len;
-                    const char *limit = (tok->next != nullptr && tok->next->kind != TK_EOF)
-                                            ? tok->next->loc
-                                            : (source + strlen(source));
+                    const char *limit =
+                        (tok->next != nullptr && tok->next->kind != TK_EOF)
+                            ? tok->next->loc
+                            : (source + strlen(source));
                     if (!has_same_line_comment(after, limit))
                     {
                         fmt_newline(&f);
@@ -824,9 +854,8 @@ Str tinoc_format_source(
         }
 
         // System header `<stdio.h>` / `<sys/stat.h>`
-        if (equal(tok, "<") &&
-            (tok_is(prev, "extern") ||
-             current_brace_kind(&f) == BRACE_EXTERN_IMPORT))
+        if (equal(tok, "<") && (tok_is(prev, "extern") ||
+                                current_brace_kind(&f) == BRACE_EXTERN_IMPORT))
         {
             const Token *scan = tok->next;
             while (scan != nullptr && scan->kind != TK_EOF &&
@@ -884,7 +913,10 @@ Str tinoc_format_source(
             f.pending_space = true;
         }
 
-        u32 line_extra = (!is_closing_delim && (f.paren_depth > 0 || f.bracket_depth > 0)) ? 1 : 0;
+        u32 line_extra =
+            (!is_closing_delim && (f.paren_depth > 0 || f.bracket_depth > 0))
+                ? 1
+                : 0;
         fmt_ensure_indent(&f, line_extra);
         fmt_emit_raw(&f, tok->loc, (usize)tok->len);
 
@@ -901,17 +933,20 @@ Str tinoc_format_source(
             f.in_sys_header = false;
         }
 
-        // Tag `#link "m"`, `#c_struct`, `#align 16`, `#export` -> newline after tag
+        // Tag `#link "m"`, `#c_struct`, `#align 16`, `#export` -> newline after
+        // tag
         bool end_tag_line = false;
         if (tok_is(prev, "#"))
         {
             const Token *nxt = tok->next;
-            if (!(nxt != nullptr && (nxt->kind == TK_STR || nxt->kind == TK_NUM)))
+            if (!(nxt != nullptr &&
+                  (nxt->kind == TK_STR || nxt->kind == TK_NUM)))
             {
                 end_tag_line = true;
             }
         }
-        else if (tok_is(prev2, "#") && (tok->kind == TK_STR || tok->kind == TK_NUM))
+        else if (tok_is(prev2, "#") &&
+                 (tok->kind == TK_STR || tok->kind == TK_NUM))
         {
             end_tag_line = true;
         }
@@ -929,7 +964,8 @@ Str tinoc_format_source(
             }
         }
 
-        // Semicolon: end statement line (unless inside 3-clause `for` header or trailing comment)
+        // Semicolon: end statement line (unless inside 3-clause `for` header or
+        // trailing comment)
         if (equal(tok, ";"))
         {
             f.in_import_stmt = false;

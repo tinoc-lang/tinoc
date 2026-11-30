@@ -9,7 +9,8 @@ typedef enum
     CMD_CHECK,    // tinoc check [file.tnc]
     CMD_BUILD,    // tinoc build [file.tnc] [-o out]
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
-    CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check] [--stdin]
+    CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
+                  // [--stdin]
     CMD_CLEAN,    // tinoc clean
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
