@@ -1,4 +1,4 @@
-import.lib;
+import .lib;
 proc main(): c_int {
     let b = lib.Box { .open = 1, .hidden = 2 };
     return b.open;

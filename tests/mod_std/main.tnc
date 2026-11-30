@@ -1,7 +1,7 @@
 import std;
 import std {
     io;
-    math: square as sq;
+    math : square as sq;
 }
 
 proc main(): c_int {

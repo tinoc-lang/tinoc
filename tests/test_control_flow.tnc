@@ -51,7 +51,7 @@ proc main(): c_int {
 
     mut n: u32 = 16;
     mut bits: i32 = 0;
-    for; n > 0; n >>= 1 {
+    for ; n > 0; n >>= 1 {
         bits += 1;
     }
     @assert(bits == 5);

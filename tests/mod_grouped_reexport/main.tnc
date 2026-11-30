@@ -1,7 +1,7 @@
 import pkg {
     a as mod_a;
-    b: from_b;
-    facade: from_a, COMMON_BASE;
+    b : from_b;
+    facade : from_a, COMMON_BASE;
     common.*;
 }
 

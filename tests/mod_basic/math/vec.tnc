@@ -1,4 +1,4 @@
-import..shared.cfg as config;
+import ..shared.cfg as config;
 
 pub type Scalar = i32;
 

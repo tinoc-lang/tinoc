@@ -1,4 +1,4 @@
-import.math;
+import .math;
 
 pub const STD_VER: i32 = 1;
 

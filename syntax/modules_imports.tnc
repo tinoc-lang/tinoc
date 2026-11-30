@@ -5,13 +5,13 @@ import std.io;
 import math.vec;
 
 // 2. Relative Imports (`.` = current dir, `..` = parent dir)
-import.helper;
-import.sub.parser;
-import..shared.config;
+import .helper;
+import .sub.parser;
+import ..shared.config;
 
 // 3. Namespace Aliasing (`as`)
 import math.matrix as mat;
-import.code_generator as cg;
+import .code_generator as cg;
 
 // 4. Selective Symbol Extraction (`:`)
 import math.vec : Vec2, add_vec, dot_vec as dot;
@@ -23,13 +23,13 @@ import math.constants.*;
 import std {
     mem;
     fmt as f;
-    time: Instant, now;
+    time : Instant, now;
     bits.*;
 }
 
 // 7. Re-Exports (`pub import` & `pkg import`)
-pub import.helper : HelperCtx;
-pkg import.sub.parser;
+pub import .helper : HelperCtx;
+pkg import .sub.parser;
 
 // === Visibility Modifiers (P1/P2 Declarations) ===
 

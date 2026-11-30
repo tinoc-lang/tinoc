@@ -1,6 +1,6 @@
-// ============================================================================
+//
 // std.mem - Memory helpers, raw heap calls, and Arena allocator
-// ============================================================================
+//
 // This module gives you low-level memory tools and a fast bump allocator
 // called Arena. You can grab memory from the OS with `arena_create`, or pass
 // your own stack buffer with `arena_init`.

@@ -1,4 +1,4 @@
-import.common;
+import .common;
 
 const LOCAL_SEED: i32 = 5;
 

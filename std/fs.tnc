@@ -1,12 +1,12 @@
-// ============================================================================
+//
 // std.fs - File reading, writing, directories, and path helpers
-// ============================================================================
+//
 // This module handles everyday file and directory tasks using standard C and
 // POSIX calls. File reads allocate directly inside your Arena, and path
 // helpers return slices of the original string without allocating anything.
 
-import.mem;
-import.string;
+import .mem;
+import .string;
 
 #link "c"
 extern <stdio.h> {

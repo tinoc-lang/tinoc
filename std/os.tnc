@@ -1,12 +1,12 @@
-// ============================================================================
+//
 // std.os - CLI args, environment variables, processes, terminal, and clock
-// ============================================================================
+//
 // This module wraps common POSIX and C operating system calls so Tinoc
 // programs can read command-line arguments, check environment variables,
 // run child processes, detect terminal colors, and measure time.
 
-import.mem;
-import.string;
+import .mem;
+import .string;
 
 #link "c"
 extern <stdlib.h> {

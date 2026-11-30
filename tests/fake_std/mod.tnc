@@ -1,2 +1,2 @@
-pub import.io : STD_VER;
-pub import.math : square;
+pub import .io : STD_VER;
+pub import .math : square;

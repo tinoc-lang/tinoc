@@ -1,6 +1,6 @@
-// ============================================================================
+//
 // std.io - Console output and file descriptor writing
-// ============================================================================
+//
 // This module writes text, bytes, and numbers to stdout and stderr.
 // It uses the OS `write` syscall directly, so it does not allocate any memory
 // on the heap or in an Arena.

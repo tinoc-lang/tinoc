@@ -1,4 +1,4 @@
-import.lib;
+import .lib;
 proc main(): c_int {
     let b = lib.make_box(5);
     return b.hidden;

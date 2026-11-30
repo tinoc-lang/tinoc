@@ -1,7 +1,7 @@
 import math.vec;
 import math.vec : Vec2, add_vec, dot_vec as dot, make_rect, rect_area;
 import math.constants.*;
-import.shared.cfg as cfg;
+import .shared.cfg as cfg;
 
 proc private_helper(): i32 {
     return 7;

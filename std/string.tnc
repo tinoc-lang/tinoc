@@ -1,11 +1,11 @@
-// ============================================================================
+//
 // std.string - String helpers, FNV-1a hashing, and StrBuilder
-// ============================================================================
+//
 // Built-in `str` values are read-only byte slices ({ ptr, len }).
 // This module gives you everyday string tools (trim, search, compare, clone,
 // C-string conversion, hashing) and `StrBuilder` for building new strings.
 
-import.mem;
+import .mem;
 
 #link "c"
 extern <stdio.h> {
