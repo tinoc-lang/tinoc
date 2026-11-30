@@ -331,6 +331,21 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     gen_expr_opt(sb, node->args, parens, in_const);
                     return;
                 }
+                if ((node->args->ty->kind == TY_SLICE &&
+                     node->target_ty->kind == TY_STR) ||
+                    (node->args->ty->kind == TY_STR &&
+                     node->target_ty->kind == TY_SLICE))
+                {
+                    const Node *arg = node->args;
+                    sb_append_cstr(sb, "((union { ");
+                    gen_c_type(sb, arg->ty);
+                    sb_append_cstr(sb, " s; ");
+                    gen_c_type(sb, node->target_ty);
+                    sb_append_cstr(sb, " d; }){ .s = ");
+                    gen_expr_opt(sb, arg, false, in_const);
+                    sb_append_cstr(sb, " }).d");
+                    return;
+                }
                 if (parens)
                 {
                     sb_append_char(sb, '(');
@@ -666,10 +681,12 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_cstr(sb, ".data[");
                 }
                 else if (node->lhs->ty != nullptr &&
-                         node->lhs->ty->kind == TY_MPTR)
+                         (node->lhs->ty->kind == TY_MPTR ||
+                          node->lhs->ty->kind == TY_CSTR))
                 {
                     sb_append_char(sb, '[');
                 }
+
                 else
                 {
                     sb_append_cstr(sb, ".ptr[");
@@ -683,6 +700,46 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             {
                 const Type *lhs_ty = node->lhs->ty;
                 const Type *dst_ty = node->ty;
+
+                if (lhs_ty->kind == TY_STR)
+                {
+                    if (node->rhs != nullptr)
+                    {
+                        sb_append_cstr(sb, "tinoc_str_slice(");
+                        gen_expr_top(sb, node->lhs);
+                        sb_append_cstr(sb, ", ");
+                        if (node->init != nullptr)
+                        {
+                            sb_append_cstr(sb, "(size_t)(");
+                            gen_expr_top(sb, node->init);
+                            sb_append_char(sb, ')');
+                        }
+                        else
+                        {
+                            sb_append_cstr(sb, "0ULL");
+                        }
+                        sb_append_cstr(sb, ", (size_t)(");
+                        gen_expr_top(sb, node->rhs);
+                        sb_append_cstr(sb, "))");
+                        return;
+                    }
+
+                    sb_append_cstr(sb, "tinoc_str_tail(");
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ", ");
+                    if (node->init != nullptr)
+                    {
+                        sb_append_cstr(sb, "(size_t)(");
+                        gen_expr_top(sb, node->init);
+                        sb_append_char(sb, ')');
+                    }
+                    else
+                    {
+                        sb_append_cstr(sb, "0ULL");
+                    }
+                    sb_append_char(sb, ')');
+                    return;
+                }
 
                 if (lhs_ty->kind == TY_ARRAY)
                 {
@@ -1662,6 +1719,12 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
+    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    {
+        sb_append_cstr(sb, "int main(int _tnc_argc, char **_tnc_argv)");
+        return;
+    }
+
     if (fn->is_extern)
     {
         sb_append_cstr(sb, "extern ");
@@ -1715,6 +1778,17 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     u32 tmp_id = 0;
     gen_proc_sig(sb, fn);
     sb_append_cstr(sb, "\n{\n");
+    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    {
+        const Param *p0 = fn->params;
+        const Param *p1 = p0->next;
+        sb_append_cstr(sb, "    int32_t const ");
+        gen_ident(sb, p0->name);
+        sb_append_cstr(sb, " = (int32_t)_tnc_argc;\n");
+        sb_append_cstr(sb, "    const char * const * const ");
+        gen_ident(sb, p1->name);
+        sb_append_cstr(sb, " = (const char * const *)_tnc_argv;\n");
+    }
     gen_block_body(sb, fn->body, 1, &tmp_id);
     sb_append_cstr(sb, "}\n");
 }
@@ -1968,7 +2042,19 @@ Str codegen(Arena *arena, const Program *prog)
         "    return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, "
         "a.len) == 0);\n"
     );
-    sb_append_cstr(&sb, "}\n\n");
+    sb_append_cstr(&sb, "}\n");
+    sb_append_cstr(
+        &sb,
+        "[[maybe_unused]] static inline str_t tinoc_str_slice("
+        "str_t s, size_t lo, size_t hi)\n"
+        "{ return (str_t){ .ptr = s.ptr + lo, .len = hi - lo }; }\n"
+    );
+    sb_append_cstr(
+        &sb,
+        "[[maybe_unused]] static inline str_t tinoc_str_tail("
+        "str_t s, size_t lo)\n"
+        "{ return (str_t){ .ptr = s.ptr + lo, .len = s.len - lo }; }\n\n"
+    );
 
     emit_runtime_helpers(&sb, &needs);
     if (needs.need_assert)

@@ -2038,12 +2038,18 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 bool enum_cast = (src->kind == TY_ENUM && ty_is_integer(dst)) ||
                                  (ty_is_integer(src) && dst->kind == TY_ENUM);
 
+                bool str_slice_cast =
+                    (src->kind == TY_SLICE && src->base->kind == TY_U8 &&
+                     dst->kind == TY_STR) ||
+                    (src->kind == TY_STR && dst->kind == TY_SLICE &&
+                     !dst->is_mut && dst->base->kind == TY_U8);
+
                 bool ok = (src->kind != TY_VOID) &&
                           (ty_eq(src, dst) ||
                            (ty_is_numeric(src) && ty_is_numeric(dst)) ||
                            (src->kind == TY_BOOL && ty_is_integer(dst)) ||
                            (ty_is_integer(src) && dst->kind == TY_BOOL) ||
-                           ptr_cast || enum_cast);
+                           ptr_cast || enum_cast || str_slice_cast);
 
                 if (!ok)
                 {
@@ -2729,13 +2735,20 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     return node->ty;
                 }
 
+                if (obj_ty->kind == TY_CSTR)
+                {
+                    node->ty = &ty_char;
+                    return node->ty;
+                }
+
                 Diag d = {
                     .stage       = DIAG_TYPE,
                     .primary     = node->span,
                     .primary_msg = "cannot index into this type",
                     .found       = ty_name(obj_ty),
-                    .expected    = "[N]T, []T, []mut T, or str",
+                    .expected    = "[N]T, []T, []mut T, [*]T, str, or c_str",
                 };
+
                 diag_emit(&d);
             }
 
@@ -2743,14 +2756,15 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
             {
                 Type *obj_ty = analyze_expr(ctx, scope, node->lhs);
                 if (obj_ty->kind != TY_ARRAY && obj_ty->kind != TY_SLICE &&
-                    obj_ty->kind != TY_MPTR)
+                    obj_ty->kind != TY_MPTR && obj_ty->kind != TY_STR)
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
                         .primary     = node->span,
                         .primary_msg = "cannot slice this type",
                         .found       = ty_name(obj_ty),
-                        .expected    = "[N]T, []T, []mut T, [*]T, or [*]mut T",
+                        .expected    = "[N]T, []T, []mut T, [*]T, [*]mut T, "
+                                       "or str",
                     };
                     diag_emit(&d);
                 }
@@ -2798,6 +2812,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         };
                         diag_emit(&d);
                     }
+                }
+
+                if (obj_ty->kind == TY_STR)
+                {
+                    node->ty = &ty_str;
+                    return node->ty;
                 }
 
                 bool can_mut = false;
@@ -3074,6 +3094,11 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         node->ty = &ty_usize;
                         return node->ty;
                     }
+                    if (str_eq_cstr(node->name, "ptr"))
+                    {
+                        node->ty = ty_make_mptr(ctx->arena, &ty_u8, false);
+                        return node->ty;
+                    }
 
                     char title_buf[96] = {};
                     (void)snprintf(
@@ -3087,8 +3112,9 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         .title       = title_buf,
                         .primary     = node->span,
                         .primary_msg = "no such field on 'str'",
-                        .expected    = "'len'",
-                        .help = "'str' only has field 'len' (type usize)",
+                        .expected    = "'len' or 'ptr'",
+                        .help        = "'str' has fields 'len' (usize) and "
+                                       "'ptr' ([*]u8)",
                     };
                     diag_emit(&d);
                 }
@@ -5004,17 +5030,6 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         diag_emit(&d);
     }
 
-    if (is_main && fn->params != nullptr)
-    {
-        Diag d = {
-            .stage       = DIAG_SEMA,
-            .primary     = fn->params->span,
-            .primary_msg = "'main' cannot take parameters yet",
-            .fix_text    = "proc main(): c_int",
-        };
-        diag_emit(&d);
-    }
-
     Str  c_name      = STR_EMPTY;
     bool is_exported = is_main || fn->is_extern;
     for (const Tag *t = fn->tags; t != nullptr; t = t->next)
@@ -5090,6 +5105,26 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             false
         );
         check_not_opaque(p->ty, p->span, "as parameter type");
+    }
+
+    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    {
+        const Param *p0 = fn->params;
+        const Param *p1 = p0->next;
+        bool         ok = p1 != nullptr && p1->next == nullptr &&
+                  p0->ty->kind == TY_I32 && p1->ty->kind == TY_MPTR &&
+                  !p1->ty->is_mut && p1->ty->base->kind == TY_CSTR;
+        if (!ok)
+        {
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = fn->params->span,
+                .primary_msg = "invalid 'main' parameters",
+                .expected    = "proc main(): c_int or proc main(argc: c_int, "
+                               "argv: [*]c_str): c_int",
+            };
+            diag_emit(&d);
+        }
     }
 }
 

@@ -1,0 +1,48 @@
+proc main(argc: c_int, argv: [*]c_str): c_int
+{
+    // 1. main(argc, argv) + c_str indexing
+    if argc < 1
+    {
+        return 1;
+    }
+    let prog: c_str = argv[0];
+    if prog == nullptr or prog[0] == '\0'
+    {
+        return 2;
+    }
+
+    // 2. str.ptr + str slicing
+    let s: str = "hello world";
+    let p: [*]u8 = s.ptr;
+    if p[0] != 104 or p[4] != 111
+    {
+        return 3;
+    }
+    if s[0..5] != "hello"
+    {
+        return 4;
+    }
+    if s[6..] != "world"
+    {
+        return 5;
+    }
+    if s[..5] != "hello" or s[..] != "hello world"
+    {
+        return 6;
+    }
+
+    // 3. []mut u8 / []u8 <-> str casts
+    mut buf: [4]u8 = [84, 78, 67, 33]; // "TNC!"
+    let view: str = @cast(str, buf[..]);
+    if view != "TNC!"
+    {
+        return 7;
+    }
+    let bytes: []u8 = @cast([]u8, view);
+    if bytes.len != 4 or bytes[0] != 84 or bytes[3] != 33
+    {
+        return 8;
+    }
+
+    return 0;
+}
