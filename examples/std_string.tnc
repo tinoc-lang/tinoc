@@ -1,0 +1,142 @@
+// ============================================================================
+// std.string - Guide and Runnable Example
+// ============================================================================
+// Run with:
+//   ./out/tinoc run -std=std examples/std_string.tnc
+//
+// What is std.string?
+//   Tinoc's built-in `str` is a read-only view of bytes: just a pointer and a
+//   length. Because `str` is read-only and not guaranteed to end with '\0',
+//   `std.string` gives you the tools to inspect, slice, search, hash, and
+//   build strings cleanly.
+//
+// Why is the module called `string` instead of `str`?
+//   So the module namespace does not clash with the built-in `str` type.
+//
+// Two ways to use StrBuilder:
+//   1. Arena-backed: `string.sb_init(&raw mut arena)`
+//      Fast and simple. You do not need to free the builder because the arena
+//      owns the memory.
+//   2. Heap-backed: `string.sb_init(nullptr)`
+//      Uses C `realloc` / `free`. Call `string.sb_free(&mut sb)` when done.
+// ============================================================================
+
+import std.mem;
+import std.string;
+
+proc main(): c_int
+{
+    mut arena: mem.Arena = mem.arena_create(mem.kb(8));
+
+    // ------------------------------------------------------------------------
+    // 1. Converting between `c_str` and `str`
+    // ------------------------------------------------------------------------
+    // C APIs use null-terminated `c_str`.
+    // `from_cstr` wraps a `c_str` into a `str` without allocating anything.
+    // `to_cstr` copies a `str` into an arena and adds a '\0' byte at the end.
+    let raw_c: c_str = "tinoc";
+    @assert(string.cstr_len(raw_c) == 5);
+
+    let view: str = string.from_cstr(raw_c);
+    @assert(view == "tinoc");
+    @assert(string.eq_cstr(view, raw_c));
+    @assert(!string.is_empty(view));
+
+    // Slice "tin" from "tinoc" and turn it into a safe null-terminated c_str.
+    let short_c: c_str = string.to_cstr(&mut arena, view[0..3]);
+    @assert(string.cstr_len(short_c) == 3);
+    @assert(string.eq_cstr("tin", short_c));
+
+    // `clone` makes an independent copy inside your arena.
+    let copy_s: str = string.clone(&mut arena, view);
+    @assert(string.eq(copy_s, "tinoc"));
+
+    // ------------------------------------------------------------------------
+    // 2. Prefix, suffix, safe sub-slicing, and trimming
+    // ------------------------------------------------------------------------
+    // `starts_with` and `ends_with` check the edges of a string.
+    let file: str = "compiler_main.tnc";
+    @assert(string.starts_with(file, "compiler_"));
+    @assert(string.ends_with(file, ".tnc"));
+    @assert(!string.ends_with(file, ".c"));
+
+    // `sub` clamps out-of-range bounds so it never crashes on bad indices.
+    @assert(string.sub(file, 0, 8) == "compiler");
+    @assert(string.sub(file, 9, 999) == "main.tnc");
+    @assert(string.sub(file, 50, 60) == "");
+
+    // `trim_left`, `trim_right`, and `trim` strip ASCII whitespace.
+    let messy: str = "  \t hello tinoc \n ";
+    @assert(string.trim_left(messy) == "hello tinoc \n ");
+    @assert(string.trim_right(messy) == "  \t hello tinoc");
+    @assert(string.trim(messy) == "hello tinoc");
+
+    // ------------------------------------------------------------------------
+    // 3. Searching inside strings
+    // ------------------------------------------------------------------------
+    // All search helpers return `isize` and give -1 when nothing matches.
+    let path: str = "src/std/string.tnc";
+    @assert(string.find_byte(path, 47) == 3);       // first '/'
+    @assert(string.find_last_byte(path, 47) == 7);  // last '/'
+    @assert(string.find_byte(path, 63) == -1);      // '?' not present
+
+    @assert(string.find_str(path, "std") == 4);
+    @assert(string.find_str(path, "zig") == -1);
+
+    // ------------------------------------------------------------------------
+    // 4. Hashing with FNV-1a
+    // ------------------------------------------------------------------------
+    // Same text always gives the same 64-bit hash. Different text gives
+    // different hashes (useful for hash maps and symbol tables).
+    let h1: u64 = string.hash("Arena");
+    let h2: u64 = string.hash("Arena");
+    let h3: u64 = string.hash("StrBuilder");
+    @assert(h1 == h2);
+    @assert(h1 != h3);
+
+    // ------------------------------------------------------------------------
+    // 5. Building strings with an arena-backed StrBuilder
+    // ------------------------------------------------------------------------
+    // Pass `&raw mut arena` so all growth happens inside our arena.
+    mut sb: string.StrBuilder = string.sb_init(&raw mut arena);
+
+    string.sb_push_indent(&mut sb, 1);
+    string.sb_push_str(&mut sb, "let x = ");
+    string.sb_push_i64(&mut sb, -42);
+    string.sb_push_str(&mut sb, "; // count=");
+    string.sb_push_u64(&mut sb, 100);
+    string.sb_push_str(&mut sb, ", pi=");
+    string.sb_push_f64(&mut sb, 3.5);
+
+    // `sb_as_str` borrows the current buffer without copying.
+    let built: str = string.sb_as_str(&sb);
+    @assert(built == "    let x = -42; // count=100, pi=3.5");
+
+    // `sb_to_str` and `sb_to_cstr` copy out a permanent result into an arena.
+    let saved: str = string.sb_to_str(&sb, &mut arena);
+    let saved_c: c_str = string.sb_to_cstr(&sb, &mut arena);
+    @assert(saved == built);
+    @assert(string.eq_cstr(saved, saved_c));
+
+    // `sb_clear` resets length to 0 so you can reuse the same buffer.
+    string.sb_clear(&mut sb);
+    @assert(string.sb_as_str(&sb) == "");
+
+    // `sb_push_escaped_cstr` escapes quotes, backslashes, and newlines.
+    string.sb_push_escaped_cstr(&mut sb, "hi \"tinoc\"\n");
+    @assert(string.sb_as_str(&sb) == "hi \\\"tinoc\\\"\\n");
+
+    // ------------------------------------------------------------------------
+    // 6. Heap-backed StrBuilder (no Arena needed)
+    // ------------------------------------------------------------------------
+    // Pass `nullptr` if you do not have an arena handy.
+    // Remember to call `sb_free` when you are finished.
+    mut heap_sb: string.StrBuilder = string.sb_init(nullptr);
+    string.sb_push_cstr(&mut heap_sb, "heap-");
+    string.sb_push_str(&mut heap_sb, "builder");
+    @assert(string.sb_as_str(&heap_sb) == "heap-builder");
+    string.sb_free(&mut heap_sb);
+
+    mem.arena_destroy(&mut arena);
+    return 0;
+}
