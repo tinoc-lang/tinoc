@@ -1,9 +1,7 @@
-pub proc square(x: i32): i32
-{
+pub proc square(x: i32): i32 {
     return x * x;
 }
 
-pkg proc std_internal_only(): i32
-{
+pkg proc std_internal_only(): i32 {
     return 99;
 }

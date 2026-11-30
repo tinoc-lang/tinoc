@@ -1,12 +1,12 @@
-proc secret_fn(): i32 { return 1; }
+proc secret_fn(): i32 {
+    return 1;
+}
 
-pub struct Box
-{
+pub struct Box {
     pub open: i32;
     hidden: i32;
 }
 
-pub proc make_box(v: i32): Box
-{
+pub proc make_box(v: i32): Box {
     return .{ .open = v, .hidden = v * 2 };
 }

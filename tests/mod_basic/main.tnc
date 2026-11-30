@@ -1,48 +1,40 @@
 import math.vec;
 import math.vec : Vec2, add_vec, dot_vec as dot, make_rect, rect_area;
 import math.constants.*;
-import .shared.cfg as cfg;
+import.shared.cfg as cfg;
 
-proc private_helper(): i32
-{
+proc private_helper(): i32 {
     return 7;
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     let a: Vec2 = vec.make_vec2(3, 4);
     let b: vec.Vec2 = vec.Vec2 { .x = 1, .y = 2 };
 
     let sum: Vec2 = add_vec(a, b);
-    if sum.x != 4 or sum.y != 6
-    {
+    if sum.x != 4 or sum.y != 6 {
         return 1;
     }
 
-    if dot(a, b) != 11
-    {
+    if dot(a, b) != 11 {
         return 2;
     }
 
     let r = make_rect(b, sum);
-    if rect_area(&r) != 12
-    {
+    if rect_area(&r) != 12 {
         return 3;
     }
 
-    if PI_INT != 314
-    {
+    if PI_INT != 314 {
         return 4;
     }
 
     let m: cfg.Mode = cfg.default_mode();
-    if m != cfg.Mode.Safe
-    {
+    if m != cfg.Mode.Safe {
         return 5;
     }
 
-    if private_helper() != 7
-    {
+    if private_helper() != 7 {
         return 6;
     }
 

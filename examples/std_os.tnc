@@ -24,8 +24,7 @@ import std.mem;
 import std.io;
 import std.os;
 
-proc main(argc: c_int, argv: [*]c_str): c_int
-{
+proc main(argc: c_int, argv: [*]c_str): c_int {
     mut arena: mem.Arena = mem.arena_create(mem.kb(8));
 
     // ------------------------------------------------------------------------
@@ -70,7 +69,6 @@ proc main(argc: c_int, argv: [*]c_str): c_int
     let cwd: str = os.realpath_str(&mut arena, ".");
     @assert(cwd.len > 0);
     @assert(cwd[0] == 47); // starts with '/'
-
     io.print("cwd      = ");
     io.println(cwd);
 

@@ -1,13 +1,10 @@
 import helper;
 
-proc main(): c_int
-{
-    if helper.add(10, 20) != 30
-    {
+proc main(): c_int {
+    if helper.add(10, 20) != 30 {
         return 1;
     }
-    if helper.HELPER_CONST != 100
-    {
+    if helper.HELPER_CONST != 100 {
         return 2;
     }
     return 0;

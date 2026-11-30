@@ -1,2 +1,4 @@
 import std;
-proc main(): c_int { return std.STD_VER; }
+proc main(): c_int {
+    return std.STD_VER;
+}

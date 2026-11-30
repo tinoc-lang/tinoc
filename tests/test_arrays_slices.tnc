@@ -1,36 +1,29 @@
 const N: usize = 4;
 
-struct Point
-{
+struct Point {
     x: i32;
     y: i32;
 }
 
-proc sum_slice(xs: []i32): i32
-{
+proc sum_slice(xs: []i32): i32 {
     mut total: i32 = 0;
-    for xs -> v
-    {
+    for xs -> v {
         total += v;
     }
     return total;
 }
 
-proc double_all(xs: []mut i32): void
-{
-    for 0..xs.len -> i
-    {
+proc double_all(xs: []mut i32): void {
+    for 0..xs.len -> i {
         xs[i] *= 2;
     }
 }
 
-proc make_arr(): [3]i32
-{
+proc make_arr(): [3]i32 {
     return [7, 8, 9];
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // 1. Fixed arrays: literal, const length, zero-init, value copy
     mut nums: [N]i32 = [10, 20, 30, 40];
     let zeros: [4]i32 = .{};
@@ -46,8 +39,7 @@ proc main(): c_int
 
     // 2. Iteration over fixed array (`for arr -> x`)
     mut arr_sum: i32 = 0;
-    for nums -> v
-    {
+    for nums -> v {
         arr_sum += v;
     }
     @assert(arr_sum == 100);

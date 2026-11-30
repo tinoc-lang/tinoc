@@ -24,8 +24,7 @@
 import std.mem;
 import std.string;
 
-proc main(): c_int
-{
+proc main(): c_int {
     mut arena: mem.Arena = mem.arena_create(mem.kb(8));
 
     // ------------------------------------------------------------------------
@@ -76,10 +75,9 @@ proc main(): c_int
     // ------------------------------------------------------------------------
     // All search helpers return `isize` and give -1 when nothing matches.
     let path: str = "src/std/string.tnc";
-    @assert(string.find_byte(path, 47) == 3);       // first '/'
-    @assert(string.find_last_byte(path, 47) == 7);  // last '/'
-    @assert(string.find_byte(path, 63) == -1);      // '?' not present
-
+    @assert(string.find_byte(path, 47) == 3); // first '/'
+    @assert(string.find_last_byte(path, 47) == 7); // last '/'
+    @assert(string.find_byte(path, 63) == -1); // '?' not present
     @assert(string.find_str(path, "std") == 4);
     @assert(string.find_str(path, "zig") == -1);
 

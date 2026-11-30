@@ -1,8 +1,7 @@
-import .math;
+import.math;
 
 pub const STD_VER: i32 = 1;
 
-pub proc compute_code(x: i32): i32
-{
+pub proc compute_code(x: i32): i32 {
     return math.square(x) + math.std_internal_only();
 }

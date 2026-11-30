@@ -6,8 +6,7 @@
 // your own stack buffer with `arena_init`.
 
 #link "c"
-extern <stdlib.h>
-{
+extern <stdlib.h> {
     proc malloc(size: usize): *mut void;
     proc realloc(ptr: *mut void, size: usize): *mut void;
     proc free(ptr: *mut void): void;
@@ -15,8 +14,7 @@ extern <stdlib.h>
 }
 
 #link "c"
-extern <string.h>
-{
+extern <string.h> {
     proc memcpy(dst: *mut void, src: *void, n: usize): *mut void;
     proc memmove(dst: *mut void, src: *void, n: usize): *mut void;
     proc memset(dst: *mut void, c: c_int, n: usize): *mut void;
@@ -24,8 +22,7 @@ extern <string.h>
 }
 
 #link "c"
-extern <unistd.h>
-{
+extern <unistd.h> {
     proc write(fd: c_int, buf: *void, count: usize): isize;
 }
 
@@ -35,8 +32,7 @@ pub const DEFAULT_ALIGN: usize = 16;
 // A linear bump allocator.
 // Allocations move `offset` forward inside one fixed buffer.
 // You do not free single items. Instead, you reset or destroy the whole arena.
-pub struct Arena
-{
+pub struct Arena {
     pub buf: [*]mut u8;
     pub cap: usize;
     pub offset: usize;
@@ -45,16 +41,14 @@ pub struct Arena
 
 // A saved position inside an Arena.
 // Use this when you need temporary memory and want to rewind it later.
-pub struct ArenaTemp
-{
+pub struct ArenaTemp {
     pub arena: *mut Arena;
     pub offset: usize;
     pub prev_offset: usize;
 }
 
 // Writes a fatal error message to stderr (fd 2) and stops the program.
-proc mem_panic(msg: str): void
-{
+proc mem_panic(msg: str): void {
     write(2, @cast(*void, msg.ptr), msg.len);
     abort();
 }
@@ -62,86 +56,70 @@ proc mem_panic(msg: str): void
 // === Size and alignment helpers ===
 
 // Converts kilobytes to bytes.
-pub proc kb(n: usize): usize
-{
+pub proc kb(n: usize): usize {
     return n * 1024;
 }
 
 // Converts megabytes to bytes.
-pub proc mb(n: usize): usize
-{
+pub proc mb(n: usize): usize {
     return n * 1024 * 1024;
 }
 
 // Converts gigabytes to bytes.
-pub proc gb(n: usize): usize
-{
+pub proc gb(n: usize): usize {
     return n * 1024 * 1024 * 1024;
 }
 
 // Returns true if `x` is a non-zero power of two (1, 2, 4, 8, 16, ...).
-pub proc is_power_of_two(x: usize): bool
-{
+pub proc is_power_of_two(x: usize): bool {
     return x != 0 and (x & (x - 1)) == 0;
 }
 
 // Rounds `value` up to the next multiple of `align`.
 // `align` must be a power of two.
-pub proc align_up(value: usize, align: usize): usize
-{
+pub proc align_up(value: usize, align: usize): usize {
     return (value + (align - 1)) & ~(align - 1);
 }
 
 // Rounds `value` down to the previous multiple of `align`.
 // `align` must be a power of two.
-pub proc align_down(value: usize, align: usize): usize
-{
+pub proc align_down(value: usize, align: usize): usize {
     return value & ~(align - 1);
 }
 
 // === Raw memory and heap helpers ===
 
 // Copies `len` bytes from `src` to `dst`. The memory areas must not overlap.
-pub proc copy(dst: *mut void, src: *void, len: usize): void
-{
-    if len > 0
-    {
+pub proc copy(dst: *mut void, src: *void, len: usize): void {
+    if len > 0 {
         memcpy(dst, src, len);
     }
 }
 
 // Copies `len` bytes from `src` to `dst`, even if the memory areas overlap.
-pub proc move_bytes(dst: *mut void, src: *void, len: usize): void
-{
-    if len > 0
-    {
+pub proc move_bytes(dst: *mut void, src: *void, len: usize): void {
+    if len > 0 {
         memmove(dst, src, len);
     }
 }
 
 // Sets `len` bytes starting at `dst` to zero.
-pub proc zero(dst: *mut void, len: usize): void
-{
-    if len > 0
-    {
+pub proc zero(dst: *mut void, len: usize): void {
+    if len > 0 {
         memset(dst, 0, len);
     }
 }
 
 // Fills `len` bytes starting at `dst` with byte value `val`.
-pub proc set(dst: *mut void, val: u8, len: usize): void
-{
-    if len > 0
-    {
+pub proc set(dst: *mut void, val: u8, len: usize): void {
+    if len > 0 {
         memset(dst, @cast(c_int, val), len);
     }
 }
 
 // Returns true if the first `len` bytes at `a` and `b` are the same.
-pub proc eql(a: *void, b: *void, len: usize): bool
-{
-    if len == 0
-    {
+pub proc eql(a: *void, b: *void, len: usize): bool {
+    if len == 0 {
         return true;
     }
     return memcmp(a, b, len) == 0;
@@ -149,26 +127,21 @@ pub proc eql(a: *void, b: *void, len: usize): bool
 
 // Allocates `size` uninitialized bytes from the C heap.
 // Returns `nullptr` if `size` is 0 or if allocation fails.
-pub proc alloc_raw(size: usize): *mut void
-{
-    if size == 0
-    {
+pub proc alloc_raw(size: usize): *mut void {
+    if size == 0 {
         return nullptr;
     }
     return malloc(size);
 }
 
 // Resizes a C heap allocation to `size` bytes.
-pub proc realloc_raw(ptr: *mut void, size: usize): *mut void
-{
+pub proc realloc_raw(ptr: *mut void, size: usize): *mut void {
     return realloc(ptr, size);
 }
 
 // Frees memory allocated with `alloc_raw` or `realloc_raw`.
-pub proc free_raw(ptr: *mut void): void
-{
-    if ptr != nullptr
-    {
+pub proc free_raw(ptr: *mut void): void {
+    if ptr != nullptr {
         free(ptr);
     }
 }
@@ -177,14 +150,11 @@ pub proc free_raw(ptr: *mut void): void
 
 // Creates a new heap-backed Arena with `cap` bytes of space.
 // Panics if the OS cannot give the requested memory.
-pub proc arena_create(cap: usize): Arena
-{
+pub proc arena_create(cap: usize): Arena {
     mut buf: [*]mut u8 = nullptr;
-    if cap > 0
-    {
+    if cap > 0 {
         let raw: *mut void = malloc(cap);
-        if raw == nullptr
-        {
+        if raw == nullptr {
             mem_panic("std.mem: arena_create out of memory\n");
         }
         buf = @cast([*]mut u8, raw);
@@ -200,8 +170,7 @@ pub proc arena_create(cap: usize): Arena
 
 // Wraps an existing mutable byte slice in an Arena without calling `malloc`.
 // Do not call `arena_destroy` on an arena made with `arena_init`.
-pub proc arena_init(backing: []mut u8): Arena
-{
+pub proc arena_init(backing: []mut u8): Arena {
     return .{
         .buf = backing.ptr,
         .cap = backing.len,
@@ -211,25 +180,21 @@ pub proc arena_init(backing: []mut u8): Arena
 }
 
 // Frees the backing buffer of a heap-backed Arena and clears its fields.
-pub proc arena_destroy(a: &mut Arena): void
-{
-    if a.&.buf != nullptr
-    {
+pub proc arena_destroy(a: &mut Arena): void {
+    if a.&.buf != nullptr {
         free(@cast(*mut void, a.&.buf));
     }
     a.& = .{};
 }
 
 // Resets the arena so all its memory can be reused from the start.
-pub proc arena_reset(a: &mut Arena): void
-{
+pub proc arena_reset(a: &mut Arena): void {
     a.&.offset = 0;
     a.&.prev_offset = 0;
 }
 
 // Returns how many unused bytes are left in the arena.
-pub proc arena_remaining(a: &Arena): usize
-{
+pub proc arena_remaining(a: &Arena): usize {
     return a.&.cap - a.&.offset;
 }
 
@@ -237,16 +202,13 @@ pub proc arena_remaining(a: &Arena): usize
 
 // Allocates `size` zeroed bytes aligned to `align`.
 // Panics if `align` is not a power of two or if the arena runs out of space.
-pub proc arena_alloc_aligned(a: &mut Arena, size: usize, align: usize): *mut void
-{
-    if !is_power_of_two(align)
-    {
+pub proc arena_alloc_aligned(a: &mut Arena, size: usize, align: usize): *mut void {
+    if !is_power_of_two(align) {
         mem_panic("std.mem: alignment must be a power of two\n");
     }
 
     let aligned: usize = align_up(a.&.offset, align);
-    if size > a.&.cap or aligned > a.&.cap - size
-    {
+    if size > a.&.cap or aligned > a.&.cap - size {
         mem_panic("std.mem: arena out of memory\n");
     }
 
@@ -254,8 +216,7 @@ pub proc arena_alloc_aligned(a: &mut Arena, size: usize, align: usize): *mut voi
     a.&.prev_offset = aligned;
     a.&.offset = aligned + size;
 
-    if size > 0
-    {
+    if size > 0 {
         zero(ptr, size);
     }
 
@@ -263,8 +224,7 @@ pub proc arena_alloc_aligned(a: &mut Arena, size: usize, align: usize): *mut voi
 }
 
 // Allocates `size` zeroed bytes with `DEFAULT_ALIGN` (16 bytes).
-pub proc arena_alloc(a: &mut Arena, size: usize): *mut void
-{
+pub proc arena_alloc(a: &mut Arena, size: usize): *mut void {
     return arena_alloc_aligned(a, size, DEFAULT_ALIGN);
 }
 
@@ -277,31 +237,25 @@ pub proc arena_realloc_aligned(
     old_size: usize,
     new_size: usize,
     align: usize
-): *mut void
-{
-    if old_ptr == nullptr or old_size == 0
-    {
+): *mut void {
+    if old_ptr == nullptr or old_size == 0 {
         return arena_alloc_aligned(a, new_size, align);
     }
 
-    if !is_power_of_two(align)
-    {
+    if !is_power_of_two(align) {
         mem_panic("std.mem: alignment must be a power of two\n");
     }
 
     let old_addr: usize = @cast(usize, old_ptr);
     let prev_addr: usize = @cast(usize, a.&.buf) + a.&.prev_offset;
 
-    if old_addr == prev_addr and (old_addr & (align - 1)) == 0
-    {
+    if old_addr == prev_addr and (old_addr & (align - 1)) == 0 {
         let base: usize = a.&.prev_offset;
-        if new_size > a.&.cap or base > a.&.cap - new_size
-        {
+        if new_size > a.&.cap or base > a.&.cap - new_size {
             mem_panic("std.mem: arena out of memory on realloc\n");
         }
 
-        if new_size > old_size
-        {
+        if new_size > old_size {
             let tail: *mut void = @cast(*mut void, old_addr + old_size);
             zero(tail, new_size - old_size);
         }
@@ -312,8 +266,7 @@ pub proc arena_realloc_aligned(
 
     let new_ptr: *mut void = arena_alloc_aligned(a, new_size, align);
     let copy_len: usize = @min(old_size, new_size);
-    if copy_len > 0
-    {
+    if copy_len > 0 {
         copy(new_ptr, @cast(*void, old_ptr), copy_len);
     }
 
@@ -321,8 +274,7 @@ pub proc arena_realloc_aligned(
 }
 
 // Allocates a zeroed mutable byte slice of length `len` from the arena.
-pub proc arena_alloc_bytes(a: &mut Arena, len: usize): []mut u8
-{
+pub proc arena_alloc_bytes(a: &mut Arena, len: usize): []mut u8 {
     let ptr: *mut void = arena_alloc_aligned(a, len, 1);
     let base: [*]mut u8 = @cast([*]mut u8, ptr);
     return base[0..len];
@@ -331,8 +283,7 @@ pub proc arena_alloc_bytes(a: &mut Arena, len: usize): []mut u8
 // === Temporary arena checkpoints ===
 
 // Saves the current arena offset so you can roll back later.
-pub proc arena_temp_begin(a: &mut Arena): ArenaTemp
-{
+pub proc arena_temp_begin(a: &mut Arena): ArenaTemp {
     return .{
         .arena = @cast(*mut Arena, a),
         .offset = a.&.offset,
@@ -341,8 +292,7 @@ pub proc arena_temp_begin(a: &mut Arena): ArenaTemp
 }
 
 // Restores the arena back to the saved checkpoint.
-pub proc arena_temp_end(t: ArenaTemp): void
-{
+pub proc arena_temp_end(t: ArenaTemp): void {
     t.arena.*.offset = t.offset;
     t.arena.*.prev_offset = t.prev_offset;
 }

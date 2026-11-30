@@ -1,22 +1,17 @@
 import std;
-import std
-{
+import std {
     io;
-    math : square as sq;
+    math: square as sq;
 }
 
-proc main(): c_int
-{
-    if std.STD_VER != 1
-    {
+proc main(): c_int {
+    if std.STD_VER != 1 {
         return 1;
     }
-    if sq(4) != 16
-    {
+    if sq(4) != 16 {
         return 2;
     }
-    if io.compute_code(3) != 108
-    {
+    if io.compute_code(3) != 108 {
         return 3;
     }
     return 0;

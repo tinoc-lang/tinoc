@@ -2,51 +2,40 @@ const CASE_TWO: i32 = 2;
 
 mut side_ticks: i32 = 0;
 
-proc tick(): void
-{
+proc tick(): void {
     side_ticks += 1;
 }
 
-proc get_limit(): i32
-{
+proc get_limit(): i32 {
     side_ticks += 1;
     return 5;
 }
 
-proc loop_returns_directly(): i32
-{
+proc loop_returns_directly(): i32 {
     mut n: i32 = 0;
-    loop
-    {
+    loop {
         n += 1;
-        if n == 7
-        {
+        if n == 7 {
             return n;
         }
     }
 }
 
-proc switch_returns_all(x: i32): i32
-{
-    switch x
-    {
+proc switch_returns_all(x: i32): i32 {
+    switch x {
         1, CASE_TWO => return 10;
         3 => {
             return 30;
-        }
-        else => return 99;
+        } else => return 99;
     }
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // 1. loop with break
     mut count: i32 = 0;
-    loop
-    {
+    loop {
         count += 1;
-        if count == 4
-        {
+        if count == 4 {
             break;
         }
     }
@@ -55,24 +44,21 @@ proc main(): c_int
 
     // 2. 3-clause for (full & omitted init)
     mut sum: i32 = 0;
-    for mut i: i32 = 0; i < 10; i += 1
-    {
+    for mut i: i32 = 0; i < 10; i += 1 {
         sum += i;
     }
     @assert(sum == 45);
 
     mut n: u32 = 16;
     mut bits: i32 = 0;
-    for ; n > 0; n >>= 1
-    {
+    for; n > 0; n >>= 1 {
         bits += 1;
     }
     @assert(bits == 5);
 
     // 3. Exclusive & inclusive range loops + literal adoption + discard capture
     mut rsum: i32 = 0;
-    for 0..10 -> i
-    {
+    for 0..10 -> i {
         rsum += i;
     }
     @assert(rsum == 45);
@@ -80,8 +66,7 @@ proc main(): c_int
     // Ensure hi expression is evaluated only once
     side_ticks = 0;
     mut once_sum: i32 = 0;
-    for 0..get_limit() -> i
-    {
+    for 0..get_limit() -> i {
         once_sum += i;
     }
     @assert(side_ticks == 1);
@@ -89,10 +74,8 @@ proc main(): c_int
 
     // Inclusive u8 range up to 255 (tests no wraparound)
     mut u8_count: u32 = 0;
-    for @cast(u8, 0)..=@cast(u8, 255) -> b
-    {
-        if b == 100
-        {
+    for @cast(u8, 0)..=@cast(u8, 255) -> b {
+        if b == 100 {
             continue;
         }
         u8_count += 1;
@@ -101,8 +84,7 @@ proc main(): c_int
 
     // Empty inclusive range
     mut empty_runs: i32 = 0;
-    for 5..=3 -> _
-    {
+    for 5..=3 -> _ {
         empty_runs += 1;
     }
     @assert(empty_runs == 0);
@@ -110,8 +92,7 @@ proc main(): c_int
     // Discard capture + str.len (usize inference)
     side_ticks = 0;
     let word: str = "Tinoc";
-    for 0..word.len -> _
-    {
+    for 0..word.len -> _ {
         tick();
     }
     @assert(side_ticks == 5);
@@ -123,10 +104,8 @@ proc main(): c_int
     @assert(switch_returns_all(9) == 99);
 
     mut sw_sum: i32 = 0;
-    for 0..10 -> i
-    {
-        switch i
-        {
+    for 0..10 -> i {
+        switch i {
             2, 4 => continue;
             7 => break;
             else => {
@@ -139,8 +118,7 @@ proc main(): c_int
 
     mut flag_res: i32 = 0;
     let flag: bool = true;
-    switch flag
-    {
+    switch flag {
         true => flag_res = 1;
         false => flag_res = 2;
     }

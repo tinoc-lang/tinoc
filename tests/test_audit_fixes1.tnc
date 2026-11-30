@@ -1,11 +1,9 @@
-proc int(union: i32): i32
-{
+proc int(union: i32): i32 {
     let default: i32 = +union;
     return default + 1;
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // Bug 1: same-type @cast on str (must not emit illegal C union cast)
     let s: str = @cast(str, "hello");
     @assert(s == "hello");

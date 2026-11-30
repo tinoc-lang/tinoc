@@ -12,20 +12,17 @@
 // ============================================================================
 
 #link "c"
-extern <stdio.h>
-{
+extern <stdio.h> {
     proc puts(s: c_str): c_int;
     proc printf(fmt: c_str, ...): c_int;
 }
 
 #link "m"
-extern <math.h>
-{
+extern <math.h> {
     proc sqrt(x: f64): f64;
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // 1. Simple C string output with `puts`
     // Because `puts` expects `c_str`, the string literal converts automatically.
     puts("Hello from Tinoc + C23!");

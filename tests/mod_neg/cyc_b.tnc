@@ -1,2 +1,4 @@
-import .cyc_a;
-pub proc b(): i32 { return cyc_a.a(); }
+import.cyc_a;
+pub proc b(): i32 {
+    return cyc_a.a();
+}

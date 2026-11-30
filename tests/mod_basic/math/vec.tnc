@@ -1,37 +1,31 @@
-import ..shared.cfg as config;
+import..shared.cfg as config;
 
 pub type Scalar = i32;
 
-pub struct Vec2
-{
+pub struct Vec2 {
     pub x: Scalar;
     pub y: Scalar;
 }
 
-pub struct Rect
-{
+pub struct Rect {
     pub min: Vec2;
     pub max: Vec2;
     cached_area: Scalar;
 }
 
-pub proc make_vec2(x: Scalar, y: Scalar): Vec2
-{
+pub proc make_vec2(x: Scalar, y: Scalar): Vec2 {
     return .{ .x = x, .y = y };
 }
 
-pub proc add_vec(a: Vec2, b: Vec2): Vec2
-{
+pub proc add_vec(a: Vec2, b: Vec2): Vec2 {
     return .{ .x = a.x + b.x, .y = a.y + b.y };
 }
 
-pub proc dot_vec(a: Vec2, b: Vec2): Scalar
-{
+pub proc dot_vec(a: Vec2, b: Vec2): Scalar {
     return (a.x * b.x + a.y * b.y) * config.SCALE_FACTOR / 2;
 }
 
-pub proc make_rect(min: Vec2, max: Vec2): Rect
-{
+pub proc make_rect(min: Vec2, max: Vec2): Rect {
     let w: Scalar = max.x - min.x;
     let h: Scalar = max.y - min.y;
     return .{
@@ -41,7 +35,6 @@ pub proc make_rect(min: Vec2, max: Vec2): Rect
     };
 }
 
-pub proc rect_area(r: &Rect): Scalar
-{
+pub proc rect_area(r: &Rect): Scalar {
     return r.&.cached_area;
 }

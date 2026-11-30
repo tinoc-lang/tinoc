@@ -1,34 +1,27 @@
-proc swap(a: &mut i32, b: &mut i32): void
-{
+proc swap(a: &mut i32, b: &mut i32): void {
     let tmp: i32 = a.&;
     a.& = b.&;
     b.& = tmp;
 }
 
-proc read_ref(r: &i32): i32
-{
+proc read_ref(r: &i32): i32 {
     return r.&;
 }
 
-proc read_ptr(p: *i32): i32
-{
-    if p == nullptr
-    {
+proc read_ptr(p: *i32): i32 {
+    if p == nullptr {
         return -1;
     }
     return p.*;
 }
 
-proc write_ptr(p: *mut i32, val: i32): void
-{
-    if p != nullptr
-    {
+proc write_ptr(p: *mut i32, val: i32): void {
+    if p != nullptr {
         p.* = val;
     }
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     mut x: i32 = 10;
     mut y: i32 = 20;
 
@@ -51,7 +44,6 @@ proc main(): c_int
     @assert(rx.& == 12);
     @assert(read_ref(rx) == 12);
     @assert(read_ref(mrx) == 12); // implicit &mut i32 -> &i32 downgrade
-
     mrx.& = 15;
     @assert(x == 15);
     mrx.& += 5;
@@ -85,7 +77,7 @@ proc main(): c_int
     pp.*.* = 77;
     @assert(y == 77);
 
-    let rrx: &&i32 .= rx;
+    let rrx: && i32 .= rx;
     @assert(rrx.&.& == 9);
 
     // Field access through dereferenced reference/pointer

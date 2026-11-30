@@ -2,70 +2,58 @@ type Byte = u8;
 type PairPtr = *mut Pair;
 type AliasVec = Vec2;
 
-enum Color
-{
+enum Color {
     Red,
     Green,
     Blue = 10,
     Alpha,
 }
 
-enum OpCode: u8
-{
+enum OpCode: u8 {
     Nop,
     Add,
     Sub,
     Halt = 255,
 }
 
-struct Vec2
-{
+struct Vec2 {
     x: f32;
     y: f32;
 }
 
-struct Rect
-{
+struct Rect {
     origin: Vec2;
     size: AliasVec;
 }
 
-struct Pair
-{
+struct Pair {
     key: i32;
     next: PairPtr;
 }
 
-struct RefBox
-{
+struct RefBox {
     target: &mut i32;
 }
 
-proc make_vec(x: f32, y: f32): Vec2
-{
+proc make_vec(x: f32, y: f32): Vec2 {
     return .{ .x = x, .y = y };
 }
 
-proc add_vec(a: Vec2, b: Vec2): Vec2
-{
+proc add_vec(a: Vec2, b: Vec2): Vec2 {
     return .{ .x = a.x + b.x, .y = a.y + b.y };
 }
 
-proc scale_vec(v: &mut Vec2, factor: f32): void
-{
+proc scale_vec(v: &mut Vec2, factor: f32): void {
     v.&.x *= factor;
     v.&.y *= factor;
 }
 
-proc default_color(): Color
-{
+proc default_color(): Color {
     return .Green;
 }
 
-proc color_code(c: Color): i32
-{
-    switch c
-    {
+proc color_code(c: Color): i32 {
+    switch c {
         .Red => return 1;
         .Green => return 2;
         .Blue, .Alpha => return 3;
@@ -73,17 +61,14 @@ proc color_code(c: Color): i32
     return 0;
 }
 
-proc is_halt(op: OpCode): bool
-{
-    switch op
-    {
+proc is_halt(op: OpCode): bool {
+    switch op {
         OpCode.Halt => return true;
         else => return false;
     }
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // 1. Explicit, contextual, partial, and zero-init struct literals
     let a = Vec2 { .x = 1.5, .y = 2.5 };
     mut b: Vec2 = .{ .x = 3.0 };

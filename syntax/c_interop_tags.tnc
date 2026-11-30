@@ -11,11 +11,9 @@
 
 // 1. Header-Backed `extern` Block (Verified via C23 static_assert + _Generic)
 #link "c"
-extern <stdio.h>
-{
+extern <stdio.h> {
     const EOF: c_int;
     struct FILE; // Opaque C type: valid only behind *FILE or *mut FILE
-
     proc puts(s: c_str): c_int;
     proc printf(fmt: c_str, ...): c_int;
 
@@ -27,18 +25,15 @@ extern <stdio.h>
 }
 
 #link "m"
-extern <math.h>
-{
+extern <math.h> {
     proc sqrt(x: f64): f64;
     proc atan2(y: f64, x: f64): f64;
 }
 
 // 2. Local Header `extern` with `#c_struct` & Public Visibility (`pub extern`)
-pub extern "native_gfx.h"
-{
+pub extern "native_gfx.h" {
     #c_struct
-    struct RawExtent
-    {
+    struct RawExtent {
         width: c_uint;
         height: c_uint;
     }
@@ -51,8 +46,7 @@ extern proc ext_fast_crc32(data: [*]u8, len: usize): u32;
 extern mut ext_global_flags: c_uint;
 
 // 4. Namespace `extern import` (For C Macros & Rapid Prototyping)
-extern import c
-{
+extern import c {
     <errno.h>;
     <stdlib.h>;
 }
@@ -62,16 +56,14 @@ extern import c
 // ============================================================================
 
 #align 16
-struct SimdVec4
-{
+struct SimdVec4 {
     x: f32;
     y: f32;
     z: f32;
     w: f32;
 }
 
-union CValue
-{
+union CValue {
     as_int: c_long;
     as_float: f64;
     as_ptr: *mut void;
@@ -80,16 +72,13 @@ union CValue
 // Non-capturing C callback type (lowers 1:1 to `int (*)(const void *, const void *)`)
 type CompareFn = proc(a: *void, b: *void): c_int;
 
-proc cmp_i32(a: *void, b: *void): c_int
-{
+proc cmp_i32(a: *void, b: *void): c_int {
     let lhs: i32 = @cast(*i32, a).*;
     let rhs: i32 = @cast(*i32, b).*;
-    if lhs < rhs
-    {
+    if lhs < rhs {
         return -1;
     }
-    if lhs > rhs
-    {
+    if lhs > rhs {
         return 1;
     }
     return 0;
@@ -101,13 +90,11 @@ proc cmp_i32(a: *void, b: *void): c_int
 
 // Unmangled C symbol: `tinoc_sum_buffer`
 #export
-proc tinoc_sum_buffer(ptr: [*]i32, len: usize): i32
-{
+proc tinoc_sum_buffer(ptr: [*]i32, len: usize): i32 {
     // Convert C multi-pointer buffer into a bounds-safe Tinoc slice
     let items: []i32 = ptr[0..len];
     mut total: i32 = 0;
-    for items -> v
-    {
+    for items -> v {
         total += v;
     }
     return total;
@@ -115,8 +102,7 @@ proc tinoc_sum_buffer(ptr: [*]i32, len: usize): i32
 
 // Custom exported C symbol name: `tnc_ffi_scale`
 #export "tnc_ffi_scale"
-proc scale_value(x: i32, factor: i32): i32
-{
+proc scale_value(x: i32, factor: i32): i32 {
     return x * factor;
 }
 
@@ -124,8 +110,7 @@ proc scale_value(x: i32, factor: i32): i32
 // Entry Point Verification
 // ============================================================================
 
-proc main(): c_int
-{
+proc main(): c_int {
     // 1. Typed header-backed C calls
     let root: f64 = sqrt(16.0);
     @assert(root == 4.0);
@@ -151,15 +136,13 @@ proc main(): c_int
     // 4. Boundary-checked `extern import c` usage (explicit target type required)
     let err: c_int = c.errno;
     let mem: *mut void = c.malloc(64);
-    if mem != nullptr
-    {
+    if mem != nullptr {
         c.free(mem);
     }
 
     // 5. Nullable opaque C pointer check
     let missing: *mut FILE = open_file("__nonexistent_tinoc_file__.bin", "rb");
-    if missing == nullptr and err >= 0
-    {
+    if missing == nullptr and err >= 0 {
         return 0;
     }
 

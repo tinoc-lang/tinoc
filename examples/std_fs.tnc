@@ -24,8 +24,7 @@ import std.mem;
 import std.fs;
 import std.io;
 
-proc main(): c_int
-{
+proc main(): c_int {
     mut arena: mem.Arena = mem.arena_create(mem.kb(16));
 
     // ------------------------------------------------------------------------

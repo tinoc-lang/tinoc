@@ -1,5 +1,4 @@
-proc main(): c_int
-{
+proc main(): c_int {
     let x: i32 = 123;
     mut y: char = 'A';
     const Z: str = "Hello";

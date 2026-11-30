@@ -8,14 +8,12 @@ const CONST_CAST: f64 = @cast(f64, 5);
 
 mut eval_count: i32 = 0;
 
-proc bump(x: i32): i32
-{
+proc bump(x: i32): i32 {
     eval_count += 1;
     return x;
 }
 
-proc main(): c_int
-{
+proc main(): c_int {
     // Compile-time prelude checks
     @assert(SIZE_I64 == 8);
     @assert(ALIGN_I32 == 4);
@@ -68,4 +66,3 @@ proc main(): c_int
 
     return 0;
 }
-

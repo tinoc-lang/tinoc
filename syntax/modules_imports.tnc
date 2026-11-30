@@ -5,13 +5,13 @@ import std.io;
 import math.vec;
 
 // 2. Relative Imports (`.` = current dir, `..` = parent dir)
-import .helper;
-import .sub.parser;
-import ..shared.config;
+import.helper;
+import.sub.parser;
+import..shared.config;
 
 // 3. Namespace Aliasing (`as`)
 import math.matrix as mat;
-import .code_generator as cg;
+import.code_generator as cg;
 
 // 4. Selective Symbol Extraction (`:`)
 import math.vec : Vec2, add_vec, dot_vec as dot;
@@ -20,17 +20,16 @@ import math.vec : Vec2, add_vec, dot_vec as dot;
 import math.constants.*;
 
 // 6. Grouped Import Block (shared prefix, Allman braces)
-import std
-{
+import std {
     mem;
     fmt as f;
-    time : Instant, now;
+    time: Instant, now;
     bits.*;
 }
 
 // 7. Re-Exports (`pub import` & `pkg import`)
-pub import .helper : HelperCtx;
-pkg import .sub.parser;
+pub import.helper : HelperCtx;
+pkg import.sub.parser;
 
 // === Visibility Modifiers (P1/P2 Declarations) ===
 
@@ -38,22 +37,19 @@ pkg import .sub.parser;
 const INTERNAL_SEED: u32 = 0x9E3779B9;
 mut s_call_count: i32 = 0;
 
-proc bump_internal(x: i32): i32
-{
+proc bump_internal(x: i32): i32 {
     s_call_count += 1;
     return x + 1;
 }
 
 // Package-visible (`pkg`: visible across all files in the same package)
-pkg enum Stage: u8
-{
+pkg enum Stage: u8 {
     Lex = 0,
     Parse = 1,
     Codegen = 2,
 }
 
-pkg proc get_default_stage(): Stage
-{
+pkg proc get_default_stage(): Stage {
     return .Parse;
 }
 
@@ -62,15 +58,13 @@ pub type Scalar = f32;
 
 pub const MAX_ITEMS: usize = 64;
 
-pub struct Rect
-{
+pub struct Rect {
     pub min: Vec2;
     pub max: Vec2;
     cached_area: Scalar; // Private field: accessible only inside this module
 }
 
-pub proc make_rect(min: Vec2, max: Vec2): Rect
-{
+pub proc make_rect(min: Vec2, max: Vec2): Rect {
     let w: Scalar = max.x - min.x;
     let h: Scalar = max.y - min.y;
     return .{
@@ -80,15 +74,13 @@ pub proc make_rect(min: Vec2, max: Vec2): Rect
     };
 }
 
-pub proc rect_area(r: &Rect): Scalar
-{
+pub proc rect_area(r: &Rect): Scalar {
     return r.&.cached_area;
 }
 
 // === Entry Point Verification (P1/P2 Procedural Usage) ===
 
-proc main(): c_int
-{
+proc main(): c_int {
     // Qualified access via `vec` namespace vs. selective `Vec2` / `dot`
     let a: Vec2 = vec.make_vec2(3.0, 4.0);
     let b: vec.Vec2 = .{ .x = 1.0, .y = 2.0 };
@@ -110,6 +102,5 @@ proc main(): c_int
     @assert(@cast(u8, st) == 1);
     @assert(v == 11 and s_call_count == 1);
     @assert(PI > 3.14); // Brought into scope via `import math.constants.*;`
-
     return 0;
 }

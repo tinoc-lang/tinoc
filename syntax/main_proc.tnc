@@ -1,4 +1,3 @@
-proc main(): c_int
-{
+proc main(): c_int {
     return 0;
 }

@@ -1,2 +1,4 @@
-import .cyc_a;
-proc main(): c_int { return cyc_a.a(); }
+import.cyc_a;
+proc main(): c_int {
+    return cyc_a.a();
+}

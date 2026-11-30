@@ -1,7 +1,6 @@
 pub const PI_INT: i32 = 314;
 const SECRET_OFFSET: i32 = 999;
 
-proc private_helper(): i32
-{
+proc private_helper(): i32 {
     return SECRET_OFFSET;
 }
