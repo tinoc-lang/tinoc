@@ -1,0 +1,119 @@
+// ============================================================================
+// std.os - Guide and Runnable Example
+// ============================================================================
+// Run with:
+//   ./out/tinoc run -std=std examples/std_os.tnc
+//
+// What is std.os?
+//   std.os gives you the operating system tools a CLI program or compiler
+//   needs:
+//     - Reading command-line arguments (`args_init`, `args_get`).
+//     - Checking environment variables (`getenv`).
+//     - Running external programs like clang (`run_process`).
+//     - Checking if stdout is a terminal with color (`isatty`, `term_has_color`).
+//     - Measuring elapsed time in milliseconds (`now_ms`).
+//     - Resolving full absolute paths (`realpath_str`).
+//
+// Why `now_ms` uses a monotonic clock:
+//   Wall-clock time can jump backward if the system clock syncs over the
+//   network. A monotonic clock only moves forward, so `t1 - t0` is always
+//   safe for timing work.
+// ============================================================================
+
+import std.mem;
+import std.io;
+import std.os;
+
+proc main(argc: c_int, argv: [*]c_str): c_int
+{
+    mut arena: mem.Arena = mem.arena_create(mem.kb(8));
+
+    // ------------------------------------------------------------------------
+    // 1. Measuring elapsed time with now_ms
+    // ------------------------------------------------------------------------
+    // Grab a start timestamp at the top so we can print total runtime later.
+    let start_ms: f64 = os.now_ms();
+    @assert(start_ms > 0.0);
+
+    // ------------------------------------------------------------------------
+    // 2. Reading command-line arguments
+    // ------------------------------------------------------------------------
+    // Wrap `argc` and `argv` with `args_init`, then read each item with
+    // `args_get`. Index 0 is always the program's own path.
+    let args: os.Args = os.args_init(argc, argv);
+    @assert(args.count >= 1);
+
+    let prog: str = os.args_get(&args, 0);
+    @assert(prog.len > 0);
+    @assert(os.args_get(&args, 999) == "");
+
+    io.print("program  = ");
+    io.println(prog);
+
+    // ------------------------------------------------------------------------
+    // 3. Reading environment variables
+    // ------------------------------------------------------------------------
+    // `getenv` returns an `EnvResult` with `.found` and `.value`.
+    let path_env: os.EnvResult = os.getenv("PATH");
+    @assert(path_env.found);
+    @assert(path_env.value.len > 0);
+
+    let missing_env: os.EnvResult = os.getenv("__TINOC_NONEXISTENT_ENV_VAR__");
+    @assert(!missing_env.found);
+    @assert(missing_env.value == "");
+
+    // ------------------------------------------------------------------------
+    // 4. Resolving full paths with realpath_str
+    // ------------------------------------------------------------------------
+    // Turns "." into the real absolute path of your current directory and
+    // stores the copy inside your Arena.
+    let cwd: str = os.realpath_str(&mut arena, ".");
+    @assert(cwd.len > 0);
+    @assert(cwd[0] == 47); // starts with '/'
+
+    io.print("cwd      = ");
+    io.println(cwd);
+
+    // ------------------------------------------------------------------------
+    // 5. Running child processes with run_process
+    // ------------------------------------------------------------------------
+    // Pass a null-terminated array of C strings.
+    // `true` exits with 0 and `false` exits with 1 on Linux and Termux.
+    let end_arg: c_str = @cast(c_str, @cast(*void, nullptr));
+
+    let cmd_true: [2]c_str = ["true", end_arg];
+    let res_true: os.ProcResult = os.run_process(cmd_true.ptr);
+    @assert(res_true.spawned);
+    @assert(res_true.exit_code == 0);
+
+    let cmd_false: [2]c_str = ["false", end_arg];
+    let res_false: os.ProcResult = os.run_process(cmd_false.ptr);
+    @assert(res_false.spawned);
+    @assert(res_false.exit_code == 1);
+
+    // ------------------------------------------------------------------------
+    // 6. Terminal and color detection
+    // ------------------------------------------------------------------------
+    // Useful for deciding whether to print ANSI color codes in CLI tools.
+    let tty: bool = os.isatty(io.STDOUT_FD);
+    let color: bool = os.term_has_color(io.STDOUT_FD);
+
+    io.print("isatty   = ");
+    io.print_bool(tty);
+    io.print(", color = ");
+    io.print_bool(color);
+    io.println("");
+
+    // Check monotonic clock moved forward (or stayed equal on fast runs).
+    let elapsed_ms: f64 = os.now_ms() - start_ms;
+    @assert(elapsed_ms >= 0.0);
+
+    io.print("elapsed  = ");
+    io.print_f64(elapsed_ms);
+    io.println(" ms");
+
+    // Note: `os.exit(code)` exits immediately, and `os.abort()` aborts with
+    // a signal. Here we destroy the arena and return 0 normally.
+    mem.arena_destroy(&mut arena);
+    return 0;
+}

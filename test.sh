@@ -155,6 +155,7 @@ run_build_test "examples/std_fs.tnc" 0 -std=std
 run_build_test "examples/std_mem.tnc" 0 -std=std
 run_build_test "examples/std_string.tnc" 0 -std=std
 run_build_test "examples/std_io.tnc" 0 -std=std
+run_build_test "examples/std_os.tnc" 0 -std=std
 
 printf "\n%stinoc%s %s▸%s negative diagnostic suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
