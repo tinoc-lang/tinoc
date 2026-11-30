@@ -1,4 +1,4 @@
-# tinoc
+# tinoc : v0.1.0-p1
 
 A PP(Procedural Programming) language for fast, lightweight and maintainable software.
 
