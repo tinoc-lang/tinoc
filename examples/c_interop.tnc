@@ -1,0 +1,52 @@
+// ============================================================================
+// C Interop - Calling printf and libc functions
+// ============================================================================
+// Run with:
+//   ./out/tinoc run examples/c_interop.tnc
+//
+// This example shows how to:
+//   1. Declare C functions from system headers with `extern <...>`.
+//   2. Call variadic C functions like `printf`.
+//   3. Print both C strings (`c_str`) and Tinoc strings (`str`).
+//   4. Link extra C libraries with `#link` (like `-lm` for `<math.h>`).
+// ============================================================================
+
+#link "c"
+extern <stdio.h>
+{
+    proc puts(s: c_str): c_int;
+    proc printf(fmt: c_str, ...): c_int;
+}
+
+#link "m"
+extern <math.h>
+{
+    proc sqrt(x: f64): f64;
+}
+
+proc main(): c_int
+{
+    // 1. Simple C string output with `puts`
+    // Because `puts` expects `c_str`, the string literal converts automatically.
+    puts("Hello from Tinoc + C23!");
+
+    // 2. Printing numbers with `printf`
+    let version: c_int = 1;
+    let root: f64 = sqrt(25.0);
+    printf("version = %d, sqrt(25) = %.1f\n", version, root);
+
+    // 3. Printing a `c_str` in variadic `...` arguments
+    // Variadic arguments have no expected type, so declare `name` as `c_str`
+    // first instead of passing a raw literal directly to `%s`.
+    let name: c_str = "Tinoc";
+    printf("language = %s\n", name);
+
+    // 4. Printing a Tinoc `str` slice safely with `%.*s`
+    // A Tinoc `str` is not guaranteed to be null-terminated, so pass its
+    // length and pointer together using `%.*s`.
+    let greeting: str = "hello world";
+    let word: str = greeting[0..5];
+    printf("slice = %.*s (len=%d)\n", @cast(c_int, word.len), @cast(c_str, word.ptr), @cast(c_int, word.len));
+
+    return 0;
+}

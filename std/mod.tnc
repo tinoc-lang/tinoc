@@ -1,0 +1,4 @@
+// Standard library root module.
+// Use `import std.mem;` to import a module directly.
+
+pub import .mem;
