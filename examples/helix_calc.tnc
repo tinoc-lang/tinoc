@@ -1,0 +1,1210 @@
+// ============================================================================
+// Helix-Like TUI Calculator (ncurses + Tinoc std)
+// ============================================================================
+// Run the interactive TUI:
+//   ./out/tinoc run -std=std examples/helix_calc.tnc
+//
+// Run the automated math parser self-test (no TUI):
+//   ./out/tinoc build -std=std examples/helix_calc.tnc -o .tinoc/bin/helix_calc
+//   ./.tinoc/bin/helix_calc --test
+//
+// What this example shows:
+//   1. Using `extern <ncurses.h>` with `#link "ncurses"` and opaque `WINDOW`.
+//   2. Mixing `<math.h>` (`#link "m"`) with your own `std.mem`, `std.string`,
+//      `std.io`, and `std.os` modules.
+//   3. Using an Arena for history strings and a temp Arena checkpoint per
+//      frame so drawing the UI never leaks memory.
+//   4. Building a recursive-descent math parser and a modal Helix-style UI.
+//
+// Key bindings:
+//   [NOR] Normal mode:
+//     i / a      enter Insert mode (at cursor / after cursor)
+//     I / A      enter Insert mode (start of line / end of line)
+//     c          clear input and enter Insert mode
+//     h / l      move cursor left / right (arrow keys also work)
+//     j / k      select next / previous history entry
+//     y          yank (copy) selected history result into input
+//     x          delete character under cursor
+//     Enter      evaluate input (or re-load selected history if input is empty)
+//     :          enter Command mode (:q, :clear, :reset)
+//     q          quit
+//
+//   [INS] Insert mode:
+//     type math  digits, + - * / % ^ ( ) . ans pi e sqrt() sin() cos() abs()
+//     Backspace  delete character before cursor
+//     Enter      evaluate expression and append to history
+//     Esc        return to Normal mode
+//
+//   [CMD] Command mode:
+//     :q / :quit   exit calculator
+//     :c / :clear  clear history
+//     :reset       clear history and reset `ans` to 0
+//     Esc          cancel and return to Normal mode
+// ============================================================================
+
+import std.mem;
+import std.string;
+import std.io;
+import std.os;
+
+// === C Interop: ncurses ===
+
+#link "ncurses"
+extern <ncurses.h>
+{
+    struct WINDOW;
+
+    mut stdscr: *mut WINDOW;
+    mut LINES: c_int;
+    mut COLS: c_int;
+
+    const A_BOLD: c_int;
+    const A_DIM: c_int;
+    const A_REVERSE: c_int;
+
+    const COLOR_BLACK: c_short;
+    const COLOR_RED: c_short;
+    const COLOR_GREEN: c_short;
+    const COLOR_YELLOW: c_short;
+    const COLOR_BLUE: c_short;
+    const COLOR_MAGENTA: c_short;
+    const COLOR_CYAN: c_short;
+    const COLOR_WHITE: c_short;
+
+    const KEY_DOWN: c_int;
+    const KEY_UP: c_int;
+    const KEY_LEFT: c_int;
+    const KEY_RIGHT: c_int;
+    const KEY_BACKSPACE: c_int;
+    const KEY_DC: c_int;
+    const KEY_ENTER: c_int;
+
+    proc initscr(): *mut WINDOW;
+    proc endwin(): c_int;
+    proc cbreak(): c_int;
+    proc noecho(): c_int;
+    proc keypad(win: *mut WINDOW, bf: bool): c_int;
+    proc curs_set(visibility: c_int): c_int;
+    proc set_escdelay(size: c_int): c_int;
+    proc start_color(): c_int;
+    proc use_default_colors(): c_int;
+    proc init_pair(pair: c_short, f: c_short, b: c_short): c_int;
+    proc COLOR_PAIR(n: c_int): c_int;
+
+    proc attron(attrs: c_int): c_int;
+    proc attroff(attrs: c_int): c_int;
+    proc erase(): c_int;
+    proc refresh(): c_int;
+    proc getch(): c_int;
+    proc move(y: c_int, x: c_int): c_int;
+    proc mvaddnstr(y: c_int, x: c_int, s: c_str, n: c_int): c_int;
+    proc mvhline(y: c_int, x: c_int, ch: c_uint, n: c_int): c_int;
+}
+
+// === C Interop: math.h ===
+
+#link "m"
+extern <math.h>
+{
+    proc sqrt(x: f64): f64;
+    proc pow(base: f64, exp: f64): f64;
+    proc fmod(x: f64, y: f64): f64;
+    proc sin(x: f64): f64;
+    proc cos(x: f64): f64;
+    proc fabs(x: f64): f64;
+}
+
+// === Color pair IDs ===
+
+const PAIR_NORMAL_PILL: c_int = 1;
+const PAIR_INSERT_PILL: c_int = 2;
+const PAIR_CMD_PILL: c_int = 3;
+const PAIR_STATUS_BAR: c_int = 4;
+const PAIR_RESULT: c_int = 5;
+const PAIR_ERROR: c_int = 6;
+const PAIR_GUTTER: c_int = 7;
+const PAIR_SELECTED: c_int = 8;
+
+const MAX_INPUT: usize = 200;
+const MAX_CMD: usize = 64;
+const MAX_HISTORY: usize = 64;
+
+enum Mode: u8
+{
+    Normal = 0,
+    Insert = 1,
+    Command = 2,
+}
+
+struct EvalResult
+{
+    val: f64;
+    ok: bool;
+    err: str;
+}
+
+struct Parser
+{
+    src: str;
+    pos: usize;
+    ans: f64;
+    has_err: bool;
+    err: str;
+}
+
+struct HistoryItem
+{
+    expr: str;
+    result: f64;
+    ok: bool;
+    err: str;
+}
+
+struct App
+{
+    mode: Mode;
+    running: bool;
+
+    input: [200]u8;
+    input_len: usize;
+    cursor: usize;
+
+    cmd: [64]u8;
+    cmd_len: usize;
+
+    history: [64]HistoryItem;
+    hist_len: usize;
+    selected: usize;
+
+    ans: f64;
+    status_msg: str;
+    status_is_err: bool;
+
+    hist_arena: mem.Arena;
+    frame_arena: mem.Arena;
+}
+
+// ============================================================================
+// Recursive-Descent Math Expression Parser
+// ============================================================================
+// Grammar (from lowest to highest precedence):
+//   expr    = term (('+' | '-') term)*
+//   term    = power (('*' | '/' | '%') power)*
+//   power   = unary ('^' power)?
+//   unary   = ('+' | '-') unary | primary
+//   primary = number | ident | ident '(' expr ')' | '(' expr ')'
+
+proc is_digit(b: u8): bool
+{
+    return b >= 48 and b <= 57; // '0'..'9'
+}
+
+proc is_alpha(b: u8): bool
+{
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95;
+}
+
+proc is_space(b: u8): bool
+{
+    return b == 32 or b == 9 or b == 10 or b == 13;
+}
+
+proc parser_skip_ws(p: &mut Parser): void
+{
+    while p.&.pos < p.&.src.len and is_space(p.&.src[p.&.pos])
+    {
+        p.&.pos += 1;
+    }
+}
+
+proc parser_fail(p: &mut Parser, msg: str): f64
+{
+    if !p.&.has_err
+    {
+        p.&.has_err = true;
+        p.&.err = msg;
+    }
+    return 0.0;
+}
+
+proc parse_number(p: &mut Parser): f64
+{
+    mut val: f64 = 0.0;
+    mut saw_digit: bool = false;
+
+    while p.&.pos < p.&.src.len and is_digit(p.&.src[p.&.pos])
+    {
+        saw_digit = true;
+        val = val * 10.0 + @cast(f64, p.&.src[p.&.pos] - 48);
+        p.&.pos += 1;
+    }
+
+    if p.&.pos < p.&.src.len and p.&.src[p.&.pos] == 46 // '.'
+    {
+        p.&.pos += 1;
+        mut frac: f64 = 0.1;
+        while p.&.pos < p.&.src.len and is_digit(p.&.src[p.&.pos])
+        {
+            saw_digit = true;
+            val += @cast(f64, p.&.src[p.&.pos] - 48) * frac;
+            frac *= 0.1;
+            p.&.pos += 1;
+        }
+    }
+
+    if !saw_digit
+    {
+        return parser_fail(p, "expected a number");
+    }
+    return val;
+}
+
+proc parse_primary(p: &mut Parser): f64
+{
+    parser_skip_ws(p);
+    if p.&.has_err
+    {
+        return 0.0;
+    }
+    if p.&.pos >= p.&.src.len
+    {
+        return parser_fail(p, "unexpected end of expression");
+    }
+
+    let b: u8 = p.&.src[p.&.pos];
+
+    // Parenthesized sub-expression: ( ... )
+    if b == 40 // '('
+    {
+        p.&.pos += 1;
+        let inner: f64 = parse_expr(p);
+        parser_skip_ws(p);
+        if p.&.pos >= p.&.src.len or p.&.src[p.&.pos] != 41 // ')'
+        {
+            return parser_fail(p, "missing closing ')'");
+        }
+        p.&.pos += 1;
+        return inner;
+    }
+
+    // Number literal
+    if is_digit(b) or b == 46 // '.'
+    {
+        return parse_number(p);
+    }
+
+    // Named constant or function call
+    if is_alpha(b)
+    {
+        let start: usize = p.&.pos;
+        while p.&.pos < p.&.src.len and (is_alpha(p.&.src[p.&.pos]) or is_digit(p.&.src[p.&.pos]))
+        {
+            p.&.pos += 1;
+        }
+        let ident: str = p.&.src[start..p.&.pos];
+
+        parser_skip_ws(p);
+        if p.&.pos < p.&.src.len and p.&.src[p.&.pos] == 40 // '('
+        {
+            p.&.pos += 1;
+            let arg: f64 = parse_expr(p);
+            parser_skip_ws(p);
+            if p.&.pos >= p.&.src.len or p.&.src[p.&.pos] != 41 // ')'
+            {
+                return parser_fail(p, "missing ')' after function argument");
+            }
+            p.&.pos += 1;
+
+            if ident == "sqrt"
+            {
+                if arg < 0.0
+                {
+                    return parser_fail(p, "sqrt of negative number");
+                }
+                return sqrt(arg);
+            }
+            if ident == "sin"
+            {
+                return sin(arg);
+            }
+            if ident == "cos"
+            {
+                return cos(arg);
+            }
+            if ident == "abs"
+            {
+                return fabs(arg);
+            }
+            return parser_fail(p, "unknown function");
+        }
+
+        if ident == "ans"
+        {
+            return p.&.ans;
+        }
+        if ident == "pi"
+        {
+            return 3.14159265358979323846;
+        }
+        if ident == "e"
+        {
+            return 2.71828182845904523536;
+        }
+        return parser_fail(p, "unknown identifier");
+    }
+
+    return parser_fail(p, "unexpected character");
+}
+
+proc parse_unary(p: &mut Parser): f64
+{
+    parser_skip_ws(p);
+    if p.&.pos < p.&.src.len
+    {
+        let b: u8 = p.&.src[p.&.pos];
+        if b == 43 // '+'
+        {
+            p.&.pos += 1;
+            return parse_unary(p);
+        }
+        if b == 45 // '-'
+        {
+            p.&.pos += 1;
+            return -parse_unary(p);
+        }
+    }
+    return parse_primary(p);
+}
+
+proc parse_power(p: &mut Parser): f64
+{
+    let lhs: f64 = parse_unary(p);
+    parser_skip_ws(p);
+    if !p.&.has_err and p.&.pos < p.&.src.len and p.&.src[p.&.pos] == 94 // '^'
+    {
+        p.&.pos += 1;
+        let rhs: f64 = parse_power(p);
+        return pow(lhs, rhs);
+    }
+    return lhs;
+}
+
+proc parse_term(p: &mut Parser): f64
+{
+    mut lhs: f64 = parse_power(p);
+    while !p.&.has_err
+    {
+        parser_skip_ws(p);
+        if p.&.pos >= p.&.src.len
+        {
+            break;
+        }
+
+        let op: u8 = p.&.src[p.&.pos];
+        if op == 42 // '*'
+        {
+            p.&.pos += 1;
+            lhs = lhs * parse_power(p);
+        }
+        else if op == 47 // '/'
+        {
+            p.&.pos += 1;
+            let rhs: f64 = parse_power(p);
+            if rhs == 0.0
+            {
+                return parser_fail(p, "division by zero");
+            }
+            lhs = lhs / rhs;
+        }
+        else if op == 37 // '%'
+        {
+            p.&.pos += 1;
+            let rhs: f64 = parse_power(p);
+            if rhs == 0.0
+            {
+                return parser_fail(p, "modulo by zero");
+            }
+            lhs = fmod(lhs, rhs);
+        }
+        else
+        {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_expr(p: &mut Parser): f64
+{
+    mut lhs: f64 = parse_term(p);
+    while !p.&.has_err
+    {
+        parser_skip_ws(p);
+        if p.&.pos >= p.&.src.len
+        {
+            break;
+        }
+
+        let op: u8 = p.&.src[p.&.pos];
+        if op == 43 // '+'
+        {
+            p.&.pos += 1;
+            lhs = lhs + parse_term(p);
+        }
+        else if op == 45 // '-'
+        {
+            p.&.pos += 1;
+            lhs = lhs - parse_term(p);
+        }
+        else
+        {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc eval_expression(src: str, ans: f64): EvalResult
+{
+    let cleaned: str = string.trim(src);
+    if cleaned.len == 0
+    {
+        return .{ .val = 0.0, .ok = false, .err = "empty expression" };
+    }
+
+    mut p: Parser = .{
+        .src = cleaned,
+        .pos = 0,
+        .ans = ans,
+        .has_err = false,
+        .err = "",
+    };
+
+    let val: f64 = parse_expr(&mut p);
+    parser_skip_ws(&mut p);
+
+    if !p.has_err and p.pos < p.src.len
+    {
+        parser_fail(&mut p, "unexpected trailing tokens");
+    }
+
+    if p.has_err
+    {
+        return .{ .val = 0.0, .ok = false, .err = p.err };
+    }
+
+    return .{ .val = val, .ok = true, .err = "" };
+}
+
+// ============================================================================
+// App State Helpers
+// ============================================================================
+
+proc app_input_str(app: &App): str
+{
+    if app.&.input_len == 0
+    {
+        return "";
+    }
+    return @cast(str, app.&.input[0..app.&.input_len]);
+}
+
+proc app_cmd_str(app: &App): str
+{
+    if app.&.cmd_len == 0
+    {
+        return "";
+    }
+    return @cast(str, app.&.cmd[0..app.&.cmd_len]);
+}
+
+proc app_set_input(app: &mut App, s: str): void
+{
+    mut n: usize = s.len;
+    if n > MAX_INPUT
+    {
+        n = MAX_INPUT;
+    }
+    if n > 0
+    {
+        mem.copy(@cast(*mut void, app.&.input.ptr), @cast(*void, s.ptr), n);
+    }
+    app.&.input_len = n;
+    app.&.cursor = n;
+}
+
+proc app_insert_byte(app: &mut App, b: u8): void
+{
+    if app.&.input_len >= MAX_INPUT
+    {
+        return;
+    }
+    // Shift bytes right from cursor using `mem.move_bytes` (overlap-safe).
+    if app.&.cursor < app.&.input_len
+    {
+        let tail_len: usize = app.&.input_len - app.&.cursor;
+        let base_addr: usize = @cast(usize, app.&.input.ptr);
+        mem.move_bytes(
+            @cast(*mut void, base_addr + app.&.cursor + 1),
+            @cast(*void, base_addr + app.&.cursor),
+            tail_len
+        );
+    }
+    app.&.input[app.&.cursor] = b;
+    app.&.input_len += 1;
+    app.&.cursor += 1;
+}
+
+proc app_delete_at(app: &mut App, idx: usize): void
+{
+    if idx >= app.&.input_len
+    {
+        return;
+    }
+    if idx + 1 < app.&.input_len
+    {
+        let tail_len: usize = app.&.input_len - idx - 1;
+        let base_addr: usize = @cast(usize, app.&.input.ptr);
+        mem.move_bytes(
+            @cast(*mut void, base_addr + idx),
+            @cast(*void, base_addr + idx + 1),
+            tail_len
+        );
+    }
+    app.&.input_len -= 1;
+    if app.&.cursor > app.&.input_len
+    {
+        app.&.cursor = app.&.input_len;
+    }
+}
+
+proc app_push_history(app: &mut App, expr: str, res: EvalResult): void
+{
+    // If history is full, shift older entries up by one slot.
+    if app.&.hist_len >= MAX_HISTORY
+    {
+        for 1..MAX_HISTORY -> i
+        {
+            app.&.history[i - 1] = app.&.history[i];
+        }
+        app.&.hist_len = MAX_HISTORY - 1;
+    }
+
+    let stored_expr: str = string.clone(&mut app.&.hist_arena, expr);
+    app.&.history[app.&.hist_len] = .{
+        .expr = stored_expr,
+        .result = res.val,
+        .ok = res.ok,
+        .err = res.err,
+    };
+    app.&.selected = app.&.hist_len;
+    app.&.hist_len += 1;
+}
+
+proc app_submit_input(app: &mut App): void
+{
+    let raw: str = string.trim(app_input_str(app));
+    if raw.len == 0
+    {
+        // In Normal mode, pressing Enter on an empty input reloads the
+        // selected history expression so you can edit and re-run it.
+        if app.&.hist_len > 0
+        {
+            let prev: str = app.&.history[app.&.selected].expr;
+            app_set_input(app, prev);
+            app.&.status_msg = "loaded expression from history";
+            app.&.status_is_err = false;
+        }
+        return;
+    }
+
+    let res: EvalResult = eval_expression(raw, app.&.ans);
+    app_push_history(app, raw, res);
+
+    if res.ok
+    {
+        app.&.ans = res.val;
+        app.&.status_msg = "evaluated";
+        app.&.status_is_err = false;
+    }
+    else
+    {
+        app.&.status_msg = res.err;
+        app.&.status_is_err = true;
+    }
+
+    app.&.input_len = 0;
+    app.&.cursor = 0;
+}
+
+proc app_run_command(app: &mut App): void
+{
+    let cmd: str = string.trim(app_cmd_str(app));
+    app.&.cmd_len = 0;
+    app.&.mode = .Normal;
+
+    if cmd.len == 0
+    {
+        return;
+    }
+    if cmd == "q" or cmd == "quit"
+    {
+        app.&.running = false;
+        return;
+    }
+    if cmd == "c" or cmd == "clear"
+    {
+        app.&.hist_len = 0;
+        app.&.selected = 0;
+        mem.arena_reset(&mut app.&.hist_arena);
+        app.&.status_msg = "history cleared";
+        app.&.status_is_err = false;
+        return;
+    }
+    if cmd == "reset"
+    {
+        app.&.hist_len = 0;
+        app.&.selected = 0;
+        app.&.ans = 0.0;
+        app.&.input_len = 0;
+        app.&.cursor = 0;
+        mem.arena_reset(&mut app.&.hist_arena);
+        app.&.status_msg = "calculator reset";
+        app.&.status_is_err = false;
+        return;
+    }
+
+    app.&.status_msg = "unknown command (try :q, :clear, :reset)";
+    app.&.status_is_err = true;
+}
+
+// ============================================================================
+// Drawing (Helix-like TUI)
+// ============================================================================
+
+proc draw_str(y: c_int, x: c_int, s: str, max_w: c_int): void
+{
+    if s.len == 0 or max_w <= 0 or y < 0 or x < 0
+    {
+        return;
+    }
+    mut n: c_int = @cast(c_int, s.len);
+    if n > max_w
+    {
+        n = max_w;
+    }
+    mvaddnstr(y, x, @cast(c_str, s.ptr), n);
+}
+
+proc draw_ui(app: &mut App): void
+{
+    // Rewind the per-frame arena at the end of `draw_ui` so string formatting
+    // never grows memory over time.
+    let tmp: mem.ArenaTemp = mem.arena_temp_begin(&mut app.&.frame_arena);
+
+    erase();
+
+    let rows: c_int = LINES;
+    let cols: c_int = COLS;
+    if rows < 6 or cols < 24
+    {
+        draw_str(0, 0, "Terminal too small", cols);
+        refresh();
+        mem.arena_temp_end(tmp);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. Top header bar
+    // ------------------------------------------------------------------------
+    attron(COLOR_PAIR(PAIR_STATUS_BAR) | A_BOLD);
+    mvhline(0, 0, 32, cols);
+    draw_str(0, 1, "tinoc-calc  [helix mode]", cols - 2);
+
+    mut ans_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+    string.sb_push_str(&mut ans_sb, "ans = ");
+    string.sb_push_f64(&mut ans_sb, app.&.ans);
+    let ans_s: str = string.sb_as_str(&ans_sb);
+    let ans_x: c_int = cols - @cast(c_int, ans_s.len) - 2;
+    if ans_x > 26
+    {
+        draw_str(0, ans_x, ans_s, cols - ans_x);
+    }
+    attroff(COLOR_PAIR(PAIR_STATUS_BAR) | A_BOLD);
+
+    // ------------------------------------------------------------------------
+    // 2. History buffer with Helix-style line numbers
+    // ------------------------------------------------------------------------
+    let hist_top: c_int = 2;
+    let input_row: c_int = rows - 4;
+    let hist_rows: c_int = input_row - hist_top - 1;
+
+    if app.&.hist_len == 0
+    {
+        attron(A_DIM);
+        draw_str(hist_top, 4, "No calculations yet. Press 'i' to enter Insert mode.", cols - 5);
+        draw_str(hist_top + 1, 4, "Try: 2 + 3 * 4,  (10 + 5) / 3,  sqrt(144) + 2^8,  ans * 2", cols - 5);
+        attroff(A_DIM);
+    }
+    else if hist_rows > 0
+    {
+        mut start_idx: usize = 0;
+        let visible: usize = @cast(usize, hist_rows);
+        if app.&.hist_len > visible
+        {
+            if app.&.selected >= visible
+            {
+                start_idx = app.&.selected - visible + 1;
+            }
+        }
+
+        mut row: c_int = hist_top;
+        mut idx: usize = start_idx;
+        while idx < app.&.hist_len and row < input_row - 1
+        {
+            let item: HistoryItem = app.&.history[idx];
+            let is_sel: bool = idx == app.&.selected;
+
+            if is_sel
+            {
+                attron(COLOR_PAIR(PAIR_SELECTED));
+                mvhline(row, 0, 32, cols);
+            }
+
+            // Line number gutter
+            if !is_sel
+            {
+                attron(COLOR_PAIR(PAIR_GUTTER));
+            }
+            mut num_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            if idx + 1 < 10
+            {
+                string.sb_push_str(&mut num_sb, " ");
+            }
+            string.sb_push_u64(&mut num_sb, @cast(u64, idx + 1));
+            string.sb_push_str(&mut num_sb, " │ ");
+            draw_str(row, 1, string.sb_as_str(&num_sb), 6);
+            if !is_sel
+            {
+                attroff(COLOR_PAIR(PAIR_GUTTER));
+            }
+
+            // Expression
+            draw_str(row, 7, item.expr, cols - 24);
+
+            // Result on the right side
+            mut res_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            if item.ok
+            {
+                string.sb_push_str(&mut res_sb, "= ");
+                string.sb_push_f64(&mut res_sb, item.result);
+            }
+            else
+            {
+                string.sb_push_str(&mut res_sb, "err: ");
+                string.sb_push_str(&mut res_sb, item.err);
+            }
+            let res_s: str = string.sb_as_str(&res_sb);
+            let res_x: c_int = cols - @cast(c_int, res_s.len) - 2;
+
+            mut res_pair: c_int = PAIR_ERROR;
+            if item.ok
+            {
+                res_pair = PAIR_RESULT;
+            }
+            if !is_sel
+            {
+                attron(COLOR_PAIR(res_pair));
+            }
+            if res_x > 8
+            {
+                draw_str(row, res_x, res_s, cols - res_x);
+            }
+            if !is_sel
+            {
+                attroff(COLOR_PAIR(res_pair));
+            }
+
+            if is_sel
+            {
+                attroff(COLOR_PAIR(PAIR_SELECTED));
+            }
+
+            row += 1;
+            idx += 1;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Expression input line + live preview
+    // ------------------------------------------------------------------------
+    attron(A_DIM);
+    mvhline(input_row - 1, 0, 45, cols); // '-'
+    attroff(A_DIM);
+
+    attron(A_BOLD);
+    draw_str(input_row, 1, "> ", 2);
+    attroff(A_BOLD);
+
+    let inp: str = app_input_str(app);
+    draw_str(input_row, 3, inp, cols - 4);
+
+    // Live preview line right below input
+    let preview_row: c_int = input_row + 1;
+    if inp.len > 0
+    {
+        let preview: EvalResult = eval_expression(inp, app.&.ans);
+        if preview.ok
+        {
+            mut pv_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            string.sb_push_str(&mut pv_sb, "= ");
+            string.sb_push_f64(&mut pv_sb, preview.val);
+            attron(COLOR_PAIR(PAIR_RESULT));
+            draw_str(preview_row, 3, string.sb_as_str(&pv_sb), cols - 4);
+            attroff(COLOR_PAIR(PAIR_RESULT));
+        }
+        else
+        {
+            attron(A_DIM);
+            draw_str(preview_row, 3, preview.err, cols - 4);
+            attroff(A_DIM);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. Helix-style bottom status line
+    // ------------------------------------------------------------------------
+    let status_row: c_int = rows - 2;
+    attron(COLOR_PAIR(PAIR_STATUS_BAR));
+    mvhline(status_row, 0, 32, cols);
+    attroff(COLOR_PAIR(PAIR_STATUS_BAR));
+
+    mut pill_pair: c_int = PAIR_NORMAL_PILL;
+    mut pill_text: str = " NOR ";
+    if app.&.mode == .Insert
+    {
+        pill_pair = PAIR_INSERT_PILL;
+        pill_text = " INS ";
+    }
+    else if app.&.mode == .Command
+    {
+        pill_pair = PAIR_CMD_PILL;
+        pill_text = " CMD ";
+    }
+
+    attron(COLOR_PAIR(pill_pair) | A_BOLD);
+    draw_str(status_row, 0, pill_text, 5);
+    attroff(COLOR_PAIR(pill_pair) | A_BOLD);
+
+    attron(COLOR_PAIR(PAIR_STATUS_BAR));
+    draw_str(status_row, 6, "*calc*", 10);
+
+    let hints: str = "i:ins  j/k:hist  y:yank  ::cmd  q:quit";
+    let hint_x: c_int = cols - @cast(c_int, hints.len) - 1;
+    if hint_x > 16
+    {
+        draw_str(status_row, hint_x, hints, cols - hint_x);
+    }
+    attroff(COLOR_PAIR(PAIR_STATUS_BAR));
+
+    // ------------------------------------------------------------------------
+    // 5. Command / message line (bottom row)
+    // ------------------------------------------------------------------------
+    let cmd_row: c_int = rows - 1;
+    if app.&.mode == .Command
+    {
+        draw_str(cmd_row, 0, ":", 1);
+        let cmd_s: str = app_cmd_str(app);
+        draw_str(cmd_row, 1, cmd_s, cols - 2);
+        move(cmd_row, 1 + @cast(c_int, app.&.cmd_len));
+    }
+    else
+    {
+        if app.&.status_msg.len > 0
+        {
+            if app.&.status_is_err
+            {
+                attron(COLOR_PAIR(PAIR_ERROR));
+            }
+            draw_str(cmd_row, 1, app.&.status_msg, cols - 2);
+            if app.&.status_is_err
+            {
+                attroff(COLOR_PAIR(PAIR_ERROR));
+            }
+        }
+        move(input_row, 3 + @cast(c_int, app.&.cursor));
+    }
+
+    refresh();
+    mem.arena_temp_end(tmp);
+}
+
+// ============================================================================
+// Input Handling (Normal / Insert / Command)
+// ============================================================================
+
+proc handle_normal_key(app: &mut App, ch: c_int): void
+{
+    if ch == 113 // 'q'
+    {
+        app.&.running = false;
+    }
+    else if ch == 105 // 'i'
+    {
+        app.&.mode = .Insert;
+        app.&.status_msg = "";
+    }
+    else if ch == 97 // 'a'
+    {
+        if app.&.cursor < app.&.input_len
+        {
+            app.&.cursor += 1;
+        }
+        app.&.mode = .Insert;
+        app.&.status_msg = "";
+    }
+    else if ch == 73 // 'I'
+    {
+        app.&.cursor = 0;
+        app.&.mode = .Insert;
+        app.&.status_msg = "";
+    }
+    else if ch == 65 // 'A'
+    {
+        app.&.cursor = app.&.input_len;
+        app.&.mode = .Insert;
+        app.&.status_msg = "";
+    }
+    else if ch == 99 // 'c'
+    {
+        app.&.input_len = 0;
+        app.&.cursor = 0;
+        app.&.mode = .Insert;
+        app.&.status_msg = "";
+    }
+    else if ch == 58 // ':'
+    {
+        app.&.cmd_len = 0;
+        app.&.mode = .Command;
+        app.&.status_msg = "";
+    }
+    else if ch == 104 or ch == KEY_LEFT // 'h' or Left
+    {
+        if app.&.cursor > 0
+        {
+            app.&.cursor -= 1;
+        }
+    }
+    else if ch == 108 or ch == KEY_RIGHT // 'l' or Right
+    {
+        if app.&.cursor < app.&.input_len
+        {
+            app.&.cursor += 1;
+        }
+    }
+    else if ch == 107 or ch == KEY_UP // 'k' or Up
+    {
+        if app.&.hist_len > 0 and app.&.selected > 0
+        {
+            app.&.selected -= 1;
+        }
+    }
+    else if ch == 106 or ch == KEY_DOWN // 'j' or Down
+    {
+        if app.&.hist_len > 0 and app.&.selected + 1 < app.&.hist_len
+        {
+            app.&.selected += 1;
+        }
+    }
+    else if ch == 120 or ch == KEY_DC // 'x' or Delete
+    {
+        app_delete_at(app, app.&.cursor);
+    }
+    else if ch == 121 // 'y' -> yank selected history result into input
+    {
+        if app.&.hist_len > 0 and app.&.history[app.&.selected].ok
+        {
+            let tmp: mem.ArenaTemp = mem.arena_temp_begin(&mut app.&.frame_arena);
+            mut sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            string.sb_push_f64(&mut sb, app.&.history[app.&.selected].result);
+            app_set_input(app, string.sb_as_str(&sb));
+            mem.arena_temp_end(tmp);
+            app.&.status_msg = "yanked result into input";
+            app.&.status_is_err = false;
+        }
+    }
+    else if ch == 10 or ch == 13 or ch == KEY_ENTER
+    {
+        app_submit_input(app);
+    }
+}
+
+proc handle_insert_key(app: &mut App, ch: c_int): void
+{
+    if ch == 27 // Esc
+    {
+        app.&.mode = .Normal;
+    }
+    else if ch == 10 or ch == 13 or ch == KEY_ENTER
+    {
+        app_submit_input(app);
+    }
+    else if ch == 127 or ch == 8 or ch == KEY_BACKSPACE
+    {
+        if app.&.cursor > 0
+        {
+            app.&.cursor -= 1;
+            app_delete_at(app, app.&.cursor);
+        }
+    }
+    else if ch == KEY_LEFT
+    {
+        if app.&.cursor > 0
+        {
+            app.&.cursor -= 1;
+        }
+    }
+    else if ch == KEY_RIGHT
+    {
+        if app.&.cursor < app.&.input_len
+        {
+            app.&.cursor += 1;
+        }
+    }
+    else if ch >= 32 and ch <= 126
+    {
+        app_insert_byte(app, @cast(u8, ch));
+    }
+}
+
+proc handle_command_key(app: &mut App, ch: c_int): void
+{
+    if ch == 27 // Esc
+    {
+        app.&.cmd_len = 0;
+        app.&.mode = .Normal;
+    }
+    else if ch == 10 or ch == 13 or ch == KEY_ENTER
+    {
+        app_run_command(app);
+    }
+    else if ch == 127 or ch == 8 or ch == KEY_BACKSPACE
+    {
+        if app.&.cmd_len > 0
+        {
+            app.&.cmd_len -= 1;
+        }
+        else
+        {
+            app.&.mode = .Normal;
+        }
+    }
+    else if ch >= 32 and ch <= 126 and app.&.cmd_len < MAX_CMD
+    {
+        app.&.cmd[app.&.cmd_len] = @cast(u8, ch);
+        app.&.cmd_len += 1;
+    }
+}
+
+// ============================================================================
+// Headless Self-Test (`--test`)
+// ============================================================================
+
+proc run_self_tests(): c_int
+{
+    let r1: EvalResult = eval_expression("2 + 3 * 4", 0.0);
+    @assert(r1.ok and r1.val == 14.0);
+
+    let r2: EvalResult = eval_expression("(2 + 3) * 4", 0.0);
+    @assert(r2.ok and r2.val == 20.0);
+
+    // Right-associative power: 2 ^ 3 ^ 2 == 2 ^ 9 == 512
+    let r3: EvalResult = eval_expression("2 ^ 3 ^ 2", 0.0);
+    @assert(r3.ok and r3.val == 512.0);
+
+    // Unary minus, functions, and `ans`
+    let r4: EvalResult = eval_expression("-sqrt(144) + ans", 20.0);
+    @assert(r4.ok and r4.val == 8.0);
+
+    // Modulo and abs
+    let r5: EvalResult = eval_expression("abs(-17) % 5", 0.0);
+    @assert(r5.ok and r5.val == 2.0);
+
+    // Error cases
+    let e1: EvalResult = eval_expression("10 / 0", 0.0);
+    @assert(!e1.ok);
+
+    let e2: EvalResult = eval_expression("(1 + 2", 0.0);
+    @assert(!e2.ok);
+
+    let e3: EvalResult = eval_expression("sqrt(-4)", 0.0);
+    @assert(!e3.ok);
+
+    io.println("helix_calc self-tests passed!");
+    return 0;
+}
+
+// ============================================================================
+// Entry Point
+// ============================================================================
+
+proc main(argc: c_int, argv: [*]c_str): c_int
+{
+    let args: os.Args = os.args_init(argc, argv);
+    if args.count >= 2 and os.args_get(&args, 1) == "--test"
+    {
+        return run_self_tests();
+    }
+
+    // Initialize ncurses
+    initscr();
+    cbreak();
+    noecho();
+    keypad(stdscr, true);
+    set_escdelay(25);
+    curs_set(1);
+
+    start_color();
+    use_default_colors();
+    init_pair(1, COLOR_BLACK, COLOR_BLUE);    // NOR pill
+    init_pair(2, COLOR_BLACK, COLOR_GREEN);   // INS pill
+    init_pair(3, COLOR_BLACK, COLOR_MAGENTA); // CMD pill
+    init_pair(4, COLOR_WHITE, COLOR_BLACK);   // Status bar
+    init_pair(5, COLOR_GREEN, -1);            // Result
+    init_pair(6, COLOR_RED, -1);              // Error
+    init_pair(7, COLOR_CYAN, -1);             // Gutter line numbers
+    init_pair(8, COLOR_BLACK, COLOR_CYAN);    // Selected history line
+
+    mut app: App = .{
+        .mode = .Normal,
+        .running = true,
+        .ans = 0.0,
+        .status_msg = "Press 'i' to type an expression, ':' for commands, 'q' to quit",
+        .status_is_err = false,
+        .hist_arena = mem.arena_create(mem.kb(16)),
+        .frame_arena = mem.arena_create(mem.kb(8)),
+    };
+
+    while app.running
+    {
+        draw_ui(&mut app);
+        let ch: c_int = getch();
+        if app.mode == .Normal
+        {
+            handle_normal_key(&mut app, ch);
+        }
+        else if app.mode == .Insert
+        {
+            handle_insert_key(&mut app, ch);
+        }
+        else
+        {
+            handle_command_key(&mut app, ch);
+        }
+    }
+
+    endwin();
+    mem.arena_destroy(&mut app.hist_arena);
+    mem.arena_destroy(&mut app.frame_arena);
+    return 0;
+}
