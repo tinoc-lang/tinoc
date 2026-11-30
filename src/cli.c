@@ -1,8 +1,9 @@
 #ifndef TINOC_UNITY_BUILD
-#include "cli.h"
 #include "arena.h"
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
+#include "fmt.h"
 #include "lexer.h"
 #include "map.h"
 #include "parser.h"
@@ -530,6 +531,11 @@ static BuildPlan parse_cli(int argc, char **argv)
         plan.cmd = CMD_EMIT;
         idx      = 2;
     }
+    else if (strcmp(argv[1], "fmt") == 0)
+    {
+        plan.cmd = CMD_FMT;
+        idx      = 2;
+    }
     else if (strcmp(argv[1], "clean") == 0)
     {
         plan.cmd = CMD_CLEAN;
@@ -654,6 +660,63 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.quiet = true;
             continue;
         }
+        if (strcmp(arg, "--check") == 0)
+        {
+            plan.fmt_check = true;
+            continue;
+        }
+        if (strcmp(arg, "--stdin") == 0)
+        {
+            plan.fmt_stdin = true;
+            continue;
+        }
+        if (strcmp(arg, "--modern") == 0)
+        {
+            plan.fmt_style = FMT_MODERN;
+            continue;
+        }
+        if (strcmp(arg, "--classic") == 0)
+        {
+            plan.fmt_style = FMT_CLASSIC;
+            continue;
+        }
+        if (strncmp(arg, "--style=", 8) == 0 || strcmp(arg, "--style") == 0)
+        {
+            const char *val = nullptr;
+            if (strncmp(arg, "--style=", 8) == 0)
+            {
+                val = arg + 8;
+            }
+            else
+            {
+                if (i + 1 >= argc)
+                {
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "expected 'modern' or 'classic' after '--style'"
+                    );
+                }
+                val = argv[++i];
+            }
+
+            if (strcmp(val, "modern") == 0)
+            {
+                plan.fmt_style = FMT_MODERN;
+            }
+            else if (strcmp(val, "classic") == 0)
+            {
+                plan.fmt_style = FMT_CLASSIC;
+            }
+            else
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "unknown fmt style '%s' (expected 'modern' or 'classic')",
+                    val
+                );
+            }
+            continue;
+        }
         if (arg[0] == '-')
         {
             char title_buf[96] = {};
@@ -668,10 +731,19 @@ static BuildPlan parse_cli(int argc, char **argv)
             diag_emit(&d);
         }
 
+        if (plan.cmd == CMD_FMT)
+        {
+            if (plan.fmt_path_count < 256)
+            {
+                plan.fmt_paths[plan.fmt_path_count++] = arg;
+            }
+            continue;
+        }
         if (plan.input_path == nullptr)
         {
             plan.input_path = arg;
         }
+
         else
         {
             char title_buf[128] = {};
@@ -1446,6 +1518,232 @@ static void print_build_report(
     }
 }
 
+// === formatter command ===
+
+typedef struct
+{
+    usize checked;
+    usize changed;
+} FmtStats;
+
+static const char *fmt_style_name(FmtStyle style)
+{
+    return style == FMT_CLASSIC ? "classic" : "modern";
+}
+
+static char *read_stdin_text(Arena *arena)
+{
+    StrBuilder sb = sb_init(arena);
+    char       buf[4096];
+    for (;;)
+    {
+        usize n = fread(buf, 1, sizeof(buf), stdin);
+        if (n > 0)
+        {
+            sb_append_bytes(&sb, buf, n);
+        }
+        if (n < sizeof(buf))
+        {
+            if (ferror(stdin))
+            {
+                diag_fatal(DIAG_BUILD, "failed to read from stdin");
+            }
+            break;
+        }
+    }
+    return sb_to_cstr(&sb, arena);
+}
+
+static bool has_tnc_ext(const char *name)
+{
+    usize len = strlen(name);
+    return len > 4 && strcmp(name + len - 4, ".tnc") == 0;
+}
+
+static bool should_skip_fmt_dir(const char *name)
+{
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+           strcmp(name, ".git") == 0 || strcmp(name, ".tinoc") == 0 ||
+           strcmp(name, ".cache") == 0 || strcmp(name, "out") == 0 ||
+           strcmp(name, "node_modules") == 0;
+}
+
+static void
+format_single_file(const char *path, const BuildPlan *plan, FmtStats *stats)
+{
+    Arena       file_arena = arena_create(mb(4));
+    const char *source     = read_file_text(&file_arena, path);
+    Str         orig       = str_from_cstr(source);
+    Str         formatted =
+        tinoc_format_source(&file_arena, path, source, plan->fmt_style);
+
+    stats->checked++;
+    if (!str_eq(orig, formatted))
+    {
+        stats->changed++;
+        UiTheme t = ui_theme();
+        if (plan->fmt_check)
+        {
+            if (!plan->quiet)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s├─%s %sneeds format%s  %s\n",
+                    t.dim,
+                    t.reset,
+                    t.yellow,
+                    t.reset,
+                    path
+                );
+            }
+        }
+        else
+        {
+            write_file_bytes(path, formatted.ptr, formatted.len);
+            if (!plan->quiet && plan->verbose)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s├─%s %sformatted%s  %s\n",
+                    t.dim,
+                    t.reset,
+                    t.green,
+                    t.reset,
+                    path
+                );
+            }
+        }
+    }
+
+    arena_destroy(&file_arena);
+}
+
+static void
+format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
+{
+    struct stat st = {};
+    if (stat(path, &st) != 0)
+    {
+        diag_fatal(DIAG_BUILD, "cannot access '%s': %s", path, strerror(errno));
+    }
+
+    if (S_ISREG(st.st_mode))
+    {
+        format_single_file(path, plan, stats);
+        return;
+    }
+
+    if (!S_ISDIR(st.st_mode))
+    {
+        return;
+    }
+
+    DIR *dir = opendir(path);
+    if (dir == nullptr)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "cannot open directory '%s': %s",
+            path,
+            strerror(errno)
+        );
+    }
+
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr)
+    {
+        if (should_skip_fmt_dir(ent->d_name))
+        {
+            continue;
+        }
+
+        char child[512] = {};
+        (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+
+        struct stat cst = {};
+        if (stat(child, &cst) != 0)
+        {
+            continue;
+        }
+
+        if (S_ISDIR(cst.st_mode))
+        {
+            format_path_recursive(child, plan, stats);
+        }
+        else if (S_ISREG(cst.st_mode) && has_tnc_ext(ent->d_name))
+        {
+            format_single_file(child, plan, stats);
+        }
+    }
+
+    (void)closedir(dir);
+}
+
+static int run_fmt_command(const BuildPlan *plan)
+{
+    if (plan->fmt_stdin)
+    {
+        Arena       arena  = arena_create(mb(8));
+        const char *source = read_stdin_text(&arena);
+        Str         orig   = str_from_cstr(source);
+        Str         formatted =
+            tinoc_format_source(&arena, "<stdin>", source, plan->fmt_style);
+        bool diff = !str_eq(orig, formatted);
+
+        if (!plan->fmt_check)
+        {
+            (void)fwrite(formatted.ptr, 1, formatted.len, stdout);
+        }
+        arena_destroy(&arena);
+        return (plan->fmt_check && diff) ? 1 : 0;
+    }
+
+    double   t0    = now_ms();
+    FmtStats stats = {};
+
+    if (plan->fmt_path_count == 0)
+    {
+        format_path_recursive(".", plan, &stats);
+    }
+    else
+    {
+        for (usize i = 0; i < plan->fmt_path_count; i++)
+        {
+            format_path_recursive(plan->fmt_paths[i], plan, &stats);
+        }
+    }
+
+    double ms = now_ms() - t0;
+
+    if (!plan->quiet)
+    {
+        UiTheme t = ui_theme();
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[FMT]%s%s: %zu file(s) · %s%s\n"
+            "  %s╰─%s %s%s%s%s  %zu %s · %.2f ms\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            t.bold,
+            stats.checked,
+            fmt_style_name(plan->fmt_style),
+            t.reset,
+            t.dim,
+            t.reset,
+            t.bold,
+            (plan->fmt_check && stats.changed > 0) ? t.yellow : t.green,
+            (plan->fmt_check && stats.changed > 0) ? "diff" : "ok",
+            t.reset,
+            stats.changed,
+            plan->fmt_check ? "unformatted" : "formatted",
+            ms
+        );
+    }
+
+    return (plan->fmt_check && stats.changed > 0) ? 1 : 0;
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -1494,6 +1792,11 @@ int tinoc_cli_main(int argc, char **argv)
             );
         }
         return 0;
+    }
+
+    if (plan.cmd == CMD_FMT)
+    {
+        return run_fmt_command(&plan);
     }
 
     Arena       arena      = arena_create(mb(16));

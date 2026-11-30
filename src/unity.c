@@ -15,6 +15,7 @@
 #include "cli.h"
 #include "codegen.h"
 #include "diag.h"
+#include "fmt.h"
 #include "lexer.h"
 #include "parser.h"
 #include "sema.h"
@@ -24,6 +25,7 @@
 #include "cli.c"     // NOLINT(bugprone-suspicious-include)
 #include "codegen.c" // NOLINT(bugprone-suspicious-include)
 #include "diag.c"    // NOLINT(bugprone-suspicious-include)
+#include "fmt.c"     // NOLINT(bugprone-suspicious-include)
 #include "lexer.c"   // NOLINT(bugprone-suspicious-include)
 #include "main.c"    // NOLINT(bugprone-suspicious-include)
 #include "parser.c"  // NOLINT(bugprone-suspicious-include)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fmt.h"
 #include "types.h"
 
 typedef enum
@@ -8,6 +9,7 @@ typedef enum
     CMD_CHECK,    // tinoc check [file.tnc]
     CMD_BUILD,    // tinoc build [file.tnc] [-o out]
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
+    CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check] [--stdin]
     CMD_CLEAN,    // tinoc clean
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
@@ -33,6 +35,11 @@ typedef struct
     bool        no_cache; // Bypass `.tinoc/` incremental cache
     bool        verbose;  // Print exact backend command & stage timings
     bool        quiet;    // Suppress non-error status output
+    FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
+    bool        fmt_check; // Exit non-zero if any file needs formatting
+    bool        fmt_stdin; // Read from stdin, write formatted source to stdout
+    const char *fmt_paths[256];
+    usize       fmt_path_count;
     int         run_argc; // Arguments after `--` for `tinoc run`
     char      **run_argv;
 } BuildPlan;
