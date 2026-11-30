@@ -780,7 +780,7 @@ typedef struct
     bool   cache_hit;
 } StageTimes;
 
-static const char *resolve_std_path(const BuildPlan *plan)
+static const char *resolve_std_path(Arena *arena, const BuildPlan *plan)
 {
     if (plan != nullptr && plan->std_path != nullptr &&
         plan->std_path[0] != '\0')
@@ -791,6 +791,22 @@ static const char *resolve_std_path(const BuildPlan *plan)
     if (env_std != nullptr && env_std[0] != '\0')
     {
         return env_std;
+    }
+
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0')
+    {
+        home = getenv("USERPROFILE");
+    }
+    if (home != nullptr && home[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/.tinoc/std", home);
+        const char *candidate = sb_to_cstr(&sb, arena);
+        if (dir_exists(candidate))
+        {
+            return candidate;
+        }
     }
     return nullptr;
 }
@@ -1126,7 +1142,7 @@ static Str run_frontend(
     ModuleLoader ldr = {
         .arena        = arena,
         .project_root = project_root,
-        .std_path     = resolve_std_path(plan),
+        .std_path     = resolve_std_path(arena, plan),
         .by_canon     = strmap_init(arena),
         .state        = strmap_init(arena),
         .next_id      = 0,
@@ -1744,6 +1760,37 @@ static int run_fmt_command(const BuildPlan *plan)
     return (plan->fmt_check && stats.changed > 0) ? 1 : 0;
 }
 
+static bool is_global_tinoc_home(const char *path)
+{
+    if (dir_exists(".tinoc/std") || file_exists(".tinoc/bin/tinoc") ||
+        file_exists(".tinoc/bin/tinoc.exe"))
+    {
+        return true;
+    }
+
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0')
+    {
+        home = getenv("USERPROFILE");
+    }
+    if (home == nullptr || home[0] == '\0')
+    {
+        return false;
+    }
+
+    char home_tinoc[512] = {};
+    (void)snprintf(home_tinoc, sizeof(home_tinoc), "%s/.tinoc", home);
+
+    char *real_target = realpath(path, nullptr);
+    char *real_home   = realpath(home_tinoc, nullptr);
+    bool  same =
+        (real_target != nullptr && real_home != nullptr &&
+         strcmp(real_target, real_home) == 0);
+    free(real_target);
+    free(real_home);
+    return same;
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -1764,8 +1811,18 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_CLEAN)
     {
-        double  t0 = now_ms();
-        bool    ok = remove_tree(".tinoc");
+        double t0          = now_ms();
+        bool   is_home_dir = is_global_tinoc_home(".tinoc");
+        bool   ok          = true;
+        if (is_home_dir)
+        {
+            // Preserve toolchain install (~/.tinoc/bin and ~/.tinoc/std)
+            ok = remove_tree(".tinoc/gen") && remove_tree(".tinoc/cache");
+        }
+        else
+        {
+            ok = remove_tree(".tinoc");
+        }
         double  ms = now_ms() - t0;
         UiTheme t  = ui_theme();
         if (!ok)
@@ -1776,19 +1833,21 @@ int tinoc_cli_main(int argc, char **argv)
         {
             (void)fprintf(
                 stderr,
-                "%s%stinoc[CLEAN]%s%s: .tinoc/%s\n"
-                "  %s╰─%s %s%sok%s  %6.2f ms\n",
+                "%s%stinoc[CLEAN]%s%s: %s%s\n"
+                "  %s╰─%s %s%sok%s  %6.2f ms%s\n",
                 t.bold,
                 t.cyan,
                 t.reset,
                 t.bold,
+                is_home_dir ? ".tinoc/{gen,cache}" : ".tinoc/",
                 t.reset,
                 t.dim,
                 t.reset,
                 t.bold,
                 t.green,
                 t.reset,
-                ms
+                ms,
+                is_home_dir ? "  (preserved ~/.tinoc toolchain)" : ""
             );
         }
         return 0;

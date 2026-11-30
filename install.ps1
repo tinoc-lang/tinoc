@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Prefix = (Join-Path $env:LOCALAPPDATA "tinoc"),
+    [string]$Prefix = (Join-Path $env:USERPROFILE ".tinoc"),
     [switch]$NoBuild,
     [switch]$Uninstall,
     [switch]$Help
@@ -20,16 +20,18 @@ $C_YELLOW = if ($UseColor) { "$E[33m" } else { "" }
 $C_CYAN   = if ($UseColor) { "$E[36m" } else { "" }
 $C_RESET  = if ($UseColor) { "$E[0m" }  else { "" }
 
+$DefaultPrefix = Join-Path $env:USERPROFILE ".tinoc"
+
 function Show-Help {
     Write-Host "${C_BOLD}${C_CYAN}tinoc${C_RESET} ${C_DIM}installer (Windows)${C_RESET}"
     Write-Host "  ${C_DIM}╭─[${C_RESET} ${C_BOLD}usage${C_RESET} ${C_DIM}]${C_RESET}"
-    Write-Host "  ${C_DIM}├─${C_RESET} ${C_BOLD}.\install.ps1${C_RESET}                  build and install tinoc + std"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_BOLD}.\install.ps1${C_RESET}                  build and install into ~\.tinoc"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Prefix <dir>${C_RESET}   install into custom directory"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoBuild${C_RESET}        skip build, install existing .\out\tinoc.exe"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, and env vars"
     Write-Host "  ${C_DIM}╰─${C_RESET} ${C_YELLOW}.\install.ps1 -Help${C_RESET}           show this help"
     Write-Host ""
-    Write-Host "  ${C_DIM}default prefix:${C_RESET} $(Join-Path $env:LOCALAPPDATA 'tinoc')"
+    Write-Host "  ${C_DIM}default dir:${C_RESET} $DefaultPrefix"
 }
 
 function Fail-Install([string]$Message) {
@@ -57,14 +59,12 @@ try {
             Remove-Item -Recurse -Force $StdDir
         }
 
-        # Clean User PATH entry
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
         if (-not [string]::IsNullOrEmpty($UserPath)) {
             $Parts = $UserPath -split ';' | Where-Object { $_ -and ($_ -ne $BinDir) }
             [Environment]::SetEnvironmentVariable("Path", ($Parts -join ';'), "User")
         }
 
-        # Clear User TINOC_STD if it points to this install
         $CurStd = [Environment]::GetEnvironmentVariable("TINOC_STD", "User")
         if ($CurStd -eq $StdDir) {
             [Environment]::SetEnvironmentVariable("TINOC_STD", $null, "User")
@@ -105,7 +105,7 @@ try {
         Copy-Item -Recurse -Force ".\std\*" $StdDir
     }
 
-    # === configure User PATH and TINOC_STD ===
+    # === configure User PATH (and TINOC_STD only for non-default prefix) ===
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathParts = if ([string]::IsNullOrEmpty($UserPath)) { @() } else { $UserPath -split ';' | Where-Object { $_ } }
     if ($PathParts -notcontains $BinDir) {
@@ -114,7 +114,7 @@ try {
         $env:Path = "$BinDir;$env:Path"
     }
 
-    if (Test-Path $StdDir) {
+    if (($Prefix -ne $DefaultPrefix) -and (Test-Path $StdDir)) {
         [Environment]::SetEnvironmentVariable("TINOC_STD", $StdDir, "User")
         $env:TINOC_STD = $StdDir
     }
@@ -126,7 +126,7 @@ try {
     if (Test-Path $StdDir) {
         Write-Host "  ${C_DIM}├─${C_RESET} std   ${C_DIM}$StdDir${C_RESET}"
     }
-    Write-Host "  ${C_DIM}├─${C_RESET} env   ${C_DIM}PATH & TINOC_STD updated (User)${C_RESET}"
+    Write-Host "  ${C_DIM}├─${C_RESET} env   ${C_DIM}PATH updated (User)${C_RESET}"
     Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}    ready (restart terminal if 'tinoc' is not found)"
 }
 finally {

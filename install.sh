@@ -24,27 +24,20 @@ else
     C_RESET=""
 fi
 
-# === defaults (auto-detect Termux vs standard Unix) ===
-
-if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
-    DEFAULT_PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
-else
-    DEFAULT_PREFIX="${PREFIX:-$HOME/.local}"
-fi
-
-INSTALL_PREFIX="$DEFAULT_PREFIX"
+DEFAULT_HOME="$HOME/.tinoc"
+TINOC_HOME="${TINOC_HOME:-$DEFAULT_HOME}"
 DO_BUILD=1
 DO_UNINSTALL=0
 
 print_help() {
     printf "%s%stinoc%s %sinstaller%s\n" "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
     printf "  %s╭─[%s %susage%s %s]%s\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    printf "  %s├─%s %s./install.sh%s                  build and install tinoc + std\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
-    printf "  %s├─%s %s./install.sh --prefix <dir>%s  install into custom prefix\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh%s                  build and install into ~/.tinoc\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --prefix <dir>%s  install into custom directory\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-build%s      skip build, install existing ./out/tinoc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc and std\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s╰─%s %s./install.sh --help%s          show this help\n\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
-    printf "  %sdefault prefix:%s %s\n" "$C_DIM" "$C_RESET" "$DEFAULT_PREFIX" >&2
+    printf "  %sdefault dir:%s %s\n" "$C_DIM" "$C_RESET" "$DEFAULT_HOME" >&2
 }
 
 die() {
@@ -57,11 +50,11 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --prefix)
             [ "$#" -ge 2 ] || die "expected directory after '--prefix'"
-            INSTALL_PREFIX="$2"
+            TINOC_HOME="$2"
             shift 2
             ;;
         --prefix=*)
-            INSTALL_PREFIX="${1#--prefix=}"
+            TINOC_HOME="${1#--prefix=}"
             shift
             ;;
         --no-build)
@@ -82,17 +75,19 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-BIN_DIR="$INSTALL_PREFIX/bin"
-STD_DIR="$INSTALL_PREFIX/share/tinoc/std"
+BIN_DIR="$TINOC_HOME/bin"
+STD_DIR="$TINOC_HOME/std"
 BIN_DEST="$BIN_DIR/tinoc"
 
 # === uninstall ===
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_DEST"
-    rm -rf "$INSTALL_PREFIX/share/tinoc"
+    rm -rf "$STD_DIR"
+    rmdir "$BIN_DIR" 2>/dev/null || true
+    rmdir "$TINOC_HOME" 2>/dev/null || true
     printf "%s%stinoc[UNINSTALL]%s%s: %s%s\n" \
-        "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$INSTALL_PREFIX" "$C_RESET" >&2
+        "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TINOC_HOME" "$C_RESET" >&2
     printf "  %s├─%s bin   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
     printf "  %s├─%s std   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
     printf "  %s╰─%s %s%sok%s    removed\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
@@ -123,7 +118,7 @@ fi
 # === report ===
 
 printf "%s%stinoc[INSTALL]%s%s: %s%s\n" \
-    "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$INSTALL_PREFIX" "$C_RESET" >&2
+    "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TINOC_HOME" "$C_RESET" >&2
 printf "  %s╭─[%s %sinstalled%s %s]%s\n" \
     "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
 printf "  %s├─%s bin   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
@@ -132,7 +127,7 @@ if [ -d "$STD_DIR" ]; then
 fi
 printf "  %s╰─%s %s%sok%s    ready\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
 
-# === environment hints (PATH & TINOC_STD) ===
+# === environment hints ===
 
 NEED_PATH=0
 case ":${PATH:-}:" in
@@ -141,7 +136,7 @@ case ":${PATH:-}:" in
 esac
 
 NEED_STD=0
-if [ -d "$STD_DIR" ] && [ "${TINOC_STD:-}" != "$STD_DIR" ]; then
+if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ] && [ "${TINOC_STD:-}" != "$STD_DIR" ]; then
     NEED_STD=1
 fi
 
