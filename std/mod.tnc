@@ -1,5 +1,7 @@
 // Standard library root module.
-// Use `import std.mem;` or `import std.string;` to import a module directly.
+// Import a module directly with `import std.mem;`, `import std.string;`, or
+// `import std.io;`.
 
 pub import .mem;
 pub import .string;
+pub import .io;

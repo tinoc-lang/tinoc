@@ -1,0 +1,92 @@
+// ============================================================================
+// std.io - Guide and Runnable Example
+// ============================================================================
+// Run with:
+//   ./out/tinoc run -std=std examples/std_io.tnc
+//
+// What is std.io?
+//   std.io gives you simple ways to print text, numbers, booleans, and raw
+//   bytes to stdout and stderr without writing C `printf` format strings.
+//
+// Why does it use `write` directly?
+//   Calling OS `write` on fd 1 (stdout) or fd 2 (stderr) takes a pointer and
+//   a length. That matches Tinoc's `str` type directly, so you do not need
+//   null-terminated C strings and you do not allocate any heap memory.
+//
+// Quick rule for stdout vs stderr:
+//   - Use `print` / `println` for normal program output.
+//   - Use `eprint` / `eprintln` for errors, warnings, and debug logs.
+//     Because stderr is separate, users can redirect stdout to a file and
+//     still see error messages on screen.
+// ============================================================================
+
+import std.io;
+
+proc main(): c_int
+{
+    // ------------------------------------------------------------------------
+    // 1. Basic text output to stdout
+    // ------------------------------------------------------------------------
+    // `println` adds a '\n' at the end.
+    // `print` does not add a newline, so you can build one line in pieces.
+    io.println("=== std.io example ===");
+    io.print("Hello, ");
+    io.println("Tinoc!");
+
+    // ------------------------------------------------------------------------
+    // 2. Printing numbers and booleans
+    // ------------------------------------------------------------------------
+    // Use `print_i64`, `print_u64`, `print_f64`, and `print_bool` to print
+    // values cleanly without format specifiers like %lld or %zu.
+    io.print("signed   = ");
+    io.print_i64(-2026);
+    io.println("");
+
+    io.print("unsigned = ");
+    io.print_u64(42000);
+    io.println("");
+
+    io.print("float    = ");
+    io.print_f64(3.14159);
+    io.println("");
+
+    io.print("ready    = ");
+    io.print_bool(true);
+    io.println("");
+
+    // ------------------------------------------------------------------------
+    // 3. Writing raw byte slices
+    // ------------------------------------------------------------------------
+    // `write_stdout` and `write_stderr` take a `[]u8` slice and return the
+    // number of bytes written. You can check the return value to make sure
+    // everything went through.
+    let raw_bytes: [6]u8 = [84, 73, 78, 79, 67, 10]; // "TINOC\n"
+    let n: usize = io.write_stdout(raw_bytes[..]);
+    @assert(n == 6);
+
+    // You can also write a `str` to a specific file descriptor with
+    // `write_str_fd` using `STDOUT_FD` (1) or `STDERR_FD` (2).
+    let n2: usize = io.write_str_fd(io.STDOUT_FD, "direct fd write ok\n");
+    @assert(n2 == 19);
+
+    // ------------------------------------------------------------------------
+    // 4. Writing diagnostics to stderr
+    // ------------------------------------------------------------------------
+    // Everything has a matching `eprint*` version that writes to stderr.
+    io.eprint("[stderr] sample warning code = ");
+    io.eprint_i64(404);
+    io.eprint(", ok = ");
+    io.eprint_bool(false);
+    io.eprintln("");
+
+    // ------------------------------------------------------------------------
+    // 5. Flushing C stdio buffers
+    // ------------------------------------------------------------------------
+    // `std.io` writes directly to the OS, so it shows up right away.
+    // If your program also calls C `printf`, call `flush_stdout` /
+    // `flush_stderr` to make sure buffered C output is not stuck waiting.
+    io.flush_stdout();
+    io.flush_stderr();
+
+    return 0;
+}
