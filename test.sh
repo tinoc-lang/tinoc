@@ -333,6 +333,8 @@ run_fmt_test() {
 
 run_fmt_test "defer_modern" "tests/defer_test.tnc" "modern"
 run_fmt_test "defer_classic" "tests/defer_test.tnc" "classic"
+run_fmt_test "err_modern" "tests/error_handling_test.tnc" "modern"
+run_fmt_test "err_classic" "tests/error_handling_test.tnc" "classic"
 run_fmt_test "std_string_modern" "std/string.tnc" "modern"
 
 total=$((passed + failed))

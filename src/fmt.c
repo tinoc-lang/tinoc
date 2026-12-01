@@ -12,6 +12,7 @@
 typedef enum
 {
     BRACE_BLOCK = 0,
+    BRACE_ENUM,
     BRACE_STRUCT_LIT_INLINE,
     BRACE_STRUCT_LIT_MULTI,
     BRACE_IMPORT_GROUP,
@@ -29,6 +30,7 @@ typedef struct
     bool       in_sys_header;
     bool       in_import_stmt;
     bool       in_extern_import;
+    bool       in_enum_decl;
     bool       in_for_header;
     u32        paren_depth;
     u32        bracket_depth;
@@ -377,10 +379,12 @@ is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
     }
     if (tok_is(n1, "}") && prev2 != nullptr &&
         (equal(prev2, "=") || equal(prev2, "(") || equal(prev2, ",") ||
-         equal(prev2, "[") || equal(prev2, "return") || equal(prev2, "=>")))
+         equal(prev2, "[") || equal(prev2, "return") || equal(prev2, "=>") ||
+         equal(prev2, "catch")))
     {
         return true;
     }
+
     return false;
 }
 
@@ -441,6 +445,7 @@ static bool need_space_between(
     const Fmt   *f,
     const Token *prev,
     const Token *prev2,
+    const Token *prev3,
     const Token *tok
 )
 {
@@ -453,6 +458,11 @@ static bool need_space_between(
         return false;
     }
 
+    bool prev_is_cap =
+        prev2 != nullptr && equal(prev2, "->") && prev->kind == TK_IDENT;
+    bool prev2_is_cap = prev3 != nullptr && equal(prev3, "->") &&
+                        prev2 != nullptr && prev2->kind == TK_IDENT;
+
     // Always put a space right after `import` (handles `import .mem;` and
     // `import ..shared;`)
     if (equal(prev, "import"))
@@ -464,6 +474,14 @@ static bool need_space_between(
     if (equal(prev, "for") && equal(tok, ";"))
     {
         return true;
+    }
+
+    // Never space after these
+    if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
+        equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||
+        equal(prev, "..") || equal(prev, "..="))
+    {
+        return false;
     }
 
     // Never space before these
@@ -480,19 +498,12 @@ static bool need_space_between(
         return false;
     }
 
-    // Never space before these
-    if (equal(tok, ")") || equal(tok, "]") || equal(tok, ",") ||
-        equal(tok, ";") || equal(tok, ".*") || equal(tok, ".&") ||
-        equal(tok, "..") || equal(tok, "..="))
-    {
-        return false;
-    }
-
-    // Colon: `import a.b : X;` and grouped imports `time : Instant, now;` have
-    // space before `:`
+    // Colon: `import a.b : X;`, grouped imports `time : Instant, now;`,
+    // and `enum IoError : error` / `enum Color : u8` have space before `:`
     if (equal(tok, ":"))
     {
-        return f->in_import_stmt || current_brace_kind(f) == BRACE_IMPORT_GROUP;
+        return f->in_import_stmt || f->in_enum_decl ||
+               current_brace_kind(f) == BRACE_IMPORT_GROUP;
     }
     if (equal(prev, ":"))
     {
@@ -501,39 +512,41 @@ static bool need_space_between(
 
     // Dot handling:
     // - `a.b`, `a.&.b`, `std.io`, `.mem` -> no space after `.`
-    // - `= .Normal`, `= .{` -> space before `.` when prev is not
-    // postfix-capable
+    // - `= .Normal`, `= .{`, `catch -> e .NotFound` -> space before `.` when
+    // prev is not postfix-capable
     if (equal(prev, "."))
     {
         return false;
     }
     if (equal(tok, "."))
     {
-        if (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
-            equal(prev, ".*") || equal(prev, ".&"))
+        if (!prev_is_cap &&
+            (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
+             equal(prev, ".*") || equal(prev, ".&")))
         {
             return false;
         }
         return true;
     }
 
-    // Function call `foo(` vs keyword `if (` / `return (`
+    // Function call `foo(` vs keyword `if (` / `return (` / `catch -> e (`
     if (equal(tok, "("))
     {
-        if (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
-            equal(prev, "proc"))
+        if (!prev_is_cap && (prev->kind == TK_IDENT || equal(prev, ")") ||
+                             equal(prev, "]") || equal(prev, "proc")))
         {
             return false;
         }
         return true;
     }
 
-    // Indexing `a[i]` vs slice/array type `x: []u8`, `= [1, 2]`
+    // Indexing `a[i]` vs slice/array type `x: []u8`, `= [1, 2]`, `catch -> e [`
     if (equal(tok, "["))
     {
-        if (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
-            equal(prev, ".*") || equal(prev, ".&") || equal(prev, "*") ||
-            equal(prev, "&"))
+        if (!prev_is_cap &&
+            (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
+             equal(prev, ".*") || equal(prev, ".&") || equal(prev, "*") ||
+             equal(prev, "&")))
         {
             return false;
         }
@@ -561,10 +574,10 @@ static bool need_space_between(
     }
 
     // Unary / pointer / reference prefix (`*i32`, `&mut App`, `-1`, `+1`,
-    // `[*]u8`)
+    // `[*]u8`, `catch -> e -1`)
     if ((equal(prev, "*") || equal(prev, "&") || equal(prev, "-") ||
          equal(prev, "+")) &&
-        is_unary_prev(prev2))
+        (is_unary_prev(prev2) || prev2_is_cap))
     {
         return false;
     }
@@ -630,9 +643,10 @@ Str tinoc_format_source(
 
     const Token *prev  = nullptr;
     const Token *prev2 = nullptr;
+    const Token *prev3 = nullptr;
 
     for (const Token *tok = tokens; tok != nullptr && tok->kind != TK_EOF;
-         prev2 = prev, prev = tok, tok = tok->next)
+         prev3 = prev2, prev2 = prev, prev = tok, tok = tok->next)
     {
         const char *gap_start =
             prev != nullptr ? (prev->loc + prev->len) : source;
@@ -653,7 +667,7 @@ Str tinoc_format_source(
                 {
                     f.brace_depth--;
                 }
-                if (need_space_between(&f, prev, prev2, tok))
+                if (need_space_between(&f, prev, prev2, prev3, tok))
                 {
                     f.pending_space = true;
                 }
@@ -767,6 +781,10 @@ Str tinoc_format_source(
             {
                 bk = BRACE_IMPORT_GROUP;
             }
+            else if (f.in_enum_decl)
+            {
+                bk = BRACE_ENUM;
+            }
             else if (is_struct_lit_lbrace(prev, prev2, tok))
             {
                 bk = brace_pair_has_newline(tok) ? BRACE_STRUCT_LIT_MULTI
@@ -776,6 +794,7 @@ Str tinoc_format_source(
             f.in_for_header    = false;
             f.in_import_stmt   = false;
             f.in_extern_import = false;
+            f.in_enum_decl     = false;
 
             if (f.brace_depth < 128)
             {
@@ -891,6 +910,12 @@ Str tinoc_format_source(
             }
         }
 
+        // Track `enum` header (`enum Name : error` / `enum Name : u8`)
+        if (equal(tok, "enum"))
+        {
+            f.in_enum_decl = true;
+        }
+
         // Track 3-clause `for` header
         if (equal(tok, "for") && for_is_three_clause(tok))
         {
@@ -916,7 +941,7 @@ Str tinoc_format_source(
                 f.pending_space = true;
             }
         }
-        else if (need_space_between(&f, prev, prev2, tok))
+        else if (need_space_between(&f, prev, prev2, prev3, tok))
         {
             f.pending_space = true;
         }
@@ -988,6 +1013,20 @@ Str tinoc_format_source(
                 {
                     fmt_newline(&f);
                 }
+            }
+        }
+
+        // Comma inside `enum { ... }` puts each variant on its own line
+        if (equal(tok, ",") && current_brace_kind(&f) == BRACE_ENUM)
+        {
+            const Token *nxt   = tok->next;
+            const char  *after = tok->loc + tok->len;
+            const char  *limit = (nxt != nullptr && nxt->kind != TK_EOF)
+                                     ? nxt->loc
+                                     : (source + strlen(source));
+            if (!has_same_line_comment(after, limit))
+            {
+                fmt_newline(&f);
             }
         }
     }

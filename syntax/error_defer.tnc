@@ -2,7 +2,7 @@
 
 // Error enums are marked with `: error`.
 // Compiler starts discriminants at 1 (0 is reserved for OK in E!void).
-enum IoError : error {
+enum IoError: error {
     NotFound,
     PermissionDenied,
     UnexpectedEof,
@@ -35,9 +35,9 @@ proc validate(id: i32): IoError!void {
 // Helper for single-expression `catch -> e fallback_expr`
 proc fallback_for(err: IoError): i32 {
     switch err {
-        .NotFound => return -1,
-        .PermissionDenied => return -2,
-        .UnexpectedEof => return -3,
+        .NotFound => return -1;
+        .PermissionDenied => return -2;
+        .UnexpectedEof => return -3;
     }
 }
 
@@ -80,9 +80,9 @@ proc main(): i32 {
     let c: i32 = open_mock(2) catch -> e {
         let _msg: str = @error_name(e);
         switch e {
-            .NotFound => return 1,
-            .PermissionDenied => return 2,
-            .UnexpectedEof => return 3,
+            .NotFound => return 1;
+            .PermissionDenied => return 2;
+            .UnexpectedEof => return 3;
         }
     };
 
