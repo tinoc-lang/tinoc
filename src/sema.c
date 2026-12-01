@@ -2050,6 +2050,66 @@ static bool stmt_always_returns(const Node *node)
     }
 }
 
+// Checks whether all control-flow paths through `node` diverge (return, break,
+// or continue) — used to validate non-void `catch { ... }` blocks.
+static bool stmt_always_diverges(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+
+    switch (node->kind)
+    {
+        case ND_RETURN:
+        case ND_BREAK:
+        case ND_CONTINUE:
+            return true;
+
+        case ND_BLOCK:
+            for (const Node *s = node->body; s != nullptr; s = s->next)
+            {
+                if (stmt_always_diverges(s))
+                {
+                    return true;
+                }
+            }
+            return false;
+
+        case ND_IF:
+            return node->else_branch != nullptr &&
+                   stmt_always_diverges(node->then_branch) &&
+                   stmt_always_diverges(node->else_branch);
+
+        case ND_LOOP:
+            return !node->has_break;
+
+        case ND_FOR:
+            return node->cond == nullptr && !node->has_break;
+
+        case ND_SWITCH:
+            {
+                bool has_default = false;
+                for (const Node *arm = node->body; arm != nullptr;
+                     arm             = arm->next)
+                {
+                    if (arm->is_default)
+                    {
+                        has_default = true;
+                    }
+                    if (!stmt_always_diverges(arm->body))
+                    {
+                        return false;
+                    }
+                }
+                return has_default;
+            }
+
+        default:
+            return false;
+    }
+}
+
 // === expression & statement analysis ===
 
 static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span);
@@ -2057,6 +2117,7 @@ static Type *
 analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected);
 static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
 static void  analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node);
+static void  analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block);
 
 static void
 check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name);
@@ -3648,6 +3709,139 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 return node->ty;
             }
 
+        case ND_TRY:
+            {
+                if (ctx->cur_proc == nullptr ||
+                    !ty_is_err_union(ctx->cur_proc->ret_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'try' can only be used inside a "
+                                       "procedure returning an error union",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (ctx->defer_depth > 0)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'try' is not allowed inside 'defer' "
+                                       "or 'errdefer'",
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *inner = analyze_expr(ctx, scope, node->lhs);
+                if (!ty_is_err_union(inner))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->lhs->span,
+                        .primary_msg = "'try' operand must be an error union",
+                        .found       = ty_name(inner),
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *proc_err = ctx->cur_proc->ret_ty->err_ty;
+                if (!ty_eq(inner->err_ty, proc_err))
+                {
+                    Diag d = {
+                        .stage         = DIAG_TYPE,
+                        .primary       = node->span,
+                        .primary_msg   = "error type in 'try' does not match "
+                                         "procedure error type",
+                        .secondary     = ctx->cur_proc->span,
+                        .secondary_msg = "procedure declared here",
+                        .found         = ty_name(inner->err_ty),
+                        .expected      = ty_name(proc_err),
+                    };
+                    diag_emit(&d);
+                }
+
+                node->ty = inner->base;
+                return node->ty;
+            }
+
+        case ND_CATCH:
+            {
+                Type *inner = analyze_expr(ctx, scope, node->lhs);
+                if (!ty_is_err_union(inner))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->lhs->span,
+                        .primary_msg = "left side of 'catch' must be an error "
+                                       "union",
+                        .found       = ty_name(inner),
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *ok_ty  = inner->base;
+                Type *err_ty = inner->err_ty;
+
+                Scope catch_scope = scope_create(ctx->arena, scope);
+                if (node->name.len > 0 && !str_eq_cstr(node->name, "_"))
+                {
+                    Symbol *sym = arena_push(catch_scope.arena, Symbol);
+                    *sym        = (Symbol){
+                               .name     = node->name,
+                               .ty       = err_ty,
+                               .is_mut   = false,
+                               .is_const = false,
+                               .span     = node->annot_span,
+                    };
+                    scope_define_or_error(&catch_scope, sym);
+                }
+
+                if (node->rhs->kind == ND_BLOCK)
+                {
+                    analyze_block_stmts(ctx, &catch_scope, node->rhs);
+                    if (ok_ty->kind != TY_VOID &&
+                        !stmt_always_diverges(node->rhs))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "catch block for non-void error "
+                                           "union must return, break, or "
+                                           "continue",
+                            .expected    = ty_name(ok_ty),
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else
+                {
+                    if (ok_ty->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "use a block `{ ... }` when "
+                                           "catching an 'E!void' error union",
+                        };
+                        diag_emit(&d);
+                    }
+                    analyze_expr_expected(ctx, &catch_scope, node->rhs, ok_ty);
+                    check_init_type(
+                        node->rhs->span,
+                        node->lhs->span,
+                        "error union expression here",
+                        ok_ty,
+                        node->rhs,
+                        "catch fallback type mismatch"
+                    );
+                }
+
+                node->ty = ok_ty;
+                return node->ty;
+            }
+
         case ND_NEG:
         case ND_NOT:
         case ND_BITNOT:
@@ -4373,10 +4567,11 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     Type *val_ty =
                         analyze_expr_expected(ctx, scope, node->lhs, hint);
 
-                    if (ty_eq(val_ty, err_ty))
+                    if (ty_eq(val_ty, err_ty) || ty_eq(val_ty, ret_ty))
                     {
                         break;
                     }
+
                     if (ok_ty->kind == TY_VOID)
                     {
                         Diag d = {
@@ -4450,7 +4645,19 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
             {
                 if (node->lhs != nullptr)
                 {
-                    analyze_expr(ctx, scope, node->lhs);
+                    Type *expr_ty = analyze_expr(ctx, scope, node->lhs);
+                    if (ty_is_err_union(expr_ty))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "error union value must be handled",
+                            .found       = ty_name(expr_ty),
+                            .help        = "handle with 'try', 'catch', or "
+                                           "assign to a variable",
+                        };
+                        diag_emit(&d);
+                    }
                 }
                 break;
             }
@@ -4855,6 +5062,55 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 else
                 {
                     Scope child = scope_create(ctx->arena, scope);
+                    analyze_stmt(ctx, &child, node->body);
+                }
+
+                ctx->defer_depth--;
+                ctx->loop_depth   = saved_loop;
+                ctx->switch_depth = saved_switch;
+                break;
+            }
+
+        case ND_ERRDEFER:
+            {
+                if (ctx->cur_proc == nullptr ||
+                    !ty_is_err_union(ctx->cur_proc->ret_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'errdefer' can only be used inside a "
+                                       "procedure returning an error union",
+                    };
+                    diag_emit(&d);
+                }
+
+                u32 saved_loop    = ctx->loop_depth;
+                u32 saved_switch  = ctx->switch_depth;
+                ctx->loop_depth   = 0;
+                ctx->switch_depth = 0;
+                ctx->defer_depth++;
+
+                Scope child = scope_create(ctx->arena, scope);
+                if (node->name.len > 0 && !str_eq_cstr(node->name, "_"))
+                {
+                    Symbol *sym = arena_push(child.arena, Symbol);
+                    *sym        = (Symbol){
+                               .name     = node->name,
+                               .ty       = ctx->cur_proc->ret_ty->err_ty,
+                               .is_mut   = false,
+                               .is_const = false,
+                               .span     = node->annot_span,
+                    };
+                    scope_define_or_error(&child, sym);
+                }
+
+                if (node->body->kind == ND_BLOCK)
+                {
+                    analyze_block_stmts(ctx, &child, node->body);
+                }
+                else
+                {
                     analyze_stmt(ctx, &child, node->body);
                 }
 
@@ -5322,6 +5578,7 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     ctx->cur_proc     = fn;
     ctx->loop_depth   = 0;
     ctx->switch_depth = 0;
+    ctx->defer_depth  = 0;
 
     Scope scope = scope_create(ctx->arena, &mi->scope);
 
@@ -5358,7 +5615,10 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         analyze_block_stmts(ctx, &scope, fn->body);
     }
 
-    if (fn->ret_ty->kind != TY_VOID && !stmt_always_returns(fn->body))
+    bool implicit_ok =
+        fn->ret_ty->kind == TY_VOID ||
+        (ty_is_err_union(fn->ret_ty) && fn->ret_ty->base->kind == TY_VOID);
+    if (!implicit_ok && !stmt_always_returns(fn->body))
     {
         char title_buf[96] = {};
         char help_buf[96]  = {};

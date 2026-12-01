@@ -1,0 +1,87 @@
+enum MathErr : error {
+    DivByZero,
+    NegativeInput,
+}
+
+mut g_log: i32 = 0;
+
+proc log_digit(d: i32): void {
+    g_log = g_log * 10 + d;
+}
+
+proc safe_div(a: i32, b: i32): MathErr!i32 {
+    if b == 0 {
+        return .DivByZero;
+    }
+    return a / b;
+}
+
+proc check_pos(x: i32): MathErr!void {
+    if x < 0 {
+        return .NegativeInput;
+    }
+    // Implicit OK return for E!void
+}
+
+// 1. try propagation + nested try + defer/errdefer LIFO order
+proc compute_with_defers(a: i32, b: i32): MathErr!i32 {
+    defer log_digit(1);
+    errdefer log_digit(2);
+    errdefer -> e {
+        if e == .DivByZero {
+            log_digit(7);
+        } else {
+            log_digit(8);
+        }
+    }
+    defer log_digit(3);
+
+    try check_pos(a);
+    let q: i32 = try safe_div(a, b);
+    return q + (try safe_div(20, b));
+}
+
+// 2. catch block diverging with return / break
+proc catch_block_test(b: i32): i32 {
+    let v: i32 = safe_div(100, b) catch -> e {
+        if e == .DivByZero {
+            return -1;
+        }
+        return -2;
+    };
+    return v;
+}
+
+proc main(): i32 {
+    // Success path: only `defer` runs (3 then 1 -> 31), NOT `errdefer`
+    g_log = 0;
+    let ok_val: i32 = compute_with_defers(10, 2) catch -999;
+    @assert(ok_val == 15);
+    @assert(g_log == 31);
+
+    // Error path (.DivByZero): LIFO of defer + errdefer -> 3, 7, 2, 1 => 3721
+    g_log = 0;
+    let err_val: i32 = compute_with_defers(10, 0) catch -42;
+    @assert(err_val == -42);
+    @assert(g_log == 3721);
+
+    // Error path (.NegativeInput via E!void try): LIFO -> 3, 8, 2, 1 => 3821
+    g_log = 0;
+    let err_val2: i32 = compute_with_defers(-5, 2) catch -> e @cast(i32, e);
+    @assert(err_val2 == 2);
+    @assert(g_log == 3821);
+
+    // catch -> e block
+    @assert(catch_block_test(5) == 20);
+    @assert(catch_block_test(0) == -1);
+
+    // catch on E!void
+    mut caught_void: bool = false;
+    check_pos(-1) catch -> e {
+        @assert(@error_name(e).len == 13);
+        caught_void = true;
+    };
+    @assert(caught_void);
+
+    return 0;
+}

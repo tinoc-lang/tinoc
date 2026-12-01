@@ -509,6 +509,16 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
     }
 }
 
+typedef struct HoistEntry
+{
+    const Node *node;
+    u32         id;
+    bool        is_try;
+    bool        is_void;
+} HoistEntry;
+
+static const HoistEntry *hoist_lookup(const Node *node);
+
 static void
 gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const);
 
@@ -1086,6 +1096,34 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 return;
             }
 
+        case ND_TRY:
+            {
+                const HoistEntry *he = hoist_lookup(node);
+                if (he == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "unhoisted try expression");
+                }
+                if (!he->is_void)
+                {
+                    sb_append_fmt(sb, "_tnc_try_%u.ok", he->id);
+                }
+                return;
+            }
+
+        case ND_CATCH:
+            {
+                const HoistEntry *he = hoist_lookup(node);
+                if (he == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "unhoisted catch expression");
+                }
+                if (!he->is_void)
+                {
+                    sb_append_fmt(sb, "_tnc_cat_%u", he->id);
+                }
+                return;
+            }
+
         case ND_FIELD_INIT:
         case ND_VAR_DECL:
         case ND_ASSIGN:
@@ -1103,6 +1141,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_BREAK:
         case ND_CONTINUE:
         case ND_DEFER:
+        case ND_ERRDEFER:
             {
                 break;
             }
@@ -1190,19 +1229,27 @@ static void gen_var_decl_head(
     }
 }
 
-// === defer scope stack ===
+// === defer & errdefer scope stack + try/catch C23 hoisting ===
 
 enum
 {
     MAX_DEFER_SCOPES   = 64,
     MAX_DEFERS_PER_BLK = 64,
+    MAX_HOISTED_EXPRS  = 256,
 };
 
 typedef struct
 {
-    const Node *items[MAX_DEFERS_PER_BLK];
-    u32         count;
-    bool        is_loop;
+    const Node *body;
+    bool        is_errdefer;
+    Str         err_capture;
+} DeferItem;
+
+typedef struct
+{
+    DeferItem items[MAX_DEFERS_PER_BLK];
+    u32       count;
+    bool      is_loop;
 } DeferScope;
 
 typedef struct
@@ -1211,6 +1258,8 @@ typedef struct
     DeferScope  scopes[MAX_DEFER_SCOPES];
     u32         depth;
     bool        next_is_loop;
+    HoistEntry  hoists[MAX_HOISTED_EXPRS];
+    u32         hoist_count;
 } DeferCtx;
 
 static DeferCtx g_defer = {};
@@ -1241,7 +1290,7 @@ static void defer_pop_scope(void)
     }
 }
 
-static void defer_register(const Node *body)
+static void defer_register(const Node *body, bool is_errdefer, Str err_capture)
 {
     if (g_defer.depth == 0)
     {
@@ -1252,16 +1301,24 @@ static void defer_register(const Node *body)
     {
         diag_fatal(DIAG_CODEGEN, "too many defer statements in one block");
     }
-    s->items[s->count++] = body;
+    s->items[s->count++] = (DeferItem){
+        .body        = body,
+        .is_errdefer = is_errdefer,
+        .err_capture = err_capture,
+    };
 }
 
-static bool defer_has_any_from(u32 min_scope)
+static bool defer_has_any_from(u32 min_scope, bool include_errdefer)
 {
     for (u32 i = g_defer.depth; i > min_scope; i--)
     {
-        if (g_defer.scopes[i - 1].count > 0)
+        const DeferScope *sc = &g_defer.scopes[i - 1];
+        for (u32 j = 0; j < sc->count; j++)
         {
-            return true;
+            if (include_errdefer || !sc->items[j].is_errdefer)
+            {
+                return true;
+            }
         }
     }
     return false;
@@ -1279,17 +1336,99 @@ static u32 defer_innermost_loop_scope(void)
     return g_defer.depth;
 }
 
+static const HoistEntry *hoist_lookup(const Node *node)
+{
+    for (u32 i = g_defer.hoist_count; i > 0; i--)
+    {
+        if (g_defer.hoists[i - 1].node == node)
+        {
+            return &g_defer.hoists[i - 1];
+        }
+    }
+    return nullptr;
+}
+
+static void hoist_record(const Node *node, u32 id, bool is_try, bool is_void)
+{
+    if (g_defer.hoist_count >= MAX_HOISTED_EXPRS)
+    {
+        diag_fatal(DIAG_CODEGEN, "too many hoisted try/catch expressions");
+    }
+    g_defer.hoists[g_defer.hoist_count++] = (HoistEntry){
+        .node    = node,
+        .id      = id,
+        .is_try  = is_try,
+        .is_void = is_void,
+    };
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
-static void
-defer_emit_range(StrBuilder *sb, u32 min_scope, u32 indent, u32 *tmp_id)
+static void emit_defer_item(
+    StrBuilder      *sb,
+    const DeferItem *it,
+    const char      *err_expr_cstr,
+    u32              indent,
+    u32             *tmp_id
+)
+{
+    if (it->is_errdefer && it->err_capture.len > 0 &&
+        !str_eq_cstr(it->err_capture, "_"))
+    {
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "{\n");
+        sb_append_indent(sb, indent + 1);
+        gen_c_type(sb, g_defer.cur_proc->ret_ty->err_ty);
+        sb_append_cstr(sb, " const ");
+        gen_ident(sb, it->err_capture);
+        sb_append_fmt(sb, " = %s;\n", err_expr_cstr);
+        gen_stmt(sb, it->body, indent + 1, tmp_id);
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "}\n");
+    }
+    else
+    {
+        gen_stmt(sb, it->body, indent, tmp_id);
+    }
+}
+
+// `err_mode`: 0 = normal exit (defer only), 1 = known error (defer + errdefer),
+//             2 = dynamic E!T return (defer always, errdefer guarded by
+//             `err_cond`)
+static void defer_emit_range(
+    StrBuilder *sb,
+    u32         min_scope,
+    int         err_mode,
+    const char *err_cond,
+    const char *err_expr_cstr,
+    u32         indent,
+    u32        *tmp_id
+)
 {
     for (u32 s = g_defer.depth; s > min_scope; s--)
     {
         const DeferScope *sc = &g_defer.scopes[s - 1];
         for (u32 i = sc->count; i > 0; i--)
         {
-            gen_stmt(sb, sc->items[i - 1], indent, tmp_id);
+            const DeferItem *it = &sc->items[i - 1];
+            if (!it->is_errdefer)
+            {
+                emit_defer_item(sb, it, nullptr, indent, tmp_id);
+            }
+            else if (err_mode == 1)
+            {
+                emit_defer_item(sb, it, err_expr_cstr, indent, tmp_id);
+            }
+            else if (err_mode == 2)
+            {
+                sb_append_indent(sb, indent);
+                sb_append_fmt(sb, "if (%s)\n", err_cond);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "{\n");
+                emit_defer_item(sb, it, err_expr_cstr, indent + 1, tmp_id);
+                sb_append_indent(sb, indent);
+                sb_append_cstr(sb, "}\n");
+            }
         }
     }
 }
@@ -1312,8 +1451,17 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
                             last->kind == ND_CONTINUE);
     if (!terminated && g_defer.depth > 0)
     {
-        defer_emit_range(sb, g_defer.depth - 1, indent, tmp_id);
+        defer_emit_range(
+            sb,
+            g_defer.depth - 1,
+            0,
+            nullptr,
+            nullptr,
+            indent,
+            tmp_id
+        );
     }
+
     defer_pop_scope();
 }
 
@@ -1435,6 +1583,12 @@ gen_return_value(StrBuilder *sb, const Type *ret_ty, const Node *expr)
 {
     if (ty_is_err_union(ret_ty))
     {
+        if (expr != nullptr && ty_eq(expr->ty, ret_ty))
+        {
+            gen_expr_top(sb, expr);
+            return;
+        }
+
         if (ret_ty->base->kind == TY_VOID)
         {
             if (expr == nullptr)
@@ -1463,17 +1617,196 @@ gen_return_value(StrBuilder *sb, const Type *ret_ty, const Node *expr)
     gen_expr_top(sb, expr);
 }
 
+static bool expr_has_try_or_catch(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    if (node->kind == ND_TRY || node->kind == ND_CATCH)
+    {
+        return true;
+    }
+    if (expr_has_try_or_catch(node->lhs) || expr_has_try_or_catch(node->rhs) ||
+        expr_has_try_or_catch(node->cond) || expr_has_try_or_catch(node->init))
+    {
+        return true;
+    }
+
+    for (const Node *a = node->args; a != nullptr; a = a->next)
+    {
+        if (expr_has_try_or_catch(a))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void
+gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
+{
+    if (node == nullptr || !expr_has_try_or_catch(node))
+    {
+        return;
+    }
+
+    if (node->kind == ND_TRY)
+    {
+        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+
+        const Type *eu_ty   = node->lhs->ty;
+        const Type *ret_ty  = g_defer.cur_proc->ret_ty;
+        bool        in_void = eu_ty->base->kind == TY_VOID;
+        bool        rt_void = ret_ty->base->kind == TY_VOID;
+        u32         id      = ++(*tmp_id);
+
+        sb_append_indent(sb, indent);
+        gen_c_type(sb, eu_ty);
+        sb_append_fmt(sb, " _tnc_try_%u = ", id);
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ";\n");
+
+        char err_expr[64] = {};
+        if (in_void)
+        {
+            (void)snprintf(err_expr, sizeof(err_expr), "_tnc_try_%u", id);
+            sb_append_indent(sb, indent);
+            sb_append_fmt(sb, "if (_tnc_try_%u != 0)\n", id);
+        }
+        else
+        {
+            (void)snprintf(err_expr, sizeof(err_expr), "_tnc_try_%u.err", id);
+            sb_append_indent(sb, indent);
+            sb_append_fmt(sb, "if (_tnc_try_%u.is_err)\n", id);
+        }
+
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "{\n");
+        defer_emit_range(sb, 0, 1, nullptr, err_expr, indent + 1, tmp_id);
+        sb_append_indent(sb, indent + 1);
+        if (rt_void)
+        {
+            sb_append_fmt(sb, "return (%s)%s;\n", ret_ty->c_name, err_expr);
+        }
+        else
+        {
+            sb_append_fmt(
+                sb,
+                "return (%s){ .is_err = true, .err = %s };\n",
+                ret_ty->c_name,
+                err_expr
+            );
+        }
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "}\n");
+
+        hoist_record(node, id, true, in_void);
+        return;
+    }
+
+    if (node->kind == ND_CATCH)
+    {
+        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+
+        const Type *eu_ty   = node->lhs->ty;
+        bool        in_void = eu_ty->base->kind == TY_VOID;
+        u32         id      = ++(*tmp_id);
+
+        sb_append_indent(sb, indent);
+        gen_c_type(sb, eu_ty);
+        sb_append_fmt(sb, " _tnc_res_%u = ", id);
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ";\n");
+
+        if (!in_void)
+        {
+            sb_append_indent(sb, indent);
+            gen_c_type(sb, eu_ty->base);
+            sb_append_fmt(sb, " _tnc_cat_%u;\n", id);
+        }
+
+        sb_append_indent(sb, indent);
+        if (in_void)
+        {
+            sb_append_fmt(sb, "if (_tnc_res_%u != 0)\n", id);
+        }
+        else
+        {
+            sb_append_fmt(sb, "if (_tnc_res_%u.is_err)\n", id);
+        }
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "{\n");
+
+        if (node->name.len > 0 && !str_eq_cstr(node->name, "_"))
+        {
+            sb_append_indent(sb, indent + 1);
+            gen_c_type(sb, eu_ty->err_ty);
+            sb_append_cstr(sb, " const ");
+            gen_ident(sb, node->name);
+            sb_append_fmt(
+                sb,
+                in_void ? " = _tnc_res_%u;\n" : " = _tnc_res_%u.err;\n",
+                id
+            );
+        }
+
+        if (node->rhs->kind == ND_BLOCK)
+        {
+            gen_block_body(sb, node->rhs, indent + 1, tmp_id);
+        }
+        else
+        {
+            gen_hoist_expr(sb, node->rhs, indent + 1, tmp_id);
+            sb_append_indent(sb, indent + 1);
+            sb_append_fmt(sb, "_tnc_cat_%u = ", id);
+            gen_expr_top(sb, node->rhs);
+            sb_append_cstr(sb, ";\n");
+        }
+
+        sb_append_indent(sb, indent);
+        sb_append_cstr(sb, "}\n");
+
+        if (!in_void)
+        {
+            sb_append_indent(sb, indent);
+            sb_append_cstr(sb, "else\n");
+            sb_append_indent(sb, indent);
+            sb_append_cstr(sb, "{\n");
+            sb_append_indent(sb, indent + 1);
+            sb_append_fmt(sb, "_tnc_cat_%u = _tnc_res_%u.ok;\n", id, id);
+            sb_append_indent(sb, indent);
+            sb_append_cstr(sb, "}\n");
+        }
+
+        hoist_record(node, id, false, in_void);
+        return;
+    }
+
+    gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+    gen_hoist_expr(sb, node->rhs, indent, tmp_id);
+    gen_hoist_expr(sb, node->cond, indent, tmp_id);
+    gen_hoist_expr(sb, node->init, indent, tmp_id);
+    for (const Node *a = node->args; a != nullptr; a = a->next)
+    {
+        gen_hoist_expr(sb, a, indent, tmp_id);
+    }
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 {
     switch (node->kind)
     {
         case ND_VAR_DECL:
             {
+                gen_hoist_expr(sb, node->init, indent, tmp_id);
                 gen_var_decl(sb, node, indent);
                 return;
             }
         case ND_ASSIGN:
             {
+                gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+                gen_hoist_expr(sb, node->rhs, indent, tmp_id);
                 sb_append_indent(sb, indent);
                 gen_assign_inline(sb, node);
                 sb_append_cstr(sb, ";\n");
@@ -1482,8 +1815,16 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         case ND_RETURN:
             {
                 const Type *ret_ty = g_defer.cur_proc->ret_ty;
+                gen_hoist_expr(sb, node->lhs, indent, tmp_id);
 
-                if (defer_has_any_from(0))
+                bool is_eu     = ty_is_err_union(ret_ty);
+                bool known_err = is_eu && node->lhs != nullptr &&
+                                 ty_eq(node->lhs->ty, ret_ty->err_ty);
+                bool dynamic_eu = is_eu && node->lhs != nullptr &&
+                                  ty_eq(node->lhs->ty, ret_ty);
+                bool need_errdef = known_err || dynamic_eu;
+
+                if (defer_has_any_from(0, need_errdef))
                 {
                     if (node->lhs != nullptr)
                     {
@@ -1493,15 +1834,68 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                         sb_append_fmt(sb, " _tnc_ret_%u = ", id);
                         gen_return_value(sb, ret_ty, node->lhs);
                         sb_append_cstr(sb, ";\n");
-                        defer_emit_range(sb, 0, indent, tmp_id);
+
+                        char err_cond[64] = {};
+                        char err_expr[64] = {};
+                        int  err_mode = known_err ? 1 : (dynamic_eu ? 2 : 0);
+                        if (is_eu)
+                        {
+                            if (ret_ty->base->kind == TY_VOID)
+                            {
+                                (void)snprintf(
+                                    err_cond,
+                                    sizeof(err_cond),
+                                    "_tnc_ret_%u != 0",
+                                    id
+                                );
+                                (void)snprintf(
+                                    err_expr,
+                                    sizeof(err_expr),
+                                    "_tnc_ret_%u",
+                                    id
+                                );
+                            }
+                            else
+                            {
+                                (void)snprintf(
+                                    err_cond,
+                                    sizeof(err_cond),
+                                    "_tnc_ret_%u.is_err",
+                                    id
+                                );
+                                (void)snprintf(
+                                    err_expr,
+                                    sizeof(err_expr),
+                                    "_tnc_ret_%u.err",
+                                    id
+                                );
+                            }
+                        }
+                        defer_emit_range(
+                            sb,
+                            0,
+                            err_mode,
+                            err_cond,
+                            err_expr,
+                            indent,
+                            tmp_id
+                        );
                         sb_append_indent(sb, indent);
                         sb_append_fmt(sb, "return _tnc_ret_%u;\n", id);
                     }
                     else
                     {
-                        defer_emit_range(sb, 0, indent, tmp_id);
+                        defer_emit_range(
+                            sb,
+                            0,
+                            0,
+                            nullptr,
+                            nullptr,
+                            indent,
+                            tmp_id
+                        );
                         sb_append_indent(sb, indent);
-                        if (ty_is_err_union(ret_ty))
+                        if (is_eu)
                         {
                             sb_append_fmt(
                                 sb,
@@ -1524,7 +1918,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     gen_return_value(sb, ret_ty, node->lhs);
                     sb_append_cstr(sb, ";\n");
                 }
-                else if (ty_is_err_union(ret_ty))
+                else if (is_eu)
                 {
                     sb_append_fmt(sb, "return (%s)0;\n", ret_ty->c_name);
                 }
@@ -1534,12 +1928,20 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 }
                 return;
             }
-
         case ND_EXPR_STMT:
             {
-                sb_append_indent(sb, indent);
-                gen_expr_top(sb, node->lhs);
-                sb_append_cstr(sb, ";\n");
+                if (node->lhs != nullptr)
+                {
+                    gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+                    if (node->lhs->kind == ND_TRY ||
+                        node->lhs->kind == ND_CATCH)
+                    {
+                        return;
+                    }
+                    sb_append_indent(sb, indent);
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ";\n");
+                }
                 return;
             }
         case ND_BLOCK:
@@ -1553,6 +1955,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_IF:
             {
+                gen_hoist_expr(sb, node->cond, indent, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "if (");
                 gen_expr_top(sb, node->cond);
@@ -1566,6 +1969,18 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 const Node *cur_else = node->else_branch;
                 while (cur_else != nullptr)
                 {
+                    if (cur_else->kind == ND_IF &&
+                        expr_has_try_or_catch(cur_else->cond))
+                    {
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "else\n");
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "{\n");
+                        gen_stmt(sb, cur_else, indent + 1, tmp_id);
+                        sb_append_indent(sb, indent);
+                        sb_append_cstr(sb, "}\n");
+                        break;
+                    }
                     if (cur_else->kind == ND_IF)
                     {
                         sb_append_indent(sb, indent);
@@ -1600,6 +2015,24 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_WHILE:
             {
+                if (expr_has_try_or_catch(node->cond))
+                {
+                    sb_append_indent(sb, indent);
+                    sb_append_cstr(sb, "for (;;)\n");
+                    sb_append_indent(sb, indent);
+                    sb_append_cstr(sb, "{\n");
+                    gen_hoist_expr(sb, node->cond, indent + 1, tmp_id);
+                    sb_append_indent(sb, indent + 1);
+                    sb_append_cstr(sb, "if (!(");
+                    gen_expr_top(sb, node->cond);
+                    sb_append_cstr(sb, ")) break;\n");
+                    g_defer.next_is_loop = true;
+                    gen_block_body(sb, node->body, indent + 1, tmp_id);
+                    sb_append_indent(sb, indent);
+                    sb_append_cstr(sb, "}\n");
+                    gen_break_label(sb, node->break_label_id, indent);
+                    return;
+                }
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "while (");
                 gen_expr_top(sb, node->cond);
@@ -1613,6 +2046,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 gen_break_label(sb, node->break_label_id, indent);
                 return;
             }
+
         case ND_LOOP:
             {
                 sb_append_indent(sb, indent);
@@ -1661,6 +2095,9 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
+
+                gen_hoist_expr(sb, node->lhs, indent + 1, tmp_id);
+                gen_hoist_expr(sb, node->rhs, indent + 1, tmp_id);
 
                 sb_append_indent(sb, indent + 1);
                 sb_append_fmt(
@@ -1765,6 +2202,8 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "{\n");
 
+                gen_hoist_expr(sb, node->lhs, indent + 1, tmp_id);
+
                 sb_append_indent(sb, indent + 1);
                 gen_c_type(sb, col_ty);
                 sb_append_fmt(sb, " const _tnc_col_%u = ", id);
@@ -1841,6 +2280,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             {
                 bool is_bool = node->ty != nullptr && node->ty->kind == TY_BOOL;
 
+                gen_hoist_expr(sb, node->cond, indent, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, is_bool ? "switch ((int)(" : "switch (");
                 gen_expr_top(sb, node->cond);
@@ -1893,7 +2333,15 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 u32 loop_scope = defer_innermost_loop_scope();
                 if (loop_scope < g_defer.depth)
                 {
-                    defer_emit_range(sb, loop_scope, indent, tmp_id);
+                    defer_emit_range(
+                        sb,
+                        loop_scope,
+                        0,
+                        nullptr,
+                        nullptr,
+                        indent,
+                        tmp_id
+                    );
                 }
                 sb_append_indent(sb, indent);
                 if (node->break_label_id != 0)
@@ -1915,7 +2363,15 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 u32 loop_scope = defer_innermost_loop_scope();
                 if (loop_scope < g_defer.depth)
                 {
-                    defer_emit_range(sb, loop_scope, indent, tmp_id);
+                    defer_emit_range(
+                        sb,
+                        loop_scope,
+                        0,
+                        nullptr,
+                        nullptr,
+                        indent,
+                        tmp_id
+                    );
                 }
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "continue;\n");
@@ -1923,9 +2379,15 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_DEFER:
             {
-                defer_register(node->body);
+                defer_register(node->body, false, STR_EMPTY);
                 return;
             }
+        case ND_ERRDEFER:
+            {
+                defer_register(node->body, true, node->name);
+                return;
+            }
+
         default:
             {
                 break;
@@ -2013,6 +2475,19 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
         sb_append_cstr(sb, " = (const char * const *)_tnc_argv;\n");
     }
     gen_block_body(sb, fn->body, 1, &tmp_id);
+    if (ty_is_err_union(fn->ret_ty) && fn->ret_ty->base->kind == TY_VOID)
+    {
+        const Node *last = nullptr;
+        for (const Node *s = fn->body->body; s != nullptr; s = s->next)
+        {
+            last = s;
+        }
+        if (last == nullptr || last->kind != ND_RETURN)
+        {
+            sb_append_fmt(sb, "    return (%s)0;\n", fn->ret_ty->c_name);
+        }
+    }
+
     sb_append_cstr(sb, "}\n");
 }
 
@@ -2397,6 +2872,32 @@ Str codegen(Arena *arena, const Program *prog)
         }
     }
 
+    // Forward declarations for error unions (enables `proc(): E!T` and `[]E!T`)
+    bool has_eu_fwd = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t->kind != TY_ERR_UNION)
+        {
+            continue;
+        }
+        has_eu_fwd = true;
+        if (t->base->kind == TY_VOID)
+        {
+            sb_append_cstr(&sb, "typedef ");
+            gen_c_type(&sb, t->err_ty);
+            sb_append_fmt(&sb, " %s;\n", t->c_name);
+        }
+        else
+        {
+            sb_append_fmt(&sb, "typedef struct %s %s;\n", t->c_name, t->c_name);
+        }
+    }
+    if (has_eu_fwd)
+    {
+        sb_append_char(&sb, '\n');
+    }
+
     // Function pointer typedefs (`typedef ret (*tnc_fn_N)(params...);`)
     bool has_fns = false;
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
@@ -2640,31 +3141,22 @@ Str codegen(Arena *arena, const Program *prog)
         );
     }
 
-    // Error union typedefs (`E!void` -> single int, `E!T` -> tagged union
-    // struct)
+    // Error union struct definitions (`E!T` tagged unions; `E!void` emitted
+    // above)
     bool has_err_unions = false;
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
     {
         const Type *t = tl->ty;
-        if (t->kind != TY_ERR_UNION)
+        if (t->kind != TY_ERR_UNION || t->base->kind == TY_VOID)
         {
             continue;
         }
         has_err_unions = true;
-        if (t->base->kind == TY_VOID)
-        {
-            sb_append_cstr(&sb, "typedef ");
-            gen_c_type(&sb, t->err_ty);
-            sb_append_fmt(&sb, " %s;\n", t->c_name);
-        }
-        else
-        {
-            sb_append_cstr(&sb, "typedef struct { bool is_err; union { ");
-            gen_c_type(&sb, t->base);
-            sb_append_cstr(&sb, " ok; ");
-            gen_c_type(&sb, t->err_ty);
-            sb_append_fmt(&sb, " err; }; } %s;\n", t->c_name);
-        }
+        sb_append_fmt(&sb, "struct %s { bool is_err; union { ", t->c_name);
+        gen_c_type(&sb, t->base);
+        sb_append_cstr(&sb, " ok; ");
+        gen_c_type(&sb, t->err_ty);
+        sb_append_cstr(&sb, " err; }; };\n");
     }
     if (has_err_unions)
     {

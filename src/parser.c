@@ -1011,6 +1011,30 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
         return node;
     }
 
+    if (equal(tok, "errdefer"))
+    {
+        Node *node = new_node(arena, ND_ERRDEFER);
+        node->span = tok_span(tok);
+        tok        = tok->next;
+
+        if (equal(tok, "->"))
+        {
+            tok              = tok->next;
+            node->annot_span = tok_span(tok);
+            node->name       = consume_ident(&tok, tok);
+        }
+
+        if (equal(tok, "{"))
+        {
+            node->body = compound_stmt(arena, rest, tok);
+        }
+        else
+        {
+            node->body = stmt(arena, rest, tok);
+        }
+        return node;
+    }
+
     if (equal(tok, "return"))
     {
         Span  ret_sp = tok_span(tok);
@@ -1100,9 +1124,49 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
 }
 
 // expr = log_or
+static Node *catch_expr(Arena *arena, Token **rest, Token *tok)
+{
+    Node *node = log_or(arena, &tok, tok);
+
+    if (equal(tok, "catch"))
+    {
+        Span catch_sp = tok_span(tok);
+        tok           = tok->next;
+
+        Str  cap_name = STR_EMPTY;
+        Span cap_sp   = {};
+        if (equal(tok, "->"))
+        {
+            tok      = tok->next;
+            cap_sp   = tok_span(tok);
+            cap_name = consume_ident(&tok, tok);
+        }
+
+        Node *rhs = nullptr;
+        if (equal(tok, "{"))
+        {
+            rhs = compound_stmt(arena, &tok, tok);
+        }
+        else
+        {
+            rhs = catch_expr(arena, &tok, tok);
+        }
+
+        Node *c       = new_binary(arena, ND_CATCH, node, rhs);
+        c->name       = cap_name;
+        c->annot_span = cap_sp;
+        c->span = span_join(node->span, rhs != nullptr ? rhs->span : catch_sp);
+        *rest   = tok;
+        return c;
+    }
+
+    *rest = tok;
+    return node;
+}
+
 static Node *expr(Arena *arena, Token **rest, Token *tok)
 {
-    return log_or(arena, rest, tok);
+    return catch_expr(arena, rest, tok);
 }
 
 // log_or = log_and ("or" log_and)*
@@ -1408,6 +1472,15 @@ static Node *mul(Arena *arena, Token **rest, Token *tok)
 //       | postfix
 static Node *unary(Arena *arena, Token **rest, Token *tok)
 {
+    if (equal(tok, "try"))
+    {
+        Span  sp      = tok_span(tok);
+        Node *operand = unary(arena, rest, tok->next);
+        Node *node    = new_unary(arena, ND_TRY, operand);
+        node->span    = span_join(sp, operand->span);
+        return node;
+    }
+
     if (equal(tok, "&"))
     {
         Span start_sp = tok_span(tok);
@@ -1701,7 +1774,7 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
             .primary_msg = "not a recognized prelude",
             .found       = found_buf,
             .expected    = "@cast, @bit_cast, @size_of, @align_of, @min, "
-                           "@max, @clamp, @abs, or @assert",
+                           "@max, @clamp, @abs, @assert, or @error_name",
             .help        = closest != nullptr ? help_buf : nullptr,
         };
         diag_emit(&d);

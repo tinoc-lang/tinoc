@@ -77,6 +77,9 @@ typedef enum
     ND_BREAK,     // break;
     ND_CONTINUE,  // continue;
     ND_DEFER,     // defer stmt; | defer { ... }
+    ND_ERRDEFER,  // errdefer [-> e] stmt; | errdefer [-> e] { ... }
+    ND_TRY,       // try expr
+    ND_CATCH,     // expr catch [-> e] (fallback_expr | { ... })
 } NodeKind;
 
 typedef enum

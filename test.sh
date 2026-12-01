@@ -305,6 +305,14 @@ run_diag_test "err_non_error_enum" "enum Color { Red } proc f(): Color!i32 { ret
 run_diag_test "err_zero_variant" "enum E : error { Bad = 0 } proc main(): i32 { return 0; }" "error enum variant cannot have value 0"
 run_diag_test "err_name_non_error" "enum Color { Red } proc main(): i32 { let c: Color = .Red; let _s: str = @error_name(c); return 0; }" "@error_name expects an error enum value"
 
+# === error handling tests (Phase 2B: try, catch, errdefer) ===
+run_pass_test "tests/error_handling_test.tnc" 0
+run_diag_test "err_unhandled" "enum E : error { Fail } proc f(): E!i32 { return 1; } proc main(): i32 { f(); return 0; }" "error union value must be handled"
+run_diag_test "err_try_non_eu_proc" "enum E : error { Fail } proc f(): E!i32 { return 1; } proc main(): i32 { let _x: i32 = try f(); return 0; }" "'try' can only be used inside a procedure returning an error union"
+run_diag_test "err_try_in_defer" "enum E : error { Fail } proc f(): E!void { return; } proc g(): E!void { defer { try f(); } } proc main(): i32 { return 0; }" "'try' is not allowed inside 'defer' or 'errdefer'"
+run_diag_test "err_catch_no_diverge" "enum E : error { Fail } proc f(): E!i32 { return 1; } proc main(): i32 { let _x: i32 = f() catch { let _y: i32 = 1; }; return 0; }" "catch block for non-void error union must return, break, or continue"
+run_diag_test "errdefer_non_eu_proc" "proc main(): i32 { errdefer { let _x: i32 = 1; } return 0; }" "'errdefer' can only be used inside a procedure returning an error union"
+
 # === formatter idempotency tests ===
 run_fmt_test() {
     name="$1"

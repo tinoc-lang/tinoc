@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "fmt.h"
 #include "diag.h"
+#include "fmt.h"
 #include "lexer.h"
 #include "parser.h"
 #include "str.h"
@@ -317,8 +317,10 @@ static bool is_unary_prev(const Token *prev)
         return equal(prev, "return") || equal(prev, "if") ||
                equal(prev, "while") || equal(prev, "switch") ||
                equal(prev, "and") || equal(prev, "or") || equal(prev, "for") ||
-               equal(prev, "break") || equal(prev, "mut");
+               equal(prev, "break") || equal(prev, "mut") ||
+               equal(prev, "try") || equal(prev, "catch");
     }
+
     if (prev->kind != TK_PUNCT)
     {
         return false;
@@ -464,10 +466,16 @@ static bool need_space_between(
         return true;
     }
 
-    // Never space after these
-    if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
-        equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||
-        equal(prev, "..") || equal(prev, "..="))
+    // Never space before these
+    if (equal(tok, ")") || equal(tok, "]") || equal(tok, ",") ||
+        equal(tok, ";") || equal(tok, ".*") || equal(tok, ".&") ||
+        equal(tok, "..") || equal(tok, "..="))
+    {
+        return false;
+    }
+
+    // Error union type `E!T` (no space between error enum name and `!`)
+    if (equal(tok, "!") && prev->kind == TK_IDENT)
     {
         return false;
     }
