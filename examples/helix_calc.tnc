@@ -127,7 +127,7 @@ const MAX_INPUT: usize = 200;
 const MAX_CMD: usize = 64;
 const MAX_HISTORY: usize = 64;
 
-enum Mode: u8 {
+enum Mode : u8 {
     Normal = 0,
     Insert = 1,
     Command = 2,

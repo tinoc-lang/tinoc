@@ -1,10 +1,11 @@
 #ifndef TINOC_UNITY_BUILD
-#include "cli.h"
 #include "arena.h"
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
 #include "fmt.h"
 #include "lexer.h"
+#include "lsp.h"
 #include "map.h"
 #include "parser.h"
 #include "sema.h"
@@ -534,6 +535,11 @@ static BuildPlan parse_cli(int argc, char **argv)
     else if (strcmp(argv[1], "fmt") == 0)
     {
         plan.cmd = CMD_FMT;
+        idx      = 2;
+    }
+    else if (strcmp(argv[1], "lsp") == 0)
+    {
+        plan.cmd = CMD_LSP;
         idx      = 2;
     }
     else if (strcmp(argv[1], "clean") == 0)
@@ -1791,6 +1797,17 @@ static bool is_global_tinoc_home(const char *path)
     return same;
 }
 
+void tinoc_check_buffer(
+    Arena      *arena,
+    BuildPlan  *plan,
+    const char *path,
+    const char *source
+)
+{
+    StageTimes times = {};
+    (void)run_frontend(arena, plan, path, source, false, nullptr, &times);
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -1856,6 +1873,11 @@ int tinoc_cli_main(int argc, char **argv)
     if (plan.cmd == CMD_FMT)
     {
         return run_fmt_command(&plan);
+    }
+
+    if (plan.cmd == CMD_LSP)
+    {
+        return tinoc_lsp_main(&plan);
     }
 
     Arena       arena      = arena_create(mb(16));

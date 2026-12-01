@@ -9,7 +9,7 @@ enum Color {
     Alpha,
 }
 
-enum OpCode: u8 {
+enum OpCode : u8 {
     Nop,
     Add,
     Sub,

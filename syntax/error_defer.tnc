@@ -2,7 +2,7 @@
 
 // Error enums are marked with `: error`.
 // Compiler starts discriminants at 1 (0 is reserved for OK in E!void).
-enum IoError: error {
+enum IoError : error {
     NotFound,
     PermissionDenied,
     UnexpectedEof,

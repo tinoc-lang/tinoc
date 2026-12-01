@@ -1,4 +1,4 @@
-enum MathErr: error {
+enum MathErr : error {
     DivByZero,
     NegativeInput,
 }

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <setjmp.h>
+
 #include "types.h"
 
 typedef enum
@@ -35,8 +37,27 @@ typedef struct
     const char *fix_text;      // Optional patched source line under "fix:"
 } Diag;
 
+typedef struct
+{
+    bool      has_error;
+    DiagStage stage;
+    u32       line;     // 0-based LSP line
+    u32       col;      // 0-based UTF-16 column
+    u32       end_line; // 0-based LSP end line
+    u32       end_col;  // 0-based UTF-16 end column
+    char      path[512];
+    char      message[1024];
+} DiagCapture;
+
 // Sets the active source file path and buffer for diagnostic rendering.
 void diag_set_source(const char *path, const char *source);
+
+// Clears registered source file buffers (used between LSP check cycles).
+void diag_reset_files(void);
+
+// Installs/clears a non-exiting diagnostic trap for LSP mode.
+void diag_trap_begin(jmp_buf *env, DiagCapture *out);
+void diag_trap_end(void);
 
 // Creates a Span from a source pointer and byte length.
 NODISCARD Span span_make(const char *loc, u32 len);

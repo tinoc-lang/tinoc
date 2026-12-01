@@ -11,6 +11,7 @@ typedef enum
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
     CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
                   // [--stdin]
+    CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
     CMD_CLEAN,    // tinoc clean
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
@@ -44,6 +45,15 @@ typedef struct
     int         run_argc; // Arguments after `--` for `tinoc run`
     char      **run_argv;
 } BuildPlan;
+
+// Runs the full frontend (lex + parse + multi-file sema) on an in-memory
+// buffer.
+void tinoc_check_buffer(
+    Arena      *arena,
+    BuildPlan  *plan,
+    const char *path,
+    const char *source
+);
 
 // Entry point for the Tinoc CLI driver and zero-config build system.
 int tinoc_cli_main(int argc, char **argv);

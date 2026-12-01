@@ -43,7 +43,7 @@ proc bump_internal(x: i32): i32 {
 }
 
 // Package-visible (`pkg`: visible across all files in the same package)
-pkg enum Stage: u8 {
+pkg enum Stage : u8 {
     Lex = 0,
     Parse = 1,
     Codegen = 2,

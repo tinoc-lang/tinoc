@@ -17,6 +17,7 @@
 #include "diag.h"
 #include "fmt.h"
 #include "lexer.h"
+#include "lsp.h"
 #include "parser.h"
 #include "sema.h"
 
@@ -27,6 +28,7 @@
 #include "diag.c"    // NOLINT(bugprone-suspicious-include)
 #include "fmt.c"     // NOLINT(bugprone-suspicious-include)
 #include "lexer.c"   // NOLINT(bugprone-suspicious-include)
+#include "lsp.c"     // NOLINT(bugprone-suspicious-include)
 #include "main.c"    // NOLINT(bugprone-suspicious-include)
 #include "parser.c"  // NOLINT(bugprone-suspicious-include)
 #include "sema.c"    // NOLINT(bugprone-suspicious-include)

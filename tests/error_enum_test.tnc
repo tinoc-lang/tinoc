@@ -1,4 +1,4 @@
-enum IoError: error {
+enum IoError : error {
     NotFound,
     PermissionDenied,
 }

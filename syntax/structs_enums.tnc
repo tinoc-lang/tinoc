@@ -1,7 +1,7 @@
 type Byte = u8;
 type NodePtr = *mut Node;
 
-enum TokenKind: u8 {
+enum TokenKind : u8 {
     Ident,
     Number,
     Eof = 99,
