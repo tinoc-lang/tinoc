@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -182,7 +182,28 @@ static Str consume_ident(Token **rest, Token *tok)
 //           | ("*" | "&") "mut"? type_expr
 //           | "&&" "mut"? type_expr
 //           | ident
+static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok);
+
 static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
+{
+    TypeExpr *lhs = parse_type_atom(arena, &tok, tok);
+    if (equal(tok, "!"))
+    {
+        tok          = tok->next;
+        TypeExpr *ok = parse_type_expr(arena, &tok, tok);
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = TYE_ERR_UNION;
+        te->err_type = lhs;
+        te->inner    = ok;
+        te->span     = span_join(lhs->span, ok->span);
+        *rest        = tok;
+        return te;
+    }
+    *rest = tok;
+    return lhs;
+}
+
+static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "["))
     {
@@ -1615,6 +1636,7 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
         { "clamp", BLT_CLAMP, false, 3 },
         { "abs", BLT_ABS, false, 1 },
         { "assert", BLT_ASSERT, false, 1 },
+        { "error_name", BLT_ERROR_NAME, false, 1 },
     };
 
     Span start_sp   = tok_span(tok);
@@ -1636,8 +1658,9 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
     {
         static const char *const BLT_NAMES[] = {
             "cast", "bit_cast", "size_of", "align_of", "min",
-            "max",  "clamp",    "abs",     "assert",
+            "max",  "clamp",    "abs",     "assert",   "error_name",
         };
+
         char found_buf[64] = {};
         char title_buf[96] = {};
         char help_buf[96]  = {};
@@ -2181,11 +2204,20 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     Token *name_tok = tok;
     Str    name     = consume_ident(&tok, tok);
 
-    TypeExpr *backing = nullptr;
+    bool      is_error = false;
+    TypeExpr *backing  = nullptr;
     if (equal(tok, ":"))
     {
-        tok     = tok->next;
-        backing = parse_type_expr(arena, &tok, tok);
+        tok = tok->next;
+        if (equal(tok, "error"))
+        {
+            is_error = true;
+            tok      = tok->next;
+        }
+        else
+        {
+            backing = parse_type_expr(arena, &tok, tok);
+        }
     }
 
     tok = expect_punct(tok, "{");
@@ -2232,6 +2264,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     ed->tags         = tags;
     ed->name         = name;
     ed->backing_type = backing;
+    ed->is_error     = is_error;
     ed->variants     = vhead.next;
     ed->span         = span_join(start_sp, tok_span(name_tok));
     *rest            = tok;

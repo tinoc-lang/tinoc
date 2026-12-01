@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "type.h"
 #include "str.h"
+#include "type.h"
 #endif
 
 // === singleton definitions ===
@@ -65,6 +65,23 @@ usize ty_size(const Type *ty)
             return sizeof(void *);
         case TY_ENUM:
             return ty_size(ty->base);
+        case TY_ERR_UNION:
+            {
+                if (ty->base == nullptr || ty->base->kind == TY_VOID)
+                {
+                    return ty_size(ty->err_ty);
+                }
+                usize a_err   = ty_align(ty->err_ty);
+                usize a_ok    = ty_align(ty->base);
+                usize u_align = a_err > a_ok ? a_err : a_ok;
+                usize s_err   = ty_size(ty->err_ty);
+                usize s_ok    = ty_size(ty->base);
+                usize u_size  = s_err > s_ok ? s_err : s_ok;
+                usize off     = (1 + u_align - 1) & ~(u_align - 1);
+                usize total   = off + u_size;
+                return (total + u_align - 1) & ~(u_align - 1);
+            }
+
         case TY_ARRAY:
             return ty_size(ty->base) * ty->array_len;
         case TY_STR:
@@ -170,6 +187,17 @@ usize ty_align(const Type *ty)
                                                     : alignof(usize);
         case TY_ENUM:
             return ty_align(ty->base);
+        case TY_ERR_UNION:
+            {
+                if (ty->base == nullptr || ty->base->kind == TY_VOID)
+                {
+                    return ty_align(ty->err_ty);
+                }
+                usize a_err = ty_align(ty->err_ty);
+                usize a_ok  = ty_align(ty->base);
+                return a_err > a_ok ? a_err : a_ok;
+            }
+
         case TY_ARRAY:
             return ty_align(ty->base);
         case TY_STRUCT:
@@ -304,6 +332,8 @@ const char *ty_name(const Type *ty)
         case TY_ENUM:
         case TY_FN:
             return ty->name != nullptr ? ty->name : "<type>";
+        case TY_ERR_UNION:
+            return ty->name != nullptr ? ty->name : "<err_union>";
         case TY_C_RAW:
             return "<c_expr>";
 
@@ -463,6 +493,26 @@ Type *ty_make_slice(Arena *arena, Type *elem, bool is_mut, u32 type_id)
     ty->kind    = TY_SLICE;
     ty->is_mut  = is_mut;
     ty->base    = elem;
+    ty->type_id = type_id;
+    ty->name    = sb_to_cstr(&nb, arena);
+    ty->c_name  = sb_to_cstr(&cb, arena);
+    return ty;
+}
+
+Type *ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id)
+{
+    StrBuilder nb = sb_init(arena);
+    sb_append_cstr(&nb, ty_name(err_ty));
+    sb_append_char(&nb, '!');
+    sb_append_cstr(&nb, ty_name(ok_ty));
+
+    StrBuilder cb = sb_init(arena);
+    sb_append_fmt(&cb, "tnc_res_%u", type_id);
+
+    Type *ty    = arena_push(arena, Type);
+    ty->kind    = TY_ERR_UNION;
+    ty->err_ty  = err_ty;
+    ty->base    = ok_ty;
     ty->type_id = type_id;
     ty->name    = sb_to_cstr(&nb, arena);
     ty->c_name  = sb_to_cstr(&cb, arena);

@@ -96,13 +96,14 @@ typedef enum
 
 typedef enum
 {
-    TYE_NAME = 0, // Primitive or named type (e.g. i32, str, void)
-    TYE_PTR,      // *T or *mut T
-    TYE_MPTR,     // [*]T or [*]mut T
-    TYE_REF,      // &T or &mut T
-    TYE_ARRAY,    // [N]T
-    TYE_SLICE,    // []T or []mut T
-    TYE_FN,       // proc(a: T, ...): R
+    TYE_NAME = 0,  // Primitive or named type (e.g. i32, str, void)
+    TYE_PTR,       // *T or *mut T
+    TYE_MPTR,      // [*]T or [*]mut T
+    TYE_REF,       // &T or &mut T
+    TYE_ARRAY,     // [N]T
+    TYE_SLICE,     // []T or []mut T
+    TYE_ERR_UNION, // E!T or E!void
+    TYE_FN,        // proc(a: T, ...): R
 } TypeExprKind;
 
 typedef struct Module   Module;
@@ -119,22 +120,25 @@ struct TypeExpr
     Str          mod_name;    // Optional namespace qualifier (`vec.Vec2`)
     Str          name;        // For TYE_NAME
     Node        *len_expr;    // Compile-time length expression for TYE_ARRAY
-    TypeExpr    *inner;       // Pointee/elem or return type (TYE_FN)
-    Param       *params;      // Parameter list for TYE_FN
-    Span         span;
+    TypeExpr    *err_type;    // Error enum type E for TYE_ERR_UNION
+    TypeExpr
+          *inner;  // Pointee/elem, ok type (TYE_ERR_UNION), or return (TYE_FN)
+    Param *params; // Parameter list for TYE_FN
+    Span   span;
 };
 
 typedef enum
 {
-    BLT_CAST = 0, // @cast(T, expr)
-    BLT_BIT_CAST, // @bit_cast(T, expr)
-    BLT_SIZE_OF,  // @size_of(T)
-    BLT_ALIGN_OF, // @align_of(T)
-    BLT_MIN,      // @min(a, b)
-    BLT_MAX,      // @max(a, b)
-    BLT_CLAMP,    // @clamp(x, lo, hi)
-    BLT_ABS,      // @abs(x)
-    BLT_ASSERT,   // @assert(cond)
+    BLT_CAST = 0,   // @cast(T, expr)
+    BLT_BIT_CAST,   // @bit_cast(T, expr)
+    BLT_SIZE_OF,    // @size_of(T)
+    BLT_ALIGN_OF,   // @align_of(T)
+    BLT_MIN,        // @min(a, b)
+    BLT_MAX,        // @max(a, b)
+    BLT_CLAMP,      // @clamp(x, lo, hi)
+    BLT_ABS,        // @abs(x)
+    BLT_ASSERT,     // @assert(cond)
+    BLT_ERROR_NAME, // @error_name(err_val) -> str
 } BuiltinKind;
 
 // === Tags / Attributes ===
@@ -276,6 +280,7 @@ struct EnumDecl
     EnumDecl  *next;
     Tag       *tags;
     Visibility vis;
+    bool       is_error; // true for `enum Name : error { ... }`
     Str        name;
     TypeExpr  *backing_type; // Optional explicit integer type (nullptr -> i32)
     VariantDecl *variants;

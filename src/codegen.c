@@ -152,7 +152,8 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
         return;
     }
 
-    if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE || ty->kind == TY_FN)
+    if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE || ty->kind == TY_FN ||
+        ty->kind == TY_ERR_UNION)
     {
         sb_append_cstr(sb, ty->c_name);
         return;
@@ -492,6 +493,16 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 gen_expr_top(sb, cond);
                 sb_append_cstr(sb, ", ");
                 sb_append_escaped_cstr(sb, msg);
+                sb_append_char(sb, ')');
+                return;
+            }
+        case BLT_ERROR_NAME:
+            {
+                const Type *ety = node->args->ty;
+                const char *cname =
+                    ety->c_name != nullptr ? ety->c_name : ety->name;
+                sb_append_fmt(sb, "tinoc_err_name_%s(", cname);
+                gen_expr_top(sb, node->args);
                 sb_append_char(sb, ')');
                 return;
             }
@@ -1419,6 +1430,39 @@ static void gen_break_label(StrBuilder *sb, u32 label_id, u32 indent)
     }
 }
 
+static void
+gen_return_value(StrBuilder *sb, const Type *ret_ty, const Node *expr)
+{
+    if (ty_is_err_union(ret_ty))
+    {
+        if (ret_ty->base->kind == TY_VOID)
+        {
+            if (expr == nullptr)
+            {
+                sb_append_fmt(sb, "(%s)0", ret_ty->c_name);
+            }
+            else
+            {
+                gen_expr_top(sb, expr);
+            }
+            return;
+        }
+        bool is_err = ty_eq(expr->ty, ret_ty->err_ty);
+        sb_append_fmt(
+            sb,
+            "(%s){ .is_err = %s, .%s = ",
+            ret_ty->c_name,
+            is_err ? "true" : "false",
+            is_err ? "err" : "ok"
+        );
+        gen_expr_top(sb, expr);
+        sb_append_cstr(sb, " }");
+        return;
+    }
+
+    gen_expr_top(sb, expr);
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 {
     switch (node->kind)
@@ -1437,15 +1481,17 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_RETURN:
             {
+                const Type *ret_ty = g_defer.cur_proc->ret_ty;
+
                 if (defer_has_any_from(0))
                 {
                     if (node->lhs != nullptr)
                     {
                         u32 id = ++(*tmp_id);
                         sb_append_indent(sb, indent);
-                        gen_c_type(sb, g_defer.cur_proc->ret_ty);
+                        gen_c_type(sb, ret_ty);
                         sb_append_fmt(sb, " _tnc_ret_%u = ", id);
-                        gen_expr_top(sb, node->lhs);
+                        gen_return_value(sb, ret_ty, node->lhs);
                         sb_append_cstr(sb, ";\n");
                         defer_emit_range(sb, 0, indent, tmp_id);
                         sb_append_indent(sb, indent);
@@ -1455,7 +1501,18 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     {
                         defer_emit_range(sb, 0, indent, tmp_id);
                         sb_append_indent(sb, indent);
-                        sb_append_cstr(sb, "return;\n");
+                        if (ty_is_err_union(ret_ty))
+                        {
+                            sb_append_fmt(
+                                sb,
+                                "return (%s)0;\n",
+                                ret_ty->c_name
+                            );
+                        }
+                        else
+                        {
+                            sb_append_cstr(sb, "return;\n");
+                        }
                     }
                     return;
                 }
@@ -1464,8 +1521,12 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 if (node->lhs != nullptr)
                 {
                     sb_append_cstr(sb, "return ");
-                    gen_expr_top(sb, node->lhs);
+                    gen_return_value(sb, ret_ty, node->lhs);
                     sb_append_cstr(sb, ";\n");
+                }
+                else if (ty_is_err_union(ret_ty))
+                {
+                    sb_append_fmt(sb, "return (%s)0;\n", ret_ty->c_name);
                 }
                 else
                 {
@@ -1473,6 +1534,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 }
                 return;
             }
+
         case ND_EXPR_STMT:
             {
                 sb_append_indent(sb, indent);
@@ -2539,6 +2601,72 @@ Str codegen(Arena *arena, const Program *prog)
         }
     }
     if (has_extra_arrs)
+    {
+        sb_append_char(&sb, '\n');
+    }
+
+    // Error enum name helpers (`@error_name(e)`)
+    for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
+    {
+        if (ed->ty == nullptr || !ed->ty->is_error)
+        {
+            continue;
+        }
+        const char *cname =
+            ed->ty->c_name != nullptr ? ed->ty->c_name : ed->ty->name;
+        sb_append_fmt(
+            &sb,
+            "[[maybe_unused]] static inline str_t tinoc_err_name_%s(%s e)\n{\n"
+            "    switch (e)\n    {\n",
+            cname,
+            cname
+        );
+        for (const EnumVariant *v = ed->ty->variants; v != nullptr; v = v->next)
+        {
+            sb_append_fmt(
+                &sb,
+                "        case %lld: return (str_t){ .ptr = (const uint8_t "
+                "*)\"" STR_FMT "\", .len = %zu };\n",
+                (long long)v->val,
+                STR_ARG(v->name),
+                (size_t)v->name.len
+            );
+        }
+        sb_append_cstr(
+            &sb,
+            "        default: return (str_t){ .ptr = (const uint8_t "
+            "*)\"Unknown\", .len = 7 };\n"
+            "    }\n}\n\n"
+        );
+    }
+
+    // Error union typedefs (`E!void` -> single int, `E!T` -> tagged union
+    // struct)
+    bool has_err_unions = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t->kind != TY_ERR_UNION)
+        {
+            continue;
+        }
+        has_err_unions = true;
+        if (t->base->kind == TY_VOID)
+        {
+            sb_append_cstr(&sb, "typedef ");
+            gen_c_type(&sb, t->err_ty);
+            sb_append_fmt(&sb, " %s;\n", t->c_name);
+        }
+        else
+        {
+            sb_append_cstr(&sb, "typedef struct { bool is_err; union { ");
+            gen_c_type(&sb, t->base);
+            sb_append_cstr(&sb, " ok; ");
+            gen_c_type(&sb, t->err_ty);
+            sb_append_fmt(&sb, " err; }; } %s;\n", t->c_name);
+        }
+    }
+    if (has_err_unions)
     {
         sb_append_char(&sb, '\n');
     }

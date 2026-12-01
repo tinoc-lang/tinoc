@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
-#include "sema.h"
 #include "diag.h"
 #include "map.h"
+#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
@@ -331,6 +331,36 @@ static Type *intern_slice_type(SemaCtx *ctx, Type *elem, bool is_mut)
 
     u32   id = ++ctx->next_anon_id;
     Type *ty = ty_make_slice(ctx->arena, elem, is_mut, id);
+
+    TypeList *node = arena_push(ctx->arena, TypeList);
+    node->next     = nullptr;
+    node->ty       = ty;
+    if (ctx->anon_types_tail == nullptr)
+    {
+        ctx->anon_types_head = node;
+        ctx->anon_types_tail = node;
+    }
+    else
+    {
+        ctx->anon_types_tail->next = node;
+        ctx->anon_types_tail       = node;
+    }
+    return ty;
+}
+
+static Type *intern_err_union_type(SemaCtx *ctx, Type *err_ty, Type *ok_ty)
+{
+    for (TypeList *tl = ctx->anon_types_head; tl != nullptr; tl = tl->next)
+    {
+        if (tl->ty->kind == TY_ERR_UNION && ty_eq(tl->ty->err_ty, err_ty) &&
+            ty_eq(tl->ty->base, ok_ty))
+        {
+            return tl->ty;
+        }
+    }
+
+    u32   id = ++ctx->next_anon_id;
+    Type *ty = ty_make_err_union(ctx->arena, err_ty, ok_ty, id);
 
     TypeList *node = arena_push(ctx->arena, TypeList);
     node->next     = nullptr;
@@ -818,6 +848,7 @@ static bool is_const_expr(Scope *scope, const Node *node)
                            is_const_expr(scope, node->args->next->next);
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
+                case BLT_ERROR_NAME:
                     return false;
             }
             return false;
@@ -1422,6 +1453,46 @@ static Type *resolve_type_expr(
             {
                 Type *elem = resolve_type_expr(ctx, te->inner, msg, false);
                 return intern_slice_type(ctx, elem, te->is_mut);
+            }
+
+        case TYE_ERR_UNION:
+            {
+                Type *err_ty = resolve_type_expr(
+                    ctx,
+                    te->err_type,
+                    "unknown error type",
+                    false
+                );
+                if (!ty_is_error_enum(err_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = te->err_type->span,
+                        .primary_msg = "left side of '!' must be an error enum",
+                        .found       = ty_name(err_ty),
+                        .help =
+                            "declare the enum with `enum Name : error { ... }`",
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *ok_ty = resolve_type_expr(
+                    ctx,
+                    te->inner,
+                    "unknown ok type in error union",
+                    true
+                );
+                if (ty_eq(err_ty, ok_ty))
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = te->span,
+                        .primary_msg = "error union ok type cannot be the same "
+                                       "as its error type",
+                    };
+                    diag_emit(&d);
+                }
+                return intern_err_union_type(ctx, err_ty, ok_ty);
             }
 
         case TYE_ARRAY:
@@ -2259,6 +2330,24 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
             {
                 check_condition(ctx, scope, node->args, "@assert");
                 node->ty = &ty_void;
+                return node->ty;
+            }
+
+        case BLT_ERROR_NAME:
+            {
+                Type *arg_ty = analyze_expr(ctx, scope, node->args);
+                if (!ty_is_error_enum(arg_ty))
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->args->span,
+                        .primary_msg =
+                            "@error_name expects an error enum value",
+                        .found = ty_name(arg_ty),
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = &ty_str;
                 return node->ty;
             }
     }
@@ -4252,6 +4341,67 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
 
                 Type *ret_ty = ctx->cur_proc->ret_ty;
 
+                if (ty_is_err_union(ret_ty))
+                {
+                    Type *err_ty = ret_ty->err_ty;
+                    Type *ok_ty  = ret_ty->base;
+
+                    if (node->lhs == nullptr)
+                    {
+                        if (ok_ty->kind != TY_VOID)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "non-void error union procedure "
+                                               "must return a value or error",
+                                .secondary   = ctx->cur_proc->span,
+                                .secondary_msg = "procedure declared here",
+                                .expected      = ty_name(ret_ty),
+                            };
+                            diag_emit(&d);
+                        }
+                        break;
+                    }
+
+                    // Contextual `.Variant` resolves against `err_ty` when
+                    // `ok_ty` is not an enum (or when `ok_ty` is void).
+                    Type *hint =
+                        (node->lhs->kind == ND_ENUM_LIT && !ty_is_enum(ok_ty))
+                            ? err_ty
+                            : (ok_ty->kind == TY_VOID ? err_ty : ok_ty);
+                    Type *val_ty =
+                        analyze_expr_expected(ctx, scope, node->lhs, hint);
+
+                    if (ty_eq(val_ty, err_ty))
+                    {
+                        break;
+                    }
+                    if (ok_ty->kind == TY_VOID)
+                    {
+                        Diag d = {
+                            .stage         = DIAG_TYPE,
+                            .primary       = node->lhs->span,
+                            .primary_msg   = "expected error value or bare "
+                                             "'return;' for E!void procedure",
+                            .secondary     = ctx->cur_proc->span,
+                            .secondary_msg = "procedure declared here",
+                            .found         = ty_name(val_ty),
+                            .expected      = ty_name(err_ty),
+                        };
+                        diag_emit(&d);
+                    }
+                    check_init_type(
+                        node->lhs->span,
+                        ctx->cur_proc->span,
+                        "procedure declared here",
+                        ok_ty,
+                        node->lhs,
+                        "return type mismatch"
+                    );
+                    break;
+                }
+
                 if (node->lhs == nullptr)
                 {
                     if (ret_ty->kind != TY_VOID)
@@ -5340,11 +5490,12 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
         }
     }
 
-    ed->ty->base = backing;
+    ed->ty->base     = backing;
+    ed->ty->is_error = ed->is_error;
 
     EnumVariant  vhead    = {};
     EnumVariant *vcur     = &vhead;
-    i64          next_val = 0;
+    i64          next_val = ed->is_error ? 1 : 0;
 
     for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
     {
@@ -5384,6 +5535,17 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
                 vd->init,
                 "enum variant value does not fit backing type"
             );
+        }
+
+        if (ed->is_error && val == 0)
+        {
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = vd->init != nullptr ? vd->init->span : vd->span,
+                .primary_msg = "error enum variant cannot have value 0",
+                .note        = "0 is reserved for OK in `E!void` error unions",
+            };
+            diag_emit(&d);
         }
 
         EnumVariant *ev = arena_push(ctx->arena, EnumVariant);

@@ -35,16 +35,17 @@ typedef enum
     TY_NULL, // nullptr literal
 
     // Compound & user-defined types
-    TY_PTR,    // Raw nullable pointer: *T or *mut T
-    TY_MPTR,   // C multi-pointer: [*]T or [*]mut T
-    TY_REF,    // Non-null reference: &T or &mut T
-    TY_ARRAY,  // Fixed-size value array: [N]T
-    TY_SLICE,  // Fat pointer slice: []T or []mut T
-    TY_STRUCT, // User-defined value struct (or opaque C struct)
-    TY_UNION,  // C-ABI union
-    TY_ENUM,   // User-defined integer-backed enum
-    TY_FN,     // Non-capturing C function pointer: proc(...): R
-    TY_C_RAW,  // Untyped C expression from `extern import`
+    TY_PTR,       // Raw nullable pointer: *T or *mut T
+    TY_MPTR,      // C multi-pointer: [*]T or [*]mut T
+    TY_REF,       // Non-null reference: &T or &mut T
+    TY_ARRAY,     // Fixed-size value array: [N]T
+    TY_SLICE,     // Fat pointer slice: []T or []mut T
+    TY_STRUCT,    // User-defined value struct (or opaque C struct)
+    TY_UNION,     // C-ABI union
+    TY_ENUM,      // User-defined integer-backed enum
+    TY_ERR_UNION, // Error union: E!T or E!void (err_ty = E, base = T)
+    TY_FN,        // Non-capturing C function pointer: proc(...): R
+    TY_C_RAW,     // Untyped C expression from `extern import`
 
     TY_ERROR, // Error recovery
     TY_COUNT,
@@ -84,24 +85,27 @@ struct EnumVariant
 
 struct Type
 {
-    TypeKind     kind;
-    bool         is_mut;  // true for *mut T, [*]mut T, &mut T, []mut T
-    bool         has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
-    bool         is_c_struct;    // true if TY_STRUCT/TY_UNION has #c_struct
-    bool         is_opaque;      // true for opaque `struct FILE;`
-    bool         is_variadic;    // true for variadic TY_FN
-    usize        array_len;      // Element count for TY_ARRAY
-    usize        align_override; // Explicit #align N for TY_STRUCT/TY_UNION
-    u32          type_id;        // Canonical ID for interned array/slice/fn
-    u32          owner_mod_id;   // Defining module ID for nominal types
-    PackageKind  owner_pkg;      // Defining package for nominal types
-    Type        *base; // Pointee/elem, backing int (TY_ENUM), or return (TY_FN)
-    Type        *ro_pair;    // Non-null on []mut T when downgraded to []T
-    const char  *name;       // Cached printable Tinoc name
-    const char  *c_name;     // Canonical C23 typedef/tag name
-    StructField *fields;     // Field list for TY_STRUCT / TY_UNION
-    EnumVariant *variants;   // Variant list for TY_ENUM
-    struct TypeList *params; // Parameter types for TY_FN
+    TypeKind    kind;
+    bool        is_mut;  // true for *mut T, [*]mut T, &mut T, []mut T
+    bool        has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
+    bool        is_c_struct;    // true if TY_STRUCT/TY_UNION has #c_struct
+    bool        is_opaque;      // true for opaque `struct FILE;`
+    bool        is_variadic;    // true for variadic TY_FN
+    bool        is_error;       // true for `enum E : error`
+    usize       array_len;      // Element count for TY_ARRAY
+    usize       align_override; // Explicit #align N for TY_STRUCT/TY_UNION
+    u32         type_id;        // Canonical ID for interned array/slice/fn
+    u32         owner_mod_id;   // Defining module ID for nominal types
+    PackageKind owner_pkg;      // Defining package for nominal types
+    Type *base; // Pointee/elem, backing int (TY_ENUM), ok type (TY_ERR_UNION),
+                // or return (TY_FN)
+    Type            *err_ty;   // Error enum type E for TY_ERR_UNION
+    Type            *ro_pair;  // Non-null on []mut T when downgraded to []T
+    const char      *name;     // Cached printable Tinoc name
+    const char      *c_name;   // Canonical C23 typedef/tag name
+    StructField     *fields;   // Field list for TY_STRUCT / TY_UNION
+    EnumVariant     *variants; // Variant list for TY_ENUM
+    struct TypeList *params;   // Parameter types for TY_FN
 };
 
 typedef struct TypeList TypeList;
@@ -259,6 +263,16 @@ NODISCARD static inline bool ty_is_enum(const Type *ty)
     return ty != nullptr && ty->kind == TY_ENUM;
 }
 
+NODISCARD static inline bool ty_is_error_enum(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_ENUM && ty->is_error;
+}
+
+NODISCARD static inline bool ty_is_err_union(const Type *ty)
+{
+    return ty != nullptr && ty->kind == TY_ERR_UNION;
+}
+
 NODISCARD static inline bool ty_is_fn(const Type *ty)
 {
     return ty != nullptr && ty->kind == TY_FN;
@@ -296,6 +310,10 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     if (a->kind == TY_ARRAY)
     {
         return a->array_len == b->array_len && ty_eq(a->base, b->base);
+    }
+    if (a->kind == TY_ERR_UNION)
+    {
+        return ty_eq(a->err_ty, b->err_ty) && ty_eq(a->base, b->base);
     }
     if (a->kind == TY_FN)
     {
@@ -362,6 +380,11 @@ NODISCARD Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id);
 // Constructs a slice type (`[]T` or `[]mut T`) with canonical C typedef name.
 NODISCARD Type *
 ty_make_slice(Arena *arena, Type *elem, bool is_mut, u32 type_id);
+
+// Constructs an error union type (`E!T` or `E!void`) with canonical C typedef
+// name.
+NODISCARD Type *
+ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id);
 
 // Looks up a field on a TY_STRUCT type, returning nullptr if not found.
 NODISCARD const StructField *ty_find_field(const Type *ty, Str name);

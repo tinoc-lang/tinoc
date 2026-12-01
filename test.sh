@@ -299,6 +299,12 @@ run_diag_test "defer_return" "proc main(): i32 { defer { return 1; } return 0; }
 run_diag_test "defer_break" "proc main(): i32 { loop { defer { break; } break; } return 0; }" "'break' outside of loop"
 run_diag_test "defer_continue" "proc main(): i32 { loop { defer { continue; } break; } return 0; }" "cannot 'continue' out of a 'defer' block"
 
+# === error enum & E!T tests (Phase 2A) ===
+run_pass_test "tests/error_enum_test.tnc" 0
+run_diag_test "err_non_error_enum" "enum Color { Red } proc f(): Color!i32 { return 1; } proc main(): i32 { return 0; }" "left side of '!' must be an error enum"
+run_diag_test "err_zero_variant" "enum E : error { Bad = 0 } proc main(): i32 { return 0; }" "error enum variant cannot have value 0"
+run_diag_test "err_name_non_error" "enum Color { Red } proc main(): i32 { let c: Color = .Red; let _s: str = @error_name(c); return 0; }" "@error_name expects an error enum value"
+
 # === formatter idempotency tests ===
 run_fmt_test() {
     name="$1"

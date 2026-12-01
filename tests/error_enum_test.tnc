@@ -1,0 +1,33 @@
+enum IoError : error {
+    NotFound,
+    PermissionDenied,
+}
+
+proc check_ok(x: i32): IoError!i32 {
+    if x < 0 {
+        return .NotFound;
+    }
+    return x + 1;
+}
+
+proc check_void(x: i32): IoError!void {
+    if x < 0 {
+        return .PermissionDenied;
+    }
+    return;
+}
+
+proc main(): i32 {
+    let e: IoError = .NotFound;
+    let name: str = @error_name(e);
+    @assert(name.len == 8);
+    @assert(@cast(i32, e) == 1);
+
+    let e2: IoError = .PermissionDenied;
+    @assert(@cast(i32, e2) == 2);
+    @assert(@error_name(e2).len == 16);
+
+    let _r1: IoError!i32 = check_ok(5);
+    let _r2: IoError!void = check_void(1);
+    return 0;
+}
