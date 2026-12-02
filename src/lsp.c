@@ -1007,6 +1007,506 @@ static void lsp_handle_definition(
     lsp_send(sb_as_str(&sb));
 }
 
+static u32 lsp_symbol_kind(LspSymKind k)
+{
+    switch (k)
+    {
+        case LSP_SYM_PROC:
+            return 12; // Function
+        case LSP_SYM_STRUCT:
+        case LSP_SYM_UNION:
+            return 23; // Struct
+        case LSP_SYM_ENUM:
+            return 10; // Enum
+        case LSP_SYM_ENUM_VARIANT:
+            return 22; // EnumMember
+        case LSP_SYM_FIELD:
+            return 8; // Field
+        case LSP_SYM_ALIAS:
+            return 26; // TypeParameter
+        case LSP_SYM_GLOBAL:
+        case LSP_SYM_VAR:
+        case LSP_SYM_PARAM:
+            return 13; // Variable
+    }
+    return 13;
+}
+
+static u32 lsp_completion_kind(LspSymKind k)
+{
+    switch (k)
+    {
+        case LSP_SYM_PROC:
+            return 3; // Function
+        case LSP_SYM_STRUCT:
+        case LSP_SYM_UNION:
+            return 22; // Struct
+        case LSP_SYM_ENUM:
+            return 13; // Enum
+        case LSP_SYM_ENUM_VARIANT:
+            return 20; // EnumMember
+        case LSP_SYM_FIELD:
+            return 5; // Field
+        case LSP_SYM_ALIAS:
+            return 25; // TypeParameter
+        case LSP_SYM_GLOBAL:
+        case LSP_SYM_VAR:
+        case LSP_SYM_PARAM:
+            return 6; // Variable
+    }
+    return 6;
+}
+
+static void
+lsp_handle_document_symbol(Arena *req_arena, const LspDoc *doc, Str id_raw)
+{
+    StrBuilder sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+    sb_append_cstr(&sb, ",\"result\":[");
+
+    if (doc != nullptr && doc->has_index)
+    {
+        Str  doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
+        bool first    = true;
+
+        for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
+        {
+            if (!e->is_def || !str_eq(e->path, doc_path))
+            {
+                continue;
+            }
+            if (e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM)
+            {
+                continue;
+            }
+
+            if (!first)
+            {
+                sb_append_char(&sb, ',');
+            }
+            first = false;
+
+            sb_append_cstr(&sb, "{\"name\":");
+            sb_append_json_str(&sb, e->name);
+            if (e->hover.len > 0)
+            {
+                sb_append_cstr(&sb, ",\"detail\":");
+                sb_append_json_str(&sb, e->hover);
+            }
+            sb_append_fmt(
+                &sb,
+                ",\"kind\":%u,"
+                "\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+                "\"end\":{\"line\":%u,\"character\":%u}},"
+                "\"selectionRange\":{\"start\":{\"line\":%u,\"character\":%u},"
+                "\"end\":{\"line\":%u,\"character\":%u}}}",
+                lsp_symbol_kind(e->kind),
+                e->line,
+                e->col,
+                e->end_line,
+                e->end_col,
+                e->line,
+                e->col,
+                e->end_line,
+                e->end_col
+            );
+        }
+    }
+
+    sb_append_cstr(&sb, "]}");
+    lsp_send(sb_as_str(&sb));
+}
+
+static void lsp_handle_references(
+    Arena        *req_arena,
+    const LspDoc *doc,
+    u32           line,
+    u32           col,
+    bool          include_decl,
+    Str           id_raw
+)
+{
+    StrBuilder sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+    sb_append_cstr(&sb, ",\"result\":[");
+
+    const LspEntry *target = lsp_find_entry(doc, line, col);
+    if (target != nullptr && target->def_path.len > 0 && doc != nullptr &&
+        doc->has_index)
+    {
+        bool first = true;
+        for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
+        {
+            if (e->is_def && !include_decl)
+            {
+                continue;
+            }
+            if (e->def_line != target->def_line ||
+                e->def_col != target->def_col ||
+                !str_eq(e->def_path, target->def_path))
+            {
+                continue;
+            }
+
+            // Deduplicate identical locations
+            bool dup = false;
+            for (const LspEntry *prev = doc->index.head; prev != e;
+                 prev                 = prev->next)
+            {
+                if (prev->line == e->line && prev->col == e->col &&
+                    str_eq(prev->path, e->path))
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+            {
+                continue;
+            }
+
+            if (!first)
+            {
+                sb_append_char(&sb, ',');
+            }
+            first = false;
+
+            Str loc_uri = fs_path_to_uri(req_arena, e->path);
+            sb_append_cstr(&sb, "{\"uri\":");
+            sb_append_json_str(&sb, loc_uri);
+            sb_append_fmt(
+                &sb,
+                ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+                "\"end\":{\"line\":%u,\"character\":%u}}}",
+                e->line,
+                e->col,
+                e->end_line,
+                e->end_col
+            );
+        }
+    }
+
+    sb_append_cstr(&sb, "]}");
+    lsp_send(sb_as_str(&sb));
+}
+
+static bool is_ident_char(char c)
+{
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static bool str_starts_with_ci(Str s, Str prefix)
+{
+    if (prefix.len == 0)
+    {
+        return true;
+    }
+    if (s.len < prefix.len)
+    {
+        return false;
+    }
+    for (usize i = 0; i < prefix.len; i++)
+    {
+        if (tolower((unsigned char)s.ptr[i]) !=
+            tolower((unsigned char)prefix.ptr[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col)
+{
+    u32   cur_line = 0;
+    usize i        = 0;
+    while (i < len && cur_line < line)
+    {
+        if (text[i] == '\n')
+        {
+            cur_line++;
+        }
+        i++;
+    }
+
+    u32 cur_col = 0;
+    while (i < len && text[i] != '\n' && cur_col < col)
+    {
+        unsigned char c = (unsigned char)text[i];
+        if (c < 0x80U)
+        {
+            cur_col += 1;
+            i += 1;
+        }
+        else if ((c & 0xE0U) == 0xC0U)
+        {
+            cur_col += 1;
+            i += 2;
+        }
+        else if ((c & 0xF0U) == 0xE0U)
+        {
+            cur_col += 1;
+            i += 3;
+        }
+        else
+        {
+            cur_col += 2;
+            i += 4;
+        }
+    }
+    return i <= len ? i : len;
+}
+
+static void emit_completion_item(
+    StrBuilder *sb,
+    bool       *first,
+    Str         label,
+    u32         kind,
+    Str         detail
+)
+{
+    if (!*first)
+    {
+        sb_append_char(sb, ',');
+    }
+    *first = false;
+
+    sb_append_cstr(sb, "{\"label\":");
+    sb_append_json_str(sb, label);
+    sb_append_fmt(sb, ",\"kind\":%u", kind);
+    if (detail.len > 0)
+    {
+        sb_append_cstr(sb, ",\"detail\":");
+        sb_append_json_str(sb, detail);
+    }
+    sb_append_char(sb, '}');
+}
+
+static void lsp_handle_completion(
+    Arena        *req_arena,
+    const LspDoc *doc,
+    u32           line,
+    u32           col,
+    Str           id_raw
+)
+{
+    StrBuilder sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+    sb_append_cstr(&sb, ",\"result\":{\"isIncomplete\":false,\"items\":[");
+
+    bool first = true;
+
+    if (doc != nullptr && doc->text != nullptr)
+    {
+        usize off   = lsp_pos_to_offset(doc->text, doc->text_len, line, col);
+        usize start = off;
+        while (start > 0 && is_ident_char(doc->text[start - 1]))
+        {
+            start--;
+        }
+        Str  prefix  = str_from_parts(doc->text + start, off - start);
+        char trigger = start > 0 ? doc->text[start - 1] : '\0';
+
+        if (trigger == '@')
+        {
+            static const struct
+            {
+                const char *name;
+                const char *sig;
+            } BUILTINS[] = {
+                { "cast", "@cast(T, expr): T" },
+                { "bit_cast", "@bit_cast(T, expr): T" },
+                { "size_of", "@size_of(T): usize" },
+                { "align_of", "@align_of(T): usize" },
+                { "min", "@min(a, b)" },
+                { "max", "@max(a, b)" },
+                { "clamp", "@clamp(x, lo, hi)" },
+                { "abs", "@abs(x)" },
+                { "assert", "@assert(cond): void" },
+                { "error_name", "@error_name(err): str" },
+            };
+
+            for (usize bi = 0; bi < sizeof(BUILTINS) / sizeof(BUILTINS[0]);
+                 bi++)
+            {
+                Str nm = { .ptr = BUILTINS[bi].name,
+                           .len = strlen(BUILTINS[bi].name) };
+                if (str_starts_with_ci(nm, prefix))
+                {
+                    Str dt = { .ptr = BUILTINS[bi].sig,
+                               .len = strlen(BUILTINS[bi].sig) };
+                    emit_completion_item(&sb, &first, nm, 3, dt);
+                }
+            }
+        }
+        else if (trigger == '.')
+        {
+            bool has_lhs  = start >= 2 && is_ident_char(doc->text[start - 2]);
+            Str  lhs_name = STR_EMPTY;
+            if (has_lhs)
+            {
+                usize le = start - 1;
+                usize ls = le;
+                while (ls > 0 && is_ident_char(doc->text[ls - 1]))
+                {
+                    ls--;
+                }
+                lhs_name = str_from_parts(doc->text + ls, le - ls);
+            }
+
+            if (doc->has_index)
+            {
+                StrMap seen = strmap_init(req_arena);
+                for (const LspEntry *e = doc->index.head; e != nullptr;
+                     e                 = e->next)
+                {
+                    if (!e->is_def)
+                    {
+                        continue;
+                    }
+                    if (!has_lhs && e->kind != LSP_SYM_ENUM_VARIANT)
+                    {
+                        continue;
+                    }
+                    if (has_lhs && e->kind != LSP_SYM_FIELD &&
+                        e->kind != LSP_SYM_ENUM_VARIANT &&
+                        e->kind != LSP_SYM_PROC)
+                    {
+                        continue;
+                    }
+                    if (!str_starts_with_ci(e->name, prefix))
+                    {
+                        continue;
+                    }
+                    if (strmap_get_ptr(&seen, e->name) != nullptr)
+                    {
+                        continue;
+                    }
+                    strmap_put_ptr(&seen, e->name, (void *)1);
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        e->name,
+                        lsp_completion_kind(e->kind),
+                        e->hover
+                    );
+                }
+            }
+
+            if (has_lhs && lhs_name.len > 0)
+            {
+                if (str_starts_with_ci(STR_LIT("len"), prefix))
+                {
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        STR_LIT("len"),
+                        5,
+                        STR_LIT("usize")
+                    );
+                }
+                if (str_starts_with_ci(STR_LIT("ptr"), prefix))
+                {
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        STR_LIT("ptr"),
+                        5,
+                        STR_LIT("pointer")
+                    );
+                }
+            }
+        }
+        else
+        {
+            StrMap seen = strmap_init(req_arena);
+            if (doc->has_index)
+            {
+                for (const LspEntry *e = doc->index.head; e != nullptr;
+                     e                 = e->next)
+                {
+                    if (!e->is_def || e->kind == LSP_SYM_FIELD ||
+                        e->kind == LSP_SYM_ENUM_VARIANT)
+                    {
+                        continue;
+                    }
+                    if (!str_starts_with_ci(e->name, prefix))
+                    {
+                        continue;
+                    }
+                    if (strmap_get_ptr(&seen, e->name) != nullptr)
+                    {
+                        continue;
+                    }
+                    strmap_put_ptr(&seen, e->name, (void *)1);
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        e->name,
+                        lsp_completion_kind(e->kind),
+                        e->hover
+                    );
+                }
+            }
+
+            static const char *const KEYWORDS[] = {
+                "proc",     "struct", "union", "enum",     "type",   "let",
+                "mut",      "const",  "if",    "else",     "while",  "loop",
+                "for",      "switch", "break", "continue", "return", "defer",
+                "errdefer", "try",    "catch", "import",   "extern", "pub",
+                "pkg",      "and",    "or",    "true",     "false",  "nullptr",
+            };
+            for (usize ki = 0; ki < sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
+                 ki++)
+            {
+                Str kw = { .ptr = KEYWORDS[ki], .len = strlen(KEYWORDS[ki]) };
+                if (str_starts_with_ci(kw, prefix) &&
+                    strmap_get_ptr(&seen, kw) == nullptr)
+                {
+                    strmap_put_ptr(&seen, kw, (void *)1);
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        kw,
+                        14,
+                        STR_LIT("keyword")
+                    );
+                }
+            }
+
+            static const char *const PRIM_TYPES[] = {
+                "i8",   "i16",  "i32",  "i64",   "isize", "u8",
+                "u16",  "u32",  "u64",  "usize", "f32",   "f64",
+                "bool", "char", "void", "str",   "c_str", "c_int",
+            };
+            for (usize ti = 0; ti < sizeof(PRIM_TYPES) / sizeof(PRIM_TYPES[0]);
+                 ti++)
+            {
+                Str pt = { .ptr = PRIM_TYPES[ti],
+                           .len = strlen(PRIM_TYPES[ti]) };
+                if (str_starts_with_ci(pt, prefix) &&
+                    strmap_get_ptr(&seen, pt) == nullptr)
+                {
+                    strmap_put_ptr(&seen, pt, (void *)1);
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        pt,
+                        25,
+                        STR_LIT("builtin type")
+                    );
+                }
+            }
+        }
+    }
+
+    sb_append_cstr(&sb, "]}}");
+    lsp_send(sb_as_str(&sb));
+}
+
 int tinoc_lsp_main(BuildPlan *plan)
 {
     LspState state = {};
@@ -1058,7 +1558,10 @@ int tinoc_lsp_main(BuildPlan *plan)
                 "\"textDocumentSync\":1,"
                 "\"documentFormattingProvider\":true,"
                 "\"hoverProvider\":true,"
-                "\"definitionProvider\":true"
+                "\"definitionProvider\":true,"
+                "\"documentSymbolProvider\":true,"
+                "\"referencesProvider\":true,"
+                "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]}"
                 "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1."
                 "0\"}}}"
             );
@@ -1166,6 +1669,67 @@ int tinoc_lsp_main(BuildPlan *plan)
             {
                 lsp_handle_definition(&req_arena, doc, ln, col, id_val->raw);
             }
+        }
+        else if (str_eq_cstr(method, "textDocument/documentSymbol") &&
+                 id_val != nullptr)
+        {
+            const JsonVal *td  = json_obj_get(params, "textDocument");
+            const JsonVal *uri = json_obj_get(td, "uri");
+            LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
+                                     ? doc_find(&state, uri->sval)
+                                     : nullptr;
+            lsp_handle_document_symbol(&req_arena, doc, id_val->raw);
+        }
+        else if (str_eq_cstr(method, "textDocument/references") &&
+                 id_val != nullptr)
+        {
+            const JsonVal *td   = json_obj_get(params, "textDocument");
+            const JsonVal *uri  = json_obj_get(td, "uri");
+            const JsonVal *pos  = json_obj_get(params, "position");
+            const JsonVal *line = json_obj_get(pos, "line");
+            const JsonVal *ch   = json_obj_get(pos, "character");
+            const JsonVal *ctx  = json_obj_get(params, "context");
+            const JsonVal *inc  = json_obj_get(ctx, "includeDeclaration");
+            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                      ? doc_find(&state, uri->sval)
+                                      : nullptr;
+            u32            ln =
+                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                               ? (u32)line->ival
+                               : 0;
+            u32  col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                           ? (u32)ch->ival
+                           : 0;
+            bool include_decl =
+                (inc != nullptr && inc->kind == JSON_BOOL) ? inc->bval : true;
+            lsp_handle_references(
+                &req_arena,
+                doc,
+                ln,
+                col,
+                include_decl,
+                id_val->raw
+            );
+        }
+        else if (str_eq_cstr(method, "textDocument/completion") &&
+                 id_val != nullptr)
+        {
+            const JsonVal *td   = json_obj_get(params, "textDocument");
+            const JsonVal *uri  = json_obj_get(td, "uri");
+            const JsonVal *pos  = json_obj_get(params, "position");
+            const JsonVal *line = json_obj_get(pos, "line");
+            const JsonVal *ch   = json_obj_get(pos, "character");
+            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                      ? doc_find(&state, uri->sval)
+                                      : nullptr;
+            u32            ln =
+                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                               ? (u32)line->ival
+                               : 0;
+            u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                          ? (u32)ch->ival
+                          : 0;
+            lsp_handle_completion(&req_arena, doc, ln, col, id_val->raw);
         }
         else if (id_val != nullptr)
         {
