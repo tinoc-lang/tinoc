@@ -47,6 +47,9 @@ typedef struct
     u32       end_col;  // 0-based UTF-16 end column
     char      path[512];
     char      message[1024];
+    bool      has_fix;
+    u32       fix_line; // 0-based LSP line for fix_text replacement
+    char      fix_text[512];
 } DiagCapture;
 
 // Sets the active source file path and buffer for diagnostic rendering.

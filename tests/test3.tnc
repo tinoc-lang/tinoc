@@ -2,6 +2,10 @@ import std.*;
 
 proc main(): c_int {
     let name = "prathmesh";
+    let arr = [1, 2, 3, 4, 5];
+    for arr -> a {
+        io.print("%a");
+    }
     io.println(name);
     return 0;
 }

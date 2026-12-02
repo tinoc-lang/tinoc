@@ -223,7 +223,7 @@ fi
 
 if [ "$DO_BUILD" -eq 1 ]; then
     [ -f "./build.sh" ] || die "build.sh not found in '$SCRIPT_DIR'"
-    sh ./build.sh
+    sh ./build.sh release
 fi
 
 [ -x "./out/tinoc" ] || die "compiled binary './out/tinoc' not found (run without --no-build)"

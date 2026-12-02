@@ -909,6 +909,30 @@ NORETURN void diag_emit(const Diag *diag)
                 cap->end_line = cap->line;
                 cap->end_col  = c1 > c0 ? c1 : c0 + 1;
             }
+
+            if (diag->fix_text != nullptr && diag->fix_text[0] != '\0')
+            {
+                cap->has_fix  = true;
+                cap->fix_line = cap->line;
+                if (diag->fix_line > 0)
+                {
+                    cap->fix_line = diag->fix_line - 1;
+                }
+                else if (diag->fix_span.len > 0)
+                {
+                    SpanLoc floc = diag_locate_span(diag->fix_span);
+                    if (floc.ok)
+                    {
+                        cap->fix_line = floc.line;
+                    }
+                }
+                (void)snprintf(
+                    cap->fix_text,
+                    sizeof(cap->fix_text),
+                    "%s",
+                    diag->fix_text
+                );
+            }
         }
 
         jmp_buf *env  = diag_trap_env;
