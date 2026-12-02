@@ -27,6 +27,8 @@ fi
 DEFAULT_HOME="$HOME/.tinoc"
 TINOC_HOME="${TINOC_HOME:-$DEFAULT_HOME}"
 DO_BUILD=1
+DO_PATH=1
+DO_HELIX=0
 DO_UNINSTALL=0
 
 print_help() {
@@ -35,7 +37,9 @@ print_help() {
     printf "  %s├─%s %s./install.sh%s                  build and install into ~/.tinoc\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --prefix <dir>%s  install into custom directory\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-build%s      skip build, install existing ./out/tinoc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
-    printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc and std\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --no-path%s       do not modify shell PATH config\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --helix%s         configure Helix editor for tinoc lsp\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc, std, syntax, and PATH\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s╰─%s %s./install.sh --help%s          show this help\n\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %sdefault dir:%s %s\n" "$C_DIM" "$C_RESET" "$DEFAULT_HOME" >&2
 }
@@ -61,11 +65,19 @@ while [ "$#" -gt 0 ]; do
             DO_BUILD=0
             shift
             ;;
+        --no-path)
+            DO_PATH=0
+            shift
+            ;;
+        --helix)
+            DO_HELIX=1
+            shift
+            ;;
         --uninstall)
             DO_UNINSTALL=1
             shift
             ;;
-        -h|--help)
+        -h | --help)
             print_help
             exit 0
             ;;
@@ -77,20 +89,133 @@ done
 
 BIN_DIR="$TINOC_HOME/bin"
 STD_DIR="$TINOC_HOME/std"
+SYNTAX_DIR="$TINOC_HOME/syntax"
 BIN_DEST="$BIN_DIR/tinoc"
+
+# === shell config helpers ===
+
+strip_rc_block() {
+    rc_file="$1"
+    [ -f "$rc_file" ] || return 0
+    grep -q "# >>> tinoc >>>" "$rc_file" 2> /dev/null || return 0
+    tmp_rc="${rc_file}.tinoc.tmp.$$"
+    awk '
+        /^# >>> tinoc >>>$/ { skip = 1; next }
+        /^# <<< tinoc <<<$/ { skip = 0; next }
+        !skip { print }
+    ' "$rc_file" > "$tmp_rc"
+    mv -f "$tmp_rc" "$rc_file"
+}
+
+write_rc_block() {
+    rc_file="$1"
+    strip_rc_block "$rc_file"
+    {
+        printf '\n# >>> tinoc >>>\n'
+        printf 'export PATH="%s:$PATH"\n' "$BIN_DIR"
+        if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ]; then
+            printf 'export TINOC_STD="%s"\n' "$STD_DIR"
+        fi
+        printf '# <<< tinoc <<<\n'
+    } >> "$rc_file"
+}
+
+configure_shell_env() {
+    UPDATED_SHELLS=""
+
+    if command -v fish > /dev/null 2>&1; then
+        fish -c 'fish_add_path "$argv[1]"' "$BIN_DIR" 2> /dev/null || true
+        if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ]; then
+            fish -c 'set -Ux TINOC_STD "$argv[1]"' "$STD_DIR" 2> /dev/null || true
+        fi
+        UPDATED_SHELLS="fish"
+    fi
+
+    shell_name=$(basename "${SHELL:-sh}")
+    rc_target=""
+    case "$shell_name" in
+        zsh) rc_target="$HOME/.zshrc" ;;
+        bash) rc_target="$HOME/.bashrc" ;;
+        fish) rc_target="" ;;
+        *) rc_target="$HOME/.profile" ;;
+    esac
+
+    if [ -n "$rc_target" ]; then
+        write_rc_block "$rc_target"
+        if [ -n "$UPDATED_SHELLS" ]; then
+            UPDATED_SHELLS="$UPDATED_SHELLS, $(basename "$rc_target")"
+        else
+            UPDATED_SHELLS="$(basename "$rc_target")"
+        fi
+    fi
+}
+
+cleanup_shell_env() {
+    if command -v fish > /dev/null 2>&1; then
+        fish -c 'if set -l idx (contains -i -- "$argv[1]" $fish_user_paths); set -e fish_user_paths[$idx]; end' "$BIN_DIR" 2> /dev/null || true
+        fish -c 'if test "$TINOC_STD" = "$argv[1]"; set -eU TINOC_STD; end' "$STD_DIR" 2> /dev/null || true
+    fi
+    strip_rc_block "$HOME/.bashrc"
+    strip_rc_block "$HOME/.zshrc"
+    strip_rc_block "$HOME/.profile"
+}
+
+configure_helix() {
+    hx_dir="${XDG_CONFIG_HOME:-$HOME/.config}/helix"
+    hx_cfg="$hx_dir/languages.toml"
+    mkdir -p "$hx_dir"
+
+    if [ -f "$hx_cfg" ] && grep -q '\[language-server\.tinoc-lsp\]' "$hx_cfg" 2> /dev/null; then
+        HELIX_STATUS="already configured ($hx_cfg)"
+        return 0
+    fi
+
+    if [ -f "$hx_cfg" ] && grep -q 'name[[:space:]]*=[[:space:]]*"tinoc"' "$hx_cfg" 2> /dev/null; then
+        {
+            printf '\n# >>> tinoc-lsp >>>\n'
+            printf '[language-server.tinoc-lsp]\n'
+            printf 'command = "tinoc"\n'
+            printf 'args = ["lsp"]\n'
+            printf '# <<< tinoc-lsp <<<\n'
+        } >> "$hx_cfg"
+        HELIX_STATUS="added server block ($hx_cfg — add language-servers = [\"tinoc-lsp\"] to existing [[language]])"
+        return 0
+    fi
+
+    {
+        printf '\n# >>> tinoc-lsp >>>\n'
+        printf '[language-server.tinoc-lsp]\n'
+        printf 'command = "tinoc"\n'
+        printf 'args = ["lsp"]\n\n'
+        printf '[[language]]\n'
+        printf 'name = "tinoc"\n'
+        printf 'scope = "source.tinoc"\n'
+        printf 'file-types = ["tnc"]\n'
+        printf 'comment-token = "//"\n'
+        printf 'block-comment-tokens = { start = "/*", end = "*/" }\n'
+        printf 'indent = { tab-width = 4, unit = "    " }\n'
+        printf 'auto-format = true\n'
+        printf 'language-servers = ["tinoc-lsp"]\n'
+        printf '# <<< tinoc-lsp <<<\n'
+    } >> "$hx_cfg"
+    HELIX_STATUS="configured ($hx_cfg)"
+}
 
 # === uninstall ===
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_DEST"
-    rm -rf "$STD_DIR"
-    rmdir "$BIN_DIR" 2>/dev/null || true
-    rmdir "$TINOC_HOME" 2>/dev/null || true
+    rm -rf "$STD_DIR" "$SYNTAX_DIR"
+    rmdir "$BIN_DIR" 2> /dev/null || true
+    rmdir "$TINOC_HOME" 2> /dev/null || true
+    cleanup_shell_env
+
     printf "%s%stinoc[UNINSTALL]%s%s: %s%s\n" \
         "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TINOC_HOME" "$C_RESET" >&2
-    printf "  %s├─%s bin   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
-    printf "  %s├─%s std   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
-    printf "  %s╰─%s %s%sok%s    removed\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
+    printf "  %s├─%s bin    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
+    printf "  %s├─%s std    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
+    printf "  %s├─%s syntax %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$SYNTAX_DIR" "$C_RESET" >&2
+    printf "  %s╰─%s %s%sok%s     removed\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
     exit 0
 fi
 
@@ -103,11 +228,13 @@ fi
 
 [ -x "./out/tinoc" ] || die "compiled binary './out/tinoc' not found (run without --no-build)"
 
-# === install binary & std ===
+# === install binary, std & syntax (atomic binary swap) ===
 
 mkdir -p "$BIN_DIR"
-cp "./out/tinoc" "$BIN_DEST"
-chmod 755 "$BIN_DEST"
+BIN_TMP="$BIN_DEST.tmp.$$"
+cp "./out/tinoc" "$BIN_TMP"
+chmod 755 "$BIN_TMP"
+mv -f "$BIN_TMP" "$BIN_DEST"
 
 if [ -d "./std" ]; then
     rm -rf "$STD_DIR"
@@ -115,44 +242,84 @@ if [ -d "./std" ]; then
     cp -R "./std/." "$STD_DIR/"
 fi
 
+if [ -d "./syntax" ]; then
+    rm -rf "$SYNTAX_DIR"
+    mkdir -p "$SYNTAX_DIR"
+    cp -R "./syntax/." "$SYNTAX_DIR/"
+fi
+
+# === verify installed binary ===
+
+INSTALLED_VER=$("$BIN_DEST" --version 2> /dev/null | head -n 1 || true)
+[ -n "$INSTALLED_VER" ] || INSTALLED_VER="tinoc"
+
+# === configure shell PATH & optional Helix LSP ===
+
+UPDATED_SHELLS=""
+if [ "$DO_PATH" -eq 1 ]; then
+    configure_shell_env
+fi
+
+HELIX_STATUS=""
+if [ "$DO_HELIX" -eq 1 ]; then
+    configure_helix
+fi
+
 # === report ===
 
 printf "%s%stinoc[INSTALL]%s%s: %s%s\n" \
     "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TINOC_HOME" "$C_RESET" >&2
-printf "  %s╭─[%s %sinstalled%s %s]%s\n" \
-    "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-printf "  %s├─%s bin   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
+printf "  %s╭─[%s %s%s%s %s]%s\n" \
+    "$C_DIM" "$C_RESET" "$C_CYAN" "$INSTALLED_VER" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+printf "  %s├─%s bin    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
 if [ -d "$STD_DIR" ]; then
-    printf "  %s├─%s std   %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
+    printf "  %s├─%s std    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
 fi
-printf "  %s╰─%s %s%sok%s    ready\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
-
-# === environment hints ===
-
-NEED_PATH=0
-case ":${PATH:-}:" in
-    *":$BIN_DIR:"*) ;;
-    *) NEED_PATH=1 ;;
-esac
-
-NEED_STD=0
-if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ] && [ "${TINOC_STD:-}" != "$STD_DIR" ]; then
-    NEED_STD=1
+if [ -d "$SYNTAX_DIR" ]; then
+    printf "  %s├─%s syntax %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$SYNTAX_DIR" "$C_RESET" >&2
 fi
+printf "  %s├─%s lsp    %s%s lsp%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
+if [ -n "$UPDATED_SHELLS" ]; then
+    printf "  %s├─%s env    %sPATH updated (%s)%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$UPDATED_SHELLS" "$C_RESET" >&2
+fi
+if [ -n "$HELIX_STATUS" ]; then
+    printf "  %s├─%s helix  %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$HELIX_STATUS" "$C_RESET" >&2
+fi
+printf "  %s╰─%s %s%sok%s     ready\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
 
-if [ "$NEED_PATH" -eq 1 ] || [ "$NEED_STD" -eq 1 ]; then
-    printf "\n  %s╭─[%s %sshell setup%s %s]%s\n" \
-        "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" >&2
-    if [ "$NEED_PATH" -eq 1 ]; then
-        printf "  %s├─%s fish:       %sfish_add_path %s%s\n" \
-            "$C_DIM" "$C_RESET" "$C_CYAN" "$BIN_DIR" "$C_RESET" >&2
-        printf "  %s├─%s bash/zsh:   %sexport PATH=\"%s:\$PATH\"%s\n" \
-            "$C_DIM" "$C_RESET" "$C_CYAN" "$BIN_DIR" "$C_RESET" >&2
+# === manual environment hints (only when --no-path was used) ===
+
+if [ "$DO_PATH" -eq 0 ]; then
+    NEED_PATH=0
+    case ":${PATH:-}:" in
+        *":$BIN_DIR:"*) ;;
+        *) NEED_PATH=1 ;;
+    esac
+
+    NEED_STD=0
+    if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ] && [ "${TINOC_STD:-}" != "$STD_DIR" ]; then
+        NEED_STD=1
     fi
-    if [ "$NEED_STD" -eq 1 ]; then
-        printf "  %s├─%s fish:       %sset -Ux TINOC_STD %s%s\n" \
-            "$C_DIM" "$C_RESET" "$C_CYAN" "$STD_DIR" "$C_RESET" >&2
-        printf "  %s╰─%s bash/zsh:   %sexport TINOC_STD=\"%s\"%s\n" \
-            "$C_DIM" "$C_RESET" "$C_CYAN" "$STD_DIR" "$C_RESET" >&2
+
+    if [ "$NEED_PATH" -eq 1 ] || [ "$NEED_STD" -eq 1 ]; then
+        printf "\n  %s╭─[%s %sshell setup%s %s]%s\n" \
+            "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" "$C_DIM" "$C_RESET" >&2
+        if [ "$NEED_PATH" -eq 1 ]; then
+            printf "  %s├─%s fish:       %sfish_add_path %s%s\n" \
+                "$C_DIM" "$C_RESET" "$C_CYAN" "$BIN_DIR" "$C_RESET" >&2
+            if [ "$NEED_STD" -eq 1 ]; then
+                printf "  %s├─%s bash/zsh:   %sexport PATH=\"%s:\$PATH\"%s\n" \
+                    "$C_DIM" "$C_RESET" "$C_CYAN" "$BIN_DIR" "$C_RESET" >&2
+            else
+                printf "  %s╰─%s bash/zsh:   %sexport PATH=\"%s:\$PATH\"%s\n" \
+                    "$C_DIM" "$C_RESET" "$C_CYAN" "$BIN_DIR" "$C_RESET" >&2
+            fi
+        fi
+        if [ "$NEED_STD" -eq 1 ]; then
+            printf "  %s├─%s fish:       %sset -Ux TINOC_STD %s%s\n" \
+                "$C_DIM" "$C_RESET" "$C_CYAN" "$STD_DIR" "$C_RESET" >&2
+            printf "  %s╰─%s bash/zsh:   %sexport TINOC_STD=\"%s\"%s\n" \
+                "$C_DIM" "$C_RESET" "$C_CYAN" "$STD_DIR" "$C_RESET" >&2
+        fi
     fi
 fi

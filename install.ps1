@@ -2,6 +2,8 @@
 param(
     [string]$Prefix = (Join-Path $env:USERPROFILE ".tinoc"),
     [switch]$NoBuild,
+    [switch]$NoPath,
+    [switch]$Helix,
     [switch]$Uninstall,
     [switch]$Help
 )
@@ -28,7 +30,9 @@ function Show-Help {
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_BOLD}.\install.ps1${C_RESET}                  build and install into ~\.tinoc"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Prefix <dir>${C_RESET}   install into custom directory"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoBuild${C_RESET}        skip build, install existing .\out\tinoc.exe"
-    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, and env vars"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoPath${C_RESET}         do not modify User PATH / TINOC_STD"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Helix${C_RESET}          configure Helix editor for tinoc lsp"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, syntax, and env vars"
     Write-Host "  ${C_DIM}╰─${C_RESET} ${C_YELLOW}.\install.ps1 -Help${C_RESET}           show this help"
     Write-Host ""
     Write-Host "  ${C_DIM}default dir:${C_RESET} $DefaultPrefix"
@@ -39,24 +43,75 @@ function Fail-Install([string]$Message) {
     exit 1
 }
 
+function Configure-Helix {
+    $HxDir = Join-Path $env:APPDATA "helix"
+    $HxCfg = Join-Path $HxDir "languages.toml"
+    New-Item -ItemType Directory -Force -Path $HxDir | Out-Null
+
+    if ((Test-Path $HxCfg) -and (Select-String -Path $HxCfg -Pattern '\[language-server\.tinoc-lsp\]' -Quiet)) {
+        return "already configured ($HxCfg)"
+    }
+
+    if ((Test-Path $HxCfg) -and (Select-String -Path $HxCfg -Pattern 'name\s*=\s*"tinoc"' -Quiet)) {
+        $ServerOnly = @"
+
+# >>> tinoc-lsp >>>
+[language-server.tinoc-lsp]
+command = "tinoc"
+args = ["lsp"]
+# <<< tinoc-lsp <<<
+"@
+        Add-Content -Path $HxCfg -Value $ServerOnly -Encoding UTF8
+        return "added server block ($HxCfg - add language-servers = [""tinoc-lsp""] to existing [[language]])"
+    }
+
+    $Block = @"
+
+# >>> tinoc-lsp >>>
+[language-server.tinoc-lsp]
+command = "tinoc"
+args = ["lsp"]
+
+[[language]]
+name = "tinoc"
+scope = "source.tinoc"
+file-types = ["tnc"]
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+indent = { tab-width = 4, unit = "    " }
+auto-format = true
+language-servers = ["tinoc-lsp"]
+# <<< tinoc-lsp <<<
+"@
+    Add-Content -Path $HxCfg -Value $Block -Encoding UTF8
+    return "configured ($HxCfg)"
+}
+
 if ($Help) {
     Show-Help
     exit 0
 }
 
-$BinDir  = Join-Path $Prefix "bin"
-$StdDir  = Join-Path $Prefix "std"
-$BinDest = Join-Path $BinDir "tinoc.exe"
+$BinDir    = Join-Path $Prefix "bin"
+$StdDir    = Join-Path $Prefix "std"
+$SyntaxDir = Join-Path $Prefix "syntax"
+$BinDest   = Join-Path $BinDir "tinoc.exe"
+$BinOld    = Join-Path $BinDir "tinoc.exe.old"
 
 Push-Location $PSScriptRoot
 try {
     # === uninstall ===
     if ($Uninstall) {
-        if (Test-Path $BinDest) {
-            Remove-Item -Force $BinDest
+        if (Test-Path $BinDest)   { Remove-Item -Force $BinDest }
+        if (Test-Path $BinOld)    { Remove-Item -Force $BinOld }
+        if (Test-Path $StdDir)    { Remove-Item -Recurse -Force $StdDir }
+        if (Test-Path $SyntaxDir) { Remove-Item -Recurse -Force $SyntaxDir }
+
+        if ((Test-Path $BinDir) -and ((Get-ChildItem -Force $BinDir | Measure-Object).Count -eq 0)) {
+            Remove-Item -Force $BinDir
         }
-        if (Test-Path $StdDir) {
-            Remove-Item -Recurse -Force $StdDir
+        if ((Test-Path $Prefix) -and ((Get-ChildItem -Force $Prefix | Measure-Object).Count -eq 0)) {
+            Remove-Item -Force $Prefix
         }
 
         $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -71,9 +126,10 @@ try {
         }
 
         Write-Host "${C_BOLD}${C_CYAN}tinoc[UNINSTALL]${C_RESET}${C_BOLD}: $Prefix${C_RESET}"
-        Write-Host "  ${C_DIM}├─${C_RESET} bin   ${C_DIM}$BinDest${C_RESET}"
-        Write-Host "  ${C_DIM}├─${C_RESET} std   ${C_DIM}$StdDir${C_RESET}"
-        Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}    removed"
+        Write-Host "  ${C_DIM}├─${C_RESET} bin    ${C_DIM}$BinDest${C_RESET}"
+        Write-Host "  ${C_DIM}├─${C_RESET} std    ${C_DIM}$StdDir${C_RESET}"
+        Write-Host "  ${C_DIM}├─${C_RESET} syntax ${C_DIM}$SyntaxDir${C_RESET}"
+        Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}     removed"
         exit 0
     }
 
@@ -93,9 +149,24 @@ try {
         Fail-Install "compiled binary '$BuiltBin' not found (run without -NoBuild)"
     }
 
-    # === install binary & std ===
+    # === install binary (handle running tinoc lsp lock), std & syntax ===
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+
+    if (Test-Path $BinOld) {
+        Remove-Item -Force $BinOld -ErrorAction SilentlyContinue
+    }
+    if (Test-Path $BinDest) {
+        try {
+            Move-Item -Force $BinDest $BinOld
+        }
+        catch {
+            Fail-Install "cannot replace '$BinDest' (close editors running 'tinoc lsp' and retry)"
+        }
+    }
     Copy-Item -Force $BuiltBin $BinDest
+    if (Test-Path $BinOld) {
+        Remove-Item -Force $BinOld -ErrorAction SilentlyContinue
+    }
 
     if (Test-Path ".\std") {
         if (Test-Path $StdDir) {
@@ -105,29 +176,61 @@ try {
         Copy-Item -Recurse -Force ".\std\*" $StdDir
     }
 
-    # === configure User PATH (and TINOC_STD only for non-default prefix) ===
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $PathParts = if ([string]::IsNullOrEmpty($UserPath)) { @() } else { $UserPath -split ';' | Where-Object { $_ } }
-    if ($PathParts -notcontains $BinDir) {
-        $NewPath = ($PathParts + $BinDir) -join ';'
-        [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-        $env:Path = "$BinDir;$env:Path"
+    if (Test-Path ".\syntax") {
+        if (Test-Path $SyntaxDir) {
+            Remove-Item -Recurse -Force $SyntaxDir
+        }
+        New-Item -ItemType Directory -Force -Path $SyntaxDir | Out-Null
+        Copy-Item -Recurse -Force ".\syntax\*" $SyntaxDir
     }
 
-    if (($Prefix -ne $DefaultPrefix) -and (Test-Path $StdDir)) {
-        [Environment]::SetEnvironmentVariable("TINOC_STD", $StdDir, "User")
-        $env:TINOC_STD = $StdDir
+    # === verify installed binary ===
+    $InstalledVer = (& $BinDest --version 2>$null | Select-Object -First 1)
+    if ([string]::IsNullOrEmpty($InstalledVer)) {
+        $InstalledVer = "tinoc"
+    }
+
+    # === configure User PATH (and TINOC_STD only for non-default prefix) ===
+    $EnvStatus = ""
+    if (-not $NoPath) {
+        $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        $PathParts = if ([string]::IsNullOrEmpty($UserPath)) { @() } else { $UserPath -split ';' | Where-Object { $_ } }
+        if ($PathParts -notcontains $BinDir) {
+            $NewPath = ($PathParts + $BinDir) -join ';'
+            [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+            $env:Path = "$BinDir;$env:Path"
+        }
+
+        if (($Prefix -ne $DefaultPrefix) -and (Test-Path $StdDir)) {
+            [Environment]::SetEnvironmentVariable("TINOC_STD", $StdDir, "User")
+            $env:TINOC_STD = $StdDir
+        }
+        $EnvStatus = "PATH updated (User)"
+    }
+
+    $HelixStatus = ""
+    if ($Helix) {
+        $HelixStatus = Configure-Helix
     }
 
     # === report ===
     Write-Host "${C_BOLD}${C_CYAN}tinoc[INSTALL]${C_RESET}${C_BOLD}: $Prefix${C_RESET}"
-    Write-Host "  ${C_DIM}╭─[${C_RESET} ${C_CYAN}installed${C_RESET} ${C_DIM}]${C_RESET}"
-    Write-Host "  ${C_DIM}├─${C_RESET} bin   ${C_DIM}$BinDest${C_RESET}"
+    Write-Host "  ${C_DIM}╭─[${C_RESET} ${C_CYAN}$InstalledVer${C_RESET} ${C_DIM}]${C_RESET}"
+    Write-Host "  ${C_DIM}├─${C_RESET} bin    ${C_DIM}$BinDest${C_RESET}"
     if (Test-Path $StdDir) {
-        Write-Host "  ${C_DIM}├─${C_RESET} std   ${C_DIM}$StdDir${C_RESET}"
+        Write-Host "  ${C_DIM}├─${C_RESET} std    ${C_DIM}$StdDir${C_RESET}"
     }
-    Write-Host "  ${C_DIM}├─${C_RESET} env   ${C_DIM}PATH updated (User)${C_RESET}"
-    Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}    ready (restart terminal if 'tinoc' is not found)"
+    if (Test-Path $SyntaxDir) {
+        Write-Host "  ${C_DIM}├─${C_RESET} syntax ${C_DIM}$SyntaxDir${C_RESET}"
+    }
+    Write-Host "  ${C_DIM}├─${C_RESET} lsp    ${C_DIM}$BinDest lsp${C_RESET}"
+    if (-not [string]::IsNullOrEmpty($EnvStatus)) {
+        Write-Host "  ${C_DIM}├─${C_RESET} env    ${C_DIM}$EnvStatus${C_RESET}"
+    }
+    if (-not [string]::IsNullOrEmpty($HelixStatus)) {
+        Write-Host "  ${C_DIM}├─${C_RESET} helix  ${C_DIM}$HelixStatus${C_RESET}"
+    }
+    Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}     ready (restart terminal if 'tinoc' is not found)"
 }
 finally {
     Pop-Location
