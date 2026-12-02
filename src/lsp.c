@@ -3047,7 +3047,7 @@ static bool lsp_dispatch_message(
             "\"inlayHintProvider\":true,"
             "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]}"
-            "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1.0\"}}}"
+            "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.2.0\"}}}"
         );
         lsp_send(sb_as_str(&sb));
         return false;

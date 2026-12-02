@@ -52,7 +52,9 @@ proc main(): c_int {
     let text_path: c_str = ".tinoc/fs_example_tmp/nested/hello.txt";
     let bin_path: c_str = ".tinoc/fs_example_tmp/nested/data.bin";
 
-    @assert(fs.mkdir_p(sub_dir));
+    fs.mkdir_p(sub_dir) catch {
+        return 1;
+    };
     @assert(fs.dir_exists(sub_dir));
     @assert(fs.exists(sub_dir));
     @assert(!fs.file_exists(sub_dir));
@@ -61,46 +63,59 @@ proc main(): c_int {
     // 3. Writing and reading a text file
     // ------------------------------------------------------------------------
     // `write_file` creates or overwrites a file from a `str`.
-    // `read_file` loads the whole file into your Arena and returns a
-    // `ReadResult` with `.ok` and `.data`.
+    // `read_file` loads the whole file into your Arena and returns `FsErr!str`.
     let content: str = "hello from std.fs!\nline 2\n";
-    @assert(fs.write_file(text_path, content));
+    fs.write_file(text_path, content) catch {
+        return 1;
+    };
     @assert(fs.file_exists(text_path));
-    @assert(fs.file_size(text_path) == @cast(isize, content.len));
+    let sz: usize = fs.file_size(text_path) catch 0;
+    @assert(sz == content.len);
 
-    let res: fs.ReadResult = fs.read_file(&mut arena, text_path);
-    @assert(res.ok);
-    @assert(res.data == content);
+    let data: str = fs.read_file(&mut arena, text_path) catch "";
+    @assert(data == content);
 
-    // Reading a missing file does not crash; it just returns `ok == false`.
-    let missing: fs.ReadResult = fs.read_file(&mut arena, ".tinoc/does_not_exist.txt");
-    @assert(!missing.ok);
-    @assert(fs.file_size(".tinoc/does_not_exist.txt") == -1);
+    // Reading a missing file returns `.NotFound` without crashing.
+    let missing: str = fs.read_file(&mut arena, ".tinoc/does_not_exist.txt") catch "__MISSING__";
+    @assert(missing == "__MISSING__");
+    let missing_sz: usize = fs.file_size(".tinoc/does_not_exist.txt") catch 999999;
+    @assert(missing_sz == 999999);
 
     // ------------------------------------------------------------------------
     // 4. Writing and reading raw bytes
     // ------------------------------------------------------------------------
     // Use `write_bytes` and `read_bytes` when working with binary files.
     let raw_out: [4]u8 = [0, 255, 65, 90];
-    @assert(fs.write_bytes(bin_path, raw_out[..]));
+    fs.write_bytes(bin_path, raw_out[..]) catch {
+        return 1;
+    };
 
-    let bin_res: fs.ReadBytesResult = fs.read_bytes(&mut arena, bin_path);
-    @assert(bin_res.ok);
-    @assert(bin_res.data.len == 4);
-    @assert(bin_res.data[0] == 0 and bin_res.data[1] == 255);
-    @assert(bin_res.data[2] == 65 and bin_res.data[3] == 90);
+    let bin_data: []mut u8 = fs.read_bytes(&mut arena, bin_path) catch {
+        return 1;
+    };
+    @assert(bin_data.len == 4);
+    @assert(bin_data[0] == 0 and bin_data[1] == 255);
+    @assert(bin_data[2] == 65 and bin_data[3] == 90);
 
     // ------------------------------------------------------------------------
     // 5. Cleaning up files and empty directories
     // ------------------------------------------------------------------------
     // Remove the files first, then remove the empty directories from inner
     // to outer.
-    @assert(fs.remove_file(text_path));
-    @assert(fs.remove_file(bin_path));
+    fs.remove_file(text_path) catch {
+        return 1;
+    };
+    fs.remove_file(bin_path) catch {
+        return 1;
+    };
     @assert(!fs.file_exists(text_path));
 
-    @assert(fs.remove_dir(sub_dir));
-    @assert(fs.remove_dir(root_dir));
+    fs.remove_dir(sub_dir) catch {
+        return 1;
+    };
+    fs.remove_dir(root_dir) catch {
+        return 1;
+    };
     @assert(!fs.dir_exists(root_dir));
 
     io.println("std.fs example ok");

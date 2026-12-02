@@ -1,0 +1,358 @@
+//
+// std.vec - Dynamic arrays (ByteVec, I32Vec, U32Vec, UsizeVec, StrVec)
+//
+// Arena-or-heap backed growable arrays matching `vec.h`.
+// Pass `&raw mut arena` for arena memory, or `nullptr` for C heap memory.
+
+import .mem;
+
+pub const VEC_INITIAL_CAP: usize = 8;
+
+proc vec_grow_raw(
+    a: *mut mem.Arena,
+    old_ptr: *mut void,
+    old_cap: usize,
+    new_cap: usize,
+    elem_size: usize,
+    elem_align: usize
+): *mut void {
+    let old_bytes: usize = old_cap * elem_size;
+    let new_bytes: usize = new_cap * elem_size;
+
+    if a != nullptr {
+        return mem.arena_realloc_aligned(&mut a.*, old_ptr, old_bytes, new_bytes, elem_align);
+    }
+
+    let new_ptr: *mut void = mem.realloc_raw(old_ptr, new_bytes);
+    @assert(new_ptr != nullptr or new_bytes == 0);
+    if new_bytes > old_bytes {
+        let tail: *mut void = @cast(*mut void, @cast(usize, new_ptr) + old_bytes);
+        mem.zero(tail, new_bytes - old_bytes);
+    }
+    return new_ptr;
+}
+
+proc next_cap(cur: usize, min_cap: usize): usize {
+    mut cap: usize = VEC_INITIAL_CAP;
+    if cur != 0 {
+        cap = cur;
+    }
+    while cap < min_cap {
+        cap *= 2;
+    }
+    return cap;
+}
+
+// === ByteVec ===
+
+pub struct ByteVec {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut u8;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc bytevec_init(a: *mut mem.Arena): ByteVec {
+    return .{ .arena = a };
+}
+
+pub proc bytevec_reserve(v: &mut ByteVec, min_cap: usize): void {
+    if min_cap <= v.&.cap {
+        return;
+    }
+    let nc: usize = next_cap(v.&.cap, min_cap);
+    let raw: *mut void = vec_grow_raw(v.&.arena, @cast(*mut void, v.&.items), v.&.cap, nc, @size_of(u8), @align_of(u8));
+    v.&.items = @cast([*]mut u8, raw);
+    v.&.cap = nc;
+}
+
+pub proc bytevec_push(v: &mut ByteVec, val: u8): void {
+    bytevec_reserve(v, v.&.len + 1);
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+pub proc bytevec_extend(v: &mut ByteVec, data: []u8): void {
+    if data.len == 0 {
+        return;
+    }
+    bytevec_reserve(v, v.&.len + data.len);
+    let dst: *mut void = @cast(*mut void, @cast(usize, v.&.items) + v.&.len);
+    mem.copy(dst, @cast(*void, data.ptr), data.len);
+    v.&.len += data.len;
+}
+
+pub proc bytevec_pop(v: &mut ByteVec): u8 {
+    @assert(v.&.len > 0);
+    v.&.len -= 1;
+    return v.&.items[v.&.len];
+}
+
+pub proc bytevec_swap_remove(v: &mut ByteVec, idx: usize): void {
+    @assert(idx < v.&.len);
+    v.&.len -= 1;
+    if idx != v.&.len {
+        v.&.items[idx] = v.&.items[v.&.len];
+    }
+}
+
+pub proc bytevec_ordered_remove(v: &mut ByteVec, idx: usize): void {
+    @assert(idx < v.&.len);
+    let rem: usize = v.&.len - idx - 1;
+    if rem > 0 {
+        let dst: *mut void = @cast(*mut void, @cast(usize, v.&.items) + idx);
+        let src: *void = @cast(*void, @cast(usize, v.&.items) + idx + 1);
+        mem.move_bytes(dst, src, rem);
+    }
+    v.&.len -= 1;
+}
+
+pub proc bytevec_clear(v: &mut ByteVec): void {
+    v.&.len = 0;
+}
+
+pub proc bytevec_free(v: &mut ByteVec): void {
+    if v.&.arena == nullptr and v.&.items != nullptr {
+        mem.free_raw(@cast(*mut void, v.&.items));
+    }
+    v.& = .{};
+}
+
+pub proc bytevec_as_slice(v: &ByteVec): []u8 {
+    if v.&.len == 0 or v.&.items == nullptr {
+        return @cast([]u8, "");
+    }
+    return v.&.items[0..v.&.len];
+}
+
+// === I32Vec ===
+
+pub struct I32Vec {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut i32;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc i32vec_init(a: *mut mem.Arena): I32Vec {
+    return .{ .arena = a };
+}
+
+pub proc i32vec_reserve(v: &mut I32Vec, min_cap: usize): void {
+    if min_cap <= v.&.cap {
+        return;
+    }
+    let nc: usize = next_cap(v.&.cap, min_cap);
+    let raw: *mut void = vec_grow_raw(v.&.arena, @cast(*mut void, v.&.items), v.&.cap, nc, @size_of(i32), @align_of(i32));
+    v.&.items = @cast([*]mut i32, raw);
+    v.&.cap = nc;
+}
+
+pub proc i32vec_push(v: &mut I32Vec, val: i32): void {
+    i32vec_reserve(v, v.&.len + 1);
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+pub proc i32vec_pop(v: &mut I32Vec): i32 {
+    @assert(v.&.len > 0);
+    v.&.len -= 1;
+    return v.&.items[v.&.len];
+}
+
+pub proc i32vec_swap_remove(v: &mut I32Vec, idx: usize): void {
+    @assert(idx < v.&.len);
+    v.&.len -= 1;
+    if idx != v.&.len {
+        v.&.items[idx] = v.&.items[v.&.len];
+    }
+}
+
+pub proc i32vec_ordered_remove(v: &mut I32Vec, idx: usize): void {
+    @assert(idx < v.&.len);
+    let rem: usize = v.&.len - idx - 1;
+    if rem > 0 {
+        let es: usize = @size_of(i32);
+        let dst: *mut void = @cast(*mut void, @cast(usize, v.&.items) + idx * es);
+        let src: *void = @cast(*void, @cast(usize, v.&.items) + (idx + 1) * es);
+        mem.move_bytes(dst, src, rem * es);
+    }
+    v.&.len -= 1;
+}
+
+pub proc i32vec_clear(v: &mut I32Vec): void {
+    v.&.len = 0;
+}
+
+pub proc i32vec_free(v: &mut I32Vec): void {
+    if v.&.arena == nullptr and v.&.items != nullptr {
+        mem.free_raw(@cast(*mut void, v.&.items));
+    }
+    v.& = .{};
+}
+
+pub proc i32vec_as_slice(v: &I32Vec): []i32 {
+    return v.&.items[0..v.&.len];
+}
+
+// === U32Vec ===
+
+pub struct U32Vec {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut u32;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc u32vec_init(a: *mut mem.Arena): U32Vec {
+    return .{ .arena = a };
+}
+
+pub proc u32vec_reserve(v: &mut U32Vec, min_cap: usize): void {
+    if min_cap <= v.&.cap {
+        return;
+    }
+    let nc: usize = next_cap(v.&.cap, min_cap);
+    let raw: *mut void = vec_grow_raw(v.&.arena, @cast(*mut void, v.&.items), v.&.cap, nc, @size_of(u32), @align_of(u32));
+    v.&.items = @cast([*]mut u32, raw);
+    v.&.cap = nc;
+}
+
+pub proc u32vec_push(v: &mut U32Vec, val: u32): void {
+    u32vec_reserve(v, v.&.len + 1);
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+pub proc u32vec_pop(v: &mut U32Vec): u32 {
+    @assert(v.&.len > 0);
+    v.&.len -= 1;
+    return v.&.items[v.&.len];
+}
+
+pub proc u32vec_swap_remove(v: &mut U32Vec, idx: usize): void {
+    @assert(idx < v.&.len);
+    v.&.len -= 1;
+    if idx != v.&.len {
+        v.&.items[idx] = v.&.items[v.&.len];
+    }
+}
+
+pub proc u32vec_clear(v: &mut U32Vec): void {
+    v.&.len = 0;
+}
+
+pub proc u32vec_free(v: &mut U32Vec): void {
+    if v.&.arena == nullptr and v.&.items != nullptr {
+        mem.free_raw(@cast(*mut void, v.&.items));
+    }
+    v.& = .{};
+}
+
+pub proc u32vec_as_slice(v: &U32Vec): []u32 {
+    return v.&.items[0..v.&.len];
+}
+
+// === UsizeVec ===
+
+pub struct UsizeVec {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut usize;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc usizevec_init(a: *mut mem.Arena): UsizeVec {
+    return .{ .arena = a };
+}
+
+pub proc usizevec_reserve(v: &mut UsizeVec, min_cap: usize): void {
+    if min_cap <= v.&.cap {
+        return;
+    }
+    let nc: usize = next_cap(v.&.cap, min_cap);
+    let raw: *mut void = vec_grow_raw(v.&.arena, @cast(*mut void, v.&.items), v.&.cap, nc, @size_of(usize), @align_of(usize));
+    v.&.items = @cast([*]mut usize, raw);
+    v.&.cap = nc;
+}
+
+pub proc usizevec_push(v: &mut UsizeVec, val: usize): void {
+    usizevec_reserve(v, v.&.len + 1);
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+pub proc usizevec_pop(v: &mut UsizeVec): usize {
+    @assert(v.&.len > 0);
+    v.&.len -= 1;
+    return v.&.items[v.&.len];
+}
+
+pub proc usizevec_clear(v: &mut UsizeVec): void {
+    v.&.len = 0;
+}
+
+pub proc usizevec_free(v: &mut UsizeVec): void {
+    if v.&.arena == nullptr and v.&.items != nullptr {
+        mem.free_raw(@cast(*mut void, v.&.items));
+    }
+    v.& = .{};
+}
+
+// === StrVec ===
+
+pub struct StrVec {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut str;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc strvec_init(a: *mut mem.Arena): StrVec {
+    return .{ .arena = a };
+}
+
+pub proc strvec_reserve(v: &mut StrVec, min_cap: usize): void {
+    if min_cap <= v.&.cap {
+        return;
+    }
+    let nc: usize = next_cap(v.&.cap, min_cap);
+    let raw: *mut void = vec_grow_raw(v.&.arena, @cast(*mut void, v.&.items), v.&.cap, nc, @size_of(str), @align_of(str));
+    v.&.items = @cast([*]mut str, raw);
+    v.&.cap = nc;
+}
+
+pub proc strvec_push(v: &mut StrVec, val: str): void {
+    strvec_reserve(v, v.&.len + 1);
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+pub proc strvec_pop(v: &mut StrVec): str {
+    @assert(v.&.len > 0);
+    v.&.len -= 1;
+    return v.&.items[v.&.len];
+}
+
+pub proc strvec_swap_remove(v: &mut StrVec, idx: usize): void {
+    @assert(idx < v.&.len);
+    v.&.len -= 1;
+    if idx != v.&.len {
+        v.&.items[idx] = v.&.items[v.&.len];
+    }
+}
+
+pub proc strvec_clear(v: &mut StrVec): void {
+    v.&.len = 0;
+}
+
+pub proc strvec_free(v: &mut StrVec): void {
+    if v.&.arena == nullptr and v.&.items != nullptr {
+        mem.free_raw(@cast(*mut void, v.&.items));
+    }
+    v.& = .{};
+}
+
+pub proc strvec_as_slice(v: &StrVec): []str {
+    return v.&.items[0..v.&.len];
+}

@@ -1,9 +1,14 @@
 // Standard library root module.
-// Import a module directly with `import std.mem;`, `import std.string;`,
-// `import std.io;`, `import std.fs;`, or `import std.os;`.
+// Import directly with `import std.mem;`, `import std.string;`, `import std.io;`,
+// `import std.fs;`, `import std.os;`, `import std.map;`, `import std.vec;`,
+// `import std.term;`, or `import std.math;`.
 
 pub import .mem;
 pub import .string;
 pub import .io;
 pub import .fs;
 pub import .os;
+pub import .map;
+pub import .vec;
+pub import .term;
+pub import .math;

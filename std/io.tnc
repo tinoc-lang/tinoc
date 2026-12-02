@@ -1,12 +1,15 @@
 //
-// std.io - Console output and file descriptor writing
+// std.io - Console I/O and raw file descriptor reading/writing
 //
-// This module writes text, bytes, and numbers to stdout and stderr.
-// It uses the OS `write` syscall directly, so it does not allocate any memory
-// on the heap or in an Arena.
+// Provides zero-allocation stdout/stderr helpers alongside fallible
+// `IoErr!T` read/write procs for files, pipes, and stdin.
+
+import .mem;
+import .string;
 
 #link "c"
 extern <unistd.h> {
+    proc read(fd: c_int, buf: *mut void, count: usize): isize;
     proc write(fd: c_int, buf: *void, count: usize): isize;
 }
 
@@ -25,8 +28,15 @@ pub const STDIN_FD: c_int = 0;
 pub const STDOUT_FD: c_int = 1;
 pub const STDERR_FD: c_int = 2;
 
+// Error set for fallible I/O operations.
+pub enum IoErr : error {
+    WriteFailed,
+    ReadFailed,
+    UnexpectedEof,
+    TooLarge,
+}
+
 // Writes all `len` bytes from `ptr` to file descriptor `fd`.
-// Loops until everything is written or the OS reports an error.
 proc write_all_raw(fd: c_int, ptr: *void, len: usize): usize {
     if ptr == nullptr or len == 0 {
         return 0;
@@ -44,7 +54,6 @@ proc write_all_raw(fd: c_int, ptr: *void, len: usize): usize {
     return total;
 }
 
-// Writes an unsigned 64-bit integer in base 10 to `fd`.
 proc write_u64_fd(fd: c_int, v: u64): void {
     if v == 0 {
         write_str_fd(fd, "0");
@@ -69,7 +78,6 @@ proc write_u64_fd(fd: c_int, v: u64): void {
     write_all_raw(fd, @cast(*void, out.ptr), count);
 }
 
-// Writes a signed 64-bit integer in base 10 to `fd`.
 proc write_i64_fd(fd: c_int, v: i64): void {
     if v < 0 {
         write_str_fd(fd, "-");
@@ -81,7 +89,31 @@ proc write_i64_fd(fd: c_int, v: i64): void {
     write_u64_fd(fd, @cast(u64, v));
 }
 
-// Writes a 64-bit float to `fd` using C's `%g` format.
+proc write_hex_fd(fd: c_int, v: u64): void {
+    let digits: str = "0123456789abcdef";
+    if v == 0 {
+        write_str_fd(fd, "0x0");
+        return;
+    }
+
+    mut rev: [16]u8 = .{};
+    mut count: usize = 0;
+    mut n: u64 = v;
+    while n > 0 {
+        rev[count] = digits[@cast(usize, n & 15)];
+        n = n >> 4;
+        count += 1;
+    }
+
+    mut out: [18]u8 = .{};
+    out[0] = 48; // '0'
+    out[1] = 120; // 'x'
+    for 0..count -> i {
+        out[2 + i] = rev[count - 1 - i];
+    }
+    write_all_raw(fd, @cast(*void, out.ptr), count + 2);
+}
+
 proc write_f64_fd(fd: c_int, v: f64): void {
     mut buf: [64]char = .{};
     let written: c_int = snprintf(buf.ptr, buf.len, "%g", v);
@@ -95,7 +127,6 @@ proc write_f64_fd(fd: c_int, v: f64): void {
     write_all_raw(fd, @cast(*void, buf.ptr), len);
 }
 
-// Writes "true" or "false" to `fd`.
 proc write_bool_fd(fd: c_int, v: bool): void {
     if v {
         write_str_fd(fd, "true");
@@ -104,103 +135,207 @@ proc write_bool_fd(fd: c_int, v: bool): void {
     }
 }
 
+// === Fallible fd reading and writing ===
+
+// Writes all bytes of `data` to `fd`, failing if the OS stops short.
+pub proc write_all(fd: c_int, data: []u8): IoErr!void {
+    let n: usize = write_all_raw(fd, @cast(*void, data.ptr), data.len);
+    if n != data.len {
+        return .WriteFailed;
+    }
+}
+
+// Writes all bytes of `s` to `fd`, failing on short write or broken pipe.
+pub proc write_str(fd: c_int, s: str): IoErr!void {
+    return write_all(fd, @cast([]u8, s));
+}
+
+// Reads up to `buf.len` bytes from `fd`. Returns 0 on EOF.
+pub proc read_fd(fd: c_int, buf: []mut u8): IoErr!usize {
+    if buf.len == 0 {
+        return 0;
+    }
+    let n: isize = read(fd, @cast(*mut void, buf.ptr), buf.len);
+    if n < 0 {
+        return .ReadFailed;
+    }
+    return @cast(usize, n);
+}
+
+// Reads from `fd` until EOF into `a`, capped at `max_bytes`.
+// Rolls back arena memory automatically on error.
+pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mut u8 {
+    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
+    errdefer mem.arena_temp_end(tmp);
+
+    mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
+    mut chunk: [4096]u8 = .{};
+
+    loop {
+        let n: isize = read(fd, @cast(*mut void, chunk.ptr), chunk.len);
+        if n < 0 {
+            return .ReadFailed;
+        }
+        if n == 0 {
+            break;
+        }
+        let got: usize = @cast(usize, n);
+        if sb.len + got > max_bytes {
+            return .TooLarge;
+        }
+        string.sb_push_str(&mut sb, @cast(str, chunk[0..got]));
+    }
+
+    if sb.len == 0 {
+        return mem.arena_alloc_bytes(a, 0);
+    }
+    return sb.items[0..sb.len];
+}
+
+// Reads a single line from `fd` into `a` (stripping trailing \n or \r\n).
+// Returns `.UnexpectedEof` if EOF is reached before any byte is read.
+pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
+    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
+    errdefer mem.arena_temp_end(tmp);
+
+    mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
+    mut b: [1]u8 = .{};
+    mut any: bool = false;
+
+    loop {
+        let n: isize = read(fd, @cast(*mut void, b.ptr), 1);
+        if n < 0 {
+            return .ReadFailed;
+        }
+        if n == 0 {
+            break;
+        }
+        any = true;
+        if b[0] == 10 {
+            // '\n'
+            break;
+        }
+        string.sb_push_byte(&mut sb, b[0]);
+    }
+
+    if !any {
+        return .UnexpectedEof;
+    }
+
+    mut out: str = string.sb_as_str(&sb);
+    if out.len > 0 and out[out.len - 1] == 13 {
+        // '\r'
+        out = out[0..(out.len - 1)];
+    }
+    return out;
+}
+
 // === Raw descriptor and byte slice writing ===
 
-// Writes a byte slice to any file descriptor `fd` and returns bytes written.
 pub proc write_fd(fd: c_int, data: []u8): usize {
     return write_all_raw(fd, @cast(*void, data.ptr), data.len);
 }
 
-// Writes a `str` to any file descriptor `fd` and returns bytes written.
 pub proc write_str_fd(fd: c_int, s: str): usize {
     return write_all_raw(fd, @cast(*void, s.ptr), s.len);
 }
 
-// Writes raw bytes to stdout (fd 1) and returns how many bytes were written.
 pub proc write_stdout(data: []u8): usize {
     return write_fd(STDOUT_FD, data);
 }
 
-// Writes raw bytes to stderr (fd 2) and returns how many bytes were written.
 pub proc write_stderr(data: []u8): usize {
     return write_fd(STDERR_FD, data);
 }
 
 // === Standard output (stdout) ===
 
-// Prints `s` to stdout with no newline at the end.
 pub proc print(s: str): void {
     write_str_fd(STDOUT_FD, s);
 }
 
-// Prints `s` to stdout followed by a newline (`\n`).
 pub proc println(s: str): void {
     write_str_fd(STDOUT_FD, s);
     write_str_fd(STDOUT_FD, "\n");
 }
 
-// Prints a signed 64-bit integer to stdout.
+pub proc print_char(ch: char): void {
+    mut b: [1]u8 = [@cast(u8, ch)];
+    write_all_raw(STDOUT_FD, @cast(*void, b.ptr), 1);
+}
+
 pub proc print_i64(v: i64): void {
     write_i64_fd(STDOUT_FD, v);
 }
 
-// Prints an unsigned 64-bit integer to stdout.
+pub proc println_i64(v: i64): void {
+    write_i64_fd(STDOUT_FD, v);
+    write_str_fd(STDOUT_FD, "\n");
+}
+
 pub proc print_u64(v: u64): void {
     write_u64_fd(STDOUT_FD, v);
 }
 
-// Prints a 64-bit float to stdout.
+pub proc println_u64(v: u64): void {
+    write_u64_fd(STDOUT_FD, v);
+    write_str_fd(STDOUT_FD, "\n");
+}
+
+pub proc print_hex(v: u64): void {
+    write_hex_fd(STDOUT_FD, v);
+}
+
 pub proc print_f64(v: f64): void {
     write_f64_fd(STDOUT_FD, v);
 }
 
-// Prints "true" or "false" to stdout.
 pub proc print_bool(v: bool): void {
     write_bool_fd(STDOUT_FD, v);
 }
 
 // === Standard error (stderr) ===
 
-// Prints `s` to stderr with no newline at the end.
 pub proc eprint(s: str): void {
     write_str_fd(STDERR_FD, s);
 }
 
-// Prints `s` to stderr followed by a newline (`\n`).
 pub proc eprintln(s: str): void {
     write_str_fd(STDERR_FD, s);
     write_str_fd(STDERR_FD, "\n");
 }
 
-// Prints a signed 64-bit integer to stderr.
+pub proc eprint_char(ch: char): void {
+    mut b: [1]u8 = [@cast(u8, ch)];
+    write_all_raw(STDERR_FD, @cast(*void, b.ptr), 1);
+}
+
 pub proc eprint_i64(v: i64): void {
     write_i64_fd(STDERR_FD, v);
 }
 
-// Prints an unsigned 64-bit integer to stderr.
 pub proc eprint_u64(v: u64): void {
     write_u64_fd(STDERR_FD, v);
 }
 
-// Prints a 64-bit float to stderr.
+pub proc eprint_hex(v: u64): void {
+    write_hex_fd(STDERR_FD, v);
+}
+
 pub proc eprint_f64(v: f64): void {
     write_f64_fd(STDERR_FD, v);
 }
 
-// Prints "true" or "false" to stderr.
 pub proc eprint_bool(v: bool): void {
     write_bool_fd(STDERR_FD, v);
 }
 
 // === Stream flushing ===
 
-// Flushes C's buffered stdout stream.
-// Helpful if your program mixes `std.io` with C `printf` or `puts`.
 pub proc flush_stdout(): void {
     fflush(stdout);
 }
 
-// Flushes C's buffered stderr stream.
 pub proc flush_stderr(): void {
     fflush(stderr);
 }

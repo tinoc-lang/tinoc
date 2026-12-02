@@ -12,7 +12,8 @@ extern <stdio.h> {
 
 #link "c"
 extern <stdlib.h> {
-    proc strtod(nptr: c_str, endptr: *mut [*]mut char): f64;
+    #cname "strtod"
+    proc c_strtod(nptr: c_str, endptr: *mut void): f64;
 }
 
 // FNV-1a 64-bit hash constants.
@@ -418,9 +419,10 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
     buf[s.len] = '\0';
 
-    mut endp: [*]mut char = nullptr;
-    let val: f64 = strtod(@cast(c_str, buf.ptr), &raw mut endp);
-    let consumed: usize = @cast(usize, endp) - @cast(usize, buf.ptr);
+    mut end_ptr: *mut void = nullptr;
+    let val: f64 = c_strtod(@cast(c_str, buf.ptr), end_ptr);
+    let consumed: usize = @cast(usize, end_ptr) - @cast(usize, @cast(*void, buf.ptr));
+
     if consumed != s.len {
         return .InvalidDigit;
     }

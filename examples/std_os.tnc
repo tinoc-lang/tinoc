@@ -52,21 +52,19 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     // ------------------------------------------------------------------------
     // 3. Reading environment variables
     // ------------------------------------------------------------------------
-    // `getenv` returns an `EnvResult` with `.found` and `.value`.
-    let path_env: os.EnvResult = os.getenv("PATH");
-    @assert(path_env.found);
-    @assert(path_env.value.len > 0);
+    // `getenv` returns `OsErr!str` (`.NotFound` if unset).
+    let path_env: str = os.getenv("PATH") catch "";
+    @assert(path_env.len > 0);
 
-    let missing_env: os.EnvResult = os.getenv("__TINOC_NONEXISTENT_ENV_VAR__");
-    @assert(!missing_env.found);
-    @assert(missing_env.value == "");
+    let missing_env: str = os.getenv("__TINOC_NONEXISTENT_ENV_VAR__") catch "__MISSING__";
+    @assert(missing_env == "__MISSING__");
 
     // ------------------------------------------------------------------------
     // 4. Resolving full paths with realpath_str
     // ------------------------------------------------------------------------
     // Turns "." into the real absolute path of your current directory and
     // stores the copy inside your Arena.
-    let cwd: str = os.realpath_str(&mut arena, ".");
+    let cwd: str = os.realpath_str(&mut arena, ".") catch "";
     @assert(cwd.len > 0);
     @assert(cwd[0] == 47); // starts with '/'
     io.print("cwd      = ");
@@ -80,14 +78,12 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     let end_arg: c_str = @cast(c_str, @cast(*void, nullptr));
 
     let cmd_true: [2]c_str = ["true", end_arg];
-    let res_true: os.ProcResult = os.run_process(cmd_true.ptr);
-    @assert(res_true.spawned);
-    @assert(res_true.exit_code == 0);
+    let code_true: i32 = os.run_process(cmd_true.ptr) catch -1;
+    @assert(code_true == 0);
 
     let cmd_false: [2]c_str = ["false", end_arg];
-    let res_false: os.ProcResult = os.run_process(cmd_false.ptr);
-    @assert(res_false.spawned);
-    @assert(res_false.exit_code == 1);
+    let code_false: i32 = os.run_process(cmd_false.ptr) catch -1;
+    @assert(code_false == 1);
 
     // ------------------------------------------------------------------------
     // 6. Terminal and color detection

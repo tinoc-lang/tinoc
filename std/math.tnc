@@ -1,0 +1,220 @@
+//
+// std.math - Math constants, <math.h> bindings, bit utilities, and checked math
+//
+
+#link "m"
+extern <math.h> {
+    #cname "sqrt"
+    proc c_sqrt(x: f64): f64;
+
+    #cname "pow"
+    proc c_pow(base: f64, exp: f64): f64;
+
+    #cname "sin"
+    proc c_sin(x: f64): f64;
+
+    #cname "cos"
+    proc c_cos(x: f64): f64;
+
+    #cname "tan"
+    proc c_tan(x: f64): f64;
+
+    #cname "atan2"
+    proc c_atan2(y: f64, x: f64): f64;
+
+    #cname "floor"
+    proc c_floor(x: f64): f64;
+
+    #cname "ceil"
+    proc c_ceil(x: f64): f64;
+
+    #cname "round"
+    proc c_round(x: f64): f64;
+
+    #cname "fabs"
+    proc c_fabs(x: f64): f64;
+
+    #cname "fmod"
+    proc c_fmod(x: f64, y: f64): f64;
+
+    #cname "log"
+    proc c_log(x: f64): f64;
+
+    #cname "exp"
+    proc c_exp(x: f64): f64;
+}
+
+// Mathematical constants.
+pub const PI: f64 = 3.14159265358979323846;
+pub const TAU: f64 = 6.28318530717958647692;
+pub const E: f64 = 2.71828182845904523536;
+pub const SQRT2: f64 = 1.41421356237309504880;
+
+// Integer limits.
+pub const I32_MAX: i32 = 2147483647;
+pub const I32_MIN: i32 = -2147483647 - 1;
+pub const I64_MAX: i64 = 9223372036854775807;
+pub const I64_MIN: i64 = -9223372036854775807 - 1;
+pub const U64_MAX: u64 = 18446744073709551615;
+
+// Error set for checked arithmetic.
+pub enum MathErr : error {
+    Overflow,
+    DivByZero,
+}
+
+// === Floating-point math ===
+
+pub proc sqrt(x: f64): f64 {
+    return c_sqrt(x);
+}
+pub proc pow(base: f64, exponent: f64): f64 {
+    return c_pow(base, exponent);
+}
+pub proc sin(x: f64): f64 {
+    return c_sin(x);
+}
+pub proc cos(x: f64): f64 {
+    return c_cos(x);
+}
+pub proc tan(x: f64): f64 {
+    return c_tan(x);
+}
+pub proc atan2(y: f64, x: f64): f64 {
+    return c_atan2(y, x);
+}
+pub proc floor(x: f64): f64 {
+    return c_floor(x);
+}
+pub proc ceil(x: f64): f64 {
+    return c_ceil(x);
+}
+pub proc round(x: f64): f64 {
+    return c_round(x);
+}
+pub proc fabs(x: f64): f64 {
+    return c_fabs(x);
+}
+pub proc fmod(x: f64, y: f64): f64 {
+    return c_fmod(x, y);
+}
+pub proc log(x: f64): f64 {
+    return c_log(x);
+}
+pub proc exp(x: f64): f64 {
+    return c_exp(x);
+}
+
+pub proc lerp(a: f64, b: f64, t: f64): f64 {
+    return a + (b - a) * t;
+}
+
+pub proc approx_eq(a: f64, b: f64, eps: f64): bool {
+    return c_fabs(a - b) <= eps;
+}
+
+// === Integer & bit utilities ===
+
+pub proc gcd(a: u64, b: u64): u64 {
+    mut x: u64 = a;
+    mut y: u64 = b;
+    while y != 0 {
+        let r: u64 = x % y;
+        x = y;
+        y = r;
+    }
+    return x;
+}
+
+pub proc lcm(a: u64, b: u64): u64 {
+    if a == 0 or b == 0 {
+        return 0;
+    }
+    return (a / gcd(a, b)) * b;
+}
+
+pub proc is_pow2(x: u64): bool {
+    return x != 0 and (x & (x - 1)) == 0;
+}
+
+pub proc next_pow2(x: u64): u64 {
+    if x <= 1 {
+        return 1;
+    }
+    mut v: u64 = x - 1;
+    v = v | (v >> 1);
+    v = v | (v >> 2);
+    v = v | (v >> 4);
+    v = v | (v >> 8);
+    v = v | (v >> 16);
+    v = v | (v >> 32);
+    return v + 1;
+}
+
+pub proc popcount_u64(x: u64): u32 {
+    mut v: u64 = x;
+    mut count: u32 = 0;
+    while v != 0 {
+        v = v & (v - 1);
+        count += 1;
+    }
+    return count;
+}
+
+pub proc clz_u64(x: u64): u32 {
+    if x == 0 {
+        return 64;
+    }
+    mut v: u64 = x;
+    mut n: u32 = 0;
+    while (v & 0x8000000000000000) == 0 {
+        v = v << 1;
+        n += 1;
+    }
+    return n;
+}
+
+pub proc ctz_u64(x: u64): u32 {
+    if x == 0 {
+        return 64;
+    }
+    mut v: u64 = x;
+    mut n: u32 = 0;
+    while (v & 1) == 0 {
+        v = v >> 1;
+        n += 1;
+    }
+    return n;
+}
+
+// === Checked signed 64-bit arithmetic ===
+
+pub proc add_checked_i64(a: i64, b: i64): MathErr!i64 {
+    if b > 0 and a > I64_MAX - b {
+        return .Overflow;
+    }
+    if b < 0 and a < I64_MIN - b {
+        return .Overflow;
+    }
+    return a + b;
+}
+
+pub proc sub_checked_i64(a: i64, b: i64): MathErr!i64 {
+    if b < 0 and a > I64_MAX + b {
+        return .Overflow;
+    }
+    if b > 0 and a < I64_MIN + b {
+        return .Overflow;
+    }
+    return a - b;
+}
+
+pub proc div_checked_i64(a: i64, b: i64): MathErr!i64 {
+    if b == 0 {
+        return .DivByZero;
+    }
+    if a == I64_MIN and b == -1 {
+        return .Overflow;
+    }
+    return a / b;
+}

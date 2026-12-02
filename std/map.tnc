@@ -1,0 +1,416 @@
+//
+// std.map - Open-addressing hash maps (StrMap, U64Map) and StrPool interner
+//
+// Uses 75% load factor and backward-shift deletion (no tombstones).
+// Pass `&raw mut arena` to allocate inside an Arena, or `nullptr` for C heap.
+
+import .mem;
+import .string;
+
+pub const MAP_INITIAL_CAP: usize = 16;
+
+// SplitMix64 integer hash finalizer.
+pub proc u64_hash(x: u64): u64 {
+    mut h: u64 = x;
+    h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9;
+    h = (h ^ (h >> 27)) * 0x94D049BB133111EB;
+    h = h ^ (h >> 31);
+    return h;
+}
+
+// === StrMap (string-keyed open-addressing hash map) ===
+
+pub struct StrMapEntry {
+    pub key: str;
+    pub val: u64;
+    pub hash: u64;
+    pub occupied: bool;
+}
+
+pub struct StrMap {
+    pub arena: *mut mem.Arena;
+    pub slots: [*]mut StrMapEntry;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc strmap_init(a: *mut mem.Arena): StrMap {
+    return .{
+        .arena = a,
+        .slots = nullptr,
+        .len = 0,
+        .cap = 0,
+    };
+}
+
+proc strmap_grow(m: &mut StrMap): void {
+    mut new_cap: usize = MAP_INITIAL_CAP;
+    if m.&.cap != 0 {
+        new_cap = m.&.cap * 2;
+    }
+
+    let bytes: usize = new_cap * @size_of(StrMapEntry);
+    mut new_slots: [*]mut StrMapEntry = nullptr;
+    if m.&.arena != nullptr {
+        let raw: *mut void = mem.arena_alloc_aligned(&mut m.&.arena.*, bytes, @align_of(StrMapEntry));
+        new_slots = @cast([*]mut StrMapEntry, raw);
+    } else {
+        let raw: *mut void = mem.alloc_raw(bytes);
+        @assert(raw != nullptr);
+        mem.zero(raw, bytes);
+        new_slots = @cast([*]mut StrMapEntry, raw);
+    }
+
+    let mask: usize = new_cap - 1;
+    for 0..m.&.cap -> i {
+        if !m.&.slots[i].occupied {
+            continue;
+        }
+        mut idx: usize = @cast(usize, m.&.slots[i].hash) & mask;
+        while new_slots[idx].occupied {
+            idx = (idx + 1) & mask;
+        }
+        new_slots[idx] = m.&.slots[i];
+    }
+
+    if m.&.arena == nullptr and m.&.slots != nullptr {
+        mem.free_raw(@cast(*mut void, m.&.slots));
+    }
+
+    m.&.slots = new_slots;
+    m.&.cap = new_cap;
+}
+
+// Inserts or updates `key`. Returns true if newly inserted, false if updated.
+pub proc strmap_put(m: &mut StrMap, key: str, val: u64): bool {
+    if (m.&.len + 1) * 4 > m.&.cap * 3 {
+        strmap_grow(m);
+    }
+
+    let h: u64 = string.hash(key);
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, h) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].hash == h and m.&.slots[idx].key == key {
+            m.&.slots[idx].val = val;
+            return false;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    m.&.slots[idx] = .{
+        .key = key,
+        .val = val,
+        .hash = h,
+        .occupied = true,
+    };
+    m.&.len += 1;
+    return true;
+}
+
+pub proc strmap_get_entry(m: &StrMap, key: str): *StrMapEntry {
+    if m.&.cap == 0 or m.&.len == 0 {
+        return nullptr;
+    }
+
+    let h: u64 = string.hash(key);
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, h) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].hash == h and m.&.slots[idx].key == key {
+            return &raw m.&.slots[idx];
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    return nullptr;
+}
+
+pub proc strmap_get(m: &StrMap, key: str, out_val: *mut u64): bool {
+    let entry: *StrMapEntry = strmap_get_entry(m, key);
+    if entry == nullptr {
+        return false;
+    }
+    if out_val != nullptr {
+        out_val.* = entry.*.val;
+    }
+    return true;
+}
+
+pub proc strmap_has(m: &StrMap, key: str): bool {
+    return strmap_get_entry(m, key) != nullptr;
+}
+
+pub proc strmap_remove(m: &mut StrMap, key: str): bool {
+    if m.&.cap == 0 or m.&.len == 0 {
+        return false;
+    }
+
+    let h: u64 = string.hash(key);
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, h) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].hash == h and m.&.slots[idx].key == key {
+            m.&.slots[idx] = .{};
+            m.&.len -= 1;
+
+            mut hole: usize = idx;
+            mut j: usize = (hole + 1) & mask;
+            while m.&.slots[j].occupied {
+                let ideal: usize = @cast(usize, m.&.slots[j].hash) & mask;
+                let dist_hole: usize = (hole - ideal) & mask;
+                let dist_j: usize = (j - ideal) & mask;
+                if dist_hole < dist_j {
+                    m.&.slots[hole] = m.&.slots[j];
+                    m.&.slots[j] = .{};
+                    hole = j;
+                }
+                j = (j + 1) & mask;
+            }
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    return false;
+}
+
+pub proc strmap_clear(m: &mut StrMap): void {
+    if m.&.slots != nullptr and m.&.cap > 0 {
+        mem.zero(@cast(*mut void, m.&.slots), m.&.cap * @size_of(StrMapEntry));
+    }
+    m.&.len = 0;
+}
+
+pub proc strmap_free(m: &mut StrMap): void {
+    if m.&.arena == nullptr and m.&.slots != nullptr {
+        mem.free_raw(@cast(*mut void, m.&.slots));
+    }
+    m.& = .{};
+}
+
+// === Typed StrMap wrappers ===
+
+pub proc strmap_put_u32(m: &mut StrMap, key: str, val: u32): bool {
+    return strmap_put(m, key, @cast(u64, val));
+}
+
+pub proc strmap_get_u32(m: &StrMap, key: str, out_val: *mut u32): bool {
+    mut raw: u64 = 0;
+    if !strmap_get(m, key, &raw mut raw) {
+        return false;
+    }
+    if out_val != nullptr {
+        out_val.* = @cast(u32, raw);
+    }
+    return true;
+}
+
+pub proc strmap_put_ptr(m: &mut StrMap, key: str, ptr: *void): bool {
+    return strmap_put(m, key, @cast(u64, @cast(usize, ptr)));
+}
+
+pub proc strmap_get_ptr(m: &StrMap, key: str): *mut void {
+    mut raw: u64 = 0;
+    if !strmap_get(m, key, &raw mut raw) {
+        return nullptr;
+    }
+    return @cast(*mut void, @cast(usize, raw));
+}
+
+// === U64Map (integer-keyed open-addressing hash map) ===
+
+pub struct U64MapEntry {
+    pub key: u64;
+    pub val: u64;
+    pub occupied: bool;
+}
+
+pub struct U64Map {
+    pub arena: *mut mem.Arena;
+    pub slots: [*]mut U64MapEntry;
+    pub len: usize;
+    pub cap: usize;
+}
+
+pub proc u64map_init(a: *mut mem.Arena): U64Map {
+    return .{
+        .arena = a,
+        .slots = nullptr,
+        .len = 0,
+        .cap = 0,
+    };
+}
+
+proc u64map_grow(m: &mut U64Map): void {
+    mut new_cap: usize = MAP_INITIAL_CAP;
+    if m.&.cap != 0 {
+        new_cap = m.&.cap * 2;
+    }
+
+    let bytes: usize = new_cap * @size_of(U64MapEntry);
+    mut new_slots: [*]mut U64MapEntry = nullptr;
+    if m.&.arena != nullptr {
+        let raw: *mut void = mem.arena_alloc_aligned(&mut m.&.arena.*, bytes, @align_of(U64MapEntry));
+        new_slots = @cast([*]mut U64MapEntry, raw);
+    } else {
+        let raw: *mut void = mem.alloc_raw(bytes);
+        @assert(raw != nullptr);
+        mem.zero(raw, bytes);
+        new_slots = @cast([*]mut U64MapEntry, raw);
+    }
+
+    let mask: usize = new_cap - 1;
+    for 0..m.&.cap -> i {
+        if !m.&.slots[i].occupied {
+            continue;
+        }
+        mut idx: usize = @cast(usize, u64_hash(m.&.slots[i].key)) & mask;
+        while new_slots[idx].occupied {
+            idx = (idx + 1) & mask;
+        }
+        new_slots[idx] = m.&.slots[i];
+    }
+
+    if m.&.arena == nullptr and m.&.slots != nullptr {
+        mem.free_raw(@cast(*mut void, m.&.slots));
+    }
+
+    m.&.slots = new_slots;
+    m.&.cap = new_cap;
+}
+
+pub proc u64map_put(m: &mut U64Map, key: u64, val: u64): bool {
+    if (m.&.len + 1) * 4 > m.&.cap * 3 {
+        u64map_grow(m);
+    }
+
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, u64_hash(key)) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].key == key {
+            m.&.slots[idx].val = val;
+            return false;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    m.&.slots[idx] = .{
+        .key = key,
+        .val = val,
+        .occupied = true,
+    };
+    m.&.len += 1;
+    return true;
+}
+
+pub proc u64map_get(m: &U64Map, key: u64, out_val: *mut u64): bool {
+    if m.&.cap == 0 or m.&.len == 0 {
+        return false;
+    }
+
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, u64_hash(key)) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].key == key {
+            if out_val != nullptr {
+                out_val.* = m.&.slots[idx].val;
+            }
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    return false;
+}
+
+pub proc u64map_has(m: &U64Map, key: u64): bool {
+    return u64map_get(m, key, nullptr);
+}
+
+pub proc u64map_remove(m: &mut U64Map, key: u64): bool {
+    if m.&.cap == 0 or m.&.len == 0 {
+        return false;
+    }
+
+    let mask: usize = m.&.cap - 1;
+    mut idx: usize = @cast(usize, u64_hash(key)) & mask;
+
+    while m.&.slots[idx].occupied {
+        if m.&.slots[idx].key == key {
+            m.&.slots[idx] = .{};
+            m.&.len -= 1;
+
+            mut hole: usize = idx;
+            mut j: usize = (hole + 1) & mask;
+            while m.&.slots[j].occupied {
+                let ideal: usize = @cast(usize, u64_hash(m.&.slots[j].key)) & mask;
+                let dist_hole: usize = (hole - ideal) & mask;
+                let dist_j: usize = (j - ideal) & mask;
+                if dist_hole < dist_j {
+                    m.&.slots[hole] = m.&.slots[j];
+                    m.&.slots[j] = .{};
+                    hole = j;
+                }
+                j = (j + 1) & mask;
+            }
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+
+    return false;
+}
+
+pub proc u64map_clear(m: &mut U64Map): void {
+    if m.&.slots != nullptr and m.&.cap > 0 {
+        mem.zero(@cast(*mut void, m.&.slots), m.&.cap * @size_of(U64MapEntry));
+    }
+    m.&.len = 0;
+}
+
+pub proc u64map_free(m: &mut U64Map): void {
+    if m.&.arena == nullptr and m.&.slots != nullptr {
+        mem.free_raw(@cast(*mut void, m.&.slots));
+    }
+    m.& = .{};
+}
+
+// === StrPool (arena-backed string interner) ===
+
+pub struct StrPool {
+    pub arena: *mut mem.Arena;
+    pub map: StrMap;
+}
+
+pub proc strpool_init(a: *mut mem.Arena): StrPool {
+    return .{
+        .arena = a,
+        .map = strmap_init(a),
+    };
+}
+
+pub proc strpool_intern(pool: &mut StrPool, s: str): str {
+    if s.len == 0 {
+        return "";
+    }
+
+    let existing: *StrMapEntry = strmap_get_entry(&pool.&.map, s);
+    if existing != nullptr {
+        return existing.*.key;
+    }
+
+    let canonical: str = mem.arena_push_str(&mut pool.&.arena.*, s);
+    let id: u32 = @cast(u32, pool.&.map.len);
+    strmap_put_u32(&mut pool.&.map, canonical, id);
+    return canonical;
+}
+
+pub proc strpool_intern_cstr(pool: &mut StrPool, cs: c_str): str {
+    return strpool_intern(pool, string.from_cstr(cs));
+}

@@ -24,7 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TINOC_VERSION "0.1.0-p1"
+#define TINOC_VERSION "0.2.0-p1"
 
 // === timing & hashing ===
 
