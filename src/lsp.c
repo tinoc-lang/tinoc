@@ -11,10 +11,17 @@
 #include <limits.h>
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <poll.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 // === minimal arena-backed JSON parser ===
 
@@ -457,17 +464,85 @@ static void sb_append_json_str(StrBuilder *sb, Str s)
 
 // === LSP stdio transport ===
 
-static void lsp_send(Str payload)
+static bool lsp_write_all(int fd, const void *buf, usize len)
 {
-    (void)fprintf(stdout, "Content-Length: %zu\r\n\r\n", payload.len);
-    if (payload.len > 0)
+    const char *p   = (const char *)buf;
+    usize       off = 0;
+    while (off < len)
     {
-        (void)fwrite(payload.ptr, 1, payload.len, stdout);
+        ssize_t n = write(fd, p + off, len - off);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0)
+        {
+            return false;
+        }
+        off += (usize)n;
     }
-    (void)fflush(stdout);
+    return true;
 }
 
-static char *lsp_read_message(usize *out_len)
+static bool lsp_send_fd(int fd, Str payload)
+{
+    char hdr[64] = {};
+    int  hlen =
+        snprintf(hdr, sizeof(hdr), "Content-Length: %zu\r\n\r\n", payload.len);
+    if (hlen <= 0)
+    {
+        return false;
+    }
+    if (!lsp_write_all(fd, hdr, (usize)hlen))
+    {
+        return false;
+    }
+    if (payload.len > 0 && !lsp_write_all(fd, payload.ptr, payload.len))
+    {
+        return false;
+    }
+    return true;
+}
+
+static void lsp_send(Str payload)
+{
+    (void)lsp_send_fd(STDOUT_FILENO, payload);
+}
+
+static bool lsp_read_line_fd(int fd, char *buf, usize cap)
+{
+    usize len = 0;
+    while (len + 1 < cap)
+    {
+        char    ch = '\0';
+        ssize_t n  = read(fd, &ch, 1);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0)
+        {
+            return len > 0;
+        }
+        buf[len++] = ch;
+        if (ch == '\n')
+        {
+            break;
+        }
+    }
+    buf[len] = '\0';
+    return len > 0;
+}
+
+static char *lsp_read_message_fd(int fd, usize *out_len)
 {
     usize content_len = 0;
     bool  got_len     = false;
@@ -475,7 +550,7 @@ static char *lsp_read_message(usize *out_len)
 
     for (;;)
     {
-        if (fgets(line, (int)sizeof(line), stdin) == nullptr)
+        if (!lsp_read_line_fd(fd, line, sizeof(line)))
         {
             return nullptr;
         }
@@ -509,17 +584,31 @@ static char *lsp_read_message(usize *out_len)
     usize got = 0;
     while (got < content_len)
     {
-        usize n = fread(buf + got, 1, content_len - got, stdin);
+        ssize_t n = read(fd, buf + got, content_len - got);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            free(buf);
+            return nullptr;
+        }
         if (n == 0)
         {
             free(buf);
             return nullptr;
         }
-        got += n;
+        got += (usize)n;
     }
     buf[content_len] = '\0';
     *out_len         = content_len;
     return buf;
+}
+
+static char *lsp_read_message(usize *out_len)
+{
+    return lsp_read_message_fd(STDIN_FILENO, out_len);
 }
 
 // === URI decoding & open document store ===
@@ -1507,9 +1596,298 @@ static void lsp_handle_completion(
     lsp_send(sb_as_str(&sb));
 }
 
-int tinoc_lsp_main(BuildPlan *plan)
+// === Phase 4: Signal Crash Recovery ===
+
+static sigjmp_buf            g_crash_env;
+static volatile sig_atomic_t g_crash_armed = 0;
+static volatile sig_atomic_t g_crash_sig   = 0;
+
+static void lsp_crash_handler(int sig)
 {
-    LspState state = {};
+    if (g_crash_armed)
+    {
+        g_crash_armed = 0;
+        g_crash_sig   = sig;
+        siglongjmp(g_crash_env, 1);
+    }
+    _exit(128 + sig);
+}
+
+static void lsp_install_crash_handlers(void)
+{
+    struct sigaction sa = {};
+    sa.sa_handler       = lsp_crash_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_NODEFER;
+
+    (void)sigaction(SIGSEGV, &sa, nullptr);
+    (void)sigaction(SIGBUS, &sa, nullptr);
+    (void)sigaction(SIGFPE, &sa, nullptr);
+    (void)sigaction(SIGABRT, &sa, nullptr);
+    (void)signal(SIGPIPE, SIG_IGN);
+}
+
+static void lsp_send_internal_error(Arena *arena, Str id_raw, int sig)
+{
+    if (id_raw.len == 0)
+    {
+        return;
+    }
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+    sb_append_fmt(
+        &sb,
+        ",\"error\":{\"code\":-32603,\"message\":\"Internal compiler fault "
+        "(signal %d) recovered\"}}",
+        sig
+    );
+    lsp_send(sb_as_str(&sb));
+}
+
+// Dispatches one parsed JSON-RPC message. Returns true if the worker should
+// exit.
+static bool lsp_dispatch_message(
+    BuildPlan     *plan,
+    LspState      *state,
+    Arena         *req_arena,
+    const JsonVal *root,
+    int           *out_exit_code
+)
+{
+    const JsonVal *id_val     = json_obj_get(root, "id");
+    const JsonVal *method_val = json_obj_get(root, "method");
+    const JsonVal *params     = json_obj_get(root, "params");
+
+    if (method_val == nullptr || method_val->kind != JSON_STR)
+    {
+        return false;
+    }
+
+    Str method = method_val->sval;
+
+    if (str_eq_cstr(method, "initialize") && id_val != nullptr)
+    {
+        StrBuilder sb = sb_init(req_arena);
+        sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+        sb_append_str(&sb, id_val->raw);
+        sb_append_cstr(
+            &sb,
+            ",\"result\":{\"capabilities\":{"
+            "\"textDocumentSync\":1,"
+            "\"documentFormattingProvider\":true,"
+            "\"hoverProvider\":true,"
+            "\"definitionProvider\":true,"
+            "\"documentSymbolProvider\":true,"
+            "\"referencesProvider\":true,"
+            "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]}"
+            "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1.0\"}}}"
+        );
+        lsp_send(sb_as_str(&sb));
+        return false;
+    }
+
+    if (str_eq_cstr(method, "shutdown") && id_val != nullptr)
+    {
+        state->shutting_down = true;
+        StrBuilder sb        = sb_init(req_arena);
+        sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+        sb_append_str(&sb, id_val->raw);
+        sb_append_cstr(&sb, ",\"result\":null}");
+        lsp_send(sb_as_str(&sb));
+        return false;
+    }
+
+    if (str_eq_cstr(method, "exit"))
+    {
+        *out_exit_code = state->shutting_down ? 0 : 1;
+        return true;
+    }
+
+    if (str_eq_cstr(method, "initialized"))
+    {
+        return false;
+    }
+
+    // Optional test hooks for verifying Phase 4 crash recovery & auto-restart
+    if (getenv("TINOC_LSP_TEST") != nullptr)
+    {
+        if (str_eq_cstr(method, "$/tinoc/testSignalCrash"))
+        {
+            (void)raise(SIGSEGV);
+            return false;
+        }
+        if (str_eq_cstr(method, "$/tinoc/testHardCrash"))
+        {
+            _exit(139);
+        }
+    }
+
+    if (str_eq_cstr(method, "textDocument/didOpen"))
+    {
+        const JsonVal *td   = json_obj_get(params, "textDocument");
+        const JsonVal *uri  = json_obj_get(td, "uri");
+        const JsonVal *text = json_obj_get(td, "text");
+        if (uri != nullptr && uri->kind == JSON_STR && text != nullptr &&
+            text->kind == JSON_STR)
+        {
+            LspDoc *doc = doc_upsert(state, uri->sval, text->sval);
+            lsp_check_and_publish(plan, doc);
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/didChange"))
+    {
+        const JsonVal *td      = json_obj_get(params, "textDocument");
+        const JsonVal *uri     = json_obj_get(td, "uri");
+        const JsonVal *changes = json_obj_get(params, "contentChanges");
+        if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
+            changes->kind == JSON_ARR && changes->items != nullptr)
+        {
+            const JsonVal *text = json_obj_get(changes->items->val, "text");
+            if (text != nullptr && text->kind == JSON_STR)
+            {
+                LspDoc *doc = doc_upsert(state, uri->sval, text->sval);
+                lsp_check_and_publish(plan, doc);
+            }
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/didSave"))
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        if (uri != nullptr && uri->kind == JSON_STR)
+        {
+            LspDoc *doc = doc_find(state, uri->sval);
+            lsp_check_and_publish(plan, doc);
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/didClose"))
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        if (uri != nullptr && uri->kind == JSON_STR)
+        {
+            doc_remove(state, uri->sval);
+            lsp_publish_diag(req_arena, uri->sval, nullptr);
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/formatting") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
+                                 ? doc_find(state, uri->sval)
+                                 : nullptr;
+        lsp_handle_formatting(req_arena, plan, doc, id_val->raw);
+    }
+    else if ((str_eq_cstr(method, "textDocument/hover") ||
+              str_eq_cstr(method, "textDocument/definition")) &&
+             id_val != nullptr)
+    {
+        const JsonVal *td   = json_obj_get(params, "textDocument");
+        const JsonVal *uri  = json_obj_get(td, "uri");
+        const JsonVal *pos  = json_obj_get(params, "position");
+        const JsonVal *line = json_obj_get(pos, "line");
+        const JsonVal *ch   = json_obj_get(pos, "character");
+        LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                  ? doc_find(state, uri->sval)
+                                  : nullptr;
+        u32 ln  = (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                      ? (u32)line->ival
+                      : 0;
+        u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                      ? (u32)ch->ival
+                      : 0;
+        if (str_eq_cstr(method, "textDocument/hover"))
+        {
+            lsp_handle_hover(req_arena, doc, ln, col, id_val->raw);
+        }
+        else
+        {
+            lsp_handle_definition(req_arena, doc, ln, col, id_val->raw);
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/documentSymbol") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
+                                 ? doc_find(state, uri->sval)
+                                 : nullptr;
+        lsp_handle_document_symbol(req_arena, doc, id_val->raw);
+    }
+    else if (str_eq_cstr(method, "textDocument/references") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td   = json_obj_get(params, "textDocument");
+        const JsonVal *uri  = json_obj_get(td, "uri");
+        const JsonVal *pos  = json_obj_get(params, "position");
+        const JsonVal *line = json_obj_get(pos, "line");
+        const JsonVal *ch   = json_obj_get(pos, "character");
+        const JsonVal *ctx  = json_obj_get(params, "context");
+        const JsonVal *inc  = json_obj_get(ctx, "includeDeclaration");
+        LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                  ? doc_find(state, uri->sval)
+                                  : nullptr;
+        u32  ln = (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                      ? (u32)line->ival
+                      : 0;
+        u32  col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                       ? (u32)ch->ival
+                       : 0;
+        bool include_decl =
+            (inc != nullptr && inc->kind == JSON_BOOL) ? inc->bval : true;
+        lsp_handle_references(
+            req_arena,
+            doc,
+            ln,
+            col,
+            include_decl,
+            id_val->raw
+        );
+    }
+    else if (str_eq_cstr(method, "textDocument/completion") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td   = json_obj_get(params, "textDocument");
+        const JsonVal *uri  = json_obj_get(td, "uri");
+        const JsonVal *pos  = json_obj_get(params, "position");
+        const JsonVal *line = json_obj_get(pos, "line");
+        const JsonVal *ch   = json_obj_get(pos, "character");
+        LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                  ? doc_find(state, uri->sval)
+                                  : nullptr;
+        u32 ln  = (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                      ? (u32)line->ival
+                      : 0;
+        u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                      ? (u32)ch->ival
+                      : 0;
+        lsp_handle_completion(req_arena, doc, ln, col, id_val->raw);
+    }
+    else if (id_val != nullptr)
+    {
+        StrBuilder sb = sb_init(req_arena);
+        sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+        sb_append_str(&sb, id_val->raw);
+        sb_append_cstr(
+            &sb,
+            ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+        );
+        lsp_send(sb_as_str(&sb));
+    }
+
+    return false;
+}
+
+static int lsp_worker_main(BuildPlan *plan)
+{
+    lsp_install_crash_handlers();
+
+    LspState state     = {};
+    int      exit_code = 0;
 
     for (;;)
     {
@@ -1534,219 +1912,448 @@ int tinoc_lsp_main(BuildPlan *plan)
             continue;
         }
 
-        const JsonVal *id_val     = json_obj_get(root, "id");
-        const JsonVal *method_val = json_obj_get(root, "method");
-        const JsonVal *params     = json_obj_get(root, "params");
+        const JsonVal *id_val   = json_obj_get(root, "id");
+        Str            saved_id = id_val != nullptr ? id_val->raw : STR_EMPTY;
+        bool           should_exit = false;
 
-        if (method_val == nullptr || method_val->kind != JSON_STR)
+        g_crash_sig   = 0;
+        g_crash_armed = 1;
+        if (sigsetjmp(g_crash_env, 1) == 0)
         {
-            arena_destroy(&req_arena);
-            free(raw);
-            continue;
-        }
-
-        Str method = method_val->sval;
-
-        if (str_eq_cstr(method, "initialize") && id_val != nullptr)
-        {
-            StrBuilder sb = sb_init(&req_arena);
-            sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
-            sb_append_str(&sb, id_val->raw);
-            sb_append_cstr(
-                &sb,
-                ",\"result\":{\"capabilities\":{"
-                "\"textDocumentSync\":1,"
-                "\"documentFormattingProvider\":true,"
-                "\"hoverProvider\":true,"
-                "\"definitionProvider\":true,"
-                "\"documentSymbolProvider\":true,"
-                "\"referencesProvider\":true,"
-                "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]}"
-                "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1."
-                "0\"}}}"
-            );
-            lsp_send(sb_as_str(&sb));
-        }
-        else if (str_eq_cstr(method, "shutdown") && id_val != nullptr)
-        {
-            state.shutting_down = true;
-            StrBuilder sb       = sb_init(&req_arena);
-            sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
-            sb_append_str(&sb, id_val->raw);
-            sb_append_cstr(&sb, ",\"result\":null}");
-            lsp_send(sb_as_str(&sb));
-        }
-        else if (str_eq_cstr(method, "exit"))
-        {
-            bool clean = state.shutting_down;
-            arena_destroy(&req_arena);
-            free(raw);
-            state_destroy(&state);
-            return clean ? 0 : 1;
-        }
-        else if (str_eq_cstr(method, "textDocument/didOpen"))
-        {
-            const JsonVal *td   = json_obj_get(params, "textDocument");
-            const JsonVal *uri  = json_obj_get(td, "uri");
-            const JsonVal *text = json_obj_get(td, "text");
-            if (uri != nullptr && uri->kind == JSON_STR && text != nullptr &&
-                text->kind == JSON_STR)
-            {
-                LspDoc *doc = doc_upsert(&state, uri->sval, text->sval);
-                lsp_check_and_publish(plan, doc);
-            }
-        }
-        else if (str_eq_cstr(method, "textDocument/didChange"))
-        {
-            const JsonVal *td      = json_obj_get(params, "textDocument");
-            const JsonVal *uri     = json_obj_get(td, "uri");
-            const JsonVal *changes = json_obj_get(params, "contentChanges");
-            if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
-                changes->kind == JSON_ARR && changes->items != nullptr)
-            {
-                const JsonVal *text = json_obj_get(changes->items->val, "text");
-                if (text != nullptr && text->kind == JSON_STR)
-                {
-                    LspDoc *doc = doc_upsert(&state, uri->sval, text->sval);
-                    lsp_check_and_publish(plan, doc);
-                }
-            }
-        }
-        else if (str_eq_cstr(method, "textDocument/didSave"))
-        {
-            const JsonVal *td  = json_obj_get(params, "textDocument");
-            const JsonVal *uri = json_obj_get(td, "uri");
-            if (uri != nullptr && uri->kind == JSON_STR)
-            {
-                LspDoc *doc = doc_find(&state, uri->sval);
-                lsp_check_and_publish(plan, doc);
-            }
-        }
-        else if (str_eq_cstr(method, "textDocument/didClose"))
-        {
-            const JsonVal *td  = json_obj_get(params, "textDocument");
-            const JsonVal *uri = json_obj_get(td, "uri");
-            if (uri != nullptr && uri->kind == JSON_STR)
-            {
-                doc_remove(&state, uri->sval);
-                lsp_publish_diag(&req_arena, uri->sval, nullptr);
-            }
-        }
-        else if (str_eq_cstr(method, "textDocument/formatting") &&
-                 id_val != nullptr)
-        {
-            const JsonVal *td  = json_obj_get(params, "textDocument");
-            const JsonVal *uri = json_obj_get(td, "uri");
-            LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
-                                     ? doc_find(&state, uri->sval)
-                                     : nullptr;
-            lsp_handle_formatting(&req_arena, plan, doc, id_val->raw);
-        }
-        else if ((str_eq_cstr(method, "textDocument/hover") ||
-                  str_eq_cstr(method, "textDocument/definition")) &&
-                 id_val != nullptr)
-        {
-            const JsonVal *td   = json_obj_get(params, "textDocument");
-            const JsonVal *uri  = json_obj_get(td, "uri");
-            const JsonVal *pos  = json_obj_get(params, "position");
-            const JsonVal *line = json_obj_get(pos, "line");
-            const JsonVal *ch   = json_obj_get(pos, "character");
-            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
-                                      ? doc_find(&state, uri->sval)
-                                      : nullptr;
-            u32            ln =
-                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
-                               ? (u32)line->ival
-                               : 0;
-            u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
-                          ? (u32)ch->ival
-                          : 0;
-            if (str_eq_cstr(method, "textDocument/hover"))
-            {
-                lsp_handle_hover(&req_arena, doc, ln, col, id_val->raw);
-            }
-            else
-            {
-                lsp_handle_definition(&req_arena, doc, ln, col, id_val->raw);
-            }
-        }
-        else if (str_eq_cstr(method, "textDocument/documentSymbol") &&
-                 id_val != nullptr)
-        {
-            const JsonVal *td  = json_obj_get(params, "textDocument");
-            const JsonVal *uri = json_obj_get(td, "uri");
-            LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
-                                     ? doc_find(&state, uri->sval)
-                                     : nullptr;
-            lsp_handle_document_symbol(&req_arena, doc, id_val->raw);
-        }
-        else if (str_eq_cstr(method, "textDocument/references") &&
-                 id_val != nullptr)
-        {
-            const JsonVal *td   = json_obj_get(params, "textDocument");
-            const JsonVal *uri  = json_obj_get(td, "uri");
-            const JsonVal *pos  = json_obj_get(params, "position");
-            const JsonVal *line = json_obj_get(pos, "line");
-            const JsonVal *ch   = json_obj_get(pos, "character");
-            const JsonVal *ctx  = json_obj_get(params, "context");
-            const JsonVal *inc  = json_obj_get(ctx, "includeDeclaration");
-            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
-                                      ? doc_find(&state, uri->sval)
-                                      : nullptr;
-            u32            ln =
-                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
-                               ? (u32)line->ival
-                               : 0;
-            u32  col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
-                           ? (u32)ch->ival
-                           : 0;
-            bool include_decl =
-                (inc != nullptr && inc->kind == JSON_BOOL) ? inc->bval : true;
-            lsp_handle_references(
+            should_exit = lsp_dispatch_message(
+                plan,
+                &state,
                 &req_arena,
-                doc,
-                ln,
-                col,
-                include_decl,
-                id_val->raw
+                root,
+                &exit_code
             );
+            g_crash_armed = 0;
         }
-        else if (str_eq_cstr(method, "textDocument/completion") &&
-                 id_val != nullptr)
+        else
         {
-            const JsonVal *td   = json_obj_get(params, "textDocument");
-            const JsonVal *uri  = json_obj_get(td, "uri");
-            const JsonVal *pos  = json_obj_get(params, "position");
-            const JsonVal *line = json_obj_get(pos, "line");
-            const JsonVal *ch   = json_obj_get(pos, "character");
-            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
-                                      ? doc_find(&state, uri->sval)
-                                      : nullptr;
-            u32            ln =
-                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
-                               ? (u32)line->ival
-                               : 0;
-            u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
-                          ? (u32)ch->ival
-                          : 0;
-            lsp_handle_completion(&req_arena, doc, ln, col, id_val->raw);
-        }
-        else if (id_val != nullptr)
-        {
-            StrBuilder sb = sb_init(&req_arena);
-            sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
-            sb_append_str(&sb, id_val->raw);
-            sb_append_cstr(
-                &sb,
-                ",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+            g_crash_armed = 0;
+            diag_trap_end();
+            sema_set_lsp_index(nullptr);
+            (void)fprintf(
+                stderr,
+                "[tinoc-lsp] recovered from signal %d during request\n",
+                (int)g_crash_sig
             );
-            lsp_send(sb_as_str(&sb));
+            lsp_send_internal_error(&req_arena, saved_id, (int)g_crash_sig);
         }
 
         arena_destroy(&req_arena);
         free(raw);
+
+        if (should_exit)
+        {
+            break;
+        }
     }
 
     state_destroy(&state);
-    return 0;
+    return exit_code;
+}
+
+// === Phase 4: Stateful Auto-Restart Supervisor ===
+
+enum
+{
+    LSP_MAX_RESTARTS   = 5,
+    LSP_RESTART_WINDOW = 10, // seconds
+};
+
+typedef struct
+{
+    char    *init_raw;
+    usize    init_len;
+    bool     saw_initialized;
+    bool     saw_exit;
+    LspState mirror;
+    double   restart_times[LSP_MAX_RESTARTS];
+    usize    restart_count;
+} SupervisorState;
+
+static double lsp_now_sec(void)
+{
+    struct timespec ts = {};
+    (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static bool supervisor_can_restart(SupervisorState *sup)
+{
+    double now    = lsp_now_sec();
+    usize  recent = 0;
+    for (usize i = 0; i < sup->restart_count; i++)
+    {
+        if (now - sup->restart_times[i] <= (double)LSP_RESTART_WINDOW)
+        {
+            sup->restart_times[recent++] = sup->restart_times[i];
+        }
+    }
+    sup->restart_count = recent;
+    if (sup->restart_count >= LSP_MAX_RESTARTS)
+    {
+        return false;
+    }
+    sup->restart_times[sup->restart_count++] = now;
+    return true;
+}
+
+static void supervisor_track_client_msg(
+    SupervisorState *sup,
+    const char      *raw,
+    usize            raw_len
+)
+{
+    Arena      a  = arena_create(mb(1));
+    JsonParser jp = { .arena = &a, .p = raw, .end = raw + raw_len };
+    JsonVal   *rt = json_parse_val(&jp);
+    if (rt == nullptr || rt->kind != JSON_OBJ)
+    {
+        arena_destroy(&a);
+        return;
+    }
+
+    const JsonVal *mv     = json_obj_get(rt, "method");
+    const JsonVal *params = json_obj_get(rt, "params");
+    if (mv == nullptr || mv->kind != JSON_STR)
+    {
+        arena_destroy(&a);
+        return;
+    }
+
+    Str method = mv->sval;
+    if (str_eq_cstr(method, "initialize"))
+    {
+        free(sup->init_raw);
+        sup->init_raw = (char *)malloc(raw_len + 1);
+        if (sup->init_raw != nullptr)
+        {
+            memcpy(sup->init_raw, raw, raw_len);
+            sup->init_raw[raw_len] = '\0';
+            sup->init_len          = raw_len;
+        }
+    }
+    else if (str_eq_cstr(method, "initialized"))
+    {
+        sup->saw_initialized = true;
+    }
+    else if (str_eq_cstr(method, "exit"))
+    {
+        sup->saw_exit = true;
+    }
+    else if (str_eq_cstr(method, "textDocument/didOpen"))
+    {
+        const JsonVal *td   = json_obj_get(params, "textDocument");
+        const JsonVal *uri  = json_obj_get(td, "uri");
+        const JsonVal *text = json_obj_get(td, "text");
+        if (uri != nullptr && uri->kind == JSON_STR && text != nullptr &&
+            text->kind == JSON_STR)
+        {
+            (void)doc_upsert(&sup->mirror, uri->sval, text->sval);
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/didChange"))
+    {
+        const JsonVal *td      = json_obj_get(params, "textDocument");
+        const JsonVal *uri     = json_obj_get(td, "uri");
+        const JsonVal *changes = json_obj_get(params, "contentChanges");
+        if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
+            changes->kind == JSON_ARR && changes->items != nullptr)
+        {
+            const JsonVal *text = json_obj_get(changes->items->val, "text");
+            if (text != nullptr && text->kind == JSON_STR)
+            {
+                (void)doc_upsert(&sup->mirror, uri->sval, text->sval);
+            }
+        }
+    }
+    else if (str_eq_cstr(method, "textDocument/didClose"))
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        if (uri != nullptr && uri->kind == JSON_STR)
+        {
+            doc_remove(&sup->mirror, uri->sval);
+        }
+    }
+
+    arena_destroy(&a);
+}
+
+static bool supervisor_spawn_worker(
+    BuildPlan *plan,
+    pid_t     *out_pid,
+    int       *out_to_worker,
+    int       *out_from_worker
+)
+{
+    int to_w[2]   = { -1, -1 };
+    int from_w[2] = { -1, -1 };
+    if (pipe(to_w) != 0)
+    {
+        return false;
+    }
+    if (pipe(from_w) != 0)
+    {
+        (void)close(to_w[0]);
+        (void)close(to_w[1]);
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        (void)close(to_w[0]);
+        (void)close(to_w[1]);
+        (void)close(from_w[0]);
+        (void)close(from_w[1]);
+        return false;
+    }
+
+    if (pid == 0)
+    {
+        (void)dup2(to_w[0], STDIN_FILENO);
+        (void)dup2(from_w[1], STDOUT_FILENO);
+        (void)close(to_w[0]);
+        (void)close(to_w[1]);
+        (void)close(from_w[0]);
+        (void)close(from_w[1]);
+        _exit(lsp_worker_main(plan));
+    }
+
+    (void)close(to_w[0]);
+    (void)close(from_w[1]);
+    *out_pid         = pid;
+    *out_to_worker   = to_w[1];
+    *out_from_worker = from_w[0];
+    return true;
+}
+
+static bool supervisor_replay_session(
+    const SupervisorState *sup,
+    int                    to_worker,
+    int                    from_worker
+)
+{
+    if (sup->init_raw != nullptr && sup->init_len > 0)
+    {
+        Str init_s = { .ptr = sup->init_raw, .len = sup->init_len };
+        if (!lsp_send_fd(to_worker, init_s))
+        {
+            return false;
+        }
+        // Consume & discard the replayed initialize response so the editor
+        // never sees a duplicate response ID.
+        usize resp_len = 0;
+        char *resp     = lsp_read_message_fd(from_worker, &resp_len);
+        if (resp == nullptr)
+        {
+            return false;
+        }
+        free(resp);
+    }
+
+    if (sup->saw_initialized)
+    {
+        Str notif = STR_LIT(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
+            "\"params\":{}}"
+        );
+        if (!lsp_send_fd(to_worker, notif))
+        {
+            return false;
+        }
+    }
+
+    Arena replay_arena = arena_create(mb(2));
+    for (usize i = 0; i < sup->mirror.count; i++)
+    {
+        const LspDoc *doc = &sup->mirror.docs[i];
+        if (doc->uri == nullptr || doc->text == nullptr)
+        {
+            continue;
+        }
+        StrBuilder sb = sb_init(&replay_arena);
+        sb_append_cstr(
+            &sb,
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+            "\"params\":{\"textDocument\":{\"uri\":"
+        );
+        sb_append_json_str(
+            &sb,
+            (Str){ .ptr = doc->uri, .len = strlen(doc->uri) }
+        );
+        sb_append_cstr(
+            &sb,
+            ",\"languageId\":\"tinoc\",\"version\":1,\"text\":"
+        );
+        sb_append_json_str(
+            &sb,
+            (Str){ .ptr = doc->text, .len = doc->text_len }
+        );
+        sb_append_cstr(&sb, "}}}");
+
+        if (!lsp_send_fd(to_worker, sb_as_str(&sb)))
+        {
+            arena_destroy(&replay_arena);
+            return false;
+        }
+        // Drain the worker's publishDiagnostics from replay and forward to
+        // editor
+        usize diag_len = 0;
+        char *diag_msg = lsp_read_message_fd(from_worker, &diag_len);
+        if (diag_msg != nullptr)
+        {
+            (void)lsp_send_fd(
+                STDOUT_FILENO,
+                (Str){ .ptr = diag_msg, .len = diag_len }
+            );
+            free(diag_msg);
+        }
+    }
+    arena_destroy(&replay_arena);
+    return true;
+}
+
+int tinoc_lsp_main(BuildPlan *plan)
+{
+    (void)signal(SIGPIPE, SIG_IGN);
+
+    SupervisorState sup         = {};
+    pid_t           worker_pid  = -1;
+    int             to_worker   = -1;
+    int             from_worker = -1;
+    bool            client_eof  = false;
+    int             final_code  = 0;
+
+    if (!supervisor_spawn_worker(plan, &worker_pid, &to_worker, &from_worker))
+    {
+        // Fallback: run directly without supervisor if fork() is unavailable
+        return lsp_worker_main(plan);
+    }
+
+    for (;;)
+    {
+        struct pollfd pfds[2] = {
+            { .fd = client_eof ? -1 : STDIN_FILENO, .events = POLLIN },
+            { .fd = from_worker, .events = POLLIN },
+        };
+
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            break;
+        }
+
+        // 1. Forward worker -> editor
+        if ((pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        {
+            usize wlen = 0;
+            char *wmsg = lsp_read_message_fd(from_worker, &wlen);
+            if (wmsg != nullptr)
+            {
+                (
+                    void
+                )lsp_send_fd(STDOUT_FILENO, (Str){ .ptr = wmsg, .len = wlen });
+                free(wmsg);
+                continue;
+            }
+
+            // Worker closed stdout / crashed
+            (void)close(to_worker);
+            (void)close(from_worker);
+            to_worker   = -1;
+            from_worker = -1;
+
+            int status = 0;
+            (void)waitpid(worker_pid, &status, 0);
+            worker_pid = -1;
+
+            if (sup.saw_exit || client_eof)
+            {
+                final_code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
+                break;
+            }
+
+            if (!supervisor_can_restart(&sup))
+            {
+                (void)fprintf(
+                    stderr,
+                    "[tinoc-lsp] crash loop detected (%d restarts in %ds), "
+                    "stopping\n",
+                    LSP_MAX_RESTARTS,
+                    LSP_RESTART_WINDOW
+                );
+                final_code = 1;
+                break;
+            }
+
+            (void)fprintf(
+                stderr,
+                "[tinoc-lsp] worker exited unexpectedly (status=%d), "
+                "restarting...\n",
+                status
+            );
+
+            if (!supervisor_spawn_worker(
+                    plan,
+                    &worker_pid,
+                    &to_worker,
+                    &from_worker
+                ) ||
+                !supervisor_replay_session(&sup, to_worker, from_worker))
+            {
+                final_code = 1;
+                break;
+            }
+            continue;
+        }
+
+        // 2. Forward editor -> worker
+        if (!client_eof &&
+            (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        {
+            usize clen = 0;
+            char *cmsg = lsp_read_message_fd(STDIN_FILENO, &clen);
+            if (cmsg == nullptr)
+            {
+                client_eof = true;
+                (void)close(to_worker);
+                to_worker = -1;
+                continue;
+            }
+
+            supervisor_track_client_msg(&sup, cmsg, clen);
+            bool ok = lsp_send_fd(to_worker, (Str){ .ptr = cmsg, .len = clen });
+            free(cmsg);
+            if (!ok)
+            {
+                // Worker pipe broke; next poll iteration triggers auto-restart
+                continue;
+            }
+        }
+    }
+
+    if (to_worker >= 0)
+    {
+        (void)close(to_worker);
+    }
+    if (from_worker >= 0)
+    {
+        (void)close(from_worker);
+    }
+    if (worker_pid > 0)
+    {
+        (void)waitpid(worker_pid, nullptr, 0);
+    }
+    free(sup.init_raw);
+    state_destroy(&sup.mirror);
+    return final_code;
 }
