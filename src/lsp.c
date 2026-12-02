@@ -4,8 +4,11 @@
 #include "diag.h"
 #include "fmt.h"
 #include "lsp.h"
+#include "sema.h"
 #include "str.h"
 #endif
+
+#include <limits.h>
 
 #include <ctype.h>
 #include <setjmp.h>
@@ -44,11 +47,11 @@ struct JsonItem
 
 struct JsonVal
 {
-    JsonKind kind;
-    bool     bval;
-    i64      ival;
-    Str      sval;
-    Str      raw;
+    JsonKind   kind;
+    bool       bval;
+    i64        ival;
+    Str        sval;
+    Str        raw;
     JsonItem  *items;
     JsonField *fields;
 };
@@ -197,8 +200,8 @@ static bool json_parse_string(JsonParser *jp, Str *out)
                         if (json_parse_hex4(jp, &low) && low >= 0xDC00U &&
                             low <= 0xDFFFU)
                         {
-                            cp = 0x10000U + (((cp - 0xD800U) << 10) |
-                                             (low - 0xDC00U));
+                            cp = 0x10000U +
+                                 (((cp - 0xD800U) << 10) | (low - 0xDC00U));
                         }
                     }
                     sb_append_utf8(&sb, cp);
@@ -270,7 +273,7 @@ static JsonVal *json_parse_val(JsonParser *jp)
                 return nullptr;
             }
             JsonField *f = arena_push(jp->arena, JsonField);
-            *f           = (JsonField){ .key = key, .val = fv, .next = nullptr };
+            *f  = (JsonField){ .key = key, .val = fv, .next = nullptr };
             cur = cur->next = f;
 
             json_skip_ws(jp);
@@ -528,10 +531,13 @@ enum
 
 typedef struct
 {
-    char *uri;
-    char *path;
-    char *text;
-    usize text_len;
+    char    *uri;
+    char    *path;
+    char    *text;
+    usize    text_len;
+    Arena    index_arena;
+    LspIndex index;
+    bool     has_index;
 } LspDoc;
 
 typedef struct
@@ -642,6 +648,10 @@ static void doc_remove(LspState *st, Str uri)
             free(st->docs[i].uri);
             free(st->docs[i].path);
             free(st->docs[i].text);
+            if (st->docs[i].has_index)
+            {
+                arena_destroy(&st->docs[i].index_arena);
+            }
             st->docs[i] = st->docs[st->count - 1];
             st->count--;
             return;
@@ -656,17 +666,18 @@ static void state_destroy(LspState *st)
         free(st->docs[i].uri);
         free(st->docs[i].path);
         free(st->docs[i].text);
+        if (st->docs[i].has_index)
+        {
+            arena_destroy(&st->docs[i].index_arena);
+        }
     }
+
     st->count = 0;
 }
 
 // === diagnostics & formatting handlers ===
 
-static void lsp_publish_diag(
-    Arena            *arena,
-    Str               uri,
-    const DiagCapture *cap
-)
+static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
 {
     StrBuilder sb = sb_init(arena);
     sb_append_cstr(
@@ -698,31 +709,53 @@ static void lsp_publish_diag(
     lsp_send(sb_as_str(&sb));
 }
 
-static void lsp_check_and_publish(BuildPlan *plan, const LspDoc *doc)
+static void lsp_check_and_publish(BuildPlan *plan, LspDoc *doc)
 {
     if (doc == nullptr || doc->text == nullptr)
     {
         return;
     }
 
-    Arena       arena = arena_create(mb(16));
-    DiagCapture cap   = {};
+    Arena       arena     = arena_create(mb(16));
+    Arena       idx_arena = arena_create(mb(2));
+    LspIndex    new_idx   = { .arena = &idx_arena };
+    DiagCapture cap       = {};
     jmp_buf     env;
 
     diag_reset_files();
+    sema_set_lsp_index(&new_idx);
     diag_trap_begin(&env, &cap);
     if (setjmp(env) == 0)
     {
         tinoc_check_buffer(&arena, plan, doc->path, doc->text);
     }
     diag_trap_end();
+    sema_set_lsp_index(nullptr);
+
+    if (!cap.has_error || (!doc->has_index && new_idx.head != nullptr))
+    {
+        if (doc->has_index)
+        {
+            arena_destroy(&doc->index_arena);
+        }
+        doc->index_arena = idx_arena;
+        doc->index       = new_idx;
+        doc->index.arena = &doc->index_arena;
+        doc->has_index   = true;
+    }
+    else
+    {
+        // Error recovery: keep previous valid index while user is mid-edit.
+        arena_destroy(&idx_arena);
+    }
 
     Str uri = { .ptr = doc->uri, .len = strlen(doc->uri) };
     lsp_publish_diag(&arena, uri, &cap);
     arena_destroy(&arena);
 }
 
-static void text_end_position(const char *text, usize len, u32 *out_line, u32 *out_col)
+static void
+text_end_position(const char *text, usize len, u32 *out_line, u32 *out_col)
 {
     u32 line = 0;
     u32 col  = 0;
@@ -819,6 +852,161 @@ static void lsp_handle_formatting(
     lsp_send(sb_as_str(&sb));
 }
 
+static Str fs_path_to_uri(Arena *arena, Str path)
+{
+    char        tmp[PATH_MAX]  = {};
+    char        real[PATH_MAX] = {};
+    const char *src            = path.ptr;
+    usize       len            = path.len;
+
+    if (len < sizeof(tmp))
+    {
+        memcpy(tmp, path.ptr, len);
+        tmp[len] = '\0';
+        if (realpath(tmp, real) != nullptr)
+        {
+            src = real;
+            len = strlen(real);
+        }
+    }
+
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(&sb, "file://");
+    for (usize i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char)src[i];
+        if (c == ' ' || c == '%' || c == '#' || c == '?')
+        {
+            sb_append_fmt(&sb, "%%%02X", (unsigned int)c);
+        }
+        else
+        {
+            sb_append_char(&sb, (char)c);
+        }
+    }
+    return sb_as_str(&sb);
+}
+
+static const LspEntry *lsp_find_entry(const LspDoc *doc, u32 line, u32 col)
+{
+    if (doc == nullptr || !doc->has_index)
+    {
+        return nullptr;
+    }
+
+    Str             doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
+    const LspEntry *best     = nullptr;
+    u32             best_len = UINT32_MAX;
+
+    for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
+    {
+        if (!str_eq(e->path, doc_path))
+        {
+            continue;
+        }
+        if (line < e->line || line > e->end_line)
+        {
+            continue;
+        }
+        if (line == e->line && col < e->col)
+        {
+            continue;
+        }
+        if (line == e->end_line && col >= e->end_col)
+        {
+            continue;
+        }
+
+        u32 span_len = (e->end_line == e->line && e->end_col >= e->col)
+                           ? (e->end_col - e->col)
+                           : UINT32_MAX;
+        if (best == nullptr || span_len < best_len)
+        {
+            best     = e;
+            best_len = span_len;
+        }
+    }
+
+    return best;
+}
+
+static void lsp_handle_hover(
+    Arena        *req_arena,
+    const LspDoc *doc,
+    u32           line,
+    u32           col,
+    Str           id_raw
+)
+{
+    const LspEntry *e  = lsp_find_entry(doc, line, col);
+    StrBuilder      sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+
+    if (e == nullptr || e->hover.len == 0)
+    {
+        sb_append_cstr(&sb, ",\"result\":null}");
+        lsp_send(sb_as_str(&sb));
+        return;
+    }
+
+    StrBuilder md = sb_init(req_arena);
+    sb_append_cstr(&md, "```tinoc\n");
+    sb_append_str(&md, e->hover);
+    sb_append_cstr(&md, "\n```");
+
+    sb_append_cstr(
+        &sb,
+        ",\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":"
+    );
+    sb_append_json_str(&sb, sb_as_str(&md));
+    sb_append_fmt(
+        &sb,
+        "},\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+        "\"end\":{\"line\":%u,\"character\":%u}}}}",
+        e->line,
+        e->col,
+        e->end_line,
+        e->end_col
+    );
+    lsp_send(sb_as_str(&sb));
+}
+
+static void lsp_handle_definition(
+    Arena        *req_arena,
+    const LspDoc *doc,
+    u32           line,
+    u32           col,
+    Str           id_raw
+)
+{
+    const LspEntry *e  = lsp_find_entry(doc, line, col);
+    StrBuilder      sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+
+    if (e == nullptr || e->def_path.len == 0)
+    {
+        sb_append_cstr(&sb, ",\"result\":null}");
+        lsp_send(sb_as_str(&sb));
+        return;
+    }
+
+    Str def_uri = fs_path_to_uri(req_arena, e->def_path);
+    sb_append_cstr(&sb, ",\"result\":{\"uri\":");
+    sb_append_json_str(&sb, def_uri);
+    sb_append_fmt(
+        &sb,
+        ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+        "\"end\":{\"line\":%u,\"character\":%u}}}}",
+        e->def_line,
+        e->def_col,
+        e->def_end_line,
+        e->def_end_col
+    );
+    lsp_send(sb_as_str(&sb));
+}
+
 int tinoc_lsp_main(BuildPlan *plan)
 {
     LspState state = {};
@@ -868,8 +1056,11 @@ int tinoc_lsp_main(BuildPlan *plan)
                 &sb,
                 ",\"result\":{\"capabilities\":{"
                 "\"textDocumentSync\":1,"
-                "\"documentFormattingProvider\":true"
-                "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1.0\"}}}"
+                "\"documentFormattingProvider\":true,"
+                "\"hoverProvider\":true,"
+                "\"definitionProvider\":true"
+                "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.1."
+                "0\"}}}"
             );
             lsp_send(sb_as_str(&sb));
         }
@@ -910,8 +1101,7 @@ int tinoc_lsp_main(BuildPlan *plan)
             if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
                 changes->kind == JSON_ARR && changes->items != nullptr)
             {
-                const JsonVal *text =
-                    json_obj_get(changes->items->val, "text");
+                const JsonVal *text = json_obj_get(changes->items->val, "text");
                 if (text != nullptr && text->kind == JSON_STR)
                 {
                     LspDoc *doc = doc_upsert(&state, uri->sval, text->sval);
@@ -948,6 +1138,34 @@ int tinoc_lsp_main(BuildPlan *plan)
                                      ? doc_find(&state, uri->sval)
                                      : nullptr;
             lsp_handle_formatting(&req_arena, plan, doc, id_val->raw);
+        }
+        else if ((str_eq_cstr(method, "textDocument/hover") ||
+                  str_eq_cstr(method, "textDocument/definition")) &&
+                 id_val != nullptr)
+        {
+            const JsonVal *td   = json_obj_get(params, "textDocument");
+            const JsonVal *uri  = json_obj_get(td, "uri");
+            const JsonVal *pos  = json_obj_get(params, "position");
+            const JsonVal *line = json_obj_get(pos, "line");
+            const JsonVal *ch   = json_obj_get(pos, "character");
+            LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
+                                      ? doc_find(&state, uri->sval)
+                                      : nullptr;
+            u32            ln =
+                (line != nullptr && line->kind == JSON_NUM && line->ival >= 0)
+                               ? (u32)line->ival
+                               : 0;
+            u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
+                          ? (u32)ch->ival
+                          : 0;
+            if (str_eq_cstr(method, "textDocument/hover"))
+            {
+                lsp_handle_hover(&req_arena, doc, ln, col, id_val->raw);
+            }
+            else
+            {
+                lsp_handle_definition(&req_arena, doc, ln, col, id_val->raw);
+            }
         }
         else if (id_val != nullptr)
         {

@@ -1,0 +1,7 @@
+import std.*;
+
+proc main(): c_int {
+    let name = "prathmesh";
+    io.println(name);
+    return 0;
+}

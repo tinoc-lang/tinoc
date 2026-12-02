@@ -1,13 +1,12 @@
-// ============================================================================
+//
 // Tinoc P1/P2 C Interop & Tags Syntax
-// ============================================================================
+//
 // Core P1/P2 Tags (5):
 //   1. #link <str>       -> Links native library (passes -l<lib> to C23 linker)
 //   2. #cname <str>      -> Maps Tinoc declaration to an exact C symbol name
 //   3. #c_struct         -> Emits `struct Name` instead of typedef `Name`
 //   4. #align <usize>    -> Sets alignment via C23 native `alignas(N)`
 //   5. #export [str]     -> Exports unmangled C symbol for C callers
-// ============================================================================
 
 // 1. Header-Backed `extern` Block (Verified via C23 static_assert + _Generic)
 #link "c"
@@ -51,9 +50,7 @@ extern import c {
     <stdlib.h>;
 }
 
-// ============================================================================
-// C-ABI Data Layouts: `#align`, `union`, and Function Pointers
-// ============================================================================
+// === C-ABI Data Layouts: `#align`, `union`, and Function Pointers ===
 
 #align 16
 struct SimdVec4 {
@@ -84,9 +81,7 @@ proc cmp_i32(a: *void, b: *void): c_int {
     return 0;
 }
 
-// ============================================================================
-// Reverse Interop: Exposing Tinoc Procedures to C (`#export`)
-// ============================================================================
+// === Reverse Interop: Exposing Tinoc Procedures to C (`#export`) ===
 
 // Unmangled C symbol: `tinoc_sum_buffer`
 #export
@@ -106,9 +101,7 @@ proc scale_value(x: i32, factor: i32): i32 {
     return x * factor;
 }
 
-// ============================================================================
-// Entry Point Verification
-// ============================================================================
+// === Entry Point Verification ===
 
 proc main(): c_int {
     // 1. Typed header-backed C calls

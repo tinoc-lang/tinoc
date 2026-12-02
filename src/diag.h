@@ -55,6 +55,19 @@ void diag_set_source(const char *path, const char *source);
 // Clears registered source file buffers (used between LSP check cycles).
 void diag_reset_files(void);
 
+typedef struct
+{
+    bool        ok;
+    const char *path;
+    u32         line;     // 0-based LSP line
+    u32         col;      // 0-based UTF-16 column
+    u32         end_line; // 0-based LSP end line
+    u32         end_col;  // 0-based UTF-16 end column
+} SpanLoc;
+
+// Resolves a source Span to its file path and 0-based UTF-16 LSP range.
+NODISCARD SpanLoc diag_locate_span(Span sp);
+
 // Installs/clears a non-exiting diagnostic trap for LSP mode.
 void diag_trap_begin(jmp_buf *env, DiagCapture *out);
 void diag_trap_end(void);

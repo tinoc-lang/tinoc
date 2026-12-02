@@ -736,6 +736,37 @@ static void render_footer(
     }
 }
 
+SpanLoc diag_locate_span(Span sp)
+{
+    const char *path    = nullptr;
+    const char *src     = nullptr;
+    const char *src_end = nullptr;
+    if (!find_span_source(sp, &path, &src, &src_end) || src == nullptr)
+    {
+        return (SpanLoc){};
+    }
+
+    const char *ls = nullptr;
+    const char *le = nullptr;
+    u32         ln = locate_line(src, sp.loc, &ls, &le);
+    u32         c0 = byte_to_utf16_col(ls, le, sp.loc);
+    const char *ep = sp.loc + sp.len;
+    if (ep > le)
+    {
+        ep = le;
+    }
+    u32 c1 = byte_to_utf16_col(ls, le, ep);
+
+    return (SpanLoc){
+        .ok       = true,
+        .path     = path != nullptr ? path : "<input>",
+        .line     = ln > 0 ? ln - 1 : 0,
+        .col      = c0,
+        .end_line = ln > 0 ? ln - 1 : 0,
+        .end_col  = c1 > c0 ? c1 : c0 + 1,
+    };
+}
+
 NORETURN void diag_emit(const Diag *diag)
 {
     if (diag_trap_env != nullptr)
