@@ -1,9 +1,7 @@
 //
-// std.string - String helpers, FNV-1a hashing, and StrBuilder
+// std.string - String slices, parsing, zero-alloc iterators, FNV-1a hashing,
+// and NUL-terminated StrBuilder
 //
-// Built-in `str` values are read-only byte slices ({ ptr, len }).
-// This module gives you everyday string tools (trim, search, compare, clone,
-// C-string conversion, hashing) and `StrBuilder` for building new strings.
 
 import .mem;
 
@@ -12,13 +10,24 @@ extern <stdio.h> {
     proc snprintf(buf: [*]mut char, n: usize, fmt: c_str, ...): c_int;
 }
 
+#link "c"
+extern <stdlib.h> {
+    proc strtod(nptr: c_str, endptr: *mut [*]mut char): f64;
+}
+
 // FNV-1a 64-bit hash constants.
 pub const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 pub const FNV_PRIME: u64 = 0x100000001b3;
 
+// Error set for numeric string parsing.
+pub enum ParseErr : error {
+    Empty,
+    InvalidDigit,
+    Overflow,
+}
+
 // A growable byte buffer for building strings.
-// If `arena` is not nullptr, all growth allocates inside that Arena.
-// If `arena` is nullptr, it uses the C heap and you should call `sb_free`.
+// Always maintains a trailing '\0' byte when non-null so `sb_as_cstr` is O(1).
 pub struct StrBuilder {
     pub arena: *mut mem.Arena;
     pub items: [*]mut u8;
@@ -26,15 +35,32 @@ pub struct StrBuilder {
     pub cap: usize;
 }
 
-// Returns true if `b` is an ASCII whitespace byte (space, tab, newline, CR).
+// Zero-allocation delimiter splitter cursor.
+pub struct SplitIter {
+    pub rest: str;
+    pub delim: u8;
+    pub done: bool;
+}
+
+// Zero-allocation line splitter cursor (handles both \n and \r\n).
+pub struct LineIter {
+    pub rest: str;
+    pub done: bool;
+}
+
 proc is_ascii_space(b: u8): bool {
     return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12;
 }
 
+proc ascii_lower(b: u8): u8 {
+    if b >= 65 and b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
 // === C-string and raw part helpers ===
 
-// Returns the byte length of a null-terminated `c_str` (not counting '\0').
-// Returns 0 if `cs` is nullptr.
 pub proc cstr_len(cs: c_str): usize {
     if cs == nullptr {
         return 0;
@@ -47,7 +73,6 @@ pub proc cstr_len(cs: c_str): usize {
     return n;
 }
 
-// Wraps a pointer and byte length into a `str` without copying.
 pub proc from_parts(ptr: [*]u8, len: usize): str {
     if ptr == nullptr or len == 0 {
         return "";
@@ -55,7 +80,6 @@ pub proc from_parts(ptr: [*]u8, len: usize): str {
     return @cast(str, ptr[0..len]);
 }
 
-// Wraps a null-terminated `c_str` into a `str` without copying.
 pub proc from_cstr(cs: c_str): str {
     let len: usize = cstr_len(cs);
     if len == 0 {
@@ -65,44 +89,40 @@ pub proc from_cstr(cs: c_str): str {
     return @cast(str, ptr[0..len]);
 }
 
-// Copies `s` into `a` and returns the new `str`.
 pub proc clone(a: &mut mem.Arena, s: str): str {
-    if s.len == 0 {
-        return "";
-    }
-    let buf: []mut u8 = mem.arena_alloc_bytes(a, s.len);
-    mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
-    return @cast(str, buf);
+    return mem.arena_push_str(a, s);
 }
 
-// Copies `s` into `a` with a trailing '\0' byte so it can be passed to C APIs.
 pub proc to_cstr(a: &mut mem.Arena, s: str): c_str {
-    // Arena memory is already zeroed, so buf[s.len] is automatically '\0'.
-    let buf: []mut u8 = mem.arena_alloc_bytes(a, s.len + 1);
-    if s.len > 0 {
-        mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
-    }
-    return @cast(c_str, buf.ptr);
+    return mem.arena_push_cstr(a, s);
 }
 
 // === Inspection, comparison, slicing, and search ===
 
-// Returns true if `s` has zero bytes.
 pub proc is_empty(s: str): bool {
     return s.len == 0;
 }
 
-// Returns true if `a` and `b` have the exact same bytes.
 pub proc eq(a: str, b: str): bool {
     return a == b;
 }
 
-// Returns true if `a` matches a null-terminated `c_str`.
 pub proc eq_cstr(a: str, b: c_str): bool {
     return a == from_cstr(b);
 }
 
-// Returns true if `s` starts with `prefix`.
+pub proc eq_ignore_ascii_case(a: str, b: str): bool {
+    if a.len != b.len {
+        return false;
+    }
+    for 0..a.len -> i {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 pub proc starts_with(s: str, prefix: str): bool {
     if prefix.len > s.len {
         return false;
@@ -110,7 +130,6 @@ pub proc starts_with(s: str, prefix: str): bool {
     return s[0..prefix.len] == prefix;
 }
 
-// Returns true if `s` ends with `suffix`.
 pub proc ends_with(s: str, suffix: str): bool {
     if suffix.len > s.len {
         return false;
@@ -119,8 +138,20 @@ pub proc ends_with(s: str, suffix: str): bool {
     return s[start..s.len] == suffix;
 }
 
-// Returns a safe sub-slice of `s` from `start` to `end`.
-// Clamps out-of-range bounds instead of crashing.
+pub proc contains(s: str, needle: str): bool {
+    return find_str(s, needle) >= 0;
+}
+
+pub proc count_byte(s: str, ch: u8): usize {
+    mut n: usize = 0;
+    for 0..s.len -> i {
+        if s[i] == ch {
+            n += 1;
+        }
+    }
+    return n;
+}
+
 pub proc sub(s: str, start: usize, end: usize): str {
     mut lo: usize = start;
     mut hi: usize = end;
@@ -136,7 +167,18 @@ pub proc sub(s: str, start: usize, end: usize): str {
     return s[lo..hi];
 }
 
-// Removes leading ASCII whitespace from `s`.
+pub proc slice(s: str, offset: usize): str {
+    return sub(s, offset, s.len);
+}
+
+pub proc take(s: str, count: usize): str {
+    return sub(s, 0, count);
+}
+
+pub proc drop(s: str, count: usize): str {
+    return sub(s, count, s.len);
+}
+
 pub proc trim_left(s: str): str {
     mut i: usize = 0;
     while i < s.len and is_ascii_space(s[i]) {
@@ -145,7 +187,6 @@ pub proc trim_left(s: str): str {
     return s[i..s.len];
 }
 
-// Removes trailing ASCII whitespace from `s`.
 pub proc trim_right(s: str): str {
     mut end: usize = s.len;
     while end > 0 and is_ascii_space(s[end - 1]) {
@@ -154,12 +195,24 @@ pub proc trim_right(s: str): str {
     return s[0..end];
 }
 
-// Removes leading and trailing ASCII whitespace from `s`.
 pub proc trim(s: str): str {
     return trim_right(trim_left(s));
 }
 
-// Finds the first index of byte `ch` in `s`, or returns -1 if not found.
+pub proc trim_prefix(s: str, prefix: str): str {
+    if starts_with(s, prefix) {
+        return s[prefix.len..s.len];
+    }
+    return s;
+}
+
+pub proc trim_suffix(s: str, suffix: str): str {
+    if ends_with(s, suffix) {
+        return s[0..(s.len - suffix.len)];
+    }
+    return s;
+}
+
 pub proc find_byte(s: str, ch: u8): isize {
     for 0..s.len -> i {
         if s[i] == ch {
@@ -169,7 +222,6 @@ pub proc find_byte(s: str, ch: u8): isize {
     return -1;
 }
 
-// Finds the last index of byte `ch` in `s`, or returns -1 if not found.
 pub proc find_last_byte(s: str, ch: u8): isize {
     mut i: usize = s.len;
     while i > 0 {
@@ -181,7 +233,6 @@ pub proc find_last_byte(s: str, ch: u8): isize {
     return -1;
 }
 
-// Finds the first index of `needle` inside `s`, or returns -1 if not found.
 pub proc find_str(s: str, needle: str): isize {
     if needle.len == 0 {
         return 0;
@@ -201,19 +252,197 @@ pub proc find_str(s: str, needle: str): isize {
     return -1;
 }
 
-// Computes the 64-bit FNV-1a hash of `s`.
-pub proc hash(s: str): u64 {
-    mut h: u64 = FNV_OFFSET_BASIS;
+// === Zero-allocation iterators ===
+
+pub proc split_init(s: str, delim: u8): SplitIter {
+    return .{
+        .rest = s,
+        .delim = delim,
+        .done = false,
+    };
+}
+
+// Advances `it`, writing the next segment into `out`. Returns false when done.
+pub proc split_next(it: &mut SplitIter, out: &mut str): bool {
+    if it.&.done {
+        return false;
+    }
+    let idx: isize = find_byte(it.&.rest, it.&.delim);
+    if idx < 0 {
+        out.& = it.&.rest;
+        it.&.rest = "";
+        it.&.done = true;
+        return true;
+    }
+    let cut: usize = @cast(usize, idx);
+    out.& = it.&.rest[0..cut];
+    it.&.rest = it.&.rest[(cut + 1)..it.&.rest.len];
+    return true;
+}
+
+pub proc lines_init(s: str): LineIter {
+    return .{
+        .rest = s,
+        .done = s.len == 0,
+    };
+}
+
+// Advances `it`, writing the next line (without \n or \r\n) into `out`.
+pub proc lines_next(it: &mut LineIter, out: &mut str): bool {
+    if it.&.done {
+        return false;
+    }
+    let idx: isize = find_byte(it.&.rest, 10); // '\n'
+    if idx < 0 {
+        out.& = it.&.rest;
+        it.&.rest = "";
+        it.&.done = true;
+        return true;
+    }
+    mut line_end: usize = @cast(usize, idx);
+    if line_end > 0 and it.&.rest[line_end - 1] == 13 {
+        // '\r'
+        line_end -= 1;
+    }
+    out.& = it.&.rest[0..line_end];
+    let next_start: usize = @cast(usize, idx) + 1;
+    it.&.rest = it.&.rest[next_start..it.&.rest.len];
+    if it.&.rest.len == 0 {
+        it.&.done = true;
+    }
+    return true;
+}
+
+// === Checked number parsing ===
+
+pub proc parse_u64(s: str): ParseErr!u64 {
+    if s.len == 0 {
+        return .Empty;
+    }
+    let max_u64: u64 = 18446744073709551615;
+    mut acc: u64 = 0;
     for 0..s.len -> i {
-        h = (h ^ @cast(u64, s[i])) * FNV_PRIME;
+        let b: u8 = s[i];
+        if b < 48 or b > 57 {
+            return .InvalidDigit;
+        }
+        let d: u64 = @cast(u64, b - 48);
+        if acc > (max_u64 - d) / 10 {
+            return .Overflow;
+        }
+        acc = acc * 10 + d;
+    }
+    return acc;
+}
+
+pub proc parse_i64(s: str): ParseErr!i64 {
+    if s.len == 0 {
+        return .Empty;
+    }
+    mut neg: bool = false;
+    mut start: usize = 0;
+    if s[0] == 45 {
+        // '-'
+        neg = true;
+        start = 1;
+    } else if s[0] == 43 {
+        // '+'
+        start = 1;
+    }
+    if start >= s.len {
+        return .InvalidDigit;
+    }
+
+    let mag: u64 = try parse_u64(s[start..s.len]);
+    let max_pos: u64 = 9223372036854775807;
+    if !neg {
+        if mag > max_pos {
+            return .Overflow;
+        }
+        return @cast(i64, mag);
+    }
+
+    let min_mag: u64 = 9223372036854775808;
+    if mag > min_mag {
+        return .Overflow;
+    }
+    if mag == min_mag {
+        return -9223372036854775807 - 1;
+    }
+    return -@cast(i64, mag);
+}
+
+pub proc parse_hex_u64(s: str): ParseErr!u64 {
+    if s.len == 0 {
+        return .Empty;
+    }
+    mut start: usize = 0;
+    if s.len >= 2 and s[0] == 48 and (s[1] == 120 or s[1] == 88) {
+        // 0x / 0X
+        start = 2;
+    }
+    if start >= s.len {
+        return .InvalidDigit;
+    }
+
+    let max_u64: u64 = 18446744073709551615;
+    mut acc: u64 = 0;
+    for start..s.len -> i {
+        let b: u8 = s[i];
+        mut d: u64 = 0;
+        if b >= 48 and b <= 57 {
+            d = @cast(u64, b - 48);
+        } else if b >= 97 and b <= 102 {
+            d = @cast(u64, b - 97 + 10);
+        } else if b >= 65 and b <= 70 {
+            d = @cast(u64, b - 65 + 10);
+        } else {
+            return .InvalidDigit;
+        }
+        if acc > (max_u64 - d) / 16 {
+            return .Overflow;
+        }
+        acc = acc * 16 + d;
+    }
+    return acc;
+}
+
+pub proc parse_f64(s: str): ParseErr!f64 {
+    if s.len == 0 {
+        return .Empty;
+    }
+    if s.len >= 128 {
+        return .Overflow;
+    }
+    mut buf: [128]char = .{};
+    mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
+    buf[s.len] = '\0';
+
+    mut endp: [*]mut char = nullptr;
+    let val: f64 = strtod(@cast(c_str, buf.ptr), &raw mut endp);
+    let consumed: usize = @cast(usize, endp) - @cast(usize, buf.ptr);
+    if consumed != s.len {
+        return .InvalidDigit;
+    }
+    return val;
+}
+
+// === Hashing ===
+
+pub proc hash_bytes(data: []u8): u64 {
+    mut h: u64 = FNV_OFFSET_BASIS;
+    for 0..data.len -> i {
+        h = (h ^ @cast(u64, data[i])) * FNV_PRIME;
     }
     return h;
 }
 
+pub proc hash(s: str): u64 {
+    return hash_bytes(@cast([]u8, s));
+}
+
 // === StrBuilder ===
 
-// Creates an empty StrBuilder.
-// Pass `&raw mut arena` for arena memory, or `nullptr` for heap memory.
 pub proc sb_init(a: *mut mem.Arena): StrBuilder {
     return .{
         .arena = a,
@@ -223,8 +452,6 @@ pub proc sb_init(a: *mut mem.Arena): StrBuilder {
     };
 }
 
-// Frees a heap-backed StrBuilder and resets its fields.
-// Safe to call on an arena-backed builder too (it just clears the struct).
 pub proc sb_free(sb: &mut StrBuilder): void {
     if sb.&.arena == nullptr and sb.&.items != nullptr {
         mem.free_raw(@cast(*mut void, sb.&.items));
@@ -232,12 +459,13 @@ pub proc sb_free(sb: &mut StrBuilder): void {
     sb.& = .{};
 }
 
-// Empties the builder without releasing its allocated capacity.
 pub proc sb_clear(sb: &mut StrBuilder): void {
     sb.&.len = 0;
+    if sb.&.items != nullptr and sb.&.cap > 0 {
+        sb.&.items[0] = 0;
+    }
 }
 
-// Makes sure the builder can hold at least `min_cap` bytes.
 pub proc sb_reserve(sb: &mut StrBuilder, min_cap: usize): void {
     if min_cap <= sb.&.cap {
         return;
@@ -263,36 +491,66 @@ pub proc sb_reserve(sb: &mut StrBuilder, min_cap: usize): void {
     } else {
         let raw: *mut void = mem.realloc_raw(@cast(*mut void, sb.&.items), new_cap);
         @assert(raw != nullptr);
+        if new_cap > sb.&.cap {
+            let tail: *mut void = @cast(*mut void, @cast(usize, raw) + sb.&.cap);
+            mem.zero(tail, new_cap - sb.&.cap);
+        }
         sb.&.items = @cast([*]mut u8, raw);
     }
 
     sb.&.cap = new_cap;
 }
 
-// Appends one byte to the builder.
 pub proc sb_push_byte(sb: &mut StrBuilder, b: u8): void {
-    sb_reserve(sb, sb.&.len + 1);
+    sb_reserve(sb, sb.&.len + 2);
     sb.&.items[sb.&.len] = b;
     sb.&.len += 1;
+    sb.&.items[sb.&.len] = 0;
 }
 
-// Appends all bytes of `s` to the builder.
+pub proc sb_push_char(sb: &mut StrBuilder, ch: char): void {
+    sb_push_byte(sb, @cast(u8, ch));
+}
+
 pub proc sb_push_str(sb: &mut StrBuilder, s: str): void {
     if s.len == 0 {
         return;
     }
-    sb_reserve(sb, sb.&.len + s.len);
+    sb_reserve(sb, sb.&.len + s.len + 1);
     let dst: *mut void = @cast(*mut void, @cast(usize, sb.&.items) + sb.&.len);
     mem.copy(dst, @cast(*void, s.ptr), s.len);
     sb.&.len += s.len;
+    sb.&.items[sb.&.len] = 0;
 }
 
-// Appends a null-terminated `c_str` to the builder.
 pub proc sb_push_cstr(sb: &mut StrBuilder, cs: c_str): void {
     sb_push_str(sb, from_cstr(cs));
 }
 
-// Appends an unsigned 64-bit integer in base 10.
+pub proc sb_push_line(sb: &mut StrBuilder, s: str): void {
+    sb_push_str(sb, s);
+    sb_push_byte(sb, 10); // '\n'
+}
+
+pub proc sb_push_repeat(sb: &mut StrBuilder, b: u8, count: usize): void {
+    if count == 0 {
+        return;
+    }
+    sb_reserve(sb, sb.&.len + count + 1);
+    let dst: *mut void = @cast(*mut void, @cast(usize, sb.&.items) + sb.&.len);
+    mem.set(dst, b, count);
+    sb.&.len += count;
+    sb.&.items[sb.&.len] = 0;
+}
+
+pub proc sb_push_bool(sb: &mut StrBuilder, v: bool): void {
+    if v {
+        sb_push_str(sb, "true");
+    } else {
+        sb_push_str(sb, "false");
+    }
+}
+
 pub proc sb_push_u64(sb: &mut StrBuilder, v: u64): void {
     if v == 0 {
         sb_push_byte(sb, 48); // '0'
@@ -309,18 +567,18 @@ pub proc sb_push_u64(sb: &mut StrBuilder, v: u64): void {
         count += 1;
     }
 
-    sb_reserve(sb, sb.&.len + count);
+    sb_reserve(sb, sb.&.len + count + 1);
     while count > 0 {
         count -= 1;
-        sb_push_byte(sb, tmp[count]);
+        sb.&.items[sb.&.len] = tmp[count];
+        sb.&.len += 1;
     }
+    sb.&.items[sb.&.len] = 0;
 }
 
-// Appends a signed 64-bit integer in base 10.
 pub proc sb_push_i64(sb: &mut StrBuilder, v: i64): void {
     if v < 0 {
         sb_push_byte(sb, 45); // '-'
-        // Safe for INT64_MIN without signed overflow.
         let mag: u64 = @cast(u64, - (v + 1)) + 1;
         sb_push_u64(sb, mag);
         return;
@@ -328,7 +586,29 @@ pub proc sb_push_i64(sb: &mut StrBuilder, v: i64): void {
     sb_push_u64(sb, @cast(u64, v));
 }
 
-// Appends a 64-bit float using C's `%g` formatting.
+pub proc sb_push_hex(sb: &mut StrBuilder, v: u64): void {
+    let digits: str = "0123456789abcdef";
+    if v == 0 {
+        sb_push_byte(sb, 48); // '0'
+        return;
+    }
+    mut tmp: [16]u8 = .{};
+    mut count: usize = 0;
+    mut n: u64 = v;
+    while n > 0 {
+        tmp[count] = digits[@cast(usize, n & 15)];
+        n = n >> 4;
+        count += 1;
+    }
+    sb_reserve(sb, sb.&.len + count + 1);
+    while count > 0 {
+        count -= 1;
+        sb.&.items[sb.&.len] = tmp[count];
+        sb.&.len += 1;
+    }
+    sb.&.items[sb.&.len] = 0;
+}
+
 pub proc sb_push_f64(sb: &mut StrBuilder, v: f64): void {
     mut buf: [64]char = .{};
     let written: c_int = snprintf(buf.ptr, buf.len, "%g", v);
@@ -343,47 +623,35 @@ pub proc sb_push_f64(sb: &mut StrBuilder, v: f64): void {
     sb_push_str(sb, @cast(str, bytes[0..len]));
 }
 
-// Appends `level * 4` spaces for codegen indentation.
 pub proc sb_push_indent(sb: &mut StrBuilder, level: u32): void {
-    let spaces: usize = @cast(usize, level) * 4;
-    if spaces == 0 {
-        return;
-    }
-    sb_reserve(sb, sb.&.len + spaces);
-    for 0..spaces -> _ {
-        sb.&.items[sb.&.len] = 32; // ' '
-        sb.&.len += 1;
-    }
+    sb_push_repeat(sb, 32, @cast(usize, level) * 4);
 }
 
-// Appends `s` with C string escapes (\n, \r, \t, \\, \").
-// Useful when emitting C string literals in a compiler backend.
+// Appends `s` with C string escapes (\n, \r, \t, \\, \", and octal control chars).
 pub proc sb_push_escaped_cstr(sb: &mut StrBuilder, s: str): void {
     for 0..s.len -> i {
         let b: u8 = s[i];
-        if b == 10 // '\n'
-        {
+        if b == 10 {
             sb_push_str(sb, "\\n");
-        } else if b == 13 // '\r'
-        {
+        } else if b == 13 {
             sb_push_str(sb, "\\r");
-        } else if b == 9 // '\t'
-        {
+        } else if b == 9 {
             sb_push_str(sb, "\\t");
-        } else if b == 92 // '\\'
-        {
+        } else if b == 92 {
             sb_push_str(sb, "\\\\");
-        } else if b == 34 // '"'
-        {
+        } else if b == 34 {
             sb_push_str(sb, "\\\"");
+        } else if b < 32 or b == 127 {
+            sb_push_byte(sb, 92); // '\\'
+            sb_push_byte(sb, 48 + ((b >> 6) & 7));
+            sb_push_byte(sb, 48 + ((b >> 3) & 7));
+            sb_push_byte(sb, 48 + (b & 7));
         } else {
             sb_push_byte(sb, b);
         }
     }
 }
 
-// Returns a borrowed `str` view of the builder's current bytes.
-// Valid until the next write, clear, or free on `sb`.
 pub proc sb_as_str(sb: &StrBuilder): str {
     if sb.&.len == 0 or sb.&.items == nullptr {
         return "";
@@ -391,12 +659,18 @@ pub proc sb_as_str(sb: &StrBuilder): str {
     return @cast(str, sb.&.items[0..sb.&.len]);
 }
 
-// Copies the builder's current bytes into `a` as an owned `str`.
+// O(1) borrowed NUL-terminated C-string view (no allocation).
+pub proc sb_as_cstr(sb: &StrBuilder): c_str {
+    if sb.&.items == nullptr {
+        return "";
+    }
+    return @cast(c_str, sb.&.items);
+}
+
 pub proc sb_to_str(sb: &StrBuilder, a: &mut mem.Arena): str {
     return clone(a, sb_as_str(sb));
 }
 
-// Copies the builder's current bytes into `a` as a null-terminated `c_str`.
 pub proc sb_to_cstr(sb: &StrBuilder, a: &mut mem.Arena): c_str {
     return to_cstr(a, sb_as_str(sb));
 }
