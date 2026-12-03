@@ -69,6 +69,7 @@ void diag_set_source(const char *path, const char *source)
         if (diag_files[i].source == source)
         {
             diag_files[i].path = safe_path;
+            diag_files[i].len  = strlen(source);
             return;
         }
     }
@@ -95,11 +96,13 @@ static bool find_span_source(
         return false;
     }
 
+    uptr loc_addr = (uptr)sp.loc;
+
     for (usize i = 0; i < diag_file_count; i++)
     {
         const char *s = diag_files[i].source;
         const char *e = s + diag_files[i].len;
-        if (sp.loc >= s && sp.loc <= e)
+        if (loc_addr >= (uptr)s && loc_addr <= (uptr)e)
         {
             *out_path = diag_files[i].path;
             *out_src  = s;
@@ -111,7 +114,7 @@ static bool find_span_source(
     if (diag_source != nullptr)
     {
         const char *e = diag_source + strlen(diag_source);
-        if (sp.loc >= diag_source && sp.loc <= e)
+        if (loc_addr >= (uptr)diag_source && loc_addr <= (uptr)e)
         {
             *out_path = diag_path;
             *out_src  = diag_source;
@@ -134,13 +137,16 @@ Span span_join(Span start, Span end)
     {
         return end;
     }
-    if (end.loc == nullptr || end.loc < start.loc)
+    if (end.loc == nullptr || (uptr)end.loc < (uptr)start.loc)
     {
         return start;
     }
 
-    u32 total = (u32)(end.loc - start.loc) + end.len;
-    return (Span){ .loc = start.loc, .len = total };
+    uptr start_lo = (uptr)start.loc;
+    uptr start_hi = start_lo + (uptr)start.len;
+    uptr end_hi   = (uptr)end.loc + (uptr)end.len;
+    uptr hi       = end_hi > start_hi ? end_hi : start_hi;
+    return (Span){ .loc = start.loc, .len = (u32)(hi - start_lo) };
 }
 
 static const char *stage_name(DiagStage stage)
@@ -198,8 +204,8 @@ static void print_rail_bar(u32 gutter_w, const char *dim, const char *reset)
 
 static bool has_valid_span(Span sp, const char *src, const char *src_end)
 {
-    return src != nullptr && sp.loc != nullptr && sp.loc >= src &&
-           sp.loc <= src_end;
+    return src != nullptr && sp.loc != nullptr && (uptr)sp.loc >= (uptr)src &&
+           (uptr)sp.loc <= (uptr)src_end;
 }
 
 static u32 locate_line(
@@ -339,26 +345,32 @@ static u32 byte_to_utf16_col(
     u32 col = 0;
     for (const char *p = line_start; p < target;)
     {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x80)
+        unsigned char c   = (unsigned char)*p;
+        usize         rem = (usize)(target - p);
+        if (c < 0x80U)
         {
             col += 1;
             p += 1;
         }
-        else if ((c & 0xE0) == 0xC0)
+        else if ((c & 0xE0U) == 0xC0U && rem >= 2)
         {
             col += 1;
             p += 2;
         }
-        else if ((c & 0xF0) == 0xE0)
+        else if ((c & 0xF0U) == 0xE0U && rem >= 3)
         {
             col += 1;
             p += 3;
         }
-        else
+        else if ((c & 0xF8U) == 0xF0U && rem >= 4)
         {
             col += 2;
             p += 4;
+        }
+        else
+        {
+            col += 1;
+            p += 1;
         }
     }
     return col;
@@ -746,24 +758,33 @@ SpanLoc diag_locate_span(Span sp)
         return (SpanLoc){};
     }
 
-    const char *ls = nullptr;
-    const char *le = nullptr;
-    u32         ln = locate_line(src, sp.loc, &ls, &le);
-    u32         c0 = byte_to_utf16_col(ls, le, sp.loc);
-    const char *ep = sp.loc + sp.len;
-    if (ep > le)
+    const char *ls      = nullptr;
+    const char *le      = nullptr;
+    u32         ln      = locate_line(src, sp.loc, &ls, &le);
+    u32         c0      = byte_to_utf16_col(ls, le, sp.loc);
+    usize       max_len = (usize)(src_end - sp.loc);
+    usize       eff_len = (usize)sp.len <= max_len ? (usize)sp.len : max_len;
+    const char *ep      = sp.loc + eff_len;
+
+    const char *els    = nullptr;
+    const char *ele    = nullptr;
+    u32         end_ln = locate_line(src, ep, &els, &ele);
+    u32         c1     = byte_to_utf16_col(els, ele, ep);
+
+    u32 l0 = ln > 0 ? ln - 1 : 0;
+    u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
+    if (l1 == l0 && c1 <= c0)
     {
-        ep = le;
+        c1 = c0 + 1;
     }
-    u32 c1 = byte_to_utf16_col(ls, le, ep);
 
     return (SpanLoc){
         .ok       = true,
         .path     = path != nullptr ? path : "<input>",
-        .line     = ln > 0 ? ln - 1 : 0,
+        .line     = l0,
         .col      = c0,
-        .end_line = ln > 0 ? ln - 1 : 0,
-        .end_col  = c1 > c0 ? c1 : c0 + 1,
+        .end_line = l1,
+        .end_col  = c1,
     };
 }
 
@@ -894,20 +915,31 @@ NORETURN void diag_emit(const Diag *diag)
 
             if (pri_ok && src != nullptr)
             {
-                const char *ls    = nullptr;
-                const char *le    = nullptr;
-                u32         ln    = locate_line(src, active_pri.loc, &ls, &le);
-                u32         c0    = byte_to_utf16_col(ls, le, active_pri.loc);
-                const char *end_p = active_pri.loc + active_pri.len;
-                if (end_p > le)
+                const char *ls = nullptr;
+                const char *le = nullptr;
+                u32         ln = locate_line(src, active_pri.loc, &ls, &le);
+                u32         c0 = byte_to_utf16_col(ls, le, active_pri.loc);
+                usize       max_len = (usize)(src_end - active_pri.loc);
+                usize       eff_len = (usize)active_pri.len <= max_len
+                                          ? (usize)active_pri.len
+                                          : max_len;
+                const char *end_p   = active_pri.loc + eff_len;
+
+                const char *els    = nullptr;
+                const char *ele    = nullptr;
+                u32         end_ln = locate_line(src, end_p, &els, &ele);
+                u32         c1     = byte_to_utf16_col(els, ele, end_p);
+
+                u32 l0 = ln > 0 ? ln - 1 : 0;
+                u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
+                if (l1 == l0 && c1 <= c0)
                 {
-                    end_p = le;
+                    c1 = c0 + 1;
                 }
-                u32 c1        = byte_to_utf16_col(ls, le, end_p);
-                cap->line     = ln > 0 ? ln - 1 : 0;
+                cap->line     = l0;
                 cap->col      = c0;
-                cap->end_line = cap->line;
-                cap->end_col  = c1 > c0 ? c1 : c0 + 1;
+                cap->end_line = l1;
+                cap->end_col  = c1;
             }
 
             if (diag->fix_text != nullptr && diag->fix_text[0] != '\0')

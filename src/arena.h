@@ -91,7 +91,31 @@ arena_alloc_aligned(Arena *arena, usize size, usize align)
         abort();
     }
 
-    usize aligned = align_up(arena->offset, align);
+    if (size == 0)
+    {
+        return arena->buf != nullptr ? (void *)(arena->buf + arena->offset)
+                                     : nullptr;
+    }
+
+    if (arena->buf == nullptr)
+    {
+        (void)fprintf(
+            stderr,
+            "Arena OOM: null backing buffer (requested %zu bytes)\n",
+            size
+        );
+        abort();
+    }
+
+    uptr base         = (uptr)arena->buf + arena->offset;
+    uptr aligned_addr = align_up(base, align);
+    if (aligned_addr < base)
+    {
+        (void)fprintf(stderr, "Arena error: alignment overflow\n");
+        abort();
+    }
+
+    usize aligned = (usize)(aligned_addr - (uptr)arena->buf);
     if (size > arena->cap || aligned > arena->cap - size)
     {
         (void)fprintf(
@@ -108,12 +132,28 @@ arena_alloc_aligned(Arena *arena, usize size, usize align)
     arena->prev_offset = aligned;
     arena->offset      = aligned + size;
 
-    if (size > 0)
-    {
-        memset(ptr, 0, size);
-    }
-
+    memset(ptr, 0, size);
     return ptr;
+}
+
+NODISCARD static inline void *arena_alloc_array_aligned(
+    Arena *arena,
+    usize  elem_size,
+    usize  count,
+    usize  align
+)
+{
+    if (elem_size > 0 && count > USIZE_MAX_VAL / elem_size)
+    {
+        (void)fprintf(
+            stderr,
+            "Arena error: array allocation overflow (%zu * %zu)\n",
+            count,
+            elem_size
+        );
+        abort();
+    }
+    return arena_alloc_aligned(arena, elem_size * count, align);
 }
 
 NODISCARD static inline void *arena_alloc(Arena *arena, usize size)
@@ -224,8 +264,9 @@ static inline void arena_temp_end(ArenaTemp temp)
     ((Type *)arena_alloc_aligned((arena), sizeof(Type), alignof(Type)))
 
 #define arena_push_array(arena, Type, count) \
-    ((Type *)arena_alloc_aligned( \
+    ((Type *)arena_alloc_array_aligned( \
         (arena), \
-        sizeof(Type) * (usize)(count), \
+        sizeof(Type), \
+        (usize)(count), \
         alignof(Type) \
     ))

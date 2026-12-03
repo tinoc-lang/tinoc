@@ -55,8 +55,14 @@ NODISCARD static inline void *vec_grow_impl(
         );
     }
 
+    if (new_bytes == 0)
+    {
+        free(old_ptr);
+        return nullptr;
+    }
+
     void *new_ptr = realloc(old_ptr, new_bytes);
-    if (new_ptr == nullptr && new_bytes > 0)
+    if (new_ptr == nullptr)
     {
         (void)fprintf(
             stderr,
@@ -117,8 +123,17 @@ NODISCARD static inline void *vec_grow_impl(
     do \
     { \
         typeof(v_ptr) vec_rsz_v_   = (v_ptr); \
+        usize         vec_rsz_old_ = vec_rsz_v_->len; \
         usize         vec_rsz_len_ = (usize)(new_len); \
         vec_reserve(vec_rsz_v_, (arena), vec_rsz_len_); \
+        if (vec_rsz_len_ > vec_rsz_old_) \
+        { \
+            memset( \
+                vec_rsz_v_->items + vec_rsz_old_, \
+                0, \
+                (vec_rsz_len_ - vec_rsz_old_) * sizeof(*vec_rsz_v_->items) \
+            ); \
+        } \
         vec_rsz_v_->len = vec_rsz_len_; \
     } while (0)
 
@@ -147,6 +162,11 @@ NODISCARD static inline void *vec_grow_impl(
         typeof(v_ptr) vec_push_v_ = (v_ptr); \
         if (vec_push_v_->len >= vec_push_v_->cap) \
         { \
+            if (vec_push_v_->cap > USIZE_MAX_VAL / 2) \
+            { \
+                (void)fprintf(stderr, "Vec error: capacity overflow\n"); \
+                abort(); \
+            } \
             usize vec_push_cap_ = vec_push_v_->cap == 0 \
                                       ? VEC_INITIAL_CAP \
                                       : vec_push_v_->cap * 2; \
@@ -183,7 +203,11 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_pop(v_ptr) \
     do \
     { \
-        (v_ptr)->len--; \
+        typeof(v_ptr) vec_pop_v_ = (v_ptr); \
+        if (vec_pop_v_->len > 0) \
+        { \
+            vec_pop_v_->len--; \
+        } \
     } while (0)
 
 #define vec_swap_remove(v_ptr, idx) \
@@ -191,11 +215,14 @@ NODISCARD static inline void *vec_grow_impl(
     { \
         typeof(v_ptr) vec_swp_v_   = (v_ptr); \
         usize         vec_swp_idx_ = (usize)(idx); \
-        vec_swp_v_->len--; \
-        if (vec_swp_idx_ != vec_swp_v_->len) \
+        if (vec_swp_idx_ < vec_swp_v_->len) \
         { \
-            vec_swp_v_->items[vec_swp_idx_] = \
-                vec_swp_v_->items[vec_swp_v_->len]; \
+            vec_swp_v_->len--; \
+            if (vec_swp_idx_ != vec_swp_v_->len) \
+            { \
+                vec_swp_v_->items[vec_swp_idx_] = \
+                    vec_swp_v_->items[vec_swp_v_->len]; \
+            } \
         } \
     } while (0)
 
@@ -204,14 +231,17 @@ NODISCARD static inline void *vec_grow_impl(
     { \
         typeof(v_ptr) vec_ord_v_   = (v_ptr); \
         usize         vec_ord_idx_ = (usize)(idx); \
-        usize         vec_ord_rem_ = vec_ord_v_->len - vec_ord_idx_ - 1; \
-        if (vec_ord_rem_ > 0) \
+        if (vec_ord_idx_ < vec_ord_v_->len) \
         { \
-            memmove( \
-                vec_ord_v_->items + vec_ord_idx_, \
-                vec_ord_v_->items + vec_ord_idx_ + 1, \
-                vec_ord_rem_ * sizeof(*vec_ord_v_->items) \
-            ); \
+            usize vec_ord_rem_ = vec_ord_v_->len - vec_ord_idx_ - 1; \
+            if (vec_ord_rem_ > 0) \
+            { \
+                memmove( \
+                    vec_ord_v_->items + vec_ord_idx_, \
+                    vec_ord_v_->items + vec_ord_idx_ + 1, \
+                    vec_ord_rem_ * sizeof(*vec_ord_v_->items) \
+                ); \
+            } \
+            vec_ord_v_->len--; \
         } \
-        vec_ord_v_->len--; \
     } while (0)
