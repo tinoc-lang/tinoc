@@ -45,6 +45,7 @@ typedef enum
     TY_ENUM,      // User-defined integer-backed enum
     TY_ERR_UNION, // Error union: E!T or E!void (err_ty = E, base = T)
     TY_FN,        // Non-capturing C function pointer: proc(...): R
+    TY_VA_LIST,   // C23 <stdarg.h> va_list
     TY_C_RAW,     // Untyped C expression from `extern import`
 
     TY_ERROR, // Error recovery
@@ -136,6 +137,7 @@ extern Type ty_f64;
 extern Type ty_str;
 extern Type ty_cstr;
 extern Type ty_null;
+extern Type ty_va_list;
 extern Type ty_c_raw;
 extern Type ty_error;
 

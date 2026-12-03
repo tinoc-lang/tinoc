@@ -3,28 +3,31 @@
 #include "type.h"
 #endif
 
+#include <stdarg.h>
+
 // === singleton definitions ===
 
-Type ty_void  = { .kind = TY_VOID };
-Type ty_bool  = { .kind = TY_BOOL };
-Type ty_char  = { .kind = TY_CHAR };
-Type ty_i8    = { .kind = TY_I8 };
-Type ty_i16   = { .kind = TY_I16 };
-Type ty_i32   = { .kind = TY_I32 };
-Type ty_i64   = { .kind = TY_I64 };
-Type ty_isize = { .kind = TY_ISIZE };
-Type ty_u8    = { .kind = TY_U8 };
-Type ty_u16   = { .kind = TY_U16 };
-Type ty_u32   = { .kind = TY_U32 };
-Type ty_u64   = { .kind = TY_U64 };
-Type ty_usize = { .kind = TY_USIZE };
-Type ty_f32   = { .kind = TY_F32 };
-Type ty_f64   = { .kind = TY_F64 };
-Type ty_str   = { .kind = TY_STR };
-Type ty_cstr  = { .kind = TY_CSTR };
-Type ty_null  = { .kind = TY_NULL };
-Type ty_c_raw = { .kind = TY_C_RAW };
-Type ty_error = { .kind = TY_ERROR };
+Type ty_void    = { .kind = TY_VOID };
+Type ty_bool    = { .kind = TY_BOOL };
+Type ty_char    = { .kind = TY_CHAR };
+Type ty_i8      = { .kind = TY_I8 };
+Type ty_i16     = { .kind = TY_I16 };
+Type ty_i32     = { .kind = TY_I32 };
+Type ty_i64     = { .kind = TY_I64 };
+Type ty_isize   = { .kind = TY_ISIZE };
+Type ty_u8      = { .kind = TY_U8 };
+Type ty_u16     = { .kind = TY_U16 };
+Type ty_u32     = { .kind = TY_U32 };
+Type ty_u64     = { .kind = TY_U64 };
+Type ty_usize   = { .kind = TY_USIZE };
+Type ty_f32     = { .kind = TY_F32 };
+Type ty_f64     = { .kind = TY_F64 };
+Type ty_str     = { .kind = TY_STR };
+Type ty_cstr    = { .kind = TY_CSTR };
+Type ty_null    = { .kind = TY_NULL };
+Type ty_va_list = { .kind = TY_VA_LIST };
+Type ty_c_raw   = { .kind = TY_C_RAW };
+Type ty_error   = { .kind = TY_ERROR };
 
 usize ty_size(const Type *ty)
 {
@@ -87,6 +90,8 @@ usize ty_size(const Type *ty)
         case TY_STR:
         case TY_SLICE:
             return sizeof(void *) + sizeof(usize);
+        case TY_VA_LIST:
+            return sizeof(va_list);
         case TY_STRUCT:
             {
                 if (ty->is_opaque)
@@ -185,6 +190,8 @@ usize ty_align(const Type *ty)
         case TY_SLICE:
             return alignof(void *) > alignof(usize) ? alignof(void *)
                                                     : alignof(usize);
+        case TY_VA_LIST:
+            return alignof(va_list);
         case TY_ENUM:
             return ty_align(ty->base);
         case TY_ERR_UNION:
@@ -272,6 +279,8 @@ Type *ty_from_kind(TypeKind kind)
             return &ty_cstr;
         case TY_NULL:
             return &ty_null;
+        case TY_VA_LIST:
+            return &ty_va_list;
         default:
             return nullptr;
     }
@@ -322,6 +331,8 @@ const char *ty_name(const Type *ty)
             return "c_str";
         case TY_NULL:
             return "nullptr";
+        case TY_VA_LIST:
+            return "va_list";
         case TY_PTR:
         case TY_MPTR:
         case TY_REF:
@@ -621,6 +632,10 @@ Type *ty_from_name(Str name)
     if (str_eq_cstr(name, "c_str"))
     {
         return &ty_cstr;
+    }
+    if (str_eq_cstr(name, "va_list"))
+    {
+        return &ty_va_list;
     }
 
     return nullptr;

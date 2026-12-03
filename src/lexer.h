@@ -25,6 +25,7 @@ struct Token
     i64         val;  // Integer or character value
     double      fval; // Floating-point value (TK_FLOAT)
     Str         str;  // Decoded string value (TK_STR)
+    Str         doc;  // Attached `///` doc comments immediately preceding token
     const char *loc;  // Token location in source
     int         len;  // Token length in source
 };

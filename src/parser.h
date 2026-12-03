@@ -142,6 +142,10 @@ typedef enum
     BLT_ABS,        // @abs(x)
     BLT_ASSERT,     // @assert(cond)
     BLT_ERROR_NAME, // @error_name(err_val) -> str
+    BLT_VA_START,   // @va_start(&mut ap)
+    BLT_VA_ARG,     // @va_arg(T, &mut ap) -> T
+    BLT_VA_END,     // @va_end(&mut ap)
+    BLT_VA_COPY,    // @va_copy(&mut dst, &mut src)
 } BuiltinKind;
 
 // === Tags / Attributes ===
@@ -187,6 +191,7 @@ struct Node
     i64       val;    // Value if kind == ND_NUM or ND_CHAR
     double    fval;   // Value if kind == ND_FLOAT
     Str       str;    // Value if kind == ND_STR
+    Str       doc;    // Optional `///` doc comment (top-level globals)
     Str       name;   // Identifier / field / range capture name
     Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
     TypeExpr *type_expr; // Explicit type annotation or builtin type argument
@@ -230,6 +235,7 @@ struct Proc
     bool       is_variadic;      // true if parameter list ends with `...`
     bool       is_extern;        // true if `extern proc`
     bool       is_header_extern; // true if inside `extern <hdr> { ... }`
+    Str        doc;              // Optional `///` doc comment
     Str        name;             // Procedure name
     Str        c_name;           // Emitted C23 symbol name (filled by sema)
     Param     *params;           // Parameter list
@@ -245,6 +251,7 @@ struct FieldDecl
 {
     FieldDecl *next;
     Visibility vis;
+    Str        doc;
     Str        name;
     TypeExpr  *type_expr;
     Span       span;
@@ -260,6 +267,7 @@ struct StructDecl
     bool        is_union;         // true for `union Name { ... }`
     bool        is_opaque;        // true for `struct Name;`
     bool        is_header_extern; // true if inside `extern <hdr> { ... }`
+    Str         doc;
     Str         name;
     FieldDecl  *fields;
     Type       *ty; // Resolved TY_STRUCT / TY_UNION (filled by sema)
@@ -271,6 +279,7 @@ typedef struct VariantDecl VariantDecl;
 struct VariantDecl
 {
     VariantDecl *next;
+    Str          doc;
     Str          name;
     Node        *init; // Optional explicit integer value expression
     Span         span;
@@ -284,6 +293,7 @@ struct EnumDecl
     Tag       *tags;
     Visibility vis;
     bool       is_error; // true for `enum Name : error { ... }`
+    Str        doc;
     Str        name;
     TypeExpr  *backing_type; // Optional explicit integer type (nullptr -> i32)
     VariantDecl *variants;
@@ -298,6 +308,7 @@ struct TypeAliasDecl
     TypeAliasDecl *next;
     Tag           *tags;
     Visibility     vis;
+    Str            doc;
     Str            name;
     TypeExpr      *target;
     Span           span;

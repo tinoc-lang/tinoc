@@ -475,23 +475,67 @@ new_token(Arena *arena, TokenKind kind, const char *start, const char *end)
 
 Token *lexme(Arena *arena, const char *p)
 {
-    Token  head = {};
-    Token *cur  = &head;
+    Token      head      = {};
+    Token     *cur       = &head;
+    StrBuilder doc_sb    = sb_init(arena);
+    bool       has_doc   = false;
+    u32        nl_streak = 0;
 
     while (*p != '\0')
     {
         if (isspace((unsigned char)*p))
         {
+            if (*p == '\n')
+            {
+                nl_streak++;
+                if (nl_streak >= 2 && has_doc)
+                {
+                    sb_clear(&doc_sb);
+                    has_doc = false;
+                }
+            }
             p++;
             continue;
         }
 
         if (p[0] == '/' && p[1] == '/')
         {
-            p += 2;
-            while (*p != '\0' && *p != '\n')
+            if (p[2] == '/' && p[3] != '/')
             {
-                p++;
+                p += 3;
+                if (*p == ' ')
+                {
+                    p++;
+                }
+                const char *line_start = p;
+                while (*p != '\0' && *p != '\n')
+                {
+                    p++;
+                }
+                const char *line_end = p;
+                while (line_end > line_start && line_end[-1] == '\r')
+                {
+                    line_end--;
+                }
+                if (has_doc)
+                {
+                    sb_append_char(&doc_sb, '\n');
+                }
+                sb_append_bytes(
+                    &doc_sb,
+                    line_start,
+                    (usize)(line_end - line_start)
+                );
+                has_doc   = true;
+                nl_streak = 0;
+            }
+            else
+            {
+                p += 2;
+                while (*p != '\0' && *p != '\n')
+                {
+                    p++;
+                }
             }
             continue;
         }
@@ -518,6 +562,15 @@ Token *lexme(Arena *arena, const char *p)
             continue;
         }
 
+        Str pending_doc = STR_EMPTY;
+        if (has_doc)
+        {
+            pending_doc = sb_to_str(&doc_sb, arena);
+            sb_clear(&doc_sb);
+            has_doc = false;
+        }
+        nl_streak = 0;
+
         if (isdigit((unsigned char)*p))
         {
             const char *start = p;
@@ -533,6 +586,7 @@ Token *lexme(Arena *arena, const char *p)
                 cur = cur->next = new_token(arena, TK_NUM, start, p);
                 cur->val        = val;
             }
+            cur->doc = pending_doc;
             continue;
         }
 
@@ -567,6 +621,7 @@ Token *lexme(Arena *arena, const char *p)
 
             cur = cur->next = new_token(arena, TK_CHAR, start, p);
             cur->val        = (unsigned char)ch;
+            cur->doc        = pending_doc;
             continue;
         }
 
@@ -607,6 +662,7 @@ Token *lexme(Arena *arena, const char *p)
 
             cur = cur->next = new_token(arena, TK_STR, start, p);
             cur->str        = sb_as_str(&sb);
+            cur->doc        = pending_doc;
             continue;
         }
 
@@ -623,6 +679,7 @@ Token *lexme(Arena *arena, const char *p)
             {
                 cur->kind = TK_KEYWORD;
             }
+            cur->doc = pending_doc;
             continue;
         }
 
@@ -630,6 +687,7 @@ Token *lexme(Arena *arena, const char *p)
         if (punct_len > 0)
         {
             cur = cur->next = new_token(arena, TK_PUNCT, p, p + punct_len);
+            cur->doc        = pending_doc;
             p += punct_len;
             continue;
         }

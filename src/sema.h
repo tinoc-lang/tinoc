@@ -34,6 +34,7 @@ struct LspEntry
     Str        name;
     Str        owner;
     Str        hover;
+    Str        doc;
     Str        path;
     u32        line;
     u32        col;

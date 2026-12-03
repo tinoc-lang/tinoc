@@ -98,7 +98,8 @@ static bool is_primitive_type_tok(const Token *t)
            equal(t, "c_uint") || equal(t, "c_short") || equal(t, "c_ushort") ||
            equal(t, "c_long") || equal(t, "c_ulong") ||
            equal(t, "c_longlong") || equal(t, "c_ulonglong") ||
-           equal(t, "c_char") || equal(t, "c_schar") || equal(t, "c_uchar");
+           equal(t, "c_char") || equal(t, "c_schar") || equal(t, "c_uchar") ||
+           equal(t, "va_list");
 }
 
 static void fmt_newline(Fmt *f)

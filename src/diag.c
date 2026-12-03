@@ -22,12 +22,22 @@ enum
     MAX_DIAG_FILES = 256,
 };
 
-static const char  *diag_path                  = "<input>";
-static const char  *diag_source                = nullptr;
-static DiagFile     diag_files[MAX_DIAG_FILES] = {};
-static usize        diag_file_count            = 0;
-static jmp_buf     *diag_trap_env              = nullptr;
-static DiagCapture *diag_trap_out              = nullptr;
+static const char *diag_path                  = "<input>";
+static const char *diag_source                = nullptr;
+static DiagFile    diag_files[MAX_DIAG_FILES] = {};
+static usize       diag_file_count            = 0;
+
+enum
+{
+    MAX_RECOVER_DEPTH = 64,
+};
+
+static jmp_buf     *diag_trap_env                         = nullptr;
+static DiagCapture *diag_trap_out                         = nullptr;
+static DiagList    *diag_collect_out                      = nullptr;
+static usize        diag_err_count                        = 0;
+static jmp_buf     *diag_recover_stack[MAX_RECOVER_DEPTH] = {};
+static usize        diag_recover_depth                    = 0;
 
 void diag_reset_files(void)
 {
@@ -50,6 +60,53 @@ void diag_trap_end(void)
 {
     diag_trap_env = nullptr;
     diag_trap_out = nullptr;
+}
+
+void diag_collect_begin(DiagList *out)
+{
+    diag_collect_out = out;
+    if (out != nullptr)
+    {
+        *out = (DiagList){};
+    }
+}
+
+void diag_collect_end(void)
+{
+    diag_collect_out = nullptr;
+}
+
+bool diag_is_collecting(void)
+{
+    return diag_collect_out != nullptr;
+}
+
+usize diag_error_count_get(void)
+{
+    return diag_err_count;
+}
+
+void diag_error_count_reset(void)
+{
+    diag_err_count = 0;
+}
+
+bool diag_recover_push(jmp_buf *env)
+{
+    if (diag_recover_depth >= MAX_RECOVER_DEPTH)
+    {
+        return false;
+    }
+    diag_recover_stack[diag_recover_depth++] = env;
+    return true;
+}
+
+void diag_recover_pop(void)
+{
+    if (diag_recover_depth > 0)
+    {
+        diag_recover_depth--;
+    }
 }
 
 void diag_set_source(const char *path, const char *source)
@@ -788,183 +845,223 @@ SpanLoc diag_locate_span(Span sp)
     };
 }
 
+static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
+{
+    *cap = (DiagCapture){
+        .has_error = true,
+        .stage     = diag->stage,
+    };
+
+    const char *title = "compilation failed";
+    if (diag->title != nullptr && diag->title[0] != '\0')
+    {
+        title = diag->title;
+    }
+    else if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
+    {
+        title = diag->primary_msg;
+    }
+
+    usize pos = 0;
+    int   n   = snprintf(
+        cap->message,
+        sizeof(cap->message),
+        "[%s] %s",
+        stage_name(diag->stage),
+        title
+    );
+    if (n > 0)
+    {
+        pos = (usize)n < sizeof(cap->message) ? (usize)n
+                                              : sizeof(cap->message) - 1;
+    }
+    if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0' &&
+        strcmp(title, diag->primary_msg) != 0 && pos + 4 < sizeof(cap->message))
+    {
+        n = snprintf(
+            cap->message + pos,
+            sizeof(cap->message) - pos,
+            ": %s",
+            diag->primary_msg
+        );
+        if (n > 0)
+        {
+            pos += (usize)n;
+            if (pos >= sizeof(cap->message))
+            {
+                pos = sizeof(cap->message) - 1;
+            }
+        }
+    }
+    if (diag->found != nullptr && diag->found[0] != '\0' &&
+        pos + 16 < sizeof(cap->message))
+    {
+        n = snprintf(
+            cap->message + pos,
+            sizeof(cap->message) - pos,
+            "\nfound: %s",
+            diag->found
+        );
+        if (n > 0)
+        {
+            pos += (usize)n;
+            if (pos >= sizeof(cap->message))
+            {
+                pos = sizeof(cap->message) - 1;
+            }
+        }
+    }
+    if (diag->expected != nullptr && diag->expected[0] != '\0' &&
+        pos + 16 < sizeof(cap->message))
+    {
+        n = snprintf(
+            cap->message + pos,
+            sizeof(cap->message) - pos,
+            "\nexpected: %s",
+            diag->expected
+        );
+        if (n > 0)
+        {
+            pos += (usize)n;
+            if (pos >= sizeof(cap->message))
+            {
+                pos = sizeof(cap->message) - 1;
+            }
+        }
+    }
+    if (diag->help != nullptr && diag->help[0] != '\0' &&
+        pos + 16 < sizeof(cap->message))
+    {
+        (void)snprintf(
+            cap->message + pos,
+            sizeof(cap->message) - pos,
+            "\nhelp: %s",
+            diag->help
+        );
+    }
+
+    const char *active_path = diag_path;
+    const char *src         = nullptr;
+    const char *src_end     = nullptr;
+    bool pri_ok = find_span_source(diag->primary, &active_path, &src, &src_end);
+    Span active_pri = diag->primary;
+    if (!pri_ok && diag->secondary.len > 0)
+    {
+        pri_ok =
+            find_span_source(diag->secondary, &active_path, &src, &src_end);
+        active_pri = diag->secondary;
+    }
+
+    if (active_path != nullptr)
+    {
+        (void)snprintf(cap->path, sizeof(cap->path), "%s", active_path);
+    }
+
+    if (pri_ok && src != nullptr)
+    {
+        const char *ls      = nullptr;
+        const char *le      = nullptr;
+        u32         ln      = locate_line(src, active_pri.loc, &ls, &le);
+        u32         c0      = byte_to_utf16_col(ls, le, active_pri.loc);
+        usize       max_len = (usize)(src_end - active_pri.loc);
+        usize       eff_len =
+            (usize)active_pri.len <= max_len ? (usize)active_pri.len : max_len;
+        const char *end_p = active_pri.loc + eff_len;
+
+        const char *els    = nullptr;
+        const char *ele    = nullptr;
+        u32         end_ln = locate_line(src, end_p, &els, &ele);
+        u32         c1     = byte_to_utf16_col(els, ele, end_p);
+
+        u32 l0 = ln > 0 ? ln - 1 : 0;
+        u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
+        if (l1 == l0 && c1 <= c0)
+        {
+            c1 = c0 + 1;
+        }
+        cap->line     = l0;
+        cap->col      = c0;
+        cap->end_line = l1;
+        cap->end_col  = c1;
+    }
+
+    if (diag->fix_text != nullptr && diag->fix_text[0] != '\0')
+    {
+        cap->has_fix  = true;
+        cap->fix_line = cap->line;
+        if (diag->fix_line > 0)
+        {
+            cap->fix_line = diag->fix_line - 1;
+        }
+        else if (diag->fix_span.len > 0)
+        {
+            SpanLoc floc = diag_locate_span(diag->fix_span);
+            if (floc.ok)
+            {
+                cap->fix_line = floc.line;
+            }
+        }
+        (
+            void
+        )snprintf(cap->fix_text, sizeof(cap->fix_text), "%s", diag->fix_text);
+    }
+}
+
+static void diag_record_in_list(const Diag *diag)
+{
+    if (diag_collect_out == nullptr)
+    {
+        return;
+    }
+    DiagCapture cap = {};
+    diag_fill_capture(diag, &cap);
+    for (usize i = 0; i < diag_collect_out->count; i++)
+    {
+        const DiagCapture *prev = &diag_collect_out->items[i];
+        if (prev->line == cap.line && prev->col == cap.col &&
+            strcmp(prev->path, cap.path) == 0 &&
+            strcmp(prev->message, cap.message) == 0)
+        {
+            return;
+        }
+    }
+    if (diag_collect_out->count < MAX_DIAG_CAPTURES)
+    {
+        diag_collect_out->items[diag_collect_out->count++] = cap;
+    }
+    else
+    {
+        diag_collect_out->truncated = true;
+    }
+}
+
 NORETURN void diag_emit(const Diag *diag)
 {
+    diag_err_count++;
+
+    if (diag_collect_out != nullptr)
+    {
+        diag_record_in_list(diag);
+        if (diag_recover_depth > 0)
+        {
+            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
+            longjmp(*renv, 1);
+        }
+        if (diag_trap_env != nullptr)
+        {
+            jmp_buf *env  = diag_trap_env;
+            diag_trap_env = nullptr;
+            diag_trap_out = nullptr;
+            longjmp(*env, 1);
+        }
+        exit(1);
+    }
+
     if (diag_trap_env != nullptr)
     {
         if (diag_trap_out != nullptr)
         {
-            DiagCapture *cap = diag_trap_out;
-            *cap             = (DiagCapture){
-                            .has_error = true,
-                            .stage     = diag->stage,
-            };
-
-            const char *title = "compilation failed";
-            if (diag->title != nullptr && diag->title[0] != '\0')
-            {
-                title = diag->title;
-            }
-            else if (diag->primary_msg != nullptr &&
-                     diag->primary_msg[0] != '\0')
-            {
-                title = diag->primary_msg;
-            }
-
-            usize pos = 0;
-            int   n   = snprintf(
-                cap->message,
-                sizeof(cap->message),
-                "[%s] %s",
-                stage_name(diag->stage),
-                title
-            );
-            if (n > 0)
-            {
-                pos = (usize)n < sizeof(cap->message)
-                          ? (usize)n
-                          : sizeof(cap->message) - 1;
-            }
-            if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0' &&
-                strcmp(title, diag->primary_msg) != 0 &&
-                pos + 4 < sizeof(cap->message))
-            {
-                n = snprintf(
-                    cap->message + pos,
-                    sizeof(cap->message) - pos,
-                    ": %s",
-                    diag->primary_msg
-                );
-                if (n > 0)
-                {
-                    pos += (usize)n;
-                    if (pos >= sizeof(cap->message))
-                    {
-                        pos = sizeof(cap->message) - 1;
-                    }
-                }
-            }
-            if (diag->found != nullptr && diag->found[0] != '\0' &&
-                pos + 16 < sizeof(cap->message))
-            {
-                n = snprintf(
-                    cap->message + pos,
-                    sizeof(cap->message) - pos,
-                    "\nfound: %s",
-                    diag->found
-                );
-                if (n > 0)
-                {
-                    pos += (usize)n;
-                    if (pos >= sizeof(cap->message))
-                    {
-                        pos = sizeof(cap->message) - 1;
-                    }
-                }
-            }
-            if (diag->expected != nullptr && diag->expected[0] != '\0' &&
-                pos + 16 < sizeof(cap->message))
-            {
-                n = snprintf(
-                    cap->message + pos,
-                    sizeof(cap->message) - pos,
-                    "\nexpected: %s",
-                    diag->expected
-                );
-                if (n > 0)
-                {
-                    pos += (usize)n;
-                    if (pos >= sizeof(cap->message))
-                    {
-                        pos = sizeof(cap->message) - 1;
-                    }
-                }
-            }
-            if (diag->help != nullptr && diag->help[0] != '\0' &&
-                pos + 16 < sizeof(cap->message))
-            {
-                (void)snprintf(
-                    cap->message + pos,
-                    sizeof(cap->message) - pos,
-                    "\nhelp: %s",
-                    diag->help
-                );
-            }
-
-            const char *active_path = diag_path;
-            const char *src         = nullptr;
-            const char *src_end     = nullptr;
-            bool        pri_ok =
-                find_span_source(diag->primary, &active_path, &src, &src_end);
-            Span active_pri = diag->primary;
-            if (!pri_ok && diag->secondary.len > 0)
-            {
-                pri_ok = find_span_source(
-                    diag->secondary,
-                    &active_path,
-                    &src,
-                    &src_end
-                );
-                active_pri = diag->secondary;
-            }
-
-            if (active_path != nullptr)
-            {
-                (void)snprintf(cap->path, sizeof(cap->path), "%s", active_path);
-            }
-
-            if (pri_ok && src != nullptr)
-            {
-                const char *ls = nullptr;
-                const char *le = nullptr;
-                u32         ln = locate_line(src, active_pri.loc, &ls, &le);
-                u32         c0 = byte_to_utf16_col(ls, le, active_pri.loc);
-                usize       max_len = (usize)(src_end - active_pri.loc);
-                usize       eff_len = (usize)active_pri.len <= max_len
-                                          ? (usize)active_pri.len
-                                          : max_len;
-                const char *end_p   = active_pri.loc + eff_len;
-
-                const char *els    = nullptr;
-                const char *ele    = nullptr;
-                u32         end_ln = locate_line(src, end_p, &els, &ele);
-                u32         c1     = byte_to_utf16_col(els, ele, end_p);
-
-                u32 l0 = ln > 0 ? ln - 1 : 0;
-                u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
-                if (l1 == l0 && c1 <= c0)
-                {
-                    c1 = c0 + 1;
-                }
-                cap->line     = l0;
-                cap->col      = c0;
-                cap->end_line = l1;
-                cap->end_col  = c1;
-            }
-
-            if (diag->fix_text != nullptr && diag->fix_text[0] != '\0')
-            {
-                cap->has_fix  = true;
-                cap->fix_line = cap->line;
-                if (diag->fix_line > 0)
-                {
-                    cap->fix_line = diag->fix_line - 1;
-                }
-                else if (diag->fix_span.len > 0)
-                {
-                    SpanLoc floc = diag_locate_span(diag->fix_span);
-                    if (floc.ok)
-                    {
-                        cap->fix_line = floc.line;
-                    }
-                }
-                (void)snprintf(
-                    cap->fix_text,
-                    sizeof(cap->fix_text),
-                    "%s",
-                    diag->fix_text
-                );
-            }
+            diag_fill_capture(diag, diag_trap_out);
         }
 
         jmp_buf *env  = diag_trap_env;
@@ -1025,6 +1122,11 @@ NORETURN void diag_emit(const Diag *diag)
     if (!pri_ok && !sec_ok)
     {
         render_footer(diag, 1, 1, bold, red, green, yellow, cyan, dim, reset);
+        if (diag_recover_depth > 0)
+        {
+            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
+            longjmp(*renv, 1);
+        }
         exit(1);
     }
 
@@ -1157,6 +1259,11 @@ NORETURN void diag_emit(const Diag *diag)
         dim,
         reset
     );
+    if (diag_recover_depth > 0)
+    {
+        jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
+        longjmp(*renv, 1);
+    }
     exit(1);
 }
 

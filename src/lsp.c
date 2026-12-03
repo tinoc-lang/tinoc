@@ -683,14 +683,15 @@ static char *lsp_read_message(usize *out_len)
 
 typedef struct
 {
-    char       *uri;
-    char       *path;
-    char       *text;
-    usize       text_len;
-    Arena       index_arena;
-    LspIndex    index;
-    bool        has_index;
-    DiagCapture last_diag;
+    char    *uri;
+    char    *path;
+    char    *text;
+    usize    text_len;
+    Arena    index_arena;
+    LspIndex index;
+    bool     has_index;
+    DiagList last_diags;
+    char    *last_foreign_uri;
 } LspDoc;
 
 typedef struct
@@ -829,6 +830,7 @@ static void doc_remove(LspState *st, Str uri)
             free(st->docs[i].uri);
             free(st->docs[i].path);
             free(st->docs[i].text);
+            free(st->docs[i].last_foreign_uri);
             if (st->docs[i].has_index)
             {
                 arena_destroy(&st->docs[i].index_arena);
@@ -847,6 +849,7 @@ static void state_destroy(LspState *st)
         free(st->docs[i].uri);
         free(st->docs[i].path);
         free(st->docs[i].text);
+        free(st->docs[i].last_foreign_uri);
         if (st->docs[i].has_index)
         {
             arena_destroy(&st->docs[i].index_arena);
@@ -861,7 +864,14 @@ static void state_destroy(LspState *st)
 
 // === diagnostics & formatting handlers ===
 
-static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
+static void lsp_publish_diags_list(
+    Arena             *arena,
+    Str                uri,
+    const DiagCapture *items,
+    usize              count,
+    const char        *filter_path,
+    bool               match_doc_default
+)
 {
     StrBuilder sb = sb_init(arena);
     sb_append_cstr(
@@ -872,8 +882,30 @@ static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
     sb_append_json_str(&sb, uri);
     sb_append_cstr(&sb, ",\"diagnostics\":[");
 
-    if (cap != nullptr && cap->has_error)
+    bool first = true;
+    for (usize i = 0; i < count; i++)
     {
+        const DiagCapture *cap = &items[i];
+        if (!cap->has_error)
+        {
+            continue;
+        }
+        if (filter_path != nullptr)
+        {
+            bool is_default =
+                cap->path[0] == '\0' || strcmp(cap->path, "<input>") == 0;
+            bool matched = strcmp(cap->path, filter_path) == 0 ||
+                           (match_doc_default && is_default);
+            if (!matched)
+            {
+                continue;
+            }
+        }
+        if (!first)
+        {
+            sb_append_char(&sb, ',');
+        }
+        first = false;
         sb_append_fmt(
             &sb,
             "{\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
@@ -891,6 +923,18 @@ static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
 
     sb_append_cstr(&sb, "]}}");
     lsp_send(sb_as_str(&sb));
+}
+
+static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
+{
+    lsp_publish_diags_list(
+        arena,
+        uri,
+        cap,
+        (cap != nullptr && cap->has_error) ? 1 : 0,
+        nullptr,
+        true
+    );
 }
 
 static Str fs_path_to_uri(Arena *arena, Str path)
@@ -950,27 +994,29 @@ static const char *lsp_read_overlay(const char *path, void *userdata)
 }
 
 static bool lsp_run_check_trapped(
-    Arena       *arena,
-    BuildPlan   *plan,
-    LspState    *state,
-    const char  *path,
-    const char  *text,
-    LspIndex    *idx,
-    DiagCapture *out_cap
+    Arena      *arena,
+    BuildPlan  *plan,
+    LspState   *state,
+    const char *path,
+    const char *text,
+    LspIndex   *idx,
+    DiagList   *out_diags
 )
 {
     jmp_buf env;
     diag_reset_files();
     sema_set_lsp_index(idx);
     tinoc_set_read_overlay(lsp_read_overlay, state);
-    diag_trap_begin(&env, out_cap);
+    diag_collect_begin(out_diags);
+    diag_trap_begin(&env, nullptr);
     bool ok = false;
     if (setjmp(env) == 0)
     {
         tinoc_check_buffer(arena, plan, path, text);
-        ok = true;
+        ok = (out_diags->count == 0);
     }
     diag_trap_end();
+    diag_collect_end();
     tinoc_set_read_overlay(nullptr, nullptr);
     sema_set_lsp_index(nullptr);
     return ok;
@@ -983,10 +1029,10 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
         return;
     }
 
-    Arena       arena     = arena_create(mb(16));
-    Arena       idx_arena = arena_create(mb(2));
-    LspIndex    new_idx   = { .arena = &idx_arena };
-    DiagCapture cap       = {};
+    Arena    arena     = arena_create(mb(16));
+    Arena    idx_arena = arena_create(mb(2));
+    LspIndex new_idx   = { .arena = &idx_arena };
+    DiagList diags     = {};
 
     (void)lsp_run_check_trapped(
         &arena,
@@ -995,10 +1041,10 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
         doc->path,
         doc->text,
         &new_idx,
-        &cap
+        &diags
     );
 
-    if (!cap.has_error || (!doc->has_index && new_idx.head != nullptr))
+    if (diags.count == 0 || new_idx.head != nullptr)
     {
         if (doc->has_index)
         {
@@ -1015,23 +1061,71 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
         arena_destroy(&idx_arena);
     }
 
-    doc->last_diag = cap;
+    doc->last_diags = diags;
 
-    Str doc_uri = { .ptr = doc->uri, .len = strlen(doc->uri) };
-    if (cap.has_error && cap.path[0] != '\0' &&
-        strcmp(cap.path, doc->path) != 0 && strcmp(cap.path, "<input>") != 0)
+    Str    doc_uri     = { .ptr = doc->uri, .len = strlen(doc->uri) };
+    StrMap emitted     = strmap_init(&arena);
+    Str    new_foreign = STR_EMPTY;
+
+    for (usize i = 0; i < diags.count; i++)
     {
-        Str target_uri = fs_path_to_uri(
+        const DiagCapture *c = &diags.items[i];
+        if (c->path[0] == '\0' || strcmp(c->path, "<input>") == 0 ||
+            strcmp(c->path, doc->path) == 0)
+        {
+            continue;
+        }
+        Str fpath = { .ptr = c->path, .len = strlen(c->path) };
+        if (strmap_get_ptr(&emitted, fpath) != nullptr)
+        {
+            continue;
+        }
+        strmap_put_ptr(&emitted, fpath, (void *)1);
+        Str target_uri = fs_path_to_uri(&arena, fpath);
+        lsp_publish_diags_list(
             &arena,
-            (Str){ .ptr = cap.path, .len = strlen(cap.path) }
+            target_uri,
+            diags.items,
+            diags.count,
+            c->path,
+            false
         );
-        lsp_publish_diag(&arena, target_uri, &cap);
-        lsp_publish_diag(&arena, doc_uri, nullptr);
+        if (new_foreign.len == 0)
+        {
+            new_foreign = target_uri;
+        }
     }
-    else
+
+    if (doc->last_foreign_uri != nullptr)
     {
-        lsp_publish_diag(&arena, doc_uri, &cap);
+        Str prev_uri = { .ptr = doc->last_foreign_uri,
+                         .len = strlen(doc->last_foreign_uri) };
+        if (new_foreign.len == 0 || !str_eq(prev_uri, new_foreign))
+        {
+            lsp_publish_diag(&arena, prev_uri, nullptr);
+        }
+        free(doc->last_foreign_uri);
+        doc->last_foreign_uri = nullptr;
     }
+
+    if (new_foreign.len > 0)
+    {
+        doc->last_foreign_uri = (char *)malloc(new_foreign.len + 1);
+        if (doc->last_foreign_uri != nullptr)
+        {
+            memcpy(doc->last_foreign_uri, new_foreign.ptr, new_foreign.len);
+            doc->last_foreign_uri[new_foreign.len] = '\0';
+        }
+    }
+
+    lsp_publish_diags_list(
+        &arena,
+        doc_uri,
+        diags.items,
+        diags.count,
+        doc->path,
+        true
+    );
     arena_destroy(&arena);
 }
 
@@ -1221,11 +1315,16 @@ static void lsp_handle_hover(
         return;
     }
 
-    Arena      scratch = arena_create(e->hover.len + 64);
+    Arena      scratch = arena_create(e->hover.len + e->doc.len + 128);
     StrBuilder md      = sb_init(&scratch);
     sb_append_cstr(&md, "```tinoc\n");
     sb_append_str(&md, e->hover);
     sb_append_cstr(&md, "\n```");
+    if (e->doc.len > 0)
+    {
+        sb_append_cstr(&md, "\n\n");
+        sb_append_str(&md, e->doc);
+    }
 
     sb_append_cstr(
         &sb,
@@ -1558,12 +1657,13 @@ static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col)
     return i <= len ? i : len;
 }
 
-static void emit_completion_item(
+static void emit_completion_item_doc(
     StrBuilder *sb,
     bool       *first,
     Str         label,
     u32         kind,
-    Str         detail
+    Str         detail,
+    Str         doc
 )
 {
     if (!*first)
@@ -1580,7 +1680,27 @@ static void emit_completion_item(
         sb_append_cstr(sb, ",\"detail\":");
         sb_append_json_str(sb, detail);
     }
+    if (doc.len > 0)
+    {
+        sb_append_cstr(
+            sb,
+            ",\"documentation\":{\"kind\":\"markdown\",\"value\":"
+        );
+        sb_append_json_str(sb, doc);
+        sb_append_char(sb, '}');
+    }
     sb_append_char(sb, '}');
+}
+
+static void emit_completion_item(
+    StrBuilder *sb,
+    bool       *first,
+    Str         label,
+    u32         kind,
+    Str         detail
+)
+{
+    emit_completion_item_doc(sb, first, label, kind, detail, STR_EMPTY);
 }
 
 static Str lsp_extract_type_from_hover(const LspEntry *e);
@@ -1969,6 +2089,10 @@ static void lsp_handle_completion(
                 { "abs", "@abs(x)" },
                 { "assert", "@assert(cond): void" },
                 { "error_name", "@error_name(err): str" },
+                { "va_start", "@va_start(&mut ap): void" },
+                { "va_arg", "@va_arg(T, &mut ap): T" },
+                { "va_end", "@va_end(&mut ap): void" },
+                { "va_copy", "@va_copy(&mut dst, &mut src): void" },
             };
 
             for (usize bi = 0; bi < sizeof(BUILTINS) / sizeof(BUILTINS[0]);
@@ -2384,10 +2508,11 @@ static void lsp_handle_completion(
             }
 
             static const char *const PRIM_TYPES[] = {
-                "i8",   "i16",  "i32",  "i64",   "isize", "u8",
-                "u16",  "u32",  "u64",  "usize", "f32",   "f64",
-                "bool", "char", "void", "str",   "c_str", "c_int",
+                "i8",   "i16", "i32",   "i64",   "isize",   "u8",   "u16",
+                "u32",  "u64", "usize", "f32",   "f64",     "bool", "char",
+                "void", "str", "c_str", "c_int", "va_list",
             };
+
             for (usize ti = 0; ti < sizeof(PRIM_TYPES) / sizeof(PRIM_TYPES[0]);
                  ti++)
             {
@@ -3827,97 +3952,107 @@ static void lsp_handle_code_action(
     sb_append_str(&sb, id_raw);
     sb_append_cstr(&sb, ",\"result\":[");
 
-    if (doc != nullptr && doc->text != nullptr && doc->last_diag.has_error &&
-        (doc->last_diag.path[0] == '\0' ||
-         strcmp(doc->last_diag.path, "<input>") == 0 ||
-         strcmp(doc->last_diag.path, doc->path) == 0))
+    if (doc != nullptr && doc->text != nullptr && doc->last_diags.count > 0)
     {
-        const DiagCapture *cap   = &doc->last_diag;
-        Str                uri   = { .ptr = doc->uri, .len = strlen(doc->uri) };
-        bool               first = true;
+        Str  uri   = { .ptr = doc->uri, .len = strlen(doc->uri) };
+        bool first = true;
 
-        // 1. Direct compiler `fix:` line patch
-        if (cap->has_fix && cap->fix_text[0] != '\0' &&
-            cap->fix_line >= range_start_line &&
-            cap->fix_line <= range_end_line)
+        for (usize di = 0; di < doc->last_diags.count; di++)
         {
-            u32 line_len =
-                lsp_line_utf16_len(doc->text, doc->text_len, cap->fix_line);
-            first = false;
-            sb_append_cstr(
-                &sb,
-                "{\"title\":\"Apply suggested fix\",\"kind\":\"quickfix\","
-                "\"isPreferred\":true,\"edit\":{\"changes\":{"
-            );
-            sb_append_json_str(&sb, uri);
-            sb_append_fmt(
-                &sb,
-                ":[{\"range\":{\"start\":{\"line\":%u,\"character\":0},"
-                "\"end\":{\"line\":%u,\"character\":%u}},\"newText\":",
-                cap->fix_line,
-                cap->fix_line,
-                line_len
-            );
-            sb_append_json_str(
-                &sb,
-                (Str){ .ptr = cap->fix_text, .len = strlen(cap->fix_text) }
-            );
-            sb_append_cstr(&sb, "}]}}}");
-        }
-
-        // 2. "did you mean '<name>'?" typo replacement
-        const char *dym = strstr(cap->message, "did you mean '");
-        if (dym != nullptr && cap->line >= range_start_line &&
-            cap->line <= range_end_line)
-        {
-            const char *s  = dym + 14;
-            const char *eq = strchr(s, '\'');
-            if (eq != nullptr && eq > s)
+            const DiagCapture *cap = &doc->last_diags.items[di];
+            if (!cap->has_error)
             {
-                usize sugg_len = (usize)(eq - s);
-                if (sugg_len > 2 && s[sugg_len - 2] == '(' &&
-                    s[sugg_len - 1] == ')')
-                {
-                    sugg_len -= 2;
-                }
-                Str        sugg    = str_from_parts(s, sugg_len);
-                Arena      scratch = arena_create(sugg_len + 64);
-                StrBuilder title   = sb_init(&scratch);
+                continue;
+            }
+            if (cap->path[0] != '\0' && strcmp(cap->path, "<input>") != 0 &&
+                strcmp(cap->path, doc->path) != 0)
+            {
+                continue;
+            }
 
-                sb_append_cstr(&title, "Replace with '");
-                sb_append_str(&title, sugg);
-                sb_append_char(&title, '\'');
-
-                if (!first)
-                {
-                    sb_append_char(&sb, ',');
-                }
+            // 1. Direct compiler `fix:` line patch
+            if (cap->has_fix && cap->fix_text[0] != '\0' &&
+                cap->fix_line >= range_start_line &&
+                cap->fix_line <= range_end_line)
+            {
+                u32 line_len =
+                    lsp_line_utf16_len(doc->text, doc->text_len, cap->fix_line);
                 first = false;
-                sb_append_cstr(&sb, "{\"title\":");
-                sb_append_json_str(&sb, sb_as_str(&title));
-                arena_destroy(&scratch);
-
                 sb_append_cstr(
                     &sb,
-                    ",\"kind\":\"quickfix\",\"isPreferred\":true,"
-                    "\"edit\":{\"changes\":{"
+                    "{\"title\":\"Apply suggested fix\",\"kind\":\"quickfix\","
+                    "\"isPreferred\":true,\"edit\":{\"changes\":{"
                 );
                 sb_append_json_str(&sb, uri);
                 sb_append_fmt(
                     &sb,
-                    ":[{\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+                    ":[{\"range\":{\"start\":{\"line\":%u,\"character\":0},"
                     "\"end\":{\"line\":%u,\"character\":%u}},\"newText\":",
-                    cap->line,
-                    cap->col,
-                    cap->end_line,
-                    cap->end_col
+                    cap->fix_line,
+                    cap->fix_line,
+                    line_len
                 );
-                sb_append_json_str(&sb, sugg);
+                sb_append_json_str(
+                    &sb,
+                    (Str){ .ptr = cap->fix_text, .len = strlen(cap->fix_text) }
+                );
                 sb_append_cstr(&sb, "}]}}}");
+            }
+
+            // 2. "did you mean '<name>'?" typo replacement
+            const char *dym = strstr(cap->message, "did you mean '");
+            if (dym != nullptr && cap->line >= range_start_line &&
+                cap->line <= range_end_line)
+            {
+                const char *s  = dym + 14;
+                const char *eq = strchr(s, '\'');
+                if (eq != nullptr && eq > s)
+                {
+                    usize sugg_len = (usize)(eq - s);
+                    if (sugg_len > 2 && s[sugg_len - 2] == '(' &&
+                        s[sugg_len - 1] == ')')
+                    {
+                        sugg_len -= 2;
+                    }
+                    Str        sugg    = str_from_parts(s, sugg_len);
+                    Arena      scratch = arena_create(sugg_len + 64);
+                    StrBuilder title   = sb_init(&scratch);
+
+                    sb_append_cstr(&title, "Replace with '");
+                    sb_append_str(&title, sugg);
+                    sb_append_char(&title, '\'');
+
+                    if (!first)
+                    {
+                        sb_append_char(&sb, ',');
+                    }
+                    first = false;
+                    sb_append_cstr(&sb, "{\"title\":");
+                    sb_append_json_str(&sb, sb_as_str(&title));
+                    arena_destroy(&scratch);
+
+                    sb_append_cstr(
+                        &sb,
+                        ",\"kind\":\"quickfix\",\"isPreferred\":true,"
+                        "\"edit\":{\"changes\":{"
+                    );
+                    sb_append_json_str(&sb, uri);
+                    sb_append_fmt(
+                        &sb,
+                        ":[{\"range\":{\"start\":{\"line\":%u,\"character\":%u}"
+                        ","
+                        "\"end\":{\"line\":%u,\"character\":%u}},\"newText\":",
+                        cap->line,
+                        cap->col,
+                        cap->end_line,
+                        cap->end_col
+                    );
+                    sb_append_json_str(&sb, sugg);
+                    sb_append_cstr(&sb, "}]}}}");
+                }
             }
         }
     }
-
     sb_append_cstr(&sb, "]}");
     lsp_send(sb_as_str(&sb));
 }
@@ -3998,11 +4133,13 @@ static bool lsp_dispatch_message(
             "\"referencesProvider\":true,"
             "\"workspaceSymbolProvider\":true,"
             "\"renameProvider\":{\"prepareProvider\":true},"
-            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},"
+            "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]"
+            "},"
             "\"inlayHintProvider\":true,"
             "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\"]}"
-            "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.2.0\"}}}"
+            "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.2."
+            "0\"}}}"
         );
         lsp_send(sb_as_str(&sb));
         return false;
@@ -4038,7 +4175,8 @@ static bool lsp_dispatch_message(
         return false;
     }
 
-    // Optional test hooks for verifying Phase 4 crash recovery & auto-restart
+    // Optional test hooks for verifying Phase 4 crash recovery &
+    // auto-restart
     if (getenv("TINOC_LSP_TEST") != nullptr)
     {
         if (str_eq_cstr(method, "$/tinoc/testSignalCrash"))
@@ -4728,7 +4866,8 @@ int tinoc_lsp_main(BuildPlan *plan)
 
     if (!supervisor_spawn_worker(plan, &worker_pid, &to_worker, &from_worker))
     {
-        // Fallback: run directly without supervisor if fork() is unavailable
+        // Fallback: run directly without supervisor if fork() is
+        // unavailable
         return lsp_worker_main(plan);
     }
 
@@ -4856,7 +4995,8 @@ int tinoc_lsp_main(BuildPlan *plan)
             free(cmsg);
             if (!ok)
             {
-                // Worker pipe broke; next poll iteration triggers auto-restart
+                // Worker pipe broke; next poll iteration triggers
+                // auto-restart
                 continue;
             }
         }

@@ -187,7 +187,7 @@ static Str lsp_dup_str(Arena *arena, Str s)
     return (Str){ .ptr = buf, .len = s.len };
 }
 
-static void lsp_record_ex(
+static void lsp_record_full(
     LspSymKind kind,
     bool       is_def,
     bool       is_pub,
@@ -195,7 +195,8 @@ static void lsp_record_ex(
     Str        owner,
     Span       use_span,
     Span       def_span,
-    Str        hover
+    Str        hover,
+    Str        doc
 )
 {
     if (g_lsp_index == nullptr || g_lsp_index->arena == nullptr)
@@ -220,6 +221,7 @@ static void lsp_record_ex(
                     .name         = lsp_dup_str(a, name),
                     .owner        = lsp_dup_str(a, owner),
                     .hover        = lsp_dup_str(a, hover),
+                    .doc          = lsp_dup_str(a, doc),
                     .path         = lsp_dup_cstr(a, uloc.path),
                     .line         = uloc.line,
                     .col          = uloc.col,
@@ -244,6 +246,30 @@ static void lsp_record_ex(
     }
 }
 
+static void lsp_record_ex(
+    LspSymKind kind,
+    bool       is_def,
+    bool       is_pub,
+    Str        name,
+    Str        owner,
+    Span       use_span,
+    Span       def_span,
+    Str        hover
+)
+{
+    lsp_record_full(
+        kind,
+        is_def,
+        is_pub,
+        name,
+        owner,
+        use_span,
+        def_span,
+        hover,
+        STR_EMPTY
+    );
+}
+
 static void lsp_record(
     LspSymKind kind,
     bool       is_def,
@@ -253,7 +279,7 @@ static void lsp_record(
     Str        hover
 )
 {
-    lsp_record_ex(
+    lsp_record_full(
         kind,
         is_def,
         false,
@@ -261,7 +287,8 @@ static void lsp_record(
         STR_EMPTY,
         use_span,
         def_span,
-        hover
+        hover,
+        STR_EMPTY
     );
 }
 
@@ -1128,6 +1155,10 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
                 case BLT_ERROR_NAME:
+                case BLT_VA_START:
+                case BLT_VA_ARG:
+                case BLT_VA_END:
+                case BLT_VA_COPY:
                     return false;
             }
             return false;
@@ -2721,6 +2752,159 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 node->ty = &ty_str;
                 return node->ty;
             }
+
+        case BLT_VA_START:
+            {
+                if (ctx->cur_proc == nullptr || !ctx->cur_proc->is_variadic)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "@va_start can only be used inside a "
+                                       "variadic procedure ('...')",
+                    };
+                    diag_emit(&d);
+                }
+                Type *ap_ty = analyze_expr(ctx, scope, node->args);
+                if (ap_ty->kind != TY_REF || !ap_ty->is_mut ||
+                    ap_ty->base->kind != TY_VA_LIST)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->args->span,
+                        .primary_msg = "@va_start expects '&mut va_list'",
+                        .found       = ty_name(ap_ty),
+                        .expected    = "&mut va_list",
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = &ty_void;
+                return node->ty;
+            }
+
+        case BLT_VA_ARG:
+            {
+                Type *dst = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown @va_arg target type",
+                    false
+                );
+                check_not_opaque(dst, node->type_expr->span, "in '@va_arg'");
+
+                const char *promoted = nullptr;
+                switch (dst->kind)
+                {
+                    case TY_BOOL:
+                    case TY_CHAR:
+                    case TY_I8:
+                    case TY_U8:
+                    case TY_I16:
+                    case TY_U16:
+                        promoted = "i32";
+                        break;
+                    case TY_F32:
+                        promoted = "f64";
+                        break;
+                    default:
+                        break;
+                }
+                if (promoted != nullptr)
+                {
+                    char help_buf[128] = {};
+                    (void)snprintf(
+                        help_buf,
+                        sizeof(help_buf),
+                        "read '%s' with '@va_arg(%s, &mut ap)' and convert "
+                        "with '@cast(%s, ...)'",
+                        promoted,
+                        promoted,
+                        ty_name(dst)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->type_expr->span,
+                        .primary_msg = "type is promoted by C variadic "
+                                       "argument rules",
+                        .found       = ty_name(dst),
+                        .expected    = promoted,
+                        .help        = help_buf,
+                    };
+                    diag_emit(&d);
+                }
+
+                Type *ap_ty = analyze_expr(ctx, scope, node->args);
+                if (ap_ty->kind != TY_REF || !ap_ty->is_mut ||
+                    ap_ty->base->kind != TY_VA_LIST)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->args->span,
+                        .primary_msg = "@va_arg second argument must be '&mut "
+                                       "va_list'",
+                        .found       = ty_name(ap_ty),
+                        .expected    = "&mut va_list",
+                    };
+                    diag_emit(&d);
+                }
+                node->target_ty = dst;
+                node->ty        = dst;
+                return node->ty;
+            }
+
+        case BLT_VA_END:
+            {
+                Type *ap_ty = analyze_expr(ctx, scope, node->args);
+                if (ap_ty->kind != TY_REF || !ap_ty->is_mut ||
+                    ap_ty->base->kind != TY_VA_LIST)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->args->span,
+                        .primary_msg = "@va_end expects '&mut va_list'",
+                        .found       = ty_name(ap_ty),
+                        .expected    = "&mut va_list",
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = &ty_void;
+                return node->ty;
+            }
+
+        case BLT_VA_COPY:
+            {
+                Node *dst_n  = node->args;
+                Node *src_n  = dst_n->next;
+                Type *dst_ty = analyze_expr(ctx, scope, dst_n);
+                Type *src_ty = analyze_expr(ctx, scope, src_n);
+                if (dst_ty->kind != TY_REF || !dst_ty->is_mut ||
+                    dst_ty->base->kind != TY_VA_LIST)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = dst_n->span,
+                        .primary_msg = "@va_copy destination must be '&mut "
+                                       "va_list'",
+                        .found       = ty_name(dst_ty),
+                        .expected    = "&mut va_list",
+                    };
+                    diag_emit(&d);
+                }
+                if (src_ty->kind != TY_REF || !src_ty->is_mut ||
+                    src_ty->base->kind != TY_VA_LIST)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = src_n->span,
+                        .primary_msg = "@va_copy source must be '&mut va_list'",
+                        .found       = ty_name(src_ty),
+                        .expected    = "&mut va_list",
+                    };
+                    diag_emit(&d);
+                }
+                node->ty = &ty_void;
+                return node->ty;
+            }
     }
 
     node->ty = &ty_error;
@@ -2850,6 +3034,14 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_STRUCT_LIT:
             {
+                // Contextual zero-init `.{}` for `va_list`
+                if (node->type_expr == nullptr && node->args == nullptr &&
+                    expected != nullptr && expected->kind == TY_VA_LIST)
+                {
+                    node->ty = expected;
+                    return node->ty;
+                }
+
                 // Contextual zero-init `.{}` for fixed arrays `[N]T`
                 if (node->type_expr == nullptr && node->args == nullptr &&
                     expected != nullptr && expected->kind == TY_ARRAY)
@@ -3948,13 +4140,16 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                                   (u32)node->lhs->name.len
                                               )
                                             : node->lhs->span;
-                    lsp_record(
+                    lsp_record_full(
                         LSP_SYM_PROC,
                         false,
+                        callee->vis != VIS_PRIVATE,
                         callee->name,
+                        STR_EMPTY,
                         call_name_sp,
                         span_make(callee->name.ptr, (u32)callee->name.len),
-                        lsp_fmt_proc_hover(g_lsp_index->arena, callee)
+                        lsp_fmt_proc_hover(g_lsp_index->arena, callee),
+                        callee->doc
                     );
                 }
                 return node->ty;
@@ -4607,9 +4802,33 @@ check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name)
 
 static void analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block)
 {
-    for (Node *s = block->body; s != nullptr; s = s->next)
+    if (block == nullptr)
     {
-        analyze_stmt(ctx, scope, s);
+        return;
+    }
+    Node *volatile s = block->body;
+    while (s != nullptr)
+    {
+        u32     saved_loop   = ctx->loop_depth;
+        u32     saved_switch = ctx->switch_depth;
+        u32     saved_defer  = ctx->defer_depth;
+        jmp_buf renv;
+        bool    pushed = diag_recover_push(&renv);
+        if (!pushed || setjmp(renv) == 0)
+        {
+            analyze_stmt(ctx, scope, s);
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
+        }
+        else
+        {
+            ctx->loop_depth   = saved_loop;
+            ctx->switch_depth = saved_switch;
+            ctx->defer_depth  = saved_defer;
+        }
+        s = s->next;
     }
 }
 
@@ -5592,7 +5811,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         if (g_lsp_index != nullptr)
         {
             Span nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-            lsp_record_ex(
+            lsp_record_full(
                 LSP_SYM_GLOBAL,
                 true,
                 decl->vis != VIS_PRIVATE,
@@ -5600,7 +5819,8 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
                 STR_EMPTY,
                 nsp,
                 nsp,
-                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym)
+                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+                decl->doc
             );
         }
 
@@ -5689,7 +5909,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     if (g_lsp_index != nullptr)
     {
         Span nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-        lsp_record_ex(
+        lsp_record_full(
             LSP_SYM_GLOBAL,
             true,
             decl->vis != VIS_PRIVATE,
@@ -5697,7 +5917,8 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
             STR_EMPTY,
             nsp,
             nsp,
-            lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym)
+            lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+            decl->doc
         );
     }
     entry->state = RES_RESOLVED;
@@ -6030,7 +6251,7 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     if (g_lsp_index != nullptr)
     {
         Span fsp = span_make(fn->name.ptr, (u32)fn->name.len);
-        lsp_record_ex(
+        lsp_record_full(
             LSP_SYM_PROC,
             true,
             fn->vis != VIS_PRIVATE,
@@ -6038,7 +6259,8 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             STR_EMPTY,
             fsp,
             fsp,
-            lsp_fmt_proc_hover(g_lsp_index->arena, fn)
+            lsp_fmt_proc_hover(g_lsp_index->arena, fn),
+            fn->doc
         );
     }
 }
@@ -6306,7 +6528,7 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     {
         bool is_pub = ed->vis != VIS_PRIVATE;
         Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-        lsp_record_ex(
+        lsp_record_full(
             LSP_SYM_ENUM,
             true,
             is_pub,
@@ -6314,16 +6536,19 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
             STR_EMPTY,
             esp,
             esp,
-            lsp_fmt_type_hover(g_lsp_index->arena, ed->ty, nullptr)
+            lsp_fmt_type_hover(g_lsp_index->arena, ed->ty, nullptr),
+            ed->doc
         );
-        for (const EnumVariant *v = ed->ty->variants; v != nullptr; v = v->next)
+        const VariantDecl *vd = ed->variants;
+        for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+             v = v->next, vd = vd != nullptr ? vd->next : nullptr)
         {
             StrBuilder hsb = sb_init(g_lsp_index->arena);
             sb_append_fmt(&hsb, "%s.", ty_name(ed->ty));
             sb_append_str(&hsb, v->name);
             sb_append_fmt(&hsb, " = %lld", (long long)v->val);
             Span vsp = span_make(v->name.ptr, (u32)v->name.len);
-            lsp_record_ex(
+            lsp_record_full(
                 LSP_SYM_ENUM_VARIANT,
                 true,
                 is_pub,
@@ -6331,7 +6556,8 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
                 ed->name,
                 vsp,
                 vsp,
-                sb_as_str(&hsb)
+                sb_as_str(&hsb),
+                vd != nullptr ? vd->doc : STR_EMPTY
             );
         }
     }
@@ -6377,7 +6603,7 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
     if (g_lsp_index != nullptr)
     {
         Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-        lsp_record_ex(
+        lsp_record_full(
             sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
             true,
             sd->vis != VIS_PRIVATE,
@@ -6385,17 +6611,19 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
             STR_EMPTY,
             ssp,
             ssp,
-            lsp_fmt_type_hover(g_lsp_index->arena, sd->ty, nullptr)
+            lsp_fmt_type_hover(g_lsp_index->arena, sd->ty, nullptr),
+            sd->doc
         );
+        const FieldDecl *fd = sd->fields;
         for (const StructField *sf = sd->ty->fields; sf != nullptr;
-             sf                    = sf->next)
+             sf = sf->next, fd = fd != nullptr ? fd->next : nullptr)
         {
             StrBuilder hsb = sb_init(g_lsp_index->arena);
             sb_append_fmt(&hsb, "(field) %s.", ty_name(sd->ty));
             sb_append_str(&hsb, sf->name);
             sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
             Span fsp = span_make(sf->name.ptr, (u32)sf->name.len);
-            lsp_record_ex(
+            lsp_record_full(
                 LSP_SYM_FIELD,
                 true,
                 sf->vis != VIS_PRIVATE,
@@ -6403,7 +6631,8 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
                 sd->name,
                 fsp,
                 fsp,
-                sb_as_str(&hsb)
+                sb_as_str(&hsb),
+                fd != nullptr ? fd->doc : STR_EMPTY
             );
         }
     }
@@ -6813,7 +7042,7 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
             if (g_lsp_index != nullptr)
             {
                 Span asp = span_make(td->name.ptr, (u32)td->name.len);
-                lsp_record_ex(
+                lsp_record_full(
                     LSP_SYM_ALIAS,
                     true,
                     td->vis != VIS_PRIVATE,
@@ -6821,7 +7050,8 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     STR_EMPTY,
                     asp,
                     asp,
-                    lsp_fmt_type_hover(g_lsp_index->arena, ty, e)
+                    lsp_fmt_type_hover(g_lsp_index->arena, ty, e),
+                    td->doc
                 );
             }
         }
@@ -6875,24 +7105,52 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
 
     // Pass 1: resolve all globals across all modules with cycle detection and
     // topological sorting.
-    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
-        for (GlobalEntry *e = mi->global_entries; e != nullptr; e = e->next)
+        for (GlobalEntry *volatile e = mi->global_entries; e != nullptr;
+             e                       = e->next)
         {
-            resolve_global(&ctx, e, e->decl->span);
+            jmp_buf renv;
+            bool    pushed = diag_recover_push(&renv);
+            if (!pushed || setjmp(renv) == 0)
+            {
+                resolve_global(&ctx, e, e->decl->span);
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
+            }
+            else
+            {
+                e->state = RES_RESOLVED;
+                if (e->sym->ty == nullptr)
+                {
+                    e->sym->ty = &ty_error;
+                }
+            }
         }
     }
 
     // Pass 2: analyze all procedure bodies.
-    for (ModInfo *mi = ctx.mods_head; mi != nullptr; mi = mi->next)
+    for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
-        for (Proc *fn = mi->mod->ast.procs; fn != nullptr; fn = fn->next)
+        for (Proc *volatile fn = mi->mod->ast.procs; fn != nullptr;
+             fn                = fn->next)
         {
             if (fn->is_extern)
             {
                 continue;
             }
-            analyze_proc(&ctx, mi, fn);
+            jmp_buf renv;
+            bool    pushed = diag_recover_push(&renv);
+            if (!pushed || setjmp(renv) == 0)
+            {
+                analyze_proc(&ctx, mi, fn);
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
+            }
         }
     }
 

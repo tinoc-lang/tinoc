@@ -652,6 +652,82 @@ static bool match_assign_op(const Token *tok, AssignOp *out_op)
     return false;
 }
 
+static bool is_top_level_start(const Token *tok)
+{
+    if (tok == nullptr || tok->kind == TK_EOF)
+    {
+        return true;
+    }
+    return equal(tok, "proc") || equal(tok, "struct") || equal(tok, "union") ||
+           equal(tok, "enum") || equal(tok, "type") || equal(tok, "pub") ||
+           equal(tok, "pkg") || equal(tok, "const") || equal(tok, "mut") ||
+           equal(tok, "import") || equal(tok, "extern") || equal(tok, "#");
+}
+
+static Token *sync_stmt(Token *tok)
+{
+    if (tok == nullptr || tok->kind == TK_EOF)
+    {
+        return tok;
+    }
+    if (equal(tok, "}"))
+    {
+        return tok;
+    }
+    if (equal(tok, ";"))
+    {
+        return tok->next;
+    }
+    tok = tok->next;
+    while (tok->kind != TK_EOF)
+    {
+        if (equal(tok, ";"))
+        {
+            return tok->next;
+        }
+        if (equal(tok, "}"))
+        {
+            return tok;
+        }
+        tok = tok->next;
+    }
+    return tok;
+}
+
+static Token *sync_top_level(Token *tok)
+{
+    if (tok == nullptr || tok->kind == TK_EOF)
+    {
+        return tok;
+    }
+    tok             = tok->next;
+    int brace_depth = 0;
+    while (tok->kind != TK_EOF)
+    {
+        if (equal(tok, "{"))
+        {
+            brace_depth++;
+            tok = tok->next;
+            continue;
+        }
+        if (equal(tok, "}"))
+        {
+            if (brace_depth > 0)
+            {
+                brace_depth--;
+            }
+            tok = tok->next;
+            continue;
+        }
+        if (brace_depth == 0 && is_top_level_start(tok))
+        {
+            return tok;
+        }
+        tok = tok->next;
+    }
+    return tok;
+}
+
 // compound_stmt = "{" stmt* "}"
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 {
@@ -671,7 +747,22 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
                 "expected '}' before end of file"
             );
         }
-        cur = cur->next = stmt(arena, &tok, tok);
+        Token *volatile saved_tok = tok;
+        jmp_buf renv;
+        bool    pushed = diag_recover_push(&renv);
+        if (!pushed || setjmp(renv) == 0)
+        {
+            Node *s = stmt(arena, &tok, tok);
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
+            cur = cur->next = s;
+        }
+        else
+        {
+            tok = sync_stmt(saved_tok);
+        }
     }
 
     Node *node = new_node(arena, ND_BLOCK);
@@ -1710,6 +1801,10 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
         { "abs", BLT_ABS, false, 1 },
         { "assert", BLT_ASSERT, false, 1 },
         { "error_name", BLT_ERROR_NAME, false, 1 },
+        { "va_start", BLT_VA_START, false, 1 },
+        { "va_arg", BLT_VA_ARG, true, 1 },
+        { "va_end", BLT_VA_END, false, 1 },
+        { "va_copy", BLT_VA_COPY, false, 2 },
     };
 
     Span start_sp   = tok_span(tok);
@@ -1730,8 +1825,9 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
     if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
     {
         static const char *const BLT_NAMES[] = {
-            "cast", "bit_cast", "size_of", "align_of", "min",
-            "max",  "clamp",    "abs",     "assert",   "error_name",
+            "cast",     "bit_cast", "size_of", "align_of", "min",
+            "max",      "clamp",    "abs",     "assert",   "error_name",
+            "va_start", "va_arg",   "va_end",  "va_copy",
         };
 
         char found_buf[64] = {};
@@ -2100,15 +2196,6 @@ static Proc *proc_def_ext(
         {
             if (equal(tok, "..."))
             {
-                if (!is_extern)
-                {
-                    diag_error(
-                        DIAG_PARSE,
-                        tok_span(tok),
-                        "variadic '...' parameters are only allowed on extern "
-                        "procedures"
-                    );
-                }
                 fn->is_variadic = true;
                 tok             = tok->next;
                 break;
@@ -2227,12 +2314,17 @@ static StructDecl *struct_decl_ext(
             );
         }
 
+        Str        fdoc = tok->doc;
         Visibility fvis = is_header_extern ? VIS_PUB : VIS_PRIVATE;
         if ((equal(tok, "pub") || equal(tok, "pkg")) &&
             tok->next->kind == TK_IDENT && equal(tok->next->next, ":"))
         {
             fvis = equal(tok, "pub") ? VIS_PUB : VIS_PKG;
             tok  = tok->next;
+            if (fdoc.len == 0)
+            {
+                fdoc = tok->doc;
+            }
         }
 
         Span fsp      = tok_span(tok);
@@ -2243,6 +2335,7 @@ static StructDecl *struct_decl_ext(
 
         FieldDecl *f = arena_push_array(arena, FieldDecl, 1);
         f->vis       = fvis;
+        f->doc       = fdoc;
         f->name      = fnm;
         f->type_expr = fte;
         f->span      = span_join(fsp, fte->span);
@@ -2309,6 +2402,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
             );
         }
 
+        Str   vdoc = tok->doc;
         Span  vsp  = tok_span(tok);
         Str   vnm  = consume_ident(&tok, tok);
         Node *init = nullptr;
@@ -2319,6 +2413,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
         }
 
         VariantDecl *v = arena_push_array(arena, VariantDecl, 1);
+        v->doc         = vdoc;
         v->name        = vnm;
         v->init        = init;
         v->span        = init != nullptr ? span_join(vsp, init->span) : vsp;
@@ -2577,8 +2672,24 @@ Program parse(Arena *arena, Token *tok)
 
     while (tok->kind != TK_EOF)
     {
+        Token *volatile item_start = tok;
+        jmp_buf renv;
+        bool    pushed = diag_recover_push(&renv);
+        if (pushed && setjmp(renv) != 0)
+        {
+            g_no_struct_lit = false;
+            tok             = sync_top_level(item_start);
+            continue;
+        }
+
+        Str        doc  = tok->doc;
         Tag       *tags = parse_tags(arena, &tok, tok);
         Visibility vis  = VIS_PRIVATE;
+
+        if (doc.len == 0)
+        {
+            doc = tok->doc;
+        }
 
         if (equal(tok, "pub"))
         {
@@ -2591,11 +2702,21 @@ Program parse(Arena *arena, Token *tok)
             tok = tok->next;
         }
 
+        if (doc.len == 0)
+        {
+            doc = tok->doc;
+        }
+
         if (equal(tok, "proc"))
         {
             Proc *fn = proc_def(arena, &tok, tok, tags);
             fn->vis  = vis;
+            fn->doc  = doc;
             pcur = pcur->next = fn;
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 
@@ -2603,7 +2724,12 @@ Program parse(Arena *arena, Token *tok)
         {
             StructDecl *sd = struct_decl(arena, &tok, tok, tags);
             sd->vis        = vis;
+            sd->doc        = doc;
             scur = scur->next = sd;
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 
@@ -2675,6 +2801,10 @@ Program parse(Arena *arena, Token *tok)
                 ei->ns_name      = ns_nm;
                 ei->span         = ext_sp;
                 eicur = eicur->next = ei;
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
                 continue;
             }
 
@@ -2719,12 +2849,18 @@ Program parse(Arena *arena, Token *tok)
                             "expected '}' before end of file in extern block"
                         );
                     }
+                    Str  mdoc  = tok->doc;
                     Tag *mtags = parse_tags(arena, &tok, tok);
+                    if (mdoc.len == 0)
+                    {
+                        mdoc = tok->doc;
+                    }
                     if (equal(tok, "proc"))
                     {
                         Proc *fn =
                             proc_def_ext(arena, &tok, tok, mtags, true, true);
                         fn->vis = vis;
+                        fn->doc = mdoc;
                         pcur = pcur->next = fn;
                     }
                     else if (equal(tok, "struct") || equal(tok, "union"))
@@ -2732,6 +2868,7 @@ Program parse(Arena *arena, Token *tok)
                         StructDecl *sd =
                             struct_decl_ext(arena, &tok, tok, mtags, true);
                         sd->vis = vis;
+                        sd->doc = mdoc;
                         scur = scur->next = sd;
                     }
                     else if (equal(tok, "const") || equal(tok, "mut"))
@@ -2739,6 +2876,7 @@ Program parse(Arena *arena, Token *tok)
                         Node *g =
                             var_decl_ext(arena, &tok, tok, mtags, true, true);
                         g->vis = vis;
+                        g->doc = mdoc;
                         gcur = gcur->next = g;
                     }
                     else
@@ -2752,6 +2890,10 @@ Program parse(Arena *arena, Token *tok)
                     }
                 }
                 tok = expect_punct(tok, "}");
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
                 continue;
             }
 
@@ -2761,14 +2903,24 @@ Program parse(Arena *arena, Token *tok)
             {
                 Proc *fn = proc_def_ext(arena, &tok, tok, tags, true, false);
                 fn->vis  = vis;
+                fn->doc  = doc;
                 pcur = pcur->next = fn;
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
                 continue;
             }
             if (equal(tok, "const") || equal(tok, "mut"))
             {
                 Node *g = var_decl_ext(arena, &tok, tok, tags, true, false);
                 g->vis  = vis;
+                g->doc  = doc;
                 gcur = gcur->next = g;
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
                 continue;
             }
 
@@ -2784,7 +2936,12 @@ Program parse(Arena *arena, Token *tok)
         {
             EnumDecl *ed = enum_decl(arena, &tok, tok, tags);
             ed->vis      = vis;
+            ed->doc      = doc;
             ecur = ecur->next = ed;
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 
@@ -2792,7 +2949,12 @@ Program parse(Arena *arena, Token *tok)
         {
             TypeAliasDecl *td = type_alias_decl(arena, &tok, tok, tags);
             td->vis           = vis;
+            td->doc           = doc;
             acur = acur->next = td;
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 
@@ -2800,7 +2962,12 @@ Program parse(Arena *arena, Token *tok)
         {
             Node *g = var_decl_tagged(arena, &tok, tok, tags);
             g->vis  = vis;
+            g->doc  = doc;
             gcur = gcur->next = g;
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 
@@ -2815,6 +2982,10 @@ Program parse(Arena *arena, Token *tok)
                 );
             }
             tok = parse_import_stmt(arena, tok, vis, &icur);
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
             continue;
         }
 

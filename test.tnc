@@ -1,0 +1,15 @@
+/// Sums `count` variadic `i32` arguments.
+proc sum_all(count: i32, ...): i32 {
+    mut ap: va_list = .{};
+    @va_start(&mut ap);
+    defer @va_end(&mut ap);
+    mut total: i32 = 0;
+    for 0..count -> _ {
+        total += @va_arg(i32, &mut ap);
+    }
+    return total;
+}
+
+proc main(): i32 {
+    return sum_all(3, 10, 20, 12); // returns 42
+}

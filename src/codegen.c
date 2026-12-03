@@ -130,6 +130,8 @@ static Str map_c_type_from_ty(const Type *ty)
             return STR_LIT("const char *");
         case TY_NULL:
             return STR_LIT("void *");
+        case TY_VA_LIST:
+            return STR_LIT("va_list");
         default:
             return STR_LIT("int");
     }
@@ -504,6 +506,38 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 sb_append_fmt(sb, "tinoc_err_name_%s(", cname);
                 gen_expr_top(sb, node->args);
                 sb_append_char(sb, ')');
+                return;
+            }
+        case BLT_VA_START:
+            {
+                sb_append_cstr(sb, "va_start(*(");
+                gen_expr_top(sb, node->args);
+                sb_append_cstr(sb, "))");
+                return;
+            }
+        case BLT_VA_ARG:
+            {
+                sb_append_cstr(sb, "va_arg(*(");
+                gen_expr_top(sb, node->args);
+                sb_append_cstr(sb, "), ");
+                gen_c_type(sb, node->target_ty);
+                sb_append_char(sb, ')');
+                return;
+            }
+        case BLT_VA_END:
+            {
+                sb_append_cstr(sb, "va_end(*(");
+                gen_expr_top(sb, node->args);
+                sb_append_cstr(sb, "))");
+                return;
+            }
+        case BLT_VA_COPY:
+            {
+                sb_append_cstr(sb, "va_copy(*(");
+                gen_expr_top(sb, node->args);
+                sb_append_cstr(sb, "), *(");
+                gen_expr_top(sb, node->args->next);
+                sb_append_cstr(sb, "))");
                 return;
             }
     }
@@ -1479,6 +1513,13 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
     );
 
     sb_append_cstr(sb, " = ");
+    if (node->ty != nullptr && node->ty->kind == TY_VA_LIST &&
+        (node->init == nullptr ||
+         (node->init->kind == ND_STRUCT_LIT && node->init->args == nullptr)))
+    {
+        sb_append_cstr(sb, "{}");
+        return;
+    }
     if (node->init != nullptr)
     {
         if (node->ty != nullptr && node->ty->kind == TY_STR &&
@@ -2503,6 +2544,7 @@ typedef struct
 {
     u32  math_mask[TY_COUNT];
     bool need_assert;
+    bool need_stdarg;
 } RuntimeNeeds;
 
 static void
@@ -2549,6 +2591,12 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
                 break;
             case BLT_ASSERT:
                 needs->need_assert = true;
+                break;
+            case BLT_VA_START:
+            case BLT_VA_ARG:
+            case BLT_VA_END:
+            case BLT_VA_COPY:
+                needs->need_stdarg = true;
                 break;
             default:
                 break;
@@ -2690,10 +2738,18 @@ Str codegen(Arena *arena, const Program *prog)
     RuntimeNeeds needs = {};
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (fn->is_variadic)
+        {
+            needs.need_stdarg = true;
+        }
         scan_runtime_needs(fn->body, &needs, false);
     }
 
     StrBuilder sb = sb_init(arena);
+    if (needs.need_stdarg)
+    {
+        sb_append_cstr(&sb, "#include <stdarg.h>\n");
+    }
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
     sb_append_cstr(&sb, "#include <stddef.h>\n");
     sb_append_cstr(&sb, "#include <stdint.h>\n");

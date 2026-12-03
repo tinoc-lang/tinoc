@@ -1174,6 +1174,10 @@ static Str run_frontend(
 {
     times->lex_ms   = 0.0;
     times->parse_ms = 0.0;
+    if (!diag_is_collecting())
+    {
+        diag_error_count_reset();
+    }
 
     char project_root[512] = {};
     dir_of_path(diag_file, project_root, sizeof(project_root));
@@ -1195,6 +1199,11 @@ static Str run_frontend(
     double  t3  = now_ms();
 
     times->sema_ms = t3 - t2;
+
+    if (!diag_is_collecting() && diag_error_count_get() > 0)
+    {
+        exit(1);
+    }
 
     if (link_libs != nullptr)
     {

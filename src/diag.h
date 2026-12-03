@@ -71,9 +71,32 @@ typedef struct
 // Resolves a source Span to its file path and 0-based UTF-16 LSP range.
 NODISCARD SpanLoc diag_locate_span(Span sp);
 
+enum
+{
+    MAX_DIAG_CAPTURES = 64,
+};
+
+typedef struct
+{
+    DiagCapture items[MAX_DIAG_CAPTURES];
+    usize       count;
+    bool        truncated;
+} DiagList;
+
 // Installs/clears a non-exiting diagnostic trap for LSP mode.
 void diag_trap_begin(jmp_buf *env, DiagCapture *out);
 void diag_trap_end(void);
+
+// Multi-error diagnostic collector (used by LSP and CLI error recovery).
+void  diag_collect_begin(DiagList *out);
+void  diag_collect_end(void);
+bool  diag_is_collecting(void);
+usize diag_error_count_get(void);
+void  diag_error_count_reset(void);
+
+// Nested error-recovery jump targets for parser/sema multi-error passes.
+bool diag_recover_push(jmp_buf *env);
+void diag_recover_pop(void);
 
 // Creates a Span from a source pointer and byte length.
 NODISCARD Span span_make(const char *loc, u32 len);
