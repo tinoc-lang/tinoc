@@ -9,6 +9,7 @@
 #endif
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -17,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -929,9 +931,28 @@ static Str fs_path_to_uri(Arena *arena, Str path)
     return sb_as_str(&sb);
 }
 
+static const char *lsp_read_overlay(const char *path, void *userdata)
+{
+    const LspState *st = (const LspState *)userdata;
+    if (st == nullptr || path == nullptr)
+    {
+        return nullptr;
+    }
+    for (usize i = 0; i < st->count; i++)
+    {
+        if (st->docs[i].path != nullptr && st->docs[i].text != nullptr &&
+            strcmp(st->docs[i].path, path) == 0)
+        {
+            return st->docs[i].text;
+        }
+    }
+    return nullptr;
+}
+
 static bool lsp_run_check_trapped(
     Arena       *arena,
     BuildPlan   *plan,
+    LspState    *state,
     const char  *path,
     const char  *text,
     LspIndex    *idx,
@@ -941,6 +962,7 @@ static bool lsp_run_check_trapped(
     jmp_buf env;
     diag_reset_files();
     sema_set_lsp_index(idx);
+    tinoc_set_read_overlay(lsp_read_overlay, state);
     diag_trap_begin(&env, out_cap);
     bool ok = false;
     if (setjmp(env) == 0)
@@ -949,11 +971,12 @@ static bool lsp_run_check_trapped(
         ok = true;
     }
     diag_trap_end();
+    tinoc_set_read_overlay(nullptr, nullptr);
     sema_set_lsp_index(nullptr);
     return ok;
 }
 
-static void lsp_check_and_publish(BuildPlan *plan, LspDoc *doc)
+static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
 {
     if (doc == nullptr || doc->text == nullptr)
     {
@@ -965,9 +988,15 @@ static void lsp_check_and_publish(BuildPlan *plan, LspDoc *doc)
     LspIndex    new_idx   = { .arena = &idx_arena };
     DiagCapture cap       = {};
 
-    (
-        void
-    )lsp_run_check_trapped(&arena, plan, doc->path, doc->text, &new_idx, &cap);
+    (void)lsp_run_check_trapped(
+        &arena,
+        plan,
+        state,
+        doc->path,
+        doc->text,
+        &new_idx,
+        &cap
+    );
 
     if (!cap.has_error || (!doc->has_index && new_idx.head != nullptr))
     {
@@ -1237,9 +1266,12 @@ static void lsp_handle_definition(
         return;
     }
 
-    Str def_uri = fs_path_to_uri(req_arena, e->def_path);
+    Arena scratch = arena_create(e->def_path.len * 3 + 64);
+    Str   def_uri = fs_path_to_uri(&scratch, e->def_path);
     sb_append_cstr(&sb, ",\"result\":{\"uri\":");
     sb_append_json_str(&sb, def_uri);
+    arena_destroy(&scratch);
+
     sb_append_fmt(
         &sb,
         ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
@@ -1551,12 +1583,348 @@ static void emit_completion_item(
     sb_append_char(sb, '}');
 }
 
+static Str lsp_extract_type_from_hover(const LspEntry *e);
+static Str lsp_unwrap_base_type(Str ty);
+
+static void lsp_emit_dir_modules(
+    StrBuilder *sb,
+    Arena      *scratch,
+    StrMap     *seen,
+    bool       *first,
+    const char *dir_path,
+    const char *skip_file,
+    Str         prefix
+)
+{
+    DIR *dir = opendir(dir_path);
+    if (dir == nullptr)
+    {
+        return;
+    }
+
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr)
+    {
+        const char *name = ent->d_name;
+        if (name[0] == '.')
+        {
+            continue;
+        }
+
+        char child[PATH_MAX] = {};
+        int  n = snprintf(child, sizeof(child), "%s/%s", dir_path, name);
+        if (n <= 0 || (usize)n >= sizeof(child))
+        {
+            continue;
+        }
+
+        struct stat st = {};
+        if (stat(child, &st) != 0)
+        {
+            continue;
+        }
+
+        Str mod_name = STR_EMPTY;
+        if (S_ISREG(st.st_mode))
+        {
+            usize len = strlen(name);
+            if (len <= 4 || strcmp(name + len - 4, ".tnc") != 0 ||
+                strcmp(name, "mod.tnc") == 0)
+            {
+                continue;
+            }
+            if (skip_file != nullptr && strcmp(child, skip_file) == 0)
+            {
+                continue;
+            }
+            mod_name = arena_push_str(scratch, str_from_parts(name, len - 4));
+        }
+        else if (S_ISDIR(st.st_mode))
+        {
+            mod_name = arena_push_str(scratch, str_from_cstr(name));
+        }
+        else
+        {
+            continue;
+        }
+
+        if (!str_starts_with_ci(mod_name, prefix))
+        {
+            continue;
+        }
+        if (strmap_get_ptr(seen, mod_name) != nullptr)
+        {
+            continue;
+        }
+        strmap_put_ptr(seen, mod_name, (void *)1);
+        emit_completion_item(sb, first, mod_name, 9, STR_LIT("module"));
+    }
+
+    (void)closedir(dir);
+}
+
+static bool lsp_try_import_completion(
+    StrBuilder      *sb,
+    bool            *first,
+    const BuildPlan *plan,
+    const LspDoc    *doc,
+    usize            off
+)
+{
+    usize line_start = off;
+    while (line_start > 0 && doc->text[line_start - 1] != '\n')
+    {
+        line_start--;
+    }
+
+    const char *p   = doc->text + line_start;
+    const char *end = doc->text + off;
+    while (p < end && (*p == ' ' || *p == '\t'))
+    {
+        p++;
+    }
+    if (end - p >= 4 &&
+        (memcmp(p, "pub ", 4) == 0 || memcmp(p, "pkg ", 4) == 0))
+    {
+        p += 4;
+        while (p < end && (*p == ' ' || *p == '\t'))
+        {
+            p++;
+        }
+    }
+    if (end - p < 7 || memcmp(p, "import", 6) != 0 ||
+        (p[6] != ' ' && p[6] != '\t'))
+    {
+        return false;
+    }
+    p += 6;
+    while (p < end && (*p == ' ' || *p == '\t'))
+    {
+        p++;
+    }
+
+    for (const char *q = p; q < end; q++)
+    {
+        if (*q == ' ' || *q == '\t' || *q == ';' || *q == '{')
+        {
+            return false;
+        }
+    }
+
+    Str    imp_part = str_from_parts(p, (usize)(end - p));
+    Arena  scratch  = arena_create(256ULL * 1024ULL);
+    StrMap seen     = strmap_init(&scratch);
+
+    char        doc_dir[PATH_MAX] = {};
+    const char *slash             = strrchr(doc->path, '/');
+    if (slash == nullptr)
+    {
+        (void)snprintf(doc_dir, sizeof(doc_dir), ".");
+    }
+    else if (slash == doc->path)
+    {
+        (void)snprintf(doc_dir, sizeof(doc_dir), "/");
+    }
+    else
+    {
+        usize dlen = (usize)(slash - doc->path);
+        if (dlen >= sizeof(doc_dir))
+        {
+            dlen = sizeof(doc_dir) - 1;
+        }
+        memcpy(doc_dir, doc->path, dlen);
+        doc_dir[dlen] = '\0';
+    }
+
+    const char *std_path = tinoc_resolve_std_path(&scratch, plan);
+
+    if (imp_part.len > 0 && imp_part.ptr[0] == '.')
+    {
+        usize rel_depth = 0;
+        while (rel_depth < imp_part.len && imp_part.ptr[rel_depth] == '.')
+        {
+            rel_depth++;
+        }
+        Str   rest    = str_drop(imp_part, rel_depth);
+        isize last_dt = -1;
+        for (usize i = 0; i < rest.len; i++)
+        {
+            if (rest.ptr[i] == '.')
+            {
+                last_dt = (isize)i;
+            }
+        }
+        Str sub    = last_dt >= 0 ? str_take(rest, (usize)last_dt) : STR_EMPTY;
+        Str prefix = last_dt >= 0 ? str_drop(rest, (usize)last_dt + 1) : rest;
+        StrBuilder dir_sb = sb_init(&scratch);
+        sb_append_cstr(&dir_sb, doc_dir);
+        for (usize d = 1; d < rel_depth; d++)
+        {
+            sb_append_cstr(&dir_sb, "/..");
+        }
+        if (sub.len > 0)
+        {
+            sb_append_char(&dir_sb, '/');
+            for (usize i = 0; i < sub.len; i++)
+            {
+                sb_append_char(&dir_sb, sub.ptr[i] == '.' ? '/' : sub.ptr[i]);
+            }
+        }
+        lsp_emit_dir_modules(
+            sb,
+            &scratch,
+            &seen,
+            first,
+            sb_as_cstr(&dir_sb),
+            doc->path,
+            prefix
+        );
+    }
+    else if (str_starts_with(imp_part, STR_LIT("std.")))
+    {
+        if (std_path != nullptr && std_path[0] != '\0')
+        {
+            Str   rest    = str_drop(imp_part, 4);
+            isize last_dt = -1;
+            for (usize i = 0; i < rest.len; i++)
+            {
+                if (rest.ptr[i] == '.')
+                {
+                    last_dt = (isize)i;
+                }
+            }
+            Str sub = last_dt >= 0 ? str_take(rest, (usize)last_dt) : STR_EMPTY;
+            Str prefix =
+                last_dt >= 0 ? str_drop(rest, (usize)last_dt + 1) : rest;
+            StrBuilder dir_sb = sb_init(&scratch);
+            sb_append_cstr(&dir_sb, std_path);
+            if (sub.len > 0)
+            {
+                sb_append_char(&dir_sb, '/');
+                for (usize i = 0; i < sub.len; i++)
+                {
+                    sb_append_char(
+                        &dir_sb,
+                        sub.ptr[i] == '.' ? '/' : sub.ptr[i]
+                    );
+                }
+            }
+            lsp_emit_dir_modules(
+                sb,
+                &scratch,
+                &seen,
+                first,
+                sb_as_cstr(&dir_sb),
+                nullptr,
+                prefix
+            );
+        }
+    }
+    else
+    {
+        isize last_dt = -1;
+        for (usize i = 0; i < imp_part.len; i++)
+        {
+            if (imp_part.ptr[i] == '.')
+            {
+                last_dt = (isize)i;
+            }
+        }
+        if (last_dt < 0)
+        {
+            if (std_path != nullptr && std_path[0] != '\0' &&
+                str_starts_with_ci(STR_LIT("std"), imp_part))
+            {
+                strmap_put_ptr(&seen, STR_LIT("std"), (void *)1);
+                emit_completion_item(
+                    sb,
+                    first,
+                    STR_LIT("std"),
+                    9,
+                    STR_LIT("standard library")
+                );
+            }
+            lsp_emit_dir_modules(
+                sb,
+                &scratch,
+                &seen,
+                first,
+                doc_dir,
+                doc->path,
+                imp_part
+            );
+        }
+        else
+        {
+            Str        sub    = str_take(imp_part, (usize)last_dt);
+            Str        prefix = str_drop(imp_part, (usize)last_dt + 1);
+            StrBuilder dir_sb = sb_init(&scratch);
+            sb_append_cstr(&dir_sb, doc_dir);
+            sb_append_char(&dir_sb, '/');
+            for (usize i = 0; i < sub.len; i++)
+            {
+                sb_append_char(&dir_sb, sub.ptr[i] == '.' ? '/' : sub.ptr[i]);
+            }
+            lsp_emit_dir_modules(
+                sb,
+                &scratch,
+                &seen,
+                first,
+                sb_as_cstr(&dir_sb),
+                doc->path,
+                prefix
+            );
+        }
+    }
+
+    arena_destroy(&scratch);
+    return true;
+}
+
+static bool lsp_type_has_len_ptr(Str ty, bool had_deref)
+{
+    const char *p   = ty.ptr;
+    const char *end = ty.ptr + ty.len;
+    while (p < end && (*p == ' ' || *p == '\t'))
+    {
+        p++;
+    }
+    if (had_deref && p < end && (*p == '*' || *p == '&'))
+    {
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t'))
+        {
+            p++;
+        }
+        if (end - p >= 4 && memcmp(p, "mut ", 4) == 0)
+        {
+            p += 4;
+        }
+    }
+    usize rem = (usize)(end - p);
+    if (rem == 3 && memcmp(p, "str", 3) == 0)
+    {
+        return true;
+    }
+    if (rem >= 2 && p[0] == '[' && p[1] == ']')
+    {
+        return true;
+    }
+    if (rem >= 2 && p[0] == '[' && isdigit((unsigned char)p[1]))
+    {
+        return true;
+    }
+    return false;
+}
+
 static void lsp_handle_completion(
-    Arena        *req_arena,
-    const LspDoc *doc,
-    u32           line,
-    u32           col,
-    Str           id_raw
+    Arena           *req_arena,
+    const BuildPlan *plan,
+    const LspState  *st,
+    const LspDoc    *doc,
+    u32              line,
+    u32              col,
+    Str              id_raw
 )
 {
     StrBuilder sb = sb_init(req_arena);
@@ -1568,7 +1936,14 @@ static void lsp_handle_completion(
 
     if (doc != nullptr && doc->text != nullptr)
     {
-        usize off   = lsp_pos_to_offset(doc->text, doc->text_len, line, col);
+        usize off = lsp_pos_to_offset(doc->text, doc->text_len, line, col);
+        if (lsp_try_import_completion(&sb, &first, plan, doc, off))
+        {
+            sb_append_cstr(&sb, "]}}");
+            lsp_send(sb_as_str(&sb));
+            return;
+        }
+
         usize start = off;
         while (start > 0 && is_ident_char(doc->text[start - 1]))
         {
@@ -1611,91 +1986,321 @@ static void lsp_handle_completion(
         }
         else if (trigger == '.')
         {
-            char prev_ch = start >= 2 ? doc->text[start - 2] : '\0';
+            usize lhs_end   = start - 1;
+            bool  had_deref = false;
+            while (lhs_end >= 2 && doc->text[lhs_end - 2] == '.' &&
+                   (doc->text[lhs_end - 1] == '*' ||
+                    doc->text[lhs_end - 1] == '&'))
+            {
+                lhs_end -= 2;
+                had_deref = true;
+            }
+
+            char prev_ch = lhs_end > 0 ? doc->text[lhs_end - 1] : '\0';
             bool has_lhs = is_ident_char(prev_ch) || prev_ch == ')' ||
-                           prev_ch == ']' || prev_ch == '*' || prev_ch == '&';
+                           prev_ch == ']' || had_deref;
             Str lhs_name = STR_EMPTY;
             if (is_ident_char(prev_ch))
             {
-                usize le = start - 1;
-                usize ls = le;
+                usize ls = lhs_end;
                 while (ls > 0 && is_ident_char(doc->text[ls - 1]))
                 {
                     ls--;
                 }
-                lhs_name = str_from_parts(doc->text + ls, le - ls);
+                lhs_name = str_from_parts(doc->text + ls, lhs_end - ls);
             }
 
             if (doc->has_index)
             {
                 Arena  scratch = arena_create(mb(1));
                 StrMap seen    = strmap_init(&scratch);
+                Str doc_path   = { .ptr = doc->path, .len = strlen(doc->path) };
 
-                for (const LspEntry *e = doc->index.head; e != nullptr;
-                     e                 = e->next)
+                if (!has_lhs)
                 {
-                    if (!e->is_def)
+                    // Leading-dot enum variant: `return .Overflow;`
+                    for (const LspEntry *e = doc->index.head; e != nullptr;
+                         e                 = e->next)
                     {
-                        continue;
+                        if (!e->is_def || e->kind != LSP_SYM_ENUM_VARIANT)
+                        {
+                            continue;
+                        }
+                        if (!str_starts_with_ci(e->name, prefix) ||
+                            strmap_get_ptr(&seen, e->name) != nullptr)
+                        {
+                            continue;
+                        }
+                        strmap_put_ptr(&seen, e->name, (void *)1);
+                        emit_completion_item(
+                            &sb,
+                            &first,
+                            e->name,
+                            lsp_completion_kind(e->kind),
+                            e->hover
+                        );
                     }
-                    if (!has_lhs && e->kind != LSP_SYM_ENUM_VARIANT)
+                }
+                else
+                {
+                    bool handled = false;
+
+                    // 1. Imported module namespace (`helper.`)
+                    if (!had_deref && lhs_name.len > 0)
                     {
-                        continue;
+                        Str mod_target = STR_EMPTY;
+                        for (const LspImport *imp = doc->index.imports_head;
+                             imp != nullptr;
+                             imp = imp->next)
+                        {
+                            if (str_eq(imp->alias, lhs_name) &&
+                                str_eq(imp->importer_path, doc_path))
+                            {
+                                mod_target = imp->target_path;
+                                break;
+                            }
+                        }
+
+                        if (mod_target.len > 0)
+                        {
+                            handled = true;
+                            for (const LspEntry *e = doc->index.head;
+                                 e != nullptr;
+                                 e = e->next)
+                            {
+                                if (!e->is_def || !e->is_pub ||
+                                    !str_eq(e->path, mod_target))
+                                {
+                                    continue;
+                                }
+                                if (e->kind == LSP_SYM_VAR ||
+                                    e->kind == LSP_SYM_PARAM ||
+                                    e->kind == LSP_SYM_FIELD ||
+                                    e->kind == LSP_SYM_ENUM_VARIANT)
+                                {
+                                    continue;
+                                }
+                                if (!str_starts_with_ci(e->name, prefix) ||
+                                    strmap_get_ptr(&seen, e->name) != nullptr)
+                                {
+                                    continue;
+                                }
+                                strmap_put_ptr(&seen, e->name, (void *)1);
+                                emit_completion_item(
+                                    &sb,
+                                    &first,
+                                    e->name,
+                                    lsp_completion_kind(e->kind),
+                                    e->hover
+                                );
+                            }
+                        }
                     }
-                    if (has_lhs && e->kind != LSP_SYM_FIELD &&
-                        e->kind != LSP_SYM_ENUM_VARIANT &&
-                        e->kind != LSP_SYM_PROC)
+
+                    // 2. Enum type receiver (`CalcErr.`)
+                    if (!handled && !had_deref && lhs_name.len > 0)
                     {
-                        continue;
+                        bool is_enum = false;
+                        for (const LspEntry *e = doc->index.head; e != nullptr;
+                             e                 = e->next)
+                        {
+                            if (e->is_def && e->kind == LSP_SYM_ENUM &&
+                                str_eq(e->name, lhs_name))
+                            {
+                                is_enum = true;
+                                break;
+                            }
+                        }
+                        if (is_enum)
+                        {
+                            handled = true;
+                            for (const LspEntry *e = doc->index.head;
+                                 e != nullptr;
+                                 e = e->next)
+                            {
+                                if (!e->is_def ||
+                                    e->kind != LSP_SYM_ENUM_VARIANT ||
+                                    !str_eq(e->owner, lhs_name))
+                                {
+                                    continue;
+                                }
+                                if (!str_starts_with_ci(e->name, prefix) ||
+                                    strmap_get_ptr(&seen, e->name) != nullptr)
+                                {
+                                    continue;
+                                }
+                                strmap_put_ptr(&seen, e->name, (void *)1);
+                                emit_completion_item(
+                                    &sb,
+                                    &first,
+                                    e->name,
+                                    lsp_completion_kind(e->kind),
+                                    e->hover
+                                );
+                            }
+                        }
                     }
-                    if (!str_starts_with_ci(e->name, prefix))
+
+                    // 3. Variable / param / global receiver (`v.`, `p.*.`)
+                    if (!handled && lhs_name.len > 0)
                     {
-                        continue;
+                        const LspEntry *sym = nullptr;
+                        for (const LspEntry *e = doc->index.head; e != nullptr;
+                             e                 = e->next)
+                        {
+                            if (!str_eq(e->path, doc_path) ||
+                                !str_eq(e->name, lhs_name))
+                            {
+                                continue;
+                            }
+                            if (e->kind != LSP_SYM_VAR &&
+                                e->kind != LSP_SYM_PARAM &&
+                                e->kind != LSP_SYM_GLOBAL)
+                            {
+                                continue;
+                            }
+                            if (e->line <= line &&
+                                (sym == nullptr || e->line >= sym->line))
+                            {
+                                sym = e;
+                            }
+                        }
+
+                        if (sym != nullptr)
+                        {
+                            Str ty = lsp_extract_type_from_hover(sym);
+                            if (ty.len > 0)
+                            {
+                                handled = true;
+                                if (lsp_type_has_len_ptr(ty, had_deref))
+                                {
+                                    if (str_starts_with_ci(
+                                            STR_LIT("len"),
+                                            prefix
+                                        ))
+                                    {
+                                        emit_completion_item(
+                                            &sb,
+                                            &first,
+                                            STR_LIT("len"),
+                                            5,
+                                            STR_LIT("usize")
+                                        );
+                                    }
+                                    if (str_starts_with_ci(
+                                            STR_LIT("ptr"),
+                                            prefix
+                                        ))
+                                    {
+                                        emit_completion_item(
+                                            &sb,
+                                            &first,
+                                            STR_LIT("ptr"),
+                                            5,
+                                            STR_LIT("pointer")
+                                        );
+                                    }
+                                }
+                                else
+                                {
+                                    Str base_ty = lsp_unwrap_base_type(ty);
+                                    for (const LspEntry *e = doc->index.head;
+                                         e != nullptr;
+                                         e = e->next)
+                                    {
+                                        if (!e->is_def ||
+                                            e->kind != LSP_SYM_FIELD ||
+                                            !str_eq(e->owner, base_ty))
+                                        {
+                                            continue;
+                                        }
+                                        if (!str_eq(e->path, doc_path) &&
+                                            !e->is_pub)
+                                        {
+                                            continue;
+                                        }
+                                        if (!str_starts_with_ci(
+                                                e->name,
+                                                prefix
+                                            ) ||
+                                            strmap_get_ptr(&seen, e->name) !=
+                                                nullptr)
+                                        {
+                                            continue;
+                                        }
+                                        strmap_put_ptr(
+                                            &seen,
+                                            e->name,
+                                            (void *)1
+                                        );
+                                        emit_completion_item(
+                                            &sb,
+                                            &first,
+                                            e->name,
+                                            lsp_completion_kind(e->kind),
+                                            e->hover
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
-                    if (strmap_get_ptr(&seen, e->name) != nullptr)
+
+                    // 4. Fallback for complex expressions (`foo().`, `arr[0].`)
+                    if (!handled)
                     {
-                        continue;
+                        for (const LspEntry *e = doc->index.head; e != nullptr;
+                             e                 = e->next)
+                        {
+                            if (!e->is_def || e->kind != LSP_SYM_FIELD)
+                            {
+                                continue;
+                            }
+                            if (!str_starts_with_ci(e->name, prefix) ||
+                                strmap_get_ptr(&seen, e->name) != nullptr)
+                            {
+                                continue;
+                            }
+                            strmap_put_ptr(&seen, e->name, (void *)1);
+                            emit_completion_item(
+                                &sb,
+                                &first,
+                                e->name,
+                                lsp_completion_kind(e->kind),
+                                e->hover
+                            );
+                        }
+                        if (str_starts_with_ci(STR_LIT("len"), prefix))
+                        {
+                            emit_completion_item(
+                                &sb,
+                                &first,
+                                STR_LIT("len"),
+                                5,
+                                STR_LIT("usize")
+                            );
+                        }
+                        if (str_starts_with_ci(STR_LIT("ptr"), prefix))
+                        {
+                            emit_completion_item(
+                                &sb,
+                                &first,
+                                STR_LIT("ptr"),
+                                5,
+                                STR_LIT("pointer")
+                            );
+                        }
                     }
-                    strmap_put_ptr(&seen, e->name, (void *)1);
-                    emit_completion_item(
-                        &sb,
-                        &first,
-                        e->name,
-                        lsp_completion_kind(e->kind),
-                        e->hover
-                    );
                 }
                 arena_destroy(&scratch);
-            }
-
-            if (has_lhs && (lhs_name.len > 0 || prev_ch == ')' ||
-                            prev_ch == ']' || prev_ch == '*' || prev_ch == '&'))
-            {
-                if (str_starts_with_ci(STR_LIT("len"), prefix))
-                {
-                    emit_completion_item(
-                        &sb,
-                        &first,
-                        STR_LIT("len"),
-                        5,
-                        STR_LIT("usize")
-                    );
-                }
-                if (str_starts_with_ci(STR_LIT("ptr"), prefix))
-                {
-                    emit_completion_item(
-                        &sb,
-                        &first,
-                        STR_LIT("ptr"),
-                        5,
-                        STR_LIT("pointer")
-                    );
-                }
             }
         }
         else
         {
-            StrMap seen = strmap_init(req_arena);
+            (void)st;
+            Arena  scratch  = arena_create(mb(1));
+            StrMap seen     = strmap_init(&scratch);
+            Str    doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
             if (doc->has_index)
             {
                 for (const LspEntry *e = doc->index.head; e != nullptr;
@@ -1706,6 +2311,10 @@ static void lsp_handle_completion(
                     {
                         continue;
                     }
+                    if (!str_eq(e->path, doc_path))
+                    {
+                        continue;
+                    }
                     if (!str_starts_with_ci(e->name, prefix))
                     {
                         continue;
@@ -1721,6 +2330,30 @@ static void lsp_handle_completion(
                         e->name,
                         lsp_completion_kind(e->kind),
                         e->hover
+                    );
+                }
+
+                // Include imported module aliases in normal completion
+                for (const LspImport *imp = doc->index.imports_head;
+                     imp != nullptr;
+                     imp = imp->next)
+                {
+                    if (!str_eq(imp->importer_path, doc_path))
+                    {
+                        continue;
+                    }
+                    if (!str_starts_with_ci(imp->alias, prefix) ||
+                        strmap_get_ptr(&seen, imp->alias) != nullptr)
+                    {
+                        continue;
+                    }
+                    strmap_put_ptr(&seen, imp->alias, (void *)1);
+                    emit_completion_item(
+                        &sb,
+                        &first,
+                        imp->alias,
+                        9,
+                        STR_LIT("module")
                     );
                 }
             }
@@ -1773,6 +2406,7 @@ static void lsp_handle_completion(
                     );
                 }
             }
+            arena_destroy(&scratch);
         }
     }
 
@@ -2057,9 +2691,11 @@ static void lsp_handle_type_definition(
     {
         if (e->def_path.len > 0)
         {
-            Str def_uri = fs_path_to_uri(req_arena, e->def_path);
+            Arena scratch = arena_create(e->def_path.len * 3 + 64);
+            Str   def_uri = fs_path_to_uri(&scratch, e->def_path);
             sb_append_cstr(&sb, ",\"result\":{\"uri\":");
             sb_append_json_str(&sb, def_uri);
+            arena_destroy(&scratch);
             sb_append_fmt(
                 &sb,
                 ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
@@ -2114,9 +2750,12 @@ static void lsp_handle_type_definition(
         return;
     }
 
-    Str uri = fs_path_to_uri(req_arena, tdef->def_path);
+    Arena scratch = arena_create(tdef->def_path.len * 3 + 64);
+    Str   uri     = fs_path_to_uri(&scratch, tdef->def_path);
     sb_append_cstr(&sb, ",\"result\":{\"uri\":");
     sb_append_json_str(&sb, uri);
+    arena_destroy(&scratch);
+
     sb_append_fmt(
         &sb,
         ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
@@ -2181,8 +2820,10 @@ static void lsp_handle_document_highlight(
     if (target != nullptr && target->def_path.len > 0 && doc != nullptr &&
         doc->has_index)
     {
-        Str  doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
-        bool first    = true;
+        Arena  scratch  = arena_create(256ULL * 1024ULL);
+        StrMap seen     = strmap_init(&scratch);
+        Str    doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
+        bool   first    = true;
         for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
         {
             if (!str_eq(e->path, doc_path))
@@ -2195,21 +2836,12 @@ static void lsp_handle_document_highlight(
             {
                 continue;
             }
-            bool dup = false;
-            for (const LspEntry *prev = doc->index.head; prev != e;
-                 prev                 = prev->next)
-            {
-                if (prev->line == e->line && prev->col == e->col &&
-                    str_eq(prev->path, e->path))
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
+            Str key = lsp_loc_key(&scratch, e->path, e->line, e->col);
+            if (strmap_get_ptr(&seen, key) != nullptr)
             {
                 continue;
             }
+            strmap_put_ptr(&seen, key, (void *)1);
             if (!first)
             {
                 sb_append_char(&sb, ',');
@@ -2227,6 +2859,7 @@ static void lsp_handle_document_highlight(
                 kind
             );
         }
+        arena_destroy(&scratch);
     }
 
     sb_append_cstr(&sb, "]}");
@@ -2312,7 +2945,9 @@ static void lsp_handle_rename(
         return;
     }
 
-    RenameLoc *locs = nullptr;
+    Arena      scratch   = arena_create(mb(1));
+    StrMap     seen_locs = strmap_init(&scratch);
+    RenameLoc *locs      = nullptr;
     for (usize di = 0; di < st->count; di++)
     {
         const LspDoc *d = &st->docs[di];
@@ -2328,21 +2963,13 @@ static void lsp_handle_rename(
             {
                 continue;
             }
-            bool dup = false;
-            for (const RenameLoc *rl = locs; rl != nullptr; rl = rl->next)
-            {
-                if (rl->line == e->line && rl->col == e->col &&
-                    str_eq(rl->path, e->path))
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
+            Str key = lsp_loc_key(&scratch, e->path, e->line, e->col);
+            if (strmap_get_ptr(&seen_locs, key) != nullptr)
             {
                 continue;
             }
-            RenameLoc *rl = arena_push(req_arena, RenameLoc);
+            strmap_put_ptr(&seen_locs, key, (void *)1);
+            RenameLoc *rl = arena_push(&scratch, RenameLoc);
             *rl           = (RenameLoc){
                           .next     = locs,
                           .path     = e->path,
@@ -2356,7 +2983,7 @@ static void lsp_handle_rename(
     }
 
     sb_append_cstr(&sb, ",\"result\":{\"changes\":{");
-    StrMap emitted_paths = strmap_init(req_arena);
+    StrMap emitted_paths = strmap_init(&scratch);
     bool   first_file    = true;
     for (const RenameLoc *f = locs; f != nullptr; f = f->next)
     {
@@ -2372,8 +2999,10 @@ static void lsp_handle_rename(
         }
         first_file = false;
 
-        Str uri = fs_path_to_uri(req_arena, f->path);
+        ArenaTemp tmp = arena_temp_begin(&scratch);
+        Str       uri = fs_path_to_uri(&scratch, f->path);
         sb_append_json_str(&sb, uri);
+        arena_temp_end(tmp);
         sb_append_cstr(&sb, ":[");
 
         bool first_edit = true;
@@ -2402,6 +3031,7 @@ static void lsp_handle_rename(
         }
         sb_append_char(&sb, ']');
     }
+    arena_destroy(&scratch);
     sb_append_cstr(&sb, "}}}");
     lsp_send(sb_as_str(&sb));
 }
@@ -2418,8 +3048,9 @@ static void lsp_handle_workspace_symbol(
     sb_append_str(&sb, id_raw);
     sb_append_cstr(&sb, ",\"result\":[");
 
-    RenameLoc *seen  = nullptr;
-    bool       first = true;
+    Arena  scratch = arena_create(mb(1));
+    StrMap seen    = strmap_init(&scratch);
+    bool   first   = true;
     for (usize di = 0; di < st->count; di++)
     {
         const LspDoc *d = &st->docs[di];
@@ -2438,35 +3069,21 @@ static void lsp_handle_workspace_symbol(
             {
                 continue;
             }
-            bool dup = false;
-            for (const RenameLoc *s = seen; s != nullptr; s = s->next)
-            {
-                if (s->line == e->line && s->col == e->col &&
-                    str_eq(s->path, e->path))
-                {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
+            Str key = lsp_loc_key(&scratch, e->path, e->line, e->col);
+            if (strmap_get_ptr(&seen, key) != nullptr)
             {
                 continue;
             }
-            RenameLoc *s = arena_push(req_arena, RenameLoc);
-            *s           = (RenameLoc){
-                          .next = seen,
-                          .path = e->path,
-                          .line = e->line,
-                          .col  = e->col,
-            };
-            seen = s;
+            strmap_put_ptr(&seen, key, (void *)1);
 
             if (!first)
             {
                 sb_append_char(&sb, ',');
             }
-            first   = false;
-            Str uri = fs_path_to_uri(req_arena, e->path);
+            first = false;
+
+            ArenaTemp tmp = arena_temp_begin(&scratch);
+            Str       uri = fs_path_to_uri(&scratch, e->path);
             sb_append_cstr(&sb, "{\"name\":");
             sb_append_json_str(&sb, e->name);
             sb_append_fmt(
@@ -2475,6 +3092,7 @@ static void lsp_handle_workspace_symbol(
                 lsp_symbol_kind(e->kind)
             );
             sb_append_json_str(&sb, uri);
+            arena_temp_end(tmp);
             sb_append_fmt(
                 &sb,
                 ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
@@ -2486,6 +3104,7 @@ static void lsp_handle_workspace_symbol(
             );
         }
     }
+    arena_destroy(&scratch);
 
     sb_append_cstr(&sb, "]}");
     lsp_send(sb_as_str(&sb));
@@ -3261,8 +3880,9 @@ static void lsp_handle_code_action(
                 {
                     sugg_len -= 2;
                 }
-                Str        sugg  = str_from_parts(s, sugg_len);
-                StrBuilder title = sb_init(req_arena);
+                Str        sugg    = str_from_parts(s, sugg_len);
+                Arena      scratch = arena_create(sugg_len + 64);
+                StrBuilder title   = sb_init(&scratch);
 
                 sb_append_cstr(&title, "Replace with '");
                 sb_append_str(&title, sugg);
@@ -3275,6 +3895,8 @@ static void lsp_handle_code_action(
                 first = false;
                 sb_append_cstr(&sb, "{\"title\":");
                 sb_append_json_str(&sb, sb_as_str(&title));
+                arena_destroy(&scratch);
+
                 sb_append_cstr(
                     &sb,
                     ",\"kind\":\"quickfix\",\"isPreferred\":true,"
@@ -3439,7 +4061,7 @@ static bool lsp_dispatch_message(
             text->kind == JSON_STR)
         {
             LspDoc *doc = doc_upsert(state, uri->sval, text->sval);
-            lsp_check_and_publish(plan, doc);
+            lsp_check_and_publish(plan, state, doc);
         }
     }
     else if (str_eq_cstr(method, "textDocument/didChange"))
@@ -3459,11 +4081,10 @@ static bool lsp_dispatch_message(
             if (text != nullptr && text->kind == JSON_STR)
             {
                 LspDoc *doc = doc_upsert(state, uri->sval, text->sval);
-                lsp_check_and_publish(plan, doc);
+                lsp_check_and_publish(plan, state, doc);
             }
         }
     }
-
     else if (str_eq_cstr(method, "textDocument/didSave"))
     {
         const JsonVal *td  = json_obj_get(params, "textDocument");
@@ -3471,9 +4092,10 @@ static bool lsp_dispatch_message(
         if (uri != nullptr && uri->kind == JSON_STR)
         {
             LspDoc *doc = doc_find(state, uri->sval);
-            lsp_check_and_publish(plan, doc);
+            lsp_check_and_publish(plan, state, doc);
         }
     }
+
     else if (str_eq_cstr(method, "textDocument/didClose"))
     {
         const JsonVal *td  = json_obj_get(params, "textDocument");
@@ -3579,7 +4201,15 @@ static bool lsp_dispatch_message(
         u32 col = (ch != nullptr && ch->kind == JSON_NUM && ch->ival >= 0)
                       ? (u32)ch->ival
                       : 0;
-        lsp_handle_completion(req_arena, doc, ln, col, id_val->raw);
+        lsp_handle_completion(
+            req_arena,
+            plan,
+            state,
+            doc,
+            ln,
+            col,
+            id_val->raw
+        );
     }
     else if ((str_eq_cstr(method, "textDocument/typeDefinition") ||
               str_eq_cstr(method, "textDocument/documentHighlight") ||

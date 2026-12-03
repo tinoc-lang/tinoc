@@ -46,6 +46,14 @@ typedef struct
     char      **run_argv;
 } BuildPlan;
 
+typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);
+
+// Registers an optional in-memory source override for imported modules (LSP).
+void tinoc_set_read_overlay(TinocReadOverlayFn fn, void *userdata);
+
+// Resolves the configured standard library root directory, or nullptr if unset.
+const char *tinoc_resolve_std_path(Arena *arena, const BuildPlan *plan);
+
 // Runs the full frontend (lex + parse + multi-file sema) on an in-memory
 // buffer.
 void tinoc_check_buffer(

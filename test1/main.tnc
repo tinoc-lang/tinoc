@@ -1,0 +1,7 @@
+import .math_extra;
+import std.io;
+
+proc main(): c_int {
+    io.println(math_extra.NAME);
+    return 0;
+}

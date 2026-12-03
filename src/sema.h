@@ -30,7 +30,9 @@ struct LspEntry
     LspEntry  *next;
     LspSymKind kind;
     bool       is_def;
+    bool       is_pub;
     Str        name;
+    Str        owner;
     Str        hover;
     Str        path;
     u32        line;
@@ -44,11 +46,23 @@ struct LspEntry
     u32        def_end_col;
 };
 
+typedef struct LspImport LspImport;
+
+struct LspImport
+{
+    LspImport *next;
+    Str        alias;
+    Str        importer_path;
+    Str        target_path;
+};
+
 typedef struct
 {
-    Arena    *arena;
-    LspEntry *head;
-    LspEntry *tail;
+    Arena     *arena;
+    LspEntry  *head;
+    LspEntry  *tail;
+    LspImport *imports_head;
+    LspImport *imports_tail;
 } LspIndex;
 
 // Enables or disables LSP symbol indexing during semantic analysis.

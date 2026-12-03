@@ -786,7 +786,16 @@ typedef struct
     bool   cache_hit;
 } StageTimes;
 
-static const char *resolve_std_path(Arena *arena, const BuildPlan *plan)
+static TinocReadOverlayFn g_read_overlay_fn = nullptr;
+static void              *g_read_overlay_ud = nullptr;
+
+void tinoc_set_read_overlay(TinocReadOverlayFn fn, void *userdata)
+{
+    g_read_overlay_fn = fn;
+    g_read_overlay_ud = userdata;
+}
+
+const char *tinoc_resolve_std_path(Arena *arena, const BuildPlan *plan)
 {
     if (plan != nullptr && plan->std_path != nullptr &&
         plan->std_path[0] != '\0')
@@ -815,6 +824,11 @@ static const char *resolve_std_path(Arena *arena, const BuildPlan *plan)
         }
     }
     return nullptr;
+}
+
+static const char *resolve_std_path(Arena *arena, const BuildPlan *plan)
+{
+    return tinoc_resolve_std_path(arena, plan);
 }
 
 static void dir_of_path(const char *path, char *out, usize out_cap)
@@ -862,7 +876,9 @@ static bool try_module_file_candidates(
     StrBuilder c1 = sb_init(arena);
     sb_append_str(&c1, base_no_ext);
     sb_append_cstr(&c1, ".tnc");
-    if (file_exists(sb_as_cstr(&c1)))
+    if (file_exists(sb_as_cstr(&c1)) ||
+        (g_read_overlay_fn != nullptr &&
+         g_read_overlay_fn(sb_as_cstr(&c1), g_read_overlay_ud) != nullptr))
     {
         (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
         return true;
@@ -871,7 +887,9 @@ static bool try_module_file_candidates(
     StrBuilder c2 = sb_init(arena);
     sb_append_str(&c2, base_no_ext);
     sb_append_cstr(&c2, "/mod.tnc");
-    if (file_exists(sb_as_cstr(&c2)))
+    if (file_exists(sb_as_cstr(&c2)) ||
+        (g_read_overlay_fn != nullptr &&
+         g_read_overlay_fn(sb_as_cstr(&c2), g_read_overlay_ud) != nullptr))
     {
         (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c2));
         return true;
@@ -1013,9 +1031,24 @@ static Module *load_module_recursive(
         diag_emit(&d);
     }
 
-    const char *saved_path = arena_strdup_mut(ldr->arena, path);
-    const char *src_text =
-        source != nullptr ? source : read_file_text(ldr->arena, saved_path);
+    const char *saved_path = arena_push_cstr(ldr->arena, canon);
+    const char *src_text   = source;
+    if (src_text == nullptr && g_read_overlay_fn != nullptr)
+    {
+        const char *ov = g_read_overlay_fn(saved_path, g_read_overlay_ud);
+        if (ov == nullptr)
+        {
+            ov = g_read_overlay_fn(path, g_read_overlay_ud);
+        }
+        if (ov != nullptr)
+        {
+            src_text = arena_strdup_mut(ldr->arena, ov);
+        }
+    }
+    if (src_text == nullptr)
+    {
+        src_text = read_file_text(ldr->arena, saved_path);
+    }
     diag_set_source(saved_path, src_text);
 
     Module *mod     = arena_push(ldr->arena, Module);
