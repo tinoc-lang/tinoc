@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "arena.h"
 #include "cli.h"
+#include "arena.h"
 #include "codegen.h"
 #include "diag.h"
 #include "fmt.h"

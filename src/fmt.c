@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "diag.h"
 #include "fmt.h"
+#include "diag.h"
 #include "lexer.h"
 #include "parser.h"
 #include "str.h"
