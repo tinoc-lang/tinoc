@@ -8,6 +8,7 @@ import .mem;
 #link "c"
 extern <stdio.h> {
     proc snprintf(buf: [*]mut char, n: usize, fmt: c_str, ...): c_int;
+    proc vsnprintf(buf: [*]mut char, n: usize, fmt: c_str, ap: va_list): c_int;
 }
 
 #link "c"
@@ -530,6 +531,28 @@ pub proc sb_push_str(sb: &mut StrBuilder, s: str): void {
 
 pub proc sb_push_cstr(sb: &mut StrBuilder, cs: c_str): void {
     sb_push_str(sb, from_cstr(cs));
+}
+
+pub proc sb_push_fmt(sb: &mut StrBuilder, fmt: c_str, ...): void {
+    mut ap: va_list = .{};
+    @va_start(&mut ap);
+    defer @va_end(&mut ap);
+
+    mut ap_copy: va_list = .{};
+    @va_copy(&mut ap_copy, &mut ap);
+    let needed: c_int = vsnprintf(nullptr, 0, fmt, ap_copy);
+    @va_end(&mut ap_copy);
+
+    if needed <= 0 {
+        return;
+    }
+
+    let add_len: usize = @cast(usize, needed);
+    sb_reserve(sb, sb.&.len + add_len + 1);
+    let dst: [*]mut char = @cast([*]mut char, @cast(usize, sb.&.items) + sb.&.len);
+    vsnprintf(dst, add_len + 1, fmt, ap);
+    sb.&.len += add_len;
+    sb.&.items[sb.&.len] = 0;
 }
 
 pub proc sb_push_line(sb: &mut StrBuilder, s: str): void {

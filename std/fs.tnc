@@ -31,13 +31,32 @@ extern <unistd.h> {
 
 #link "c"
 extern <sys/stat.h> {
+    #c_struct
+    struct stat {
+        st_mode: c_uint;
+        st_size: c_long;
+    }
+
     proc mkdir(path: c_str, mode: c_uint): c_int;
+
+    #cname "stat"
+    proc c_stat(path: c_str, buf: *mut stat): c_int;
+
+    #cname "lstat"
+    proc c_lstat(path: c_str, buf: *mut stat): c_int;
 }
 
 #link "c"
 extern <dirent.h> {
     struct DIR;
+
+    #c_struct
+    struct dirent {
+        d_name: c_str;
+    }
+
     proc opendir(name: c_str): *mut DIR;
+    proc readdir(dirp: *mut DIR): *mut dirent;
     proc closedir(dirp: *mut DIR): c_int;
 }
 
@@ -346,6 +365,98 @@ pub proc rename_path(old_path: c_str, new_path: c_str): FsErr!void {
     }
     if rename(old_path, new_path) != 0 {
         return .RenameFailed;
+    }
+}
+
+pub proc is_symlink(path: c_str): bool {
+    if path == nullptr {
+        return false;
+    }
+    mut st: stat = .{};
+    if c_lstat(path, &raw mut st) != 0 {
+        return false;
+    }
+    return (st.st_mode & 0xF000) == 0xA000;
+}
+
+// Directory entry cursor (skipping "." and "..").
+pub struct DirIter {
+    pub dir: *mut DIR;
+}
+
+pub proc dir_open(path: c_str): FsErr!DirIter {
+    if path == nullptr {
+        return .InvalidPath;
+    }
+    let d: *mut DIR = opendir(path);
+    if d == nullptr {
+        if !exists(path) {
+            return .NotFound;
+        }
+        return .OpenFailed;
+    }
+    return .{ .dir = d };
+}
+
+pub proc dir_close(it: &mut DirIter): void {
+    if it.&.dir != nullptr {
+        closedir(it.&.dir);
+        it.&.dir = nullptr;
+    }
+}
+
+// Writes the next entry name into `out` (borrowing libc's dirent buffer until
+// the next call). Returns false when iteration finishes.
+pub proc dir_next(it: &mut DirIter, out: &mut str): bool {
+    if it.&.dir == nullptr {
+        return false;
+    }
+    loop {
+        let ent: *mut dirent = readdir(it.&.dir);
+        if ent == nullptr {
+            return false;
+        }
+        let name: str = string.from_cstr(ent.*.d_name);
+        if name == "." or name == ".." {
+            continue;
+        }
+        out.& = name;
+        return true;
+    }
+}
+
+// Recursively removes a file, symlink, or directory tree (without following symlinks).
+pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
+    if path == nullptr {
+        return .InvalidPath;
+    }
+    mut st: stat = .{};
+    if c_lstat(path, &raw mut st) != 0 {
+        return;
+    }
+    if (st.st_mode & 0xF000) != 0x4000 {
+        if remove(path) != 0 {
+            return .RemoveFailed;
+        }
+        return;
+    }
+
+    mut it: DirIter = try dir_open(path);
+    defer dir_close(&mut it);
+
+    let base_str: str = string.from_cstr(path);
+    mut entry_name: str = "";
+    while dir_next(&mut it, &mut entry_name) {
+        let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
+        defer mem.arena_temp_end(tmp);
+
+        let child_str: str = path_join(a, base_str, entry_name);
+        let child_cstr: c_str = string.to_cstr(a, child_str);
+        try remove_tree(a, child_cstr);
+    }
+
+    if rmdir(path) != 0 {
+        return .RemoveFailed;
     }
 }
 
