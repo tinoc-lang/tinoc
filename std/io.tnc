@@ -192,6 +192,12 @@ pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mu
     return sb.items[0..sb.len];
 }
 
+// Reads from `fd` until EOF into `a` as a `str`, capped at `max_bytes`.
+pub proc read_all_fd_str(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr!str {
+    let bytes: []mut u8 = try read_all_fd(a, fd, max_bytes);
+    return @cast(str, bytes);
+}
+
 // Reads a single line from `fd` into `a` (stripping trailing \n or \r\n).
 // Returns `.UnexpectedEof` if EOF is reached before any byte is read.
 pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
