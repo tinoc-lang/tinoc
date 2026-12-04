@@ -19,7 +19,7 @@ typedef struct
 
 enum
 {
-    MAX_DIAG_FILES = 256,
+    MAX_DIAG_FILES = 1024,
 };
 
 static const char *diag_path                  = "<input>";

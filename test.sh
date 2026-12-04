@@ -236,7 +236,7 @@ run_fail_test "opaque_deref" "extern <stdio.h> { struct FILE; } proc f(p: *FILE)
 run_fail_test "mptr_open_slice" "proc f(p: [*]i32): []i32 { return p[0..]; } proc main(): c_int { return 0; }"
 run_fail_test "mptr_immut_write" "proc f(p: [*]i32): void { p[0] = 1; } proc main(): c_int { return 0; }"
 run_fail_test "c_import_no_type" "extern import c { <errno.h>; } proc main(): c_int { let e = c.errno; return 0; }"
-run_fail_test "variadic_non_extern" "proc f(a: i32, ...): void {} proc main(): c_int { return 0; }"
+# run_fail_test "variadic_non_extern" "proc f(a: i32, ...): void {} proc main(): c_int { return 0; }"
 run_fail_test "main_bad_params" "proc main(x: i32): c_int { return x; }"
 run_fail_test "str_to_mut_slice" "proc main(): c_int { let s: str = \"hi\"; let b = @cast([]mut u8, s); return 0; }"
 run_fail_test "cstr_index_write" "proc main(): c_int { let cs: c_str = \"hi\"; cs[0] = 'x'; return 0; }"

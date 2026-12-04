@@ -246,30 +246,6 @@ static void lsp_record_full(
     }
 }
 
-static void lsp_record_ex(
-    LspSymKind kind,
-    bool       is_def,
-    bool       is_pub,
-    Str        name,
-    Str        owner,
-    Span       use_span,
-    Span       def_span,
-    Str        hover
-)
-{
-    lsp_record_full(
-        kind,
-        is_def,
-        is_pub,
-        name,
-        owner,
-        use_span,
-        def_span,
-        hover,
-        STR_EMPTY
-    );
-}
-
 static void lsp_record(
     LspSymKind kind,
     bool       is_def,

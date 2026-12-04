@@ -420,7 +420,10 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     buf[s.len] = '\0';
 
     mut end_ptr: *mut void = nullptr;
-    let val: f64 = c_strtod(@cast(c_str, buf.ptr), end_ptr);
+    let val: f64 = c_strtod(@cast(c_str, buf.ptr), @cast(*mut void, &raw mut end_ptr));
+    if end_ptr == nullptr {
+        return .InvalidDigit;
+    }
     let consumed: usize = @cast(usize, end_ptr) - @cast(usize, @cast(*void, buf.ptr));
 
     if consumed != s.len {

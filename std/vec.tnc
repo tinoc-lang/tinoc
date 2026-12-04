@@ -16,6 +16,8 @@ proc vec_grow_raw(
     elem_size: usize,
     elem_align: usize
 ): *mut void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(elem_size == 0 or new_cap <= max_usize / elem_size);
     let old_bytes: usize = old_cap * elem_size;
     let new_bytes: usize = new_cap * elem_size;
 
@@ -192,6 +194,10 @@ pub proc i32vec_free(v: &mut I32Vec): void {
 }
 
 pub proc i32vec_as_slice(v: &I32Vec): []i32 {
+    if v.&.len == 0 or v.&.items == nullptr {
+        mut empty: [1]i32 = .{};
+        return empty[0..0];
+    }
     return v.&.items[0..v.&.len];
 }
 
@@ -250,6 +256,10 @@ pub proc u32vec_free(v: &mut U32Vec): void {
 }
 
 pub proc u32vec_as_slice(v: &U32Vec): []u32 {
+    if v.&.len == 0 or v.&.items == nullptr {
+        mut empty: [1]u32 = .{};
+        return empty[0..0];
+    }
     return v.&.items[0..v.&.len];
 }
 
@@ -297,6 +307,14 @@ pub proc usizevec_free(v: &mut UsizeVec): void {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
     v.& = .{};
+}
+
+pub proc usizevec_as_slice(v: &UsizeVec): []usize {
+    if v.&.len == 0 or v.&.items == nullptr {
+        mut empty: [1]usize = .{};
+        return empty[0..0];
+    }
+    return v.&.items[0..v.&.len];
 }
 
 // === StrVec ===
@@ -354,5 +372,9 @@ pub proc strvec_free(v: &mut StrVec): void {
 }
 
 pub proc strvec_as_slice(v: &StrVec): []str {
+    if v.&.len == 0 or v.&.items == nullptr {
+        mut empty: [1]str = .{};
+        return empty[0..0];
+    }
     return v.&.items[0..v.&.len];
 }

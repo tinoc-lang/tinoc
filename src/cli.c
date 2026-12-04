@@ -1635,7 +1635,7 @@ static bool should_skip_fmt_dir(const char *name)
 static void
 format_single_file(const char *path, const BuildPlan *plan, FmtStats *stats)
 {
-    Arena       file_arena = arena_create(mb(4));
+    Arena       file_arena = arena_create(mb(16));
     const char *source     = read_file_text(&file_arena, path);
     Str         orig       = str_from_cstr(source);
     Str         formatted =
@@ -1747,7 +1747,8 @@ static int run_fmt_command(const BuildPlan *plan)
 {
     if (plan->fmt_stdin)
     {
-        Arena       arena  = arena_create(mb(8));
+        Arena arena = arena_create(mb(32));
+
         const char *source = read_stdin_text(&arena);
         Str         orig   = str_from_cstr(source);
         Str         formatted =
@@ -1922,7 +1923,7 @@ int tinoc_cli_main(int argc, char **argv)
         return tinoc_lsp_main(&plan);
     }
 
-    Arena       arena      = arena_create(mb(16));
+    Arena       arena      = arena_create(mb(128));
     const char *input_path = nullptr;
     const char *source     = nullptr;
     const char *diag_file  = nullptr;

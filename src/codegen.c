@@ -35,6 +35,7 @@ static bool is_c_keyword(Str name)
         "stderr",        "fprintf",  "printf",
         "abort",         "exit",     "memcmp",
         "memcpy",        "memset",   "strlen",
+        "va_list",
     };
 
     if ((name.len >= 6 && memcmp(name.ptr, "tinoc_", 6) == 0) ||
@@ -1267,9 +1268,9 @@ static void gen_var_decl_head(
 
 enum
 {
-    MAX_DEFER_SCOPES   = 64,
-    MAX_DEFERS_PER_BLK = 64,
-    MAX_HOISTED_EXPRS  = 256,
+    MAX_DEFER_SCOPES   = 96,
+    MAX_DEFERS_PER_BLK = 128,
+    MAX_HOISTED_EXPRS  = 2048,
 };
 
 typedef struct
@@ -1300,8 +1301,10 @@ static DeferCtx g_defer = {};
 
 static void defer_reset(const Proc *fn)
 {
-    g_defer          = (DeferCtx){};
-    g_defer.cur_proc = fn;
+    g_defer.cur_proc     = fn;
+    g_defer.depth        = 0;
+    g_defer.next_is_loop = false;
+    g_defer.hoist_count  = 0;
 }
 
 static void defer_push_scope(void)

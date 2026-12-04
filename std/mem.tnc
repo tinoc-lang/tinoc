@@ -158,6 +158,12 @@ pub proc alloc_raw(size: usize): *mut void {
 }
 
 pub proc realloc_raw(ptr: *mut void, size: usize): *mut void {
+    if size == 0 {
+        if ptr != nullptr {
+            free(ptr);
+        }
+        return nullptr;
+    }
     return realloc(ptr, size);
 }
 
@@ -237,15 +243,30 @@ pub proc arena_try_alloc_uninit(a: &mut Arena, size: usize, align: usize): MemEr
         return .InvalidAlign;
     }
 
-    let aligned: usize = align_up(a.&.offset, align);
-    if aligned < a.&.offset {
+    if size == 0 {
+        if a.&.buf == nullptr {
+            return nullptr;
+        }
+        return @cast(*mut void, @cast(usize, a.&.buf) + a.&.offset);
+    }
+
+    if a.&.buf == nullptr {
+        return .OutOfMemory;
+    }
+
+    let buf_addr: usize = @cast(usize, a.&.buf);
+    let base_addr: usize = buf_addr + a.&.offset;
+    let aligned_addr: usize = align_up(base_addr, align);
+    if aligned_addr < base_addr {
         return .Overflow;
     }
+
+    let aligned: usize = aligned_addr - buf_addr;
     if size > a.&.cap or aligned > a.&.cap - size {
         return .OutOfMemory;
     }
 
-    let ptr: *mut void = @cast(*mut void, @cast(usize, a.&.buf) + aligned);
+    let ptr: *mut void = @cast(*mut void, aligned_addr);
     a.&.prev_offset = aligned;
     a.&.offset = aligned + size;
     return ptr;
