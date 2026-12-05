@@ -1,0 +1,897 @@
+//
+// tinoc-p2: Abstract Syntax Tree (AST), type expressions, top-level
+// declarations, module container, and arena-backed constructors.
+//
+
+import std.mem;
+import .diag;
+import .types;
+
+/// Declaration visibility level.
+pub enum Vis {
+    /// Visible only within the defining module.
+    Private,
+    /// Visible across all modules in the same package (`pkg`).
+    Pkg,
+    /// Visible to all importing modules (`pub`).
+    Pub,
+}
+
+/// Unary operator classification.
+pub enum UnaryOp {
+    /// Arithmetic negation (`-x`).
+    Neg,
+    /// Unary plus (`+x`).
+    Pos,
+    /// Logical negation (`!x`).
+    Not,
+    /// Bitwise NOT (`~x`).
+    BitNot,
+    /// Immutable reference borrow (`&x`).
+    Addr,
+    /// Mutable reference borrow (`&mut x`).
+    AddrMut,
+    /// Raw immutable pointer address-of (`&raw x`).
+    AddrRaw,
+    /// Raw mutable pointer address-of (`&raw mut x`).
+    AddrRawMut,
+}
+
+/// Binary operator classification.
+pub enum BinOp {
+    /// Addition (`+`).
+    Add,
+    /// Subtraction (`-`).
+    Sub,
+    /// Multiplication (`*`).
+    Mul,
+    /// Division (`/`).
+    Div,
+    /// Remainder (`%`).
+    Mod,
+    /// Left shift (`<<`).
+    Shl,
+    /// Right shift (`>>`).
+    Shr,
+    /// Bitwise AND (`&`).
+    BitAnd,
+    /// Bitwise XOR (`^`).
+    BitXor,
+    /// Bitwise OR (`|`).
+    BitOr,
+    /// Equality (`==`).
+    Eq,
+    /// Inequality (`!=`).
+    Ne,
+    /// Less than (`<`).
+    Lt,
+    /// Less than or equal (`<=`).
+    Le,
+    /// Greater than (`>`).
+    Gt,
+    /// Greater than or equal (`>=`).
+    Ge,
+    /// Short-circuit logical AND (`and`).
+    And,
+    /// Short-circuit logical OR (`or`).
+    Or,
+}
+
+/// Assignment operator classification.
+pub enum AssignOp {
+    /// Plain assignment (`=`).
+    Eq,
+    /// Add-assign (`+=`).
+    AddEq,
+    /// Sub-assign (`-=`).
+    SubEq,
+    /// Mul-assign (`*=`).
+    MulEq,
+    /// Div-assign (`/=`).
+    DivEq,
+    /// Mod-assign (`%=`).
+    ModEq,
+    /// Bitwise AND-assign (`&=`).
+    AndEq,
+    /// Bitwise XOR-assign (`^=`).
+    XorEq,
+    /// Bitwise OR-assign (`|=`).
+    OrEq,
+    /// Left shift-assign (`<<=`).
+    ShlEq,
+    /// Right shift-assign (`>>=`).
+    ShrEq,
+    /// Pointer/reference binding sugar (`.=`).
+    RefSugar,
+}
+
+/// Builtin prelude (`@...`) classification.
+pub enum BuiltinKind {
+    /// `@cast(T, expr)` explicit numeric/pointer conversion.
+    Cast,
+    /// `@bit_cast(T, expr)` same-size reinterpretation.
+    BitCast,
+    /// `@size_of(T)` compile-time size in bytes (`usize`).
+    SizeOf,
+    /// `@align_of(T)` compile-time alignment in bytes (`usize`).
+    AlignOf,
+    /// `@min(a, b)` minimum of two values.
+    Min,
+    /// `@max(a, b)` maximum of two values.
+    Max,
+    /// `@clamp(x, lo, hi)` clamped value.
+    Clamp,
+    /// `@abs(x)` absolute value of signed numeric type.
+    Abs,
+    /// `@assert(cond)` runtime assertion.
+    Assert,
+    /// `@error_name(err)` string name of an error enum value.
+    ErrorName,
+    /// `@va_start(&mut ap)` initialize C variadic list.
+    VaStart,
+    /// `@va_arg(T, &mut ap)` fetch next variadic argument.
+    VaArg,
+    /// `@va_end(&mut ap)` finish C variadic list.
+    VaEnd,
+    /// `@va_copy(&mut dst, &mut src)` copy C variadic list.
+    VaCopy,
+    /// Unrecognized prelude name (for sema diagnostics).
+    Unknown,
+}
+
+/// Syntactic type expression classification before semantic resolution.
+pub enum TypeExprKind {
+    /// Simple type identifier (`i32`, `Foo`).
+    Name,
+    /// Module-qualified type identifier (`mod.Type`).
+    Qualified,
+    /// Single-item pointer (`*T` or `*mut T`).
+    Ptr,
+    /// Many-item pointer (`[*]T` or `[*]mut T`).
+    MPtr,
+    /// Non-null reference (`&T` or `&mut T`).
+    Ref,
+    /// Fat-pointer slice (`[]T` or `[]mut T`).
+    Slice,
+    /// Fixed-length array (`[N]T`).
+    Array,
+    /// Procedure / function pointer type (`proc(...): R`).
+    Fn,
+    /// Error union type (`Err!Ok`).
+    ErrUnion,
+    /// Opaque raw C type string.
+    CRaw,
+}
+
+/// Syntactic type expression node produced by the parser.
+pub struct TypeExpr {
+    /// Kind of type expression.
+    pub kind: TypeExprKind;
+    /// Source span of the full type expression.
+    pub span: diag.Span;
+    /// Type name (for `Name`, `Qualified`, or `CRaw`).
+    pub name: str;
+    /// Module qualifier (for `Qualified`, e.g. `"mem"` in `mem.Arena`).
+    pub mod_name: str;
+    /// Mutability modifier (`Ptr`, `MPtr`, `Ref`, `Slice`).
+    pub is_mut: bool;
+    /// Variadic flag (`Fn`).
+    pub is_variadic: bool;
+    /// Pointee, element, or `ErrUnion` payload (`Ok`) type.
+    pub base: *mut TypeExpr;
+    /// Error enum type expression (`ErrUnion`).
+    pub err_expr: *mut TypeExpr;
+    /// Array length expression (`Array`).
+    pub array_len_expr: *mut Node;
+    /// Function pointer parameter list (`Fn`).
+    pub fn_params: *mut TypeExpr;
+    /// Parameter count (`Fn`).
+    pub fn_param_count: u32;
+    /// Function pointer return type (`Fn`).
+    pub fn_ret: *mut TypeExpr;
+    /// Next sibling in a `fn_params` list.
+    pub next: *mut TypeExpr;
+}
+
+/// AST expression and statement node classification.
+pub enum NodeKind {
+    // --- Expressions ---
+    /// Integer literal.
+    Num,
+    /// Floating-point literal.
+    Float,
+    /// Character literal.
+    Char,
+    /// Boolean literal (`true` / `false`).
+    Bool,
+    /// String literal.
+    Str,
+    /// Null pointer literal (`nullptr`).
+    NullPtr,
+    /// Variable, procedure, or module identifier.
+    Ident,
+    /// Member access (`lhs.name`).
+    Member,
+    /// Contextual enum variant literal (`.Variant`).
+    DotVariant,
+    /// Unary prefix operation.
+    Unary,
+    /// Single-item pointer dereference (`expr.*`).
+    DerefPtr,
+    /// Reference dereference (`expr.&`).
+    DerefRef,
+    /// Binary infix operation.
+    Binary,
+    /// Assignment or compound assignment.
+    Assign,
+    /// Procedure or function-pointer call.
+    Call,
+    /// Indexing expression (`lhs[rhs]`).
+    Index,
+    /// Slice expression (`lhs[lo..hi]` / `lhs[lo..=hi]`).
+    SliceExpr,
+    /// Struct or union literal (`.{ .a = 1 }` or `Type.{ ... }`).
+    StructLit,
+    /// Array literal (`[1, 2, 3]`).
+    ArrayLit,
+    /// Error propagation (`try expr`).
+    Try,
+    /// Error handling (`lhs catch -> e { ... }` or `lhs catch fallback`).
+    Catch,
+    /// Builtin prelude invocation (`@cast`, `@size_of`, etc.).
+    Builtin,
+
+    // --- Statements ---
+    /// Lexical block (`{ stmt... }`).
+    Block,
+    /// Local `let` / `mut` / `const` variable declaration.
+    VarDecl,
+    /// Expression statement (`expr;`).
+    ExprStmt,
+    /// Return statement (`return;` or `return expr;`).
+    Return,
+    /// Conditional branch (`if cond { ... } else { ... }`).
+    If,
+    /// Pre-tested loop (`while cond { ... }`).
+    While,
+    /// Infinite loop (`loop { ... }`).
+    Loop,
+    /// Range loop (`for lo..hi -> i { ... }`).
+    ForRange,
+    /// Slice/array/str iteration loop (`for xs -> x { ... }`).
+    ForEach,
+    /// Multi-way branch (`switch expr { ... }`).
+    Switch,
+    /// Loop exit (`break;`).
+    Break,
+    /// Loop continuation (`continue;`).
+    Continue,
+    /// Scope-exit cleanup (`defer stmt`).
+    Defer,
+    /// Error-path cleanup (`errdefer -> e { ... }`).
+    ErrDefer,
+    /// Recovery placeholder emitted after a syntax error.
+    Error,
+}
+
+/// Named field initializer inside a `StructLit` (`.field = value`).
+pub struct FieldInit {
+    /// Target field identifier.
+    pub name: str;
+    /// Field name source span.
+    pub name_span: diag.Span;
+    /// Initializer expression.
+    pub value: *mut Node;
+    /// Full initializer span.
+    pub span: diag.Span;
+    /// Next field initializer in declaration order.
+    pub next: *mut FieldInit;
+}
+
+/// Single arm of a `switch` statement (`1, 2 => body` or `else => body`).
+pub struct SwitchCase {
+    /// `true` for the `else => ...` fallback arm.
+    pub is_else: bool;
+    /// Linked list of constant pattern expressions (empty when `is_else`).
+    pub values: *mut Node;
+    /// Arm body statement or block.
+    pub body: *mut Node;
+    /// Source span of the arm.
+    pub span: diag.Span;
+    /// Next arm in source order.
+    pub next: *mut SwitchCase;
+}
+
+/// Linked-list node for `#link "lib"` directives.
+pub struct LinkLib {
+    /// Library name (e.g. `"c"`, `"m"`).
+    pub name: str;
+    /// Source span of the `#link` directive.
+    pub span: diag.Span;
+    /// Next linked library.
+    pub next: *mut LinkLib;
+}
+
+/// Declaration attributes (`#packed`, `#align(N)`, `#cname "..."`, `#c_struct`, `#link`).
+pub struct DeclTags {
+    /// `#packed` attribute present.
+    pub is_packed: bool;
+    /// `#c_struct` attribute present.
+    pub is_c_struct: bool;
+    /// Explicit `#align(N)` value (`0` if absent).
+    pub align_val: u32;
+    /// Explicit `#cname "..."` override (empty if absent).
+    pub cname: str;
+    /// `#link "..."` libraries attached to this declaration/block.
+    pub link_libs: *mut LinkLib;
+    /// Span of `#packed` (if present).
+    pub packed_span: diag.Span;
+    /// Span of `#align` (if present).
+    pub align_span: diag.Span;
+    /// Span of `#cname` (if present).
+    pub cname_span: diag.Span;
+}
+
+/// Unified expression and statement AST node.
+pub struct Node {
+    /// Classification of this AST node.
+    pub kind: NodeKind;
+    /// Source span covering this node.
+    pub span: diag.Span;
+    /// Resolved semantic type (populated by `sema`).
+    pub ty: *mut types.Type;
+    /// Next statement in a block, argument in a call, or value in a switch arm.
+    pub next: *mut Node;
+
+    // Operators & builtin kind
+    /// Unary operator (`Unary`).
+    pub unary_op: UnaryOp;
+    /// Binary operator (`Binary`).
+    pub bin_op: BinOp;
+    /// Assignment operator (`Assign`).
+    pub assign_op: AssignOp;
+    /// Builtin prelude kind (`Builtin`).
+    pub builtin_kind: BuiltinKind;
+
+    // Literals & names
+    /// Integer, boolean, or character literal value (`Num`, `Bool`, `Char`).
+    pub val: i64;
+    /// Floating-point literal value (`Float`).
+    pub fval: f64;
+    /// Identifier, member name, builtin name, or capture name.
+    pub name: str;
+    /// Decoded string literal (`Str`).
+    pub str_val: str;
+    /// Optional secondary capture name (e.g. `for xs -> item, idx` or `catch -> err`).
+    pub cap_name: str;
+
+    // Flags
+    /// `true` for inclusive range (`..=`) or mutable `VarDecl`.
+    pub is_inclusive: bool;
+    /// `true` for `mut` local declaration.
+    pub is_mut: bool;
+    /// `true` for `const` local declaration.
+    pub is_const: bool;
+    /// `true` for `.=` reference/pointer binding declaration.
+    pub is_ref_sugar: bool;
+    /// `true` if `Catch` uses an explicit error capture (`-> e`).
+    pub has_catch_var: bool;
+    /// `true` if `Member` resolved to a module-qualified symbol.
+    pub is_mod_member: bool;
+
+    // Child expressions & statements
+    /// Left operand, callee, receiver, target, or condition.
+    pub lhs: *mut Node;
+    /// Right operand, index, range upper bound, or fallback expression.
+    pub rhs: *mut Node;
+    /// Condition (`If`, `While`, `Switch`) or slice lower bound (`SliceExpr`).
+    pub cond: *mut Node;
+    /// Body (`Block`, `While`, `Loop`, `ForRange`, `ForEach`, `Defer`, `ErrDefer`) or then-branch (`If`).
+    pub body: *mut Node;
+    /// Else-branch (`If`) or slice upper bound (`SliceExpr`).
+    pub else_br: *mut Node;
+    /// Call arguments (`Call`, `Builtin`) or array elements (`ArrayLit`).
+    pub args: *mut Node;
+    /// Count of items in `args`.
+    pub arg_count: u32;
+    /// Syntactic type argument (`VarDecl`, `StructLit`, `@cast`, `@bit_cast`, `@size_of`, `@align_of`, `@va_arg`).
+    pub type_expr: *mut TypeExpr;
+    /// Resolved target type for `type_expr` (populated by `sema`).
+    pub target_ty: *mut types.Type;
+    /// Field initializers (`StructLit`).
+    pub inits: *mut FieldInit;
+    /// Switch arms (`Switch`).
+    pub cases: *mut SwitchCase;
+
+    // Semantic links (populated by `sema`)
+    /// Bound variable (`Ident`, `VarDecl`, `ForRange`, `ForEach`, `Catch`, `ErrDefer`).
+    pub var: *mut Var;
+    /// Bound procedure (`Ident`, `Member`).
+    pub proc_ref: *mut Proc;
+    /// Bound enum variant (`Member`, `DotVariant`).
+    pub enum_variant: *mut types.EnumVariant;
+    /// Bound struct/union field (`Member`).
+    pub field_ref: *mut types.Field;
+    /// Target module ID for module-qualified accesses (`Member`).
+    pub target_mod_id: u32;
+}
+
+/// Local, parameter, or module-level variable descriptor.
+pub struct Var {
+    /// Tinoc variable identifier.
+    pub name: str;
+    /// Mangled or `#cname` C23 identifier.
+    pub c_name: str;
+    /// Visibility (`Private` for locals/params).
+    pub vis: Vis;
+    /// `true` if declared with `mut`.
+    pub is_mut: bool;
+    /// `true` if declared with `const`.
+    pub is_const: bool;
+    /// `true` if module-level global.
+    pub is_global: bool;
+    /// `true` if procedure parameter.
+    pub is_param: bool;
+    /// `true` if declared inside an `extern` block.
+    pub is_extern: bool;
+    /// `true` if declared with `.=` reference/pointer sugar.
+    pub is_ref_sugar: bool;
+    /// `true` if `sema` evaluated a compile-time constant integer value.
+    pub has_const_val: bool;
+    /// Evaluated compile-time constant integer value.
+    pub const_val: i64;
+    /// Syntactic type annotation (`nullptr` if omitted).
+    pub type_expr: *mut TypeExpr;
+    /// Resolved semantic type.
+    pub ty: *mut types.Type;
+    /// Optional initializer expression.
+    pub init: *mut Node;
+    /// Declaration tags (`#cname`, `#align`).
+    pub tags: DeclTags;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Owning module ID.
+    pub mod_id: u32;
+    /// Declaration source span.
+    pub span: diag.Span;
+    /// Identifier source span.
+    pub name_span: diag.Span;
+    /// Next variable in parameter, local, or module-global list.
+    pub next: *mut Var;
+}
+
+/// Procedure declaration (`proc` or `extern` proc).
+pub struct Proc {
+    /// Tinoc procedure identifier.
+    pub name: str;
+    /// Mangled or `#cname` C23 identifier.
+    pub c_name: str;
+    /// Visibility level.
+    pub vis: Vis;
+    /// `true` if declared inside an `extern` block.
+    pub is_extern: bool;
+    /// `true` if signature ends with `...`.
+    pub is_variadic: bool;
+    /// Linked list of fixed parameters.
+    pub params: *mut Var;
+    /// Count of fixed parameters.
+    pub param_count: u32;
+    /// Syntactic return type expression.
+    pub ret_type_expr: *mut TypeExpr;
+    /// Resolved return type.
+    pub ret_ty: *mut types.Type;
+    /// Resolved function type (`TypeKind.Fn`).
+    pub fn_ty: *mut types.Type;
+    /// Body block (`nullptr` for `extern` declarations).
+    pub body: *mut Node;
+    /// Declaration tags (`#cname`, `#link`).
+    pub tags: DeclTags;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Enclosing `extern` header name (if `is_extern`).
+    pub extern_header: str;
+    /// `true` if `extern <header.h>`, `false` if `extern "header.h"`.
+    pub extern_is_sys: bool;
+    /// Owning module ID.
+    pub mod_id: u32;
+    /// Full declaration source span.
+    pub span: diag.Span;
+    /// Identifier source span.
+    pub name_span: diag.Span;
+    /// Next procedure in the module.
+    pub next: *mut Proc;
+}
+
+/// Syntactic struct/union field declaration before semantic resolution.
+pub struct FieldDecl {
+    /// Field identifier.
+    pub name: str;
+    /// Visibility level.
+    pub vis: Vis;
+    /// Syntactic field type.
+    pub type_expr: *mut TypeExpr;
+    /// Declaration tags (`#cname`).
+    pub tags: DeclTags;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Full field span.
+    pub span: diag.Span;
+    /// Field name span.
+    pub name_span: diag.Span;
+    /// Next field declaration.
+    pub next: *mut FieldDecl;
+}
+
+/// Top-level `struct` or `union` declaration.
+pub struct StructDecl {
+    /// Struct or union identifier.
+    pub name: str;
+    /// Visibility level.
+    pub vis: Vis;
+    /// `true` for `union`, `false` for `struct`.
+    pub is_union: bool;
+    /// `true` if declared inside an `extern` block.
+    pub is_extern: bool;
+    /// `true` for opaque forward declaration (`struct DIR;`).
+    pub is_opaque: bool;
+    /// Declaration tags (`#packed`, `#align`, `#cname`, `#c_struct`).
+    pub tags: DeclTags;
+    /// Linked list of syntactic field declarations.
+    pub fields: *mut FieldDecl;
+    /// Resolved nominal `Type` (populated by `sema`).
+    pub ty: *mut types.Type;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Enclosing `extern` header name (if `is_extern`).
+    pub extern_header: str;
+    /// `true` if `extern <header.h>`.
+    pub extern_is_sys: bool;
+    /// Owning module ID.
+    pub mod_id: u32;
+    /// Full declaration span.
+    pub span: diag.Span;
+    /// Identifier span.
+    pub name_span: diag.Span;
+    /// Next struct/union declaration in the module.
+    pub next: *mut StructDecl;
+}
+
+/// Syntactic enum variant declaration.
+pub struct EnumVariantDecl {
+    /// Variant identifier.
+    pub name: str;
+    /// `true` if an explicit `= expr` value was supplied.
+    pub has_val: bool;
+    /// Explicit discriminant expression (`nullptr` if implicit).
+    pub val_expr: *mut Node;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Full variant span.
+    pub span: diag.Span;
+    /// Variant name span.
+    pub name_span: diag.Span;
+    /// Next variant declaration.
+    pub next: *mut EnumVariantDecl;
+}
+
+/// Top-level `enum` declaration.
+pub struct EnumDecl {
+    /// Enum identifier.
+    pub name: str;
+    /// Visibility level.
+    pub vis: Vis;
+    /// `true` for `enum Name : error { ... }`.
+    pub is_error: bool;
+    /// Optional explicit integer backing type (`enum Name : u8 { ... }`).
+    pub backing_type_expr: *mut TypeExpr;
+    /// Linked list of syntactic variants.
+    pub variants: *mut EnumVariantDecl;
+    /// Resolved nominal `Type` (populated by `sema`).
+    pub ty: *mut types.Type;
+    /// Declaration tags (`#cname`).
+    pub tags: DeclTags;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Owning module ID.
+    pub mod_id: u32;
+    /// Full declaration span.
+    pub span: diag.Span;
+    /// Identifier span.
+    pub name_span: diag.Span;
+    /// Next enum declaration in the module.
+    pub next: *mut EnumDecl;
+}
+
+/// Top-level `type Alias = Target;` declaration.
+pub struct TypeAliasDecl {
+    /// Alias identifier.
+    pub name: str;
+    /// Visibility level.
+    pub vis: Vis;
+    /// Target syntactic type expression.
+    pub target: *mut TypeExpr;
+    /// Resolved semantic type (populated by `sema`).
+    pub resolved: *mut types.Type;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Owning module ID.
+    pub mod_id: u32;
+    /// Full declaration span.
+    pub span: diag.Span;
+    /// Identifier span.
+    pub name_span: diag.Span;
+    /// Next type alias in the module.
+    pub next: *mut TypeAliasDecl;
+}
+
+/// Selective symbol entry inside `import foo.{ a, b as c };`.
+pub struct ImportItem {
+    /// Original exported symbol name.
+    pub name: str;
+    /// Local alias name (same as `name` if no `as`).
+    pub alias: str;
+    /// Source span of the item.
+    pub span: diag.Span;
+    /// Next imported symbol.
+    pub next: *mut ImportItem;
+}
+
+/// Top-level `import` (or `pub`/`pkg` re-export) declaration.
+pub struct ImportDecl {
+    /// Visibility (`Pub`/`Pkg` means re-export).
+    pub vis: Vis;
+    /// `true` if path starts with `std.`.
+    pub is_std: bool;
+    /// `true` if relative import (`.` or `..`).
+    pub is_rel: bool;
+    /// Number of leading dots for relative imports (`1` for `.foo`, `2` for `..foo`).
+    pub rel_dots: u32;
+    /// Dot-separated module path (e.g. `"std.io"` or `"diag"`).
+    pub path: str;
+    /// Local namespace alias (e.g. `"io"` or explicit `as my_io`).
+    pub alias: str;
+    /// `true` for wildcard glob import (`import foo.*;`).
+    pub is_glob: bool;
+    /// Linked list of selective import items (`nullptr` for namespace/glob imports).
+    pub items: *mut ImportItem;
+    /// Resolved target module ID (populated by loader/sema).
+    pub target_mod_id: u32;
+    /// Full import statement span.
+    pub span: diag.Span;
+    /// Next import declaration in the module.
+    pub next: *mut ImportDecl;
+}
+
+/// Recorded C `#include` header from an `extern` block.
+pub struct ExternHeader {
+    /// Header path (e.g. `"stdio.h"` or `"my_lib.h"`).
+    pub header: str;
+    /// `true` for angle-bracket `<header.h>`, `false` for `"header.h"`.
+    pub is_sys: bool;
+    /// Source span of the `extern` header.
+    pub span: diag.Span;
+    /// Next header in the module.
+    pub next: *mut ExternHeader;
+}
+
+/// Parsed single-file Tinoc module.
+pub struct Module {
+    /// 1-based unique module ID assigned by the module loader.
+    pub mod_id: u32;
+    /// 1-based `DiagEngine` file ID.
+    pub file_id: u32;
+    /// Canonical filesystem path of this `.tnc` file.
+    pub path: str;
+    /// Short module name (stem without `.tnc`).
+    pub name: str;
+    /// Package root key (for `pkg` visibility checks).
+    pub pkg_id: u32;
+    /// Module-level `import` declarations.
+    pub imports: *mut ImportDecl;
+    /// Module-level `struct` and `union` declarations.
+    pub structs: *mut StructDecl;
+    /// Module-level `enum` declarations.
+    pub enums: *mut EnumDecl;
+    /// Module-level `type` alias declarations.
+    pub aliases: *mut TypeAliasDecl;
+    /// Module-level global `let`/`mut`/`const` declarations.
+    pub globals: *mut Var;
+    /// Module-level `proc` declarations.
+    pub procs: *mut Proc;
+    /// C headers referenced by `extern` blocks in this module.
+    pub extern_headers: *mut ExternHeader;
+    /// Libraries referenced by `#link` tags in this module.
+    pub link_libs: *mut LinkLib;
+    /// Next module in the compilation unit list.
+    pub next: *mut Module;
+}
+
+// ----------------------------------------------------------------------------
+// Arena Allocation Helpers
+// ----------------------------------------------------------------------------
+
+/// Allocates a zero-initialized `Node` of the given `kind` and `span`.
+pub proc new_node(arena: &mut mem.Arena, kind: NodeKind, span: diag.Span): *mut Node {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(Node), @align_of(Node));
+    let n: *mut Node = @cast(*mut Node, raw);
+    n.* = .{
+        .kind = kind,
+        .span = span,
+    };
+    return n;
+}
+
+/// Allocates a zero-initialized `TypeExpr` of the given `kind` and `span`.
+pub proc new_type_expr(arena: &mut mem.Arena, kind: TypeExprKind, span: diag.Span): *mut TypeExpr {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(TypeExpr), @align_of(TypeExpr));
+    let te: *mut TypeExpr = @cast(*mut TypeExpr, raw);
+    te.* = .{
+        .kind = kind,
+        .span = span,
+    };
+    return te;
+}
+
+/// Allocates a zero-initialized `FieldInit`.
+pub proc new_field_init(arena: &mut mem.Arena): *mut FieldInit {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(FieldInit), @align_of(FieldInit));
+    let fi: *mut FieldInit = @cast(*mut FieldInit, raw);
+    fi.* = .{};
+    return fi;
+}
+
+/// Allocates a zero-initialized `SwitchCase`.
+pub proc new_switch_case(arena: &mut mem.Arena): *mut SwitchCase {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(SwitchCase), @align_of(SwitchCase));
+    let sc: *mut SwitchCase = @cast(*mut SwitchCase, raw);
+    sc.* = .{};
+    return sc;
+}
+
+/// Allocates a zero-initialized `Var`.
+pub proc new_var(arena: &mut mem.Arena): *mut Var {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(Var), @align_of(Var));
+    let v: *mut Var = @cast(*mut Var, raw);
+    v.* = .{};
+    return v;
+}
+
+/// Allocates a zero-initialized `Proc`.
+pub proc new_proc(arena: &mut mem.Arena): *mut Proc {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(Proc), @align_of(Proc));
+    let p: *mut Proc = @cast(*mut Proc, raw);
+    p.* = .{};
+    return p;
+}
+
+/// Allocates a zero-initialized `FieldDecl`.
+pub proc new_field_decl(arena: &mut mem.Arena): *mut FieldDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(FieldDecl), @align_of(FieldDecl));
+    let fd: *mut FieldDecl = @cast(*mut FieldDecl, raw);
+    fd.* = .{};
+    return fd;
+}
+
+/// Allocates a zero-initialized `StructDecl`.
+pub proc new_struct_decl(arena: &mut mem.Arena): *mut StructDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(StructDecl), @align_of(StructDecl));
+    let sd: *mut StructDecl = @cast(*mut StructDecl, raw);
+    sd.* = .{};
+    return sd;
+}
+
+/// Allocates a zero-initialized `EnumVariantDecl`.
+pub proc new_enum_variant_decl(arena: &mut mem.Arena): *mut EnumVariantDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(EnumVariantDecl), @align_of(EnumVariantDecl));
+    let vd: *mut EnumVariantDecl = @cast(*mut EnumVariantDecl, raw);
+    vd.* = .{};
+    return vd;
+}
+
+/// Allocates a zero-initialized `EnumDecl`.
+pub proc new_enum_decl(arena: &mut mem.Arena): *mut EnumDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(EnumDecl), @align_of(EnumDecl));
+    let ed: *mut EnumDecl = @cast(*mut EnumDecl, raw);
+    ed.* = .{};
+    return ed;
+}
+
+/// Allocates a zero-initialized `TypeAliasDecl`.
+pub proc new_type_alias_decl(arena: &mut mem.Arena): *mut TypeAliasDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(TypeAliasDecl), @align_of(TypeAliasDecl));
+    let ta: *mut TypeAliasDecl = @cast(*mut TypeAliasDecl, raw);
+    ta.* = .{};
+    return ta;
+}
+
+/// Allocates a zero-initialized `ImportItem`.
+pub proc new_import_item(arena: &mut mem.Arena): *mut ImportItem {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(ImportItem), @align_of(ImportItem));
+    let it: *mut ImportItem = @cast(*mut ImportItem, raw);
+    it.* = .{};
+    return it;
+}
+
+/// Allocates a zero-initialized `ImportDecl`.
+pub proc new_import_decl(arena: &mut mem.Arena): *mut ImportDecl {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(ImportDecl), @align_of(ImportDecl));
+    let im: *mut ImportDecl = @cast(*mut ImportDecl, raw);
+    im.* = .{};
+    return im;
+}
+
+/// Allocates a zero-initialized `ExternHeader`.
+pub proc new_extern_header(arena: &mut mem.Arena): *mut ExternHeader {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(ExternHeader), @align_of(ExternHeader));
+    let eh: *mut ExternHeader = @cast(*mut ExternHeader, raw);
+    eh.* = .{};
+    return eh;
+}
+
+/// Allocates a zero-initialized `LinkLib`.
+pub proc new_link_lib(arena: &mut mem.Arena): *mut LinkLib {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(LinkLib), @align_of(LinkLib));
+    let ll: *mut LinkLib = @cast(*mut LinkLib, raw);
+    ll.* = .{};
+    return ll;
+}
+
+/// Allocates a zero-initialized `Module`.
+pub proc new_module(arena: &mut mem.Arena, mod_id: u32, file_id: u32, path: str, name: str): *mut Module {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(Module), @align_of(Module));
+    let m: *mut Module = @cast(*mut Module, raw);
+    m.* = .{
+        .mod_id = mod_id,
+        .file_id = file_id,
+        .path = path,
+        .name = name,
+    };
+    return m;
+}
+
+/// Maps a prelude name (without the leading `@`) to its `BuiltinKind`.
+pub proc builtin_from_name(name: str): BuiltinKind {
+    if name == "cast" {
+        return .Cast;
+    }
+    if name == "bit_cast" {
+        return .BitCast;
+    }
+    if name == "size_of" {
+        return .SizeOf;
+    }
+    if name == "align_of" {
+        return .AlignOf;
+    }
+    if name == "min" {
+        return .Min;
+    }
+    if name == "max" {
+        return .Max;
+    }
+    if name == "clamp" {
+        return .Clamp;
+    }
+    if name == "abs" {
+        return .Abs;
+    }
+    if name == "assert" {
+        return .Assert;
+    }
+    if name == "error_name" {
+        return .ErrorName;
+    }
+    if name == "va_start" {
+        return .VaStart;
+    }
+    if name == "va_arg" {
+        return .VaArg;
+    }
+    if name == "va_end" {
+        return .VaEnd;
+    }
+    if name == "va_copy" {
+        return .VaCopy;
+    }
+    return .Unknown;
+}

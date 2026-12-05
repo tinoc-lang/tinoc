@@ -1,0 +1,918 @@
+//
+// tinoc-p2: Type system, arena-owned TypePool, layout calculation,
+// structural equality, integer bounds, and human-readable formatting.
+//
+
+import std.mem;
+import std.string;
+import .diag;
+
+const I64_MIN_VAL: i64 = -9223372036854775807 - 1;
+const I64_MAX_VAL: i64 = 9223372036854775807;
+const U64_MAX_VAL: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Complete set of Tinoc type classifications.
+pub enum TypeKind {
+    /// Unit / no-value type (`void`).
+    Void,
+    /// Boolean type (`bool`).
+    Bool,
+    /// Single-byte character (`char`).
+    Char,
+    /// Signed 8-bit integer (`i8`).
+    I8,
+    /// Signed 16-bit integer (`i16`).
+    I16,
+    /// Signed 32-bit integer (`i32`).
+    I32,
+    /// Signed 64-bit integer (`i64`).
+    I64,
+    /// Pointer-sized signed integer (`isize`).
+    Isize,
+    /// Unsigned 8-bit integer (`u8`).
+    U8,
+    /// Unsigned 16-bit integer (`u16`).
+    U16,
+    /// Unsigned 32-bit integer (`u32`).
+    U32,
+    /// Unsigned 64-bit integer (`u64`).
+    U64,
+    /// Pointer-sized unsigned integer (`usize`).
+    Usize,
+    /// IEEE-754 32-bit floating point (`f32`).
+    F32,
+    /// IEEE-754 64-bit floating point (`f64`).
+    F64,
+    /// Fat-pointer UTF-8 string view (`str`).
+    Str,
+    /// Null-terminated C string pointer (`c_str`).
+    CStr,
+    /// Null pointer literal sentinel (`nullptr`).
+    NullPtr,
+    /// C variadic argument cursor (`va_list`).
+    VaList,
+    /// Single-item raw pointer (`*T` / `*mut T`).
+    Ptr,
+    /// Many-item C pointer (`[*]T` / `[*]mut T`).
+    MPtr,
+    /// Non-null reference (`&T` / `&mut T`).
+    Ref,
+    /// Fat-pointer slice (`[]T` / `[]mut T`).
+    Slice,
+    /// Fixed-length array (`[N]T`).
+    Array,
+    /// Nominal product type (`struct`).
+    Struct,
+    /// Nominal C-ABI untagged union (`union`).
+    Union,
+    /// Nominal integer-backed or error enumeration (`enum`).
+    Enum,
+    /// Procedure / function pointer type (`proc(...): R`).
+    Fn,
+    /// Tagged error union (`ErrEnum!OkType`).
+    ErrUnion,
+    /// Opaque raw C type emitted verbatim (`extern` interop).
+    CRaw,
+    /// Poison type used to suppress cascading diagnostics during recovery.
+    Error,
+}
+
+/// Struct or union field metadata.
+pub struct Field {
+    /// Tinoc field identifier.
+    pub name: str;
+    /// Emitted C23 field identifier (or `#cname` override).
+    pub c_name: str;
+    /// Resolved field type.
+    pub ty: *mut Type;
+    /// Byte offset from the start of the enclosing aggregate.
+    pub offset: u64;
+    /// `true` if visible outside the defining module (`pub`).
+    pub is_pub: bool;
+    /// `true` if visible within the defining package (`pkg`).
+    pub is_pkg: bool;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Declaration source span.
+    pub span: diag.Span;
+    /// Next field in declaration order.
+    pub next: *mut Field;
+}
+
+/// Enum variant metadata.
+pub struct EnumVariant {
+    /// Variant identifier.
+    pub name: str;
+    /// Emitted C23 enumerator identifier.
+    pub c_name: str;
+    /// Resolved integer value (`>= 1` for `: error` enums).
+    pub val: i64;
+    /// Attached `///` doc comment.
+    pub doc: str;
+    /// Declaration source span.
+    pub span: diag.Span;
+    /// Next variant in declaration order.
+    pub next: *mut EnumVariant;
+}
+
+/// Parameter entry for `TypeKind.Fn`.
+pub struct FnParam {
+    /// Optional parameter name (for hover/diagnostics).
+    pub name: str;
+    /// Parameter type.
+    pub ty: *mut Type;
+    /// Next parameter in signature order.
+    pub next: *mut FnParam;
+}
+
+/// Canonical compiler type descriptor.
+pub struct Type {
+    /// Classification of this type.
+    pub kind: TypeKind;
+    /// Size in bytes (`0` for `void` or incomplete opaque types).
+    pub size: u64;
+    /// Required alignment in bytes.
+    pub align: u64;
+    /// Mutability flag for `Ptr`, `MPtr`, `Ref`, and `Slice`.
+    pub is_mut: bool;
+    /// `true` for signed integer kinds (`I8`..`Isize`).
+    pub is_signed: bool;
+    /// `true` for opaque forward-declared `extern` structs.
+    pub is_opaque: bool;
+    /// `true` for `#c_struct` / `extern` structs emitted as `struct name`.
+    pub is_c_struct: bool;
+    /// `true` if annotated with `#packed`.
+    pub is_packed: bool;
+    /// `true` for `enum : error` error sets.
+    pub is_error_enum: bool;
+    /// `true` if a `Fn` type accepts trailing `...` arguments.
+    pub is_variadic: bool;
+    /// Explicit `#align(N)` override (`0` if unspecified).
+    pub explicit_align: u32;
+    /// User-facing Tinoc name.
+    pub name: str;
+    /// Mangled or `#cname` C23 identifier.
+    pub c_name: str;
+    /// Owning module ID for nominal types (`0` for built-ins).
+    pub mod_id: u32;
+    /// Pointee, element, enum backing, or `ErrUnion` payload (`ok`) type.
+    pub base: *mut Type;
+    /// Error enum type for `TypeKind.ErrUnion`.
+    pub err_ty: *mut Type;
+    /// Element count for `TypeKind.Array`.
+    pub array_len: usize;
+    /// Linked list of fields (`Struct` / `Union`).
+    pub fields: *mut Field;
+    /// Number of fields (`Struct` / `Union`).
+    pub field_count: u32;
+    /// Linked list of variants (`Enum`).
+    pub variants: *mut EnumVariant;
+    /// Number of variants (`Enum`).
+    pub variant_count: u32;
+    /// Linked list of parameters (`Fn`).
+    pub params: *mut FnParam;
+    /// Number of fixed parameters (`Fn`).
+    pub param_count: u32;
+    /// Return type (`Fn`).
+    pub ret: *mut Type;
+}
+
+/// Arena-allocated pool holding all primitive singletons and allocating
+/// compound/nominal types with stable pointer addresses.
+pub struct TypePool {
+    /// Backing arena for all allocated `Type`, `Field`, and `EnumVariant` nodes.
+    pub arena: *mut mem.Arena;
+    /// Host pointer size in bytes.
+    pub ptr_size: u64;
+    /// Host pointer alignment in bytes.
+    pub ptr_align: u64;
+
+    pub ty_void: Type;
+    pub ty_bool: Type;
+    pub ty_char: Type;
+    pub ty_i8: Type;
+    pub ty_i16: Type;
+    pub ty_i32: Type;
+    pub ty_i64: Type;
+    pub ty_isize: Type;
+    pub ty_u8: Type;
+    pub ty_u16: Type;
+    pub ty_u32: Type;
+    pub ty_u64: Type;
+    pub ty_usize: Type;
+    pub ty_f32: Type;
+    pub ty_f64: Type;
+    pub ty_str: Type;
+    pub ty_cstr: Type;
+    pub ty_nullptr: Type;
+    pub ty_va_list: Type;
+    pub ty_error: Type;
+}
+
+proc make_prim(
+    kind: TypeKind,
+    size: u64,
+    align: u64,
+    is_signed: bool,
+    name: str,
+    c_name: str
+): Type {
+    return .{
+        .kind = kind,
+        .size = size,
+        .align = align,
+        .is_signed = is_signed,
+        .name = name,
+        .c_name = c_name,
+    };
+}
+
+/// Allocates and initializes a `TypePool` inside `arena`.
+pub proc type_pool_create(arena: &mut mem.Arena): *mut TypePool {
+    let raw: *mut void = mem.arena_alloc_aligned(arena, @size_of(TypePool), @align_of(TypePool));
+    let tp: *mut TypePool = @cast(*mut TypePool, raw);
+
+    let psz: u64 = @cast(u64, @size_of(*void));
+    let pal: u64 = @cast(u64, @align_of(*void));
+
+    tp.* = .{
+        .arena = &raw mut arena.&,
+        .ptr_size = psz,
+        .ptr_align = pal,
+        .ty_void = make_prim(.Void, 0, 1, false, "void", "void"),
+        .ty_bool = make_prim(.Bool, 1, 1, false, "bool", "bool"),
+        .ty_char = make_prim(.Char, 1, 1, false, "char", "char"),
+        .ty_i8 = make_prim(.I8, 1, 1, true, "i8", "int8_t"),
+        .ty_i16 = make_prim(.I16, 2, 2, true, "i16", "int16_t"),
+        .ty_i32 = make_prim(.I32, 4, 4, true, "i32", "int32_t"),
+        .ty_i64 = make_prim(.I64, 8, 8, true, "i64", "int64_t"),
+        .ty_isize = make_prim(.Isize, psz, pal, true, "isize", "ptrdiff_t"),
+        .ty_u8 = make_prim(.U8, 1, 1, false, "u8", "uint8_t"),
+        .ty_u16 = make_prim(.U16, 2, 2, false, "u16", "uint16_t"),
+        .ty_u32 = make_prim(.U32, 4, 4, false, "u32", "uint32_t"),
+        .ty_u64 = make_prim(.U64, 8, 8, false, "u64", "uint64_t"),
+        .ty_usize = make_prim(.Usize, psz, pal, false, "usize", "size_t"),
+        .ty_f32 = make_prim(.F32, 4, 4, false, "f32", "float"),
+        .ty_f64 = make_prim(.F64, 8, 8, false, "f64", "double"),
+        .ty_str = make_prim(.Str, psz * 2, pal, false, "str", "str_t"),
+        .ty_cstr = make_prim(.CStr, psz, pal, false, "c_str", "char const *"),
+        .ty_nullptr = make_prim(.NullPtr, psz, pal, false, "nullptr", "void *"),
+        .ty_va_list = make_prim(.VaList, @cast(u64, @size_of(va_list)), @cast(u64, @align_of(va_list)), false, "va_list", "va_list"),
+        .ty_error = make_prim(.Error, 0, 1, false, "<error>", "int"),
+    };
+    return tp;
+}
+
+proc alloc_type(tp: *mut TypePool): *mut Type {
+    let raw: *mut void = mem.arena_alloc_aligned(&mut tp.*.arena.*, @size_of(Type), @align_of(Type));
+    let t: *mut Type = @cast(*mut Type, raw);
+    t.* = .{};
+    return t;
+}
+
+/// Resolves a primitive or C-ABI type alias name (e.g. `"i32"`, `"c_int"`, `"va_list"`).
+/// Returns `nullptr` if `name` is not a built-in type.
+pub proc ty_from_name(tp: *mut TypePool, name: str): *mut Type {
+    if name == "void" or name == "c_void" {
+        return &raw mut tp.*.ty_void;
+    }
+    if name == "bool" {
+        return &raw mut tp.*.ty_bool;
+    }
+    if name == "char" or name == "c_char" {
+        return &raw mut tp.*.ty_char;
+    }
+    if name == "i8" or name == "c_schar" {
+        return &raw mut tp.*.ty_i8;
+    }
+    if name == "i16" or name == "c_short" {
+        return &raw mut tp.*.ty_i16;
+    }
+    if name == "i32" or name == "c_int" {
+        return &raw mut tp.*.ty_i32;
+    }
+    if name == "i64" or name == "c_longlong" {
+        return &raw mut tp.*.ty_i64;
+    }
+    if name == "isize" or name == "c_ssize" or name == "c_long" {
+        return &raw mut tp.*.ty_isize;
+    }
+    if name == "u8" or name == "c_uchar" {
+        return &raw mut tp.*.ty_u8;
+    }
+    if name == "u16" or name == "c_ushort" {
+        return &raw mut tp.*.ty_u16;
+    }
+    if name == "u32" or name == "c_uint" {
+        return &raw mut tp.*.ty_u32;
+    }
+    if name == "u64" or name == "c_ulonglong" {
+        return &raw mut tp.*.ty_u64;
+    }
+    if name == "usize" or name == "c_size" or name == "c_ulong" {
+        return &raw mut tp.*.ty_usize;
+    }
+    if name == "f32" or name == "c_float" {
+        return &raw mut tp.*.ty_f32;
+    }
+    if name == "f64" or name == "c_double" {
+        return &raw mut tp.*.ty_f64;
+    }
+    if name == "str" {
+        return &raw mut tp.*.ty_str;
+    }
+    if name == "c_str" {
+        return &raw mut tp.*.ty_cstr;
+    }
+    if name == "va_list" {
+        return &raw mut tp.*.ty_va_list;
+    }
+    return nullptr;
+}
+
+/// Constructs a single-item pointer type (`*base` or `*mut base`).
+pub proc ty_ptr(tp: *mut TypePool, base: *mut Type, is_mut: bool): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Ptr;
+    t.*.size = tp.*.ptr_size;
+    t.*.align = tp.*.ptr_align;
+    t.*.is_mut = is_mut;
+    t.*.base = base;
+    return t;
+}
+
+/// Constructs a many-item C pointer type (`[*]base` or `[*]mut base`).
+pub proc ty_mptr(tp: *mut TypePool, base: *mut Type, is_mut: bool): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .MPtr;
+    t.*.size = tp.*.ptr_size;
+    t.*.align = tp.*.ptr_align;
+    t.*.is_mut = is_mut;
+    t.*.base = base;
+    return t;
+}
+
+/// Constructs a non-null reference type (`&base` or `&mut base`).
+pub proc ty_ref(tp: *mut TypePool, base: *mut Type, is_mut: bool): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Ref;
+    t.*.size = tp.*.ptr_size;
+    t.*.align = tp.*.ptr_align;
+    t.*.is_mut = is_mut;
+    t.*.base = base;
+    return t;
+}
+
+/// Constructs a fat-pointer slice type (`[]base` or `[]mut base`).
+pub proc ty_slice(tp: *mut TypePool, base: *mut Type, is_mut: bool): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Slice;
+    t.*.size = tp.*.ptr_size * 2;
+    t.*.align = tp.*.ptr_align;
+    t.*.is_mut = is_mut;
+    t.*.base = base;
+    return t;
+}
+
+/// Constructs a fixed-length array type (`[len]base`).
+pub proc ty_array(tp: *mut TypePool, base: *mut Type, len: usize): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Array;
+    t.*.base = base;
+    t.*.array_len = len;
+    if base != nullptr {
+        t.*.size = base.*.size * @cast(u64, len);
+        t.*.align = base.*.align;
+    } else {
+        t.*.align = 1;
+    }
+    return t;
+}
+
+/// Constructs an error-union type (`err_ty!ok_ty`).
+pub proc ty_err_union(tp: *mut TypePool, err_ty: *mut Type, ok_ty: *mut Type): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .ErrUnion;
+    t.*.err_ty = err_ty;
+    t.*.base = ok_ty;
+
+    mut tag_sz: u64 = 4;
+    mut tag_al: u64 = 4;
+    if err_ty != nullptr {
+        tag_sz = err_ty.*.size;
+        tag_al = err_ty.*.align;
+    }
+
+    if ok_ty == nullptr or ok_ty.*.kind == .Void {
+        t.*.size = tag_sz;
+        t.*.align = tag_al;
+    } else {
+        let max_al: u64 = @max(tag_al, ok_ty.*.align);
+        let val_off: u64 = align_up_u64(tag_sz, ok_ty.*.align);
+        t.*.size = align_up_u64(val_off + ok_ty.*.size, max_al);
+        t.*.align = max_al;
+    }
+    return t;
+}
+
+/// Constructs a procedure / function pointer type.
+pub proc ty_fn(
+    tp: *mut TypePool,
+    params: *mut FnParam,
+    param_count: u32,
+    ret: *mut Type,
+    is_variadic: bool
+): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Fn;
+    t.*.size = tp.*.ptr_size;
+    t.*.align = tp.*.ptr_align;
+    t.*.params = params;
+    t.*.param_count = param_count;
+    t.*.ret = ret;
+    t.*.is_variadic = is_variadic;
+    return t;
+}
+
+/// Constructs a raw C interop type emitted verbatim.
+pub proc ty_c_raw(tp: *mut TypePool, raw_c: str): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .CRaw;
+    t.*.size = tp.*.ptr_size;
+    t.*.align = tp.*.ptr_align;
+    t.*.name = raw_c;
+    t.*.c_name = raw_c;
+    return t;
+}
+
+/// Constructs an empty nominal `struct` or `union` shell to be populated by sema.
+pub proc ty_struct(
+    tp: *mut TypePool,
+    name: str,
+    c_name: str,
+    mod_id: u32,
+    is_union: bool
+): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    if is_union {
+        t.*.kind = .Union;
+    } else {
+        t.*.kind = .Struct;
+    }
+    t.*.align = 1;
+    t.*.name = name;
+    t.*.c_name = c_name;
+    t.*.mod_id = mod_id;
+    return t;
+}
+
+/// Constructs a nominal `enum` type with the given backing integer type.
+pub proc ty_enum(
+    tp: *mut TypePool,
+    name: str,
+    c_name: str,
+    mod_id: u32,
+    backing: *mut Type,
+    is_error: bool
+): *mut Type {
+    let t: *mut Type = alloc_type(tp);
+    t.*.kind = .Enum;
+    t.*.name = name;
+    t.*.c_name = c_name;
+    t.*.mod_id = mod_id;
+    t.*.base = backing;
+    t.*.is_error_enum = is_error;
+    if backing != nullptr {
+        t.*.size = backing.*.size;
+        t.*.align = backing.*.align;
+        t.*.is_signed = backing.*.is_signed;
+    } else {
+        t.*.size = 4;
+        t.*.align = 4;
+        t.*.is_signed = !is_error;
+    }
+    return t;
+}
+
+// ----------------------------------------------------------------------------
+// Predicates
+// ----------------------------------------------------------------------------
+
+/// Returns `true` if `t` is the `Error` poison type.
+pub proc ty_is_error(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Error;
+}
+
+/// Returns `true` if `t` is `void`.
+pub proc ty_is_void(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Void;
+}
+
+/// Returns `true` if `t` is `bool`.
+pub proc ty_is_bool(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Bool;
+}
+
+/// Returns `true` if `t` is `char`.
+pub proc ty_is_char(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Char;
+}
+
+/// Returns `true` if `t` is a signed integer (`i8`, `i16`, `i32`, `i64`, `isize`).
+pub proc ty_is_signed_int(t: *mut Type): bool {
+    if t == nullptr {
+        return false;
+    }
+    switch t.*.kind {
+        .I8, .I16, .I32, .I64, .Isize => return true;
+        else => return false;
+    }
+}
+
+/// Returns `true` if `t` is an unsigned integer (`u8`, `u16`, `u32`, `u64`, `usize`).
+pub proc ty_is_unsigned_int(t: *mut Type): bool {
+    if t == nullptr {
+        return false;
+    }
+    switch t.*.kind {
+        .U8, .U16, .U32, .U64, .Usize => return true;
+        else => return false;
+    }
+}
+
+/// Returns `true` if `t` is any signed or unsigned integer type.
+pub proc ty_is_int(t: *mut Type): bool {
+    return ty_is_signed_int(t) or ty_is_unsigned_int(t);
+}
+
+/// Returns `true` if `t` is `f32` or `f64`.
+pub proc ty_is_float(t: *mut Type): bool {
+    if t == nullptr {
+        return false;
+    }
+    return t.*.kind == .F32 or t.*.kind == .F64;
+}
+
+/// Returns `true` if `t` is any integer or floating-point type.
+pub proc ty_is_numeric(t: *mut Type): bool {
+    return ty_is_int(t) or ty_is_float(t);
+}
+
+/// Returns `true` if `t` is a single-item pointer (`*T` / `*mut T`).
+pub proc ty_is_ptr(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Ptr;
+}
+
+/// Returns `true` if `t` is a many-item pointer (`[*]T` / `[*]mut T`).
+pub proc ty_is_mptr(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .MPtr;
+}
+
+/// Returns `true` if `t` is any raw pointer (`*T`, `[*]T`, `c_str`, or `nullptr`).
+pub proc ty_is_any_ptr(t: *mut Type): bool {
+    if t == nullptr {
+        return false;
+    }
+    switch t.*.kind {
+        .Ptr, .MPtr, .CStr, .NullPtr => return true;
+        else => return false;
+    }
+}
+
+/// Returns `true` if `t` is a reference (`&T` / `&mut T`).
+pub proc ty_is_ref(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Ref;
+}
+
+/// Returns `true` if `t` is a slice (`[]T` / `[]mut T`).
+pub proc ty_is_slice(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Slice;
+}
+
+/// Returns `true` if `t` is a fixed-length array (`[N]T`).
+pub proc ty_is_array(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Array;
+}
+
+/// Returns `true` if `t` is a `struct` or `union`.
+pub proc ty_is_aggregate(t: *mut Type): bool {
+    if t == nullptr {
+        return false;
+    }
+    return t.*.kind == .Struct or t.*.kind == .Union;
+}
+
+/// Returns `true` if `t` is an `enum`.
+pub proc ty_is_enum(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Enum;
+}
+
+/// Returns `true` if `t` is an `enum : error` error set.
+pub proc ty_is_error_enum(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Enum and t.*.is_error_enum;
+}
+
+/// Returns `true` if `t` is an error union (`E!T`).
+pub proc ty_is_err_union(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .ErrUnion;
+}
+
+/// Returns `true` if `t` is a function pointer type (`proc(...): R`).
+pub proc ty_is_fn(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .Fn;
+}
+
+/// Returns `true` if `t` is `va_list`.
+pub proc ty_is_va_list(t: *mut Type): bool {
+    return t != nullptr and t.*.kind == .VaList;
+}
+
+// ----------------------------------------------------------------------------
+// Layout, Lookup, Equality & Bounds
+// ----------------------------------------------------------------------------
+
+proc align_up_u64(val: u64, align: u64): u64 {
+    if align <= 1 {
+        return val;
+    }
+    let rem: u64 = val % align;
+    if rem == 0 {
+        return val;
+    }
+    return val + (align - rem);
+}
+
+/// Computes field offsets, total size, and alignment for a `struct` or `union`
+/// respecting `#packed` and `#align(N)`.
+pub proc ty_compute_layout(t: *mut Type): void {
+    if t == nullptr or !ty_is_aggregate(t) {
+        return;
+    }
+    if t.*.is_opaque {
+        t.*.size = 0;
+        t.*.align = 1;
+        return;
+    }
+
+    mut max_align: u64 = 1;
+    mut offset: u64 = 0;
+    mut max_size: u64 = 0;
+
+    mut f: *mut Field = t.*.fields;
+    while f != nullptr {
+        mut f_sz: u64 = 0;
+        mut f_al: u64 = 1;
+        if f.*.ty != nullptr {
+            f_sz = f.*.ty.*.size;
+            f_al = @max(f.*.ty.*.align, 1);
+        }
+        if t.*.is_packed {
+            f_al = 1;
+        }
+        if f_al > max_align {
+            max_align = f_al;
+        }
+
+        if t.*.kind == .Union {
+            f.*.offset = 0;
+            if f_sz > max_size {
+                max_size = f_sz;
+            }
+        } else {
+            offset = align_up_u64(offset, f_al);
+            f.*.offset = offset;
+            offset += f_sz;
+        }
+        f = f.*.next;
+    }
+
+    if t.*.explicit_align > 0 {
+        let ea: u64 = @cast(u64, t.*.explicit_align);
+        if ea > max_align {
+            max_align = ea;
+        }
+    }
+
+    t.*.align = max_align;
+    if t.*.kind == .Union {
+        t.*.size = align_up_u64(max_size, max_align);
+    } else {
+        t.*.size = align_up_u64(offset, max_align);
+    }
+}
+
+/// Finds a field by name on a `struct` or `union`, returning `nullptr` if absent.
+pub proc ty_find_field(t: *mut Type, name: str): *mut Field {
+    if t == nullptr or !ty_is_aggregate(t) {
+        return nullptr;
+    }
+    mut f: *mut Field = t.*.fields;
+    while f != nullptr {
+        if f.*.name == name {
+            return f;
+        }
+        f = f.*.next;
+    }
+    return nullptr;
+}
+
+/// Finds a variant by name on an `enum`, returning `nullptr` if absent.
+pub proc ty_find_variant(t: *mut Type, name: str): *mut EnumVariant {
+    if t == nullptr or t.*.kind != .Enum {
+        return nullptr;
+    }
+    mut v: *mut EnumVariant = t.*.variants;
+    while v != nullptr {
+        if v.*.name == name {
+            return v;
+        }
+        v = v.*.next;
+    }
+    return nullptr;
+}
+
+/// Returns `true` if `a` and `b` represent the exact same Tinoc type.
+pub proc ty_eq(a: *mut Type, b: *mut Type): bool {
+    if a == b {
+        return true;
+    }
+    if a == nullptr or b == nullptr {
+        return false;
+    }
+    if a.*.kind != b.*.kind {
+        return false;
+    }
+
+    switch a.*.kind {
+        .Ptr, .MPtr, .Ref, .Slice => {
+            return a.*.is_mut == b.*.is_mut and ty_eq(a.*.base, b.*.base);
+        }
+        .Array => {
+            return a.*.array_len == b.*.array_len and ty_eq(a.*.base, b.*.base);
+        }
+        .ErrUnion => {
+            return ty_eq(a.*.err_ty, b.*.err_ty) and ty_eq(a.*.base, b.*.base);
+        }
+        .Struct, .Union, .Enum => {
+            // Nominal identity (pointer equality already checked above).
+            return false;
+        }
+        .CRaw => {
+            return a.*.c_name == b.*.c_name;
+        }
+        .Fn => {
+            if a.*.param_count != b.*.param_count or a.*.is_variadic != b.*.is_variadic {
+                return false;
+            }
+            if !ty_eq(a.*.ret, b.*.ret) {
+                return false;
+            }
+            mut pa: *mut FnParam = a.*.params;
+            mut pb: *mut FnParam = b.*.params;
+            while pa != nullptr and pb != nullptr {
+                if !ty_eq(pa.*.ty, pb.*.ty) {
+                    return false;
+                }
+                pa = pa.*.next;
+                pb = pb.*.next;
+            }
+            return pa == nullptr and pb == nullptr;
+        } else => return true;
+    }
+}
+
+/// Writes the inclusive `[out_min, out_max]` integer range for `t`.
+/// Returns `false` if `t` is not an integer type.
+pub proc ty_int_bounds(t: *mut Type, out_min: &mut i64, out_max: &mut u64): bool {
+    if t == nullptr {
+        return false;
+    }
+    switch t.*.kind {
+        .I8 => {
+            out_min.& = -128;
+            out_max.& = 127;
+            return true;
+        }
+        .I16 => {
+            out_min.& = -32768;
+            out_max.& = 32767;
+            return true;
+        }
+        .I32 => {
+            out_min.& = -2147483648;
+            out_max.& = 2147483647;
+            return true;
+        }
+        .I64, .Isize => {
+            out_min.& = I64_MIN_VAL;
+            out_max.& = @cast(u64, I64_MAX_VAL);
+            return true;
+        }
+        .U8 => {
+            out_min.& = 0;
+            out_max.& = 255;
+            return true;
+        }
+        .U16 => {
+            out_min.& = 0;
+            out_max.& = 65535;
+            return true;
+        }
+        .U32 => {
+            out_min.& = 0;
+            out_max.& = 4294967295;
+            return true;
+        }
+        .U64, .Usize => {
+            out_min.& = 0;
+            out_max.& = U64_MAX_VAL;
+            return true;
+        } else => return false;
+    }
+}
+
+proc fmt_type_into(sb: &mut string.StrBuilder, t: *mut Type): void {
+    if t == nullptr {
+        string.sb_push_str(sb, "<null>");
+        return;
+    }
+    switch t.*.kind {
+        .Ptr => {
+            if t.*.is_mut {
+                string.sb_push_str(sb, "*mut ");
+            } else {
+                string.sb_push_str(sb, "*");
+            }
+            fmt_type_into(sb, t.*.base);
+        }
+        .MPtr => {
+            if t.*.is_mut {
+                string.sb_push_str(sb, "[*]mut ");
+            } else {
+                string.sb_push_str(sb, "[*]");
+            }
+            fmt_type_into(sb, t.*.base);
+        }
+        .Ref => {
+            if t.*.is_mut {
+                string.sb_push_str(sb, "&mut ");
+            } else {
+                string.sb_push_str(sb, "&");
+            }
+            fmt_type_into(sb, t.*.base);
+        }
+        .Slice => {
+            if t.*.is_mut {
+                string.sb_push_str(sb, "[]mut ");
+            } else {
+                string.sb_push_str(sb, "[]");
+            }
+            fmt_type_into(sb, t.*.base);
+        }
+        .Array => {
+            string.sb_push_str(sb, "[");
+            string.sb_push_u64(sb, @cast(u64, t.*.array_len));
+            string.sb_push_str(sb, "]");
+            fmt_type_into(sb, t.*.base);
+        }
+        .ErrUnion => {
+            fmt_type_into(sb, t.*.err_ty);
+            string.sb_push_str(sb, "!");
+            fmt_type_into(sb, t.*.base);
+        }
+        .Fn => {
+            string.sb_push_str(sb, "proc(");
+            mut p: *mut FnParam = t.*.params;
+            mut first: bool = true;
+            while p != nullptr {
+                if !first {
+                    string.sb_push_str(sb, ", ");
+                }
+                first = false;
+                fmt_type_into(sb, p.*.ty);
+                p = p.*.next;
+            }
+            if t.*.is_variadic {
+                if !first {
+                    string.sb_push_str(sb, ", ");
+                }
+                string.sb_push_str(sb, "...");
+            }
+            string.sb_push_str(sb, "): ");
+            fmt_type_into(sb, t.*.ret);
+        } else => {
+            if t.*.name.len > 0 {
+                string.sb_push_str(sb, t.*.name);
+            } else {
+                string.sb_push_str(sb, "<anon>");
+            }
+        }
+    }
+}
+
+/// Formats `t` into a human-readable Tinoc type string allocated in `arena`.
+pub proc ty_format(arena: &mut mem.Arena, t: *mut Type): str {
+    mut sb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    fmt_type_into(&mut sb, t);
+    return string.sb_as_str(&sb);
+}

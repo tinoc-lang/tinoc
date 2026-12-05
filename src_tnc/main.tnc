@@ -7,6 +7,8 @@ import std.mem;
 import std.os;
 import .diag;
 import .lexer;
+import .types;
+import .ast;
 
 /// Version string reported by the self-hosted Tinoc compiler.
 pub const TINOC_P2_VERSION: str = "0.2.0-p2";
@@ -130,6 +132,88 @@ proc run_lex_selftest(): diag.DiagErr!void {
     io.println("tinoc-p2 lex selftest: ok");
 }
 
+/// Runs an internal type-system self-test covering primitives, compound types,
+/// struct layout alignment, `ty_eq`, integer bounds, and formatting.
+proc run_types_selftest(): void {
+    mut arena: mem.Arena = mem.arena_create(mem.mb(1));
+    defer mem.arena_destroy(&mut arena);
+
+    let tp: *mut types.TypePool = types.type_pool_create(&mut arena);
+    let t_u8: *mut types.Type = types.ty_from_name(tp, "u8");
+    let t_i32: *mut types.Type = types.ty_from_name(tp, "c_int");
+    let t_void: *mut types.Type = types.ty_from_name(tp, "void");
+    let t_va: *mut types.Type = types.ty_from_name(tp, "va_list");
+
+    @assert(t_u8 != nullptr and types.ty_is_unsigned_int(t_u8));
+    @assert(t_i32 == &raw mut tp.*.ty_i32);
+    @assert(types.ty_is_va_list(t_va));
+
+    let p1: *mut types.Type = types.ty_ptr(tp, types.ty_array(tp, t_u8, 16), true);
+    let p2: *mut types.Type = types.ty_ptr(tp, types.ty_array(tp, t_u8, 16), true);
+    let p3: *mut types.Type = types.ty_ptr(tp, types.ty_array(tp, t_u8, 16), false);
+    @assert(types.ty_eq(p1, p2));
+    @assert(!types.ty_eq(p1, p3));
+    @assert(types.ty_format(&mut arena, p1) == "*mut [16]u8");
+
+    // Struct layout: { a: u8 (0), b: i32 (4), c: u8 (8) } => size 12, align 4
+    let st: *mut types.Type = types.ty_struct(tp, "Demo", "Demo", 1, false);
+    mut f_c: types.Field = .{ .name = "c", .ty = t_u8, .next = nullptr };
+    mut f_b: types.Field = .{ .name = "b", .ty = t_i32, .next = &raw mut f_c };
+    mut f_a: types.Field = .{ .name = "a", .ty = t_u8, .next = &raw mut f_b };
+    st.*.fields = &raw mut f_a;
+    st.*.field_count = 3;
+    types.ty_compute_layout(st);
+    @assert(f_a.offset == 0 and f_b.offset == 4 and f_c.offset == 8);
+    @assert(st.*.size == 12 and st.*.align == 4);
+
+    // Error union formatting
+    let err_e: *mut types.Type = types.ty_enum(tp, "FsErr", "FsErr", 1, &raw mut tp.*.ty_u32, true);
+    let eu: *mut types.Type = types.ty_err_union(tp, err_e, t_void);
+    @assert(types.ty_format(&mut arena, eu) == "FsErr!void");
+
+    mut lo: i64 = 0;
+    mut hi: u64 = 0;
+    @assert(types.ty_int_bounds(t_i32, &mut lo, &mut hi));
+    @assert(lo == -2147483648 and hi == 2147483647);
+
+    io.println("tinoc-p2 types selftest: ok");
+}
+
+/// Runs an internal AST construction self-test verifying node/decl allocation
+/// and builtin prelude name mapping.
+proc run_ast_selftest(): void {
+    mut arena: mem.Arena = mem.arena_create(mem.mb(1));
+    defer mem.arena_destroy(&mut arena);
+
+    let sp: diag.Span = diag.span_make(1, 0, 4);
+    let m: *mut ast.Module = ast.new_module(&mut arena, 1, 1, "test.tnc", "test");
+    let p: *mut ast.Proc = ast.new_proc(&mut arena);
+    p.*.name = "main";
+    p.*.vis = .Private;
+    p.*.is_variadic = false;
+
+    let ret_te: *mut ast.TypeExpr = ast.new_type_expr(&mut arena, .Name, sp);
+    ret_te.*.name = "i32";
+    p.*.ret_type_expr = ret_te;
+
+    let lit: *mut ast.Node = ast.new_node(&mut arena, .Num, sp);
+    lit.*.val = 42;
+    let ret_stmt: *mut ast.Node = ast.new_node(&mut arena, .Return, sp);
+    ret_stmt.*.lhs = lit;
+    let blk: *mut ast.Node = ast.new_node(&mut arena, .Block, sp);
+    blk.*.body = ret_stmt;
+    p.*.body = blk;
+    m.*.procs = p;
+
+    @assert(m.*.procs != nullptr and m.*.procs.*.name == "main");
+    @assert(m.*.procs.*.body.*.body.*.lhs.*.val == 42);
+    @assert(ast.builtin_from_name("cast") == .Cast);
+    @assert(ast.builtin_from_name("va_arg") == .VaArg);
+    @assert(ast.builtin_from_name("nope") == .Unknown);
+
+    io.println("tinoc-p2 ast selftest: ok");
+}
+
 /// Compiler CLI entry point.
 proc main(argc: c_int, argv: [*]c_str): c_int {
     let args: os.Args = os.args_init(argc, argv);
@@ -155,6 +239,14 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
                 io.eprintln(@error_name(e));
                 return 1;
             };
+            return 0;
+        }
+        if cmd == "--types-selftest" {
+            run_types_selftest();
+            return 0;
+        }
+        if cmd == "--ast-selftest" {
+            run_ast_selftest();
             return 0;
         }
     }
