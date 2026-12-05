@@ -9,6 +9,8 @@ import .diag;
 import .lexer;
 import .types;
 import .ast;
+import .parser;
+import .sema;
 
 /// Version string reported by the self-hosted Tinoc compiler.
 pub const TINOC_P2_VERSION: str = "0.2.0-p2";
@@ -214,6 +216,74 @@ proc run_ast_selftest(): void {
     io.println("tinoc-p2 ast selftest: ok");
 }
 
+/// Runs an internal parser self-test covering imports, structs, enums, procs,
+/// control flow, expressions, builtins, and multi-error syntax recovery.
+proc run_parse_selftest(): diag.DiagErr!void {
+    mut arena: mem.Arena = mem.arena_create(mem.mb(2));
+    defer mem.arena_destroy(&mut arena);
+
+    mut eng: diag.DiagEngine = diag.diag_engine_init();
+    eng.collecting = true;
+
+    let src: str = "import std.io;\n/// Point type\npub struct Point { pub x: i32; pub y: i32; }\npub enum Err : error { Bad }\npub proc add(a: i32, b: i32): Err!i32 {\n    mut sum: i32 = a + b;\n    for 0..=3 -> i {\n        sum += @cast(i32, i);\n    }\n    return sum;\n}\n";
+    let fid: u32 = try diag.diag_add_file(&mut eng, "parse_ok.tnc", src);
+    let toks: *mut lexer.Token = lexer.lexme(&mut arena, &mut eng, fid, src);
+    let m: *mut ast.Module = parser.parse_module(&mut arena, &mut eng, 1, fid, "parse_ok.tnc", "parse_ok", toks);
+
+    @assert(eng.error_count == 0);
+    @assert(m.*.imports != nullptr and m.*.imports.*.is_std and m.*.imports.*.alias == "io");
+    @assert(m.*.structs != nullptr and m.*.structs.*.name == "Point" and m.*.structs.*.doc == "Point type");
+    @assert(m.*.enums != nullptr and m.*.enums.*.is_error and m.*.enums.*.name == "Err");
+    @assert(m.*.procs != nullptr and m.*.procs.*.name == "add" and m.*.procs.*.param_count == 2);
+
+    // Multi-error recovery check
+    diag.diag_reset(&mut eng);
+    eng.collecting = true;
+    let bad_src: str = "proc broken(: i32 { let x: i32 = ; return 1; }\nproc ok(): void {}\n";
+    let bad_fid: u32 = try diag.diag_add_file(&mut eng, "parse_bad.tnc", bad_src);
+    let bad_toks: *mut lexer.Token = lexer.lexme(&mut arena, &mut eng, bad_fid, bad_src);
+    let bad_m: *mut ast.Module = parser.parse_module(&mut arena, &mut eng, 2, bad_fid, "parse_bad.tnc", "parse_bad", bad_toks);
+
+    @assert(eng.error_count >= 2);
+    @assert(bad_m.*.procs != nullptr);
+
+    io.println("tinoc-p2 parse selftest: ok");
+}
+
+/// Runs an internal semantic-analysis self-test covering valid type checking
+/// and error detection on type mismatches / undeclared identifiers.
+proc run_sema_selftest(): diag.DiagErr!void {
+    mut arena: mem.Arena = mem.arena_create(mem.mb(4));
+    defer mem.arena_destroy(&mut arena);
+
+    mut eng: diag.DiagEngine = diag.diag_engine_init();
+    eng.collecting = true;
+    let tp: *mut types.TypePool = types.type_pool_create(&mut arena);
+
+    let src: str = "const BASE: i32 = 10;\nstruct Pair { a: i32; b: i32; }\nproc sum(p: Pair): i32 {\n    return p.a + p.b + BASE;\n}\nproc main(): i32 {\n    let p: Pair = .{ .a = 1, .b = 2 };\n    return sum(p);\n}\n";
+    let fid: u32 = try diag.diag_add_file(&mut eng, "sema_ok.tnc", src);
+    let toks: *mut lexer.Token = lexer.lexme(&mut arena, &mut eng, fid, src);
+    let m: *mut ast.Module = parser.parse_module(&mut arena, &mut eng, 1, fid, "sema_ok.tnc", "sema_ok", toks);
+    let prog: sema.Program = sema.sema_analyze_modules(&mut arena, &mut eng, tp, nullptr, m);
+
+    @assert(eng.error_count == 0);
+    @assert(prog.structs != nullptr and prog.structs.*.ty.*.size == 8);
+    @assert(prog.globals != nullptr and prog.globals.*.const_val == 10);
+    @assert(prog.procs != nullptr);
+
+    // Negative check: undeclared identifier + type mismatch
+    diag.diag_reset(&mut eng);
+    eng.collecting = true;
+    let bad_src: str = "proc main(): i32 {\n    let x: i32 = \"oops\";\n    return missing_var;\n}\n";
+    let bad_fid: u32 = try diag.diag_add_file(&mut eng, "sema_bad.tnc", bad_src);
+    let bad_toks: *mut lexer.Token = lexer.lexme(&mut arena, &mut eng, bad_fid, bad_src);
+    let bad_m: *mut ast.Module = parser.parse_module(&mut arena, &mut eng, 2, bad_fid, "sema_bad.tnc", "sema_bad", bad_toks);
+    let _bad_prog: sema.Program = sema.sema_analyze_modules(&mut arena, &mut eng, tp, nullptr, bad_m);
+
+    @assert(eng.error_count >= 2);
+    io.println("tinoc-p2 sema selftest: ok");
+}
+
 /// Compiler CLI entry point.
 proc main(argc: c_int, argv: [*]c_str): c_int {
     let args: os.Args = os.args_init(argc, argv);
@@ -247,6 +317,22 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
         }
         if cmd == "--ast-selftest" {
             run_ast_selftest();
+            return 0;
+        }
+        if cmd == "--parse-selftest" {
+            run_parse_selftest() catch -> e {
+                io.eprint("parse selftest failed: ");
+                io.eprintln(@error_name(e));
+                return 1;
+            };
+            return 0;
+        }
+        if cmd == "--sema-selftest" {
+            run_sema_selftest() catch -> e {
+                io.eprint("sema selftest failed: ");
+                io.eprintln(@error_name(e));
+                return 1;
+            };
             return 0;
         }
     }

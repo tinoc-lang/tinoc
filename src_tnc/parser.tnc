@@ -1,0 +1,1751 @@
+//
+// tinoc-p2: Recursive-descent parser for Tinoc modules, declarations,
+// type expressions, statements, expressions, and syntax error recovery.
+//
+
+import std.mem;
+import std.string;
+import .diag;
+import .lexer;
+import .ast;
+
+/// Internal parser cursor state.
+struct Parser {
+    arena: *mut mem.Arena;
+    eng: *mut diag.DiagEngine;
+    cur: *mut lexer.Token;
+    mod_id: u32;
+    file_id: u32;
+    in_extern: bool;
+    extern_header: str;
+    extern_is_sys: bool;
+}
+
+// ----------------------------------------------------------------------------
+// Token Helpers & Diagnostics
+// ----------------------------------------------------------------------------
+
+proc at_eof(p: &Parser): bool {
+    return lexer.tok_is_eof(p.&.cur);
+}
+
+proc peek_eq(p: &Parser, op: str): bool {
+    return lexer.tok_eq(p.&.cur, op);
+}
+
+proc peek_next_eq(p: &Parser, op: str): bool {
+    if p.&.cur == nullptr or p.&.cur.*.next == nullptr {
+        return false;
+    }
+    return lexer.tok_eq(p.&.cur.*.next, op);
+}
+
+proc cur_span(p: &Parser): diag.Span {
+    if p.&.cur == nullptr {
+        return diag.span_none();
+    }
+    return p.&.cur.*.span;
+}
+
+proc advance(p: &mut Parser): *mut lexer.Token {
+    let tok: *mut lexer.Token = p.&.cur;
+    if tok != nullptr and tok.*.kind != .Eof {
+        p.&.cur = tok.*.next;
+    }
+    return tok;
+}
+
+proc consume(p: &mut Parser, op: str): bool {
+    if peek_eq(p, op) {
+        advance(p);
+        return true;
+    }
+    return false;
+}
+
+proc parse_err(p: &mut Parser, sp: diag.Span, msg: str, expected: str): void {
+    mut found: str = "";
+    if p.&.cur != nullptr {
+        if p.&.cur.*.kind == .Eof {
+            found = "end of file";
+        } else {
+            found = p.&.cur.*.text;
+        }
+    }
+    let d: diag.Diag = .{
+        .stage = .Parse,
+        .primary = sp,
+        .primary_msg = msg,
+        .found = found,
+        .expected = expected,
+    };
+    let d_ref: &diag.Diag .= d;
+    diag.diag_report(&mut p.&.eng.*, &mut p.&.arena.*, d_ref);
+}
+
+proc expect(p: &mut Parser, op: str): bool {
+    if consume(p, op) {
+        return true;
+    }
+    parse_err(p, cur_span(p), "unexpected token", op);
+    return false;
+}
+
+proc expect_ident(p: &mut Parser, out_span: &mut diag.Span): str {
+    if p.&.cur != nullptr and p.&.cur.*.kind == .Ident {
+        let tok: *mut lexer.Token = advance(p);
+        out_span.& = tok.*.span;
+        return tok.*.text;
+    }
+    out_span.& = cur_span(p);
+    parse_err(p, cur_span(p), "expected identifier", "identifier");
+    return "";
+}
+
+proc sync_stmt(p: &mut Parser): void {
+    while !at_eof(p) {
+        if peek_eq(p, ";") {
+            advance(p);
+            return;
+        }
+        if peek_eq(p, "}") {
+            return;
+        }
+        if peek_eq(p, "let") or peek_eq(p, "mut") or peek_eq(p, "const") or peek_eq(p, "return") or peek_eq(p, "if") or peek_eq(p, "while") or peek_eq(p, "loop") or peek_eq(p, "for") or peek_eq(p, "switch") or peek_eq(p, "defer") or peek_eq(p, "errdefer") or peek_eq(p, "break") or peek_eq(p, "continue") {
+            return;
+        }
+        advance(p);
+    }
+}
+
+proc sync_top_level(p: &mut Parser): void {
+    while !at_eof(p) {
+        if peek_eq(p, "proc") or peek_eq(p, "struct") or peek_eq(p, "union") or peek_eq(p, "enum") or peek_eq(p, "type") or peek_eq(p, "import") or peek_eq(p, "extern") or peek_eq(p, "pub") or peek_eq(p, "pkg") or peek_eq(p, "let") or peek_eq(p, "mut") or peek_eq(p, "const") or peek_eq(p, "#") {
+            return;
+        }
+        if peek_eq(p, "}") {
+            advance(p);
+            return;
+        }
+        advance(p);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Type Expressions
+// ----------------------------------------------------------------------------
+
+proc parse_type_expr(p: &mut Parser): *mut ast.TypeExpr {
+    let lhs: *mut ast.TypeExpr = parse_type_prefix(p);
+    if consume(p, "!") {
+        let rhs: *mut ast.TypeExpr = parse_type_prefix(p);
+        let eu: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .ErrUnion,
+            diag.span_join(lhs.*.span, rhs.*.span)
+        );
+        eu.*.err_expr = lhs;
+        eu.*.base = rhs;
+        return eu;
+    }
+    return lhs;
+}
+
+proc parse_type_prefix(p: &mut Parser): *mut ast.TypeExpr {
+    let start: diag.Span = cur_span(p);
+
+    // *T or *mut T
+    if consume(p, "*") {
+        let is_mut: bool = consume(p, "mut");
+        let base: *mut ast.TypeExpr = parse_type_prefix(p);
+        let te: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .Ptr,
+            diag.span_join(start, base.*.span)
+        );
+        te.*.is_mut = is_mut;
+        te.*.base = base;
+        return te;
+    }
+
+    // &T or &mut T
+    if consume(p, "&") {
+        let is_mut: bool = consume(p, "mut");
+        let base: *mut ast.TypeExpr = parse_type_prefix(p);
+        let te: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .Ref,
+            diag.span_join(start, base.*.span)
+        );
+        te.*.is_mut = is_mut;
+        te.*.base = base;
+        return te;
+    }
+
+    // []T, []mut T, [*]T, [*]mut T, or [N]T
+    if consume(p, "[") {
+        if consume(p, "]") {
+            let is_mut: bool = consume(p, "mut");
+            let base: *mut ast.TypeExpr = parse_type_prefix(p);
+            let te: *mut ast.TypeExpr = ast.new_type_expr(
+                &mut p.&.arena.*,
+                .Slice,
+                diag.span_join(start, base.*.span)
+            );
+            te.*.is_mut = is_mut;
+            te.*.base = base;
+            return te;
+        }
+        if consume(p, "*") {
+            expect(p, "]");
+            let is_mut: bool = consume(p, "mut");
+            let base: *mut ast.TypeExpr = parse_type_prefix(p);
+            let te: *mut ast.TypeExpr = ast.new_type_expr(
+                &mut p.&.arena.*,
+                .MPtr,
+                diag.span_join(start, base.*.span)
+            );
+            te.*.is_mut = is_mut;
+            te.*.base = base;
+            return te;
+        }
+        let len_expr: *mut ast.Node = parse_expr(p);
+        expect(p, "]");
+        let base: *mut ast.TypeExpr = parse_type_prefix(p);
+        let te: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .Array,
+            diag.span_join(start, base.*.span)
+        );
+        te.*.array_len_expr = len_expr;
+        te.*.base = base;
+        return te;
+    }
+
+    // proc(param_types...): Ret
+    if consume(p, "proc") {
+        expect(p, "(");
+        mut head: *mut ast.TypeExpr = nullptr;
+        mut tail: *mut ast.TypeExpr = nullptr;
+        mut count: u32 = 0;
+        mut is_var: bool = false;
+
+        while !at_eof(p) and !peek_eq(p, ")") {
+            if consume(p, "...") {
+                is_var = true;
+                consume(p, ",");
+                break;
+            }
+            // Allow optional `name: Type` in proc types
+            if p.&.cur.*.kind == .Ident and peek_next_eq(p, ":") {
+                advance(p);
+                advance(p);
+            }
+            let pt: *mut ast.TypeExpr = parse_type_expr(p);
+            if head == nullptr {
+                head = pt;
+                tail = pt;
+            } else {
+                tail.*.next = pt;
+                tail = pt;
+            }
+            count += 1;
+            if !consume(p, ",") {
+                break;
+            }
+        }
+        expect(p, ")");
+        mut ret: *mut ast.TypeExpr = nullptr;
+        if consume(p, ":") {
+            ret = parse_type_expr(p);
+        } else {
+            ret = ast.new_type_expr(&mut p.&.arena.*, .Name, cur_span(p));
+            ret.*.name = "void";
+        }
+        let te: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .Fn,
+            diag.span_join(start, ret.*.span)
+        );
+        te.*.fn_params = head;
+        te.*.fn_param_count = count;
+        te.*.is_variadic = is_var;
+        te.*.fn_ret = ret;
+        return te;
+    }
+
+    // Name or mod.Name
+    mut id_sp: diag.Span = diag.span_none();
+    let first: str = expect_ident(p, &mut id_sp);
+    if consume(p, ".") {
+        mut rhs_sp: diag.Span = diag.span_none();
+        let second: str = expect_ident(p, &mut rhs_sp);
+        let te: *mut ast.TypeExpr = ast.new_type_expr(
+            &mut p.&.arena.*,
+            .Qualified,
+            diag.span_join(id_sp, rhs_sp)
+        );
+        te.*.mod_name = first;
+        te.*.name = second;
+        return te;
+    }
+
+    let te: *mut ast.TypeExpr = ast.new_type_expr(&mut p.&.arena.*, .Name, id_sp);
+    te.*.name = first;
+    return te;
+}
+
+// ----------------------------------------------------------------------------
+// Expressions
+// ----------------------------------------------------------------------------
+
+proc parse_expr(p: &mut Parser): *mut ast.Node {
+    return parse_assign(p);
+}
+
+proc match_assign_op(p: &Parser, out_op: &mut ast.AssignOp): bool {
+    if peek_eq(p, "=") {
+        out_op.& = .Eq;
+        return true;
+    }
+    if peek_eq(p, "+=") {
+        out_op.& = .AddEq;
+        return true;
+    }
+    if peek_eq(p, "-=") {
+        out_op.& = .SubEq;
+        return true;
+    }
+    if peek_eq(p, "*=") {
+        out_op.& = .MulEq;
+        return true;
+    }
+    if peek_eq(p, "/=") {
+        out_op.& = .DivEq;
+        return true;
+    }
+    if peek_eq(p, "%=") {
+        out_op.& = .ModEq;
+        return true;
+    }
+    if peek_eq(p, "&=") {
+        out_op.& = .AndEq;
+        return true;
+    }
+    if peek_eq(p, "^=") {
+        out_op.& = .XorEq;
+        return true;
+    }
+    if peek_eq(p, "|=") {
+        out_op.& = .OrEq;
+        return true;
+    }
+    if peek_eq(p, "<<=") {
+        out_op.& = .ShlEq;
+        return true;
+    }
+    if peek_eq(p, ">>=") {
+        out_op.& = .ShrEq;
+        return true;
+    }
+    if peek_eq(p, ".=") {
+        out_op.& = .RefSugar;
+        return true;
+    }
+    return false;
+}
+
+proc parse_assign(p: &mut Parser): *mut ast.Node {
+    let lhs: *mut ast.Node = parse_catch(p);
+    mut op: ast.AssignOp = .Eq;
+    if match_assign_op(p, &mut op) {
+        advance(p);
+        let rhs: *mut ast.Node = parse_assign(p);
+        let n: *mut ast.Node = ast.new_node(
+            &mut p.&.arena.*,
+            .Assign,
+            diag.span_join(lhs.*.span, rhs.*.span)
+        );
+        n.*.assign_op = op;
+        n.*.lhs = lhs;
+        n.*.rhs = rhs;
+        return n;
+    }
+    return lhs;
+}
+
+proc parse_catch(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_or(p);
+    while consume(p, "catch") {
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Catch, lhs.*.span);
+        n.*.lhs = lhs;
+        if consume(p, "->") {
+            mut cap_sp: diag.Span = diag.span_none();
+            n.*.cap_name = expect_ident(p, &mut cap_sp);
+            n.*.has_catch_var = true;
+        }
+        if peek_eq(p, "{") {
+            let blk: *mut ast.Node = parse_block(p);
+            n.*.body = blk;
+            n.*.span = diag.span_join(lhs.*.span, blk.*.span);
+        } else {
+            let fb: *mut ast.Node = parse_catch(p);
+            n.*.rhs = fb;
+            n.*.span = diag.span_join(lhs.*.span, fb.*.span);
+        }
+        lhs = n;
+    }
+    return lhs;
+}
+
+proc make_bin(p: &mut Parser, op: ast.BinOp, lhs: *mut ast.Node, rhs: *mut ast.Node): *mut ast.Node {
+    let n: *mut ast.Node = ast.new_node(
+        &mut p.&.arena.*,
+        .Binary,
+        diag.span_join(lhs.*.span, rhs.*.span)
+    );
+    n.*.bin_op = op;
+    n.*.lhs = lhs;
+    n.*.rhs = rhs;
+    return n;
+}
+
+proc parse_or(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_and(p);
+    while consume(p, "or") {
+        let rhs: *mut ast.Node = parse_and(p);
+        lhs = make_bin(p, .Or, lhs, rhs);
+    }
+    return lhs;
+}
+
+proc parse_and(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_equality(p);
+    while consume(p, "and") {
+        let rhs: *mut ast.Node = parse_equality(p);
+        lhs = make_bin(p, .And, lhs, rhs);
+    }
+    return lhs;
+}
+
+proc parse_equality(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_relational(p);
+    loop {
+        if consume(p, "==") {
+            lhs = make_bin(p, .Eq, lhs, parse_relational(p));
+        } else if consume(p, "!=") {
+            lhs = make_bin(p, .Ne, lhs, parse_relational(p));
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_relational(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_bitor(p);
+    loop {
+        if consume(p, "<") {
+            lhs = make_bin(p, .Lt, lhs, parse_bitor(p));
+        } else if consume(p, "<=") {
+            lhs = make_bin(p, .Le, lhs, parse_bitor(p));
+        } else if consume(p, ">") {
+            lhs = make_bin(p, .Gt, lhs, parse_bitor(p));
+        } else if consume(p, ">=") {
+            lhs = make_bin(p, .Ge, lhs, parse_bitor(p));
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_bitor(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_bitxor(p);
+    while consume(p, "|") {
+        lhs = make_bin(p, .BitOr, lhs, parse_bitxor(p));
+    }
+    return lhs;
+}
+
+proc parse_bitxor(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_bitand(p);
+    while consume(p, "^") {
+        lhs = make_bin(p, .BitXor, lhs, parse_bitand(p));
+    }
+    return lhs;
+}
+
+proc parse_bitand(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_shift(p);
+    while consume(p, "&") {
+        lhs = make_bin(p, .BitAnd, lhs, parse_shift(p));
+    }
+    return lhs;
+}
+
+proc parse_shift(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_add(p);
+    loop {
+        if consume(p, "<<") {
+            lhs = make_bin(p, .Shl, lhs, parse_add(p));
+        } else if consume(p, ">>") {
+            lhs = make_bin(p, .Shr, lhs, parse_add(p));
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_add(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_mul(p);
+    loop {
+        if consume(p, "+") {
+            lhs = make_bin(p, .Add, lhs, parse_mul(p));
+        } else if consume(p, "-") {
+            lhs = make_bin(p, .Sub, lhs, parse_mul(p));
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_mul(p: &mut Parser): *mut ast.Node {
+    mut lhs: *mut ast.Node = parse_unary(p);
+    loop {
+        if consume(p, "*") {
+            lhs = make_bin(p, .Mul, lhs, parse_unary(p));
+        } else if consume(p, "/") {
+            lhs = make_bin(p, .Div, lhs, parse_unary(p));
+        } else if consume(p, "%") {
+            lhs = make_bin(p, .Mod, lhs, parse_unary(p));
+        } else {
+            break;
+        }
+    }
+    return lhs;
+}
+
+proc parse_unary(p: &mut Parser): *mut ast.Node {
+    let start: diag.Span = cur_span(p);
+
+    if consume(p, "try") {
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(
+            &mut p.&.arena.*,
+            .Try,
+            diag.span_join(start, sub.*.span)
+        );
+        n.*.lhs = sub;
+        return n;
+    }
+    if consume(p, "-") {
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Unary, diag.span_join(start, sub.*.span));
+        n.*.unary_op = .Neg;
+        n.*.lhs = sub;
+        return n;
+    }
+    if consume(p, "+") {
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Unary, diag.span_join(start, sub.*.span));
+        n.*.unary_op = .Pos;
+        n.*.lhs = sub;
+        return n;
+    }
+    if consume(p, "!") {
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Unary, diag.span_join(start, sub.*.span));
+        n.*.unary_op = .Not;
+        n.*.lhs = sub;
+        return n;
+    }
+    if consume(p, "~") {
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Unary, diag.span_join(start, sub.*.span));
+        n.*.unary_op = .BitNot;
+        n.*.lhs = sub;
+        return n;
+    }
+    if consume(p, "&") {
+        mut op: ast.UnaryOp = .Addr;
+        if consume(p, "raw") {
+            if consume(p, "mut") {
+                op = .AddrRawMut;
+            } else {
+                op = .AddrRaw;
+            }
+        } else if consume(p, "mut") {
+            op = .AddrMut;
+        }
+        let sub: *mut ast.Node = parse_unary(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Unary, diag.span_join(start, sub.*.span));
+        n.*.unary_op = op;
+        n.*.lhs = sub;
+        return n;
+    }
+
+    return parse_postfix(p);
+}
+
+proc parse_field_inits(p: &mut Parser, end_span: &mut diag.Span): *mut ast.FieldInit {
+    mut head: *mut ast.FieldInit = nullptr;
+    mut tail: *mut ast.FieldInit = nullptr;
+
+    while !at_eof(p) and !peek_eq(p, "}") {
+        let fstart: diag.Span = cur_span(p);
+        expect(p, ".");
+        mut nsp: diag.Span = diag.span_none();
+        let fname: str = expect_ident(p, &mut nsp);
+        expect(p, "=");
+        let val: *mut ast.Node = parse_expr(p);
+
+        let fi: *mut ast.FieldInit = ast.new_field_init(&mut p.&.arena.*);
+        fi.*.name = fname;
+        fi.*.name_span = nsp;
+        fi.*.value = val;
+        fi.*.span = diag.span_join(fstart, val.*.span);
+
+        if head == nullptr {
+            head = fi;
+            tail = fi;
+        } else {
+            tail.*.next = fi;
+            tail = fi;
+        }
+        if !consume(p, ",") {
+            break;
+        }
+    }
+
+    end_span.& = cur_span(p);
+    expect(p, "}");
+    return head;
+}
+
+proc parse_postfix(p: &mut Parser): *mut ast.Node {
+    mut expr: *mut ast.Node = parse_primary(p);
+
+    loop {
+        if peek_eq(p, ".*") {
+            let tok: *mut lexer.Token = advance(p);
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .DerefPtr,
+                diag.span_join(expr.*.span, tok.*.span)
+            );
+            n.*.lhs = expr;
+            expr = n;
+            continue;
+        }
+        if peek_eq(p, ".&") {
+            let tok: *mut lexer.Token = advance(p);
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .DerefRef,
+                diag.span_join(expr.*.span, tok.*.span)
+            );
+            n.*.lhs = expr;
+            expr = n;
+            continue;
+        }
+        if consume(p, ".") {
+            if consume(p, "{") {
+                mut end_sp: diag.Span = diag.span_none();
+                let inits: *mut ast.FieldInit = parse_field_inits(p, &mut end_sp);
+                let n: *mut ast.Node = ast.new_node(
+                    &mut p.&.arena.*,
+                    .StructLit,
+                    diag.span_join(expr.*.span, end_sp)
+                );
+                n.*.lhs = expr;
+                n.*.inits = inits;
+                expr = n;
+                continue;
+            }
+            mut msp: diag.Span = diag.span_none();
+            let mname: str = expect_ident(p, &mut msp);
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .Member,
+                diag.span_join(expr.*.span, msp)
+            );
+            n.*.lhs = expr;
+            n.*.name = mname;
+            expr = n;
+            continue;
+        }
+        if consume(p, "(") {
+            mut head: *mut ast.Node = nullptr;
+            mut tail: *mut ast.Node = nullptr;
+            mut count: u32 = 0;
+
+            while !at_eof(p) and !peek_eq(p, ")") {
+                let arg: *mut ast.Node = parse_expr(p);
+                if head == nullptr {
+                    head = arg;
+                    tail = arg;
+                } else {
+                    tail.*.next = arg;
+                    tail = arg;
+                }
+                count += 1;
+                if !consume(p, ",") {
+                    break;
+                }
+            }
+            let end_sp: diag.Span = cur_span(p);
+            expect(p, ")");
+
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .Call,
+                diag.span_join(expr.*.span, end_sp)
+            );
+            n.*.lhs = expr;
+            n.*.args = head;
+            n.*.arg_count = count;
+            expr = n;
+            continue;
+        }
+        if consume(p, "[") {
+            let idx: *mut ast.Node = parse_expr(p);
+            if peek_eq(p, "..") or peek_eq(p, "..=") {
+                let is_inc: bool = peek_eq(p, "..=");
+                advance(p);
+                let hi: *mut ast.Node = parse_expr(p);
+                let end_sp: diag.Span = cur_span(p);
+                expect(p, "]");
+
+                let n: *mut ast.Node = ast.new_node(
+                    &mut p.&.arena.*,
+                    .SliceExpr,
+                    diag.span_join(expr.*.span, end_sp)
+                );
+                n.*.lhs = expr;
+                n.*.cond = idx;
+                n.*.else_br = hi;
+                n.*.is_inclusive = is_inc;
+                expr = n;
+            } else {
+                let end_sp: diag.Span = cur_span(p);
+                expect(p, "]");
+                let n: *mut ast.Node = ast.new_node(
+                    &mut p.&.arena.*,
+                    .Index,
+                    diag.span_join(expr.*.span, end_sp)
+                );
+                n.*.lhs = expr;
+                n.*.rhs = idx;
+                expr = n;
+            }
+            continue;
+        }
+        break;
+    }
+
+    return expr;
+}
+
+proc parse_builtin(p: &mut Parser): *mut ast.Node {
+    let start: diag.Span = cur_span(p);
+    advance(p); // '@'
+    mut nsp: diag.Span = diag.span_none();
+    let bname: str = expect_ident(p, &mut nsp);
+    let kind: ast.BuiltinKind = ast.builtin_from_name(bname);
+
+    expect(p, "(");
+    let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Builtin, start);
+    n.*.name = bname;
+    n.*.builtin_kind = kind;
+
+    // Builtins whose first argument is a type expression
+    if kind == .Cast or kind == .BitCast or kind == .SizeOf or kind == .AlignOf or kind == .VaArg {
+        n.*.type_expr = parse_type_expr(p);
+        if consume(p, ",") {
+            let arg: *mut ast.Node = parse_expr(p);
+            n.*.args = arg;
+            n.*.arg_count = 1;
+        }
+    } else {
+        mut head: *mut ast.Node = nullptr;
+        mut tail: *mut ast.Node = nullptr;
+        mut count: u32 = 0;
+        while !at_eof(p) and !peek_eq(p, ")") {
+            let arg: *mut ast.Node = parse_expr(p);
+            if head == nullptr {
+                head = arg;
+                tail = arg;
+            } else {
+                tail.*.next = arg;
+                tail = arg;
+            }
+            count += 1;
+            if !consume(p, ",") {
+                break;
+            }
+        }
+        n.*.args = head;
+        n.*.arg_count = count;
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, ")");
+    n.*.span = diag.span_join(start, end_sp);
+    return n;
+}
+
+proc parse_primary(p: &mut Parser): *mut ast.Node {
+    let tok: *mut lexer.Token = p.&.cur;
+    if tok == nullptr or tok.*.kind == .Eof {
+        parse_err(p, cur_span(p), "expected expression", "expression");
+        return ast.new_node(&mut p.&.arena.*, .Error, cur_span(p));
+    }
+
+    if tok.*.kind == .Num {
+        advance(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Num, tok.*.span);
+        n.*.val = tok.*.val;
+        return n;
+    }
+    if tok.*.kind == .Float {
+        advance(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Float, tok.*.span);
+        n.*.fval = tok.*.fval;
+        return n;
+    }
+    if tok.*.kind == .Char {
+        advance(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Char, tok.*.span);
+        n.*.val = tok.*.val;
+        return n;
+    }
+    if tok.*.kind == .Str {
+        advance(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Str, tok.*.span);
+        n.*.str_val = tok.*.str_val;
+        return n;
+    }
+    if consume(p, "true") {
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Bool, tok.*.span);
+        n.*.val = 1;
+        return n;
+    }
+    if consume(p, "false") {
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Bool, tok.*.span);
+        n.*.val = 0;
+        return n;
+    }
+    if consume(p, "nullptr") {
+        return ast.new_node(&mut p.&.arena.*, .NullPtr, tok.*.span);
+    }
+    if peek_eq(p, "@") {
+        return parse_builtin(p);
+    }
+    if consume(p, "(") {
+        let inner: *mut ast.Node = parse_expr(p);
+        expect(p, ")");
+        return inner;
+    }
+    if consume(p, "[") {
+        mut head: *mut ast.Node = nullptr;
+        mut tail: *mut ast.Node = nullptr;
+        mut count: u32 = 0;
+        while !at_eof(p) and !peek_eq(p, "]") {
+            let elem: *mut ast.Node = parse_expr(p);
+            if head == nullptr {
+                head = elem;
+                tail = elem;
+            } else {
+                tail.*.next = elem;
+                tail = elem;
+            }
+            count += 1;
+            if !consume(p, ",") {
+                break;
+            }
+        }
+        let end_sp: diag.Span = cur_span(p);
+        expect(p, "]");
+        let n: *mut ast.Node = ast.new_node(
+            &mut p.&.arena.*,
+            .ArrayLit,
+            diag.span_join(tok.*.span, end_sp)
+        );
+        n.*.args = head;
+        n.*.arg_count = count;
+        return n;
+    }
+    if consume(p, ".") {
+        if consume(p, "{") {
+            mut end_sp: diag.Span = diag.span_none();
+            let inits: *mut ast.FieldInit = parse_field_inits(p, &mut end_sp);
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .StructLit,
+                diag.span_join(tok.*.span, end_sp)
+            );
+            n.*.inits = inits;
+            return n;
+        }
+        mut vsp: diag.Span = diag.span_none();
+        let vname: str = expect_ident(p, &mut vsp);
+        let n: *mut ast.Node = ast.new_node(
+            &mut p.&.arena.*,
+            .DotVariant,
+            diag.span_join(tok.*.span, vsp)
+        );
+        n.*.name = vname;
+        return n;
+    }
+    if tok.*.kind == .Ident {
+        advance(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Ident, tok.*.span);
+        n.*.name = tok.*.text;
+        return n;
+    }
+
+    parse_err(p, tok.*.span, "expected expression", "expression");
+    advance(p);
+    return ast.new_node(&mut p.&.arena.*, .Error, tok.*.span);
+}
+
+// ----------------------------------------------------------------------------
+// Statements
+// ----------------------------------------------------------------------------
+
+proc parse_block(p: &mut Parser): *mut ast.Node {
+    let start: diag.Span = cur_span(p);
+    expect(p, "{");
+
+    mut head: *mut ast.Node = nullptr;
+    mut tail: *mut ast.Node = nullptr;
+
+    while !at_eof(p) and !peek_eq(p, "}") {
+        let before: *mut lexer.Token = p.&.cur;
+        let st: *mut ast.Node = parse_stmt(p);
+        if st != nullptr {
+            if head == nullptr {
+                head = st;
+                tail = st;
+            } else {
+                tail.*.next = st;
+                tail = st;
+            }
+        }
+        if p.&.cur == before {
+            sync_stmt(p);
+        }
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, "}");
+    let blk: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Block, diag.span_join(start, end_sp));
+    blk.*.body = head;
+    return blk;
+}
+
+proc parse_var_decl_stmt(p: &mut Parser): *mut ast.Node {
+    let start: diag.Span = cur_span(p);
+    let is_mut: bool = peek_eq(p, "mut");
+    let is_const: bool = peek_eq(p, "const");
+    advance(p); // let | mut | const
+    mut nsp: diag.Span = diag.span_none();
+    let vname: str = expect_ident(p, &mut nsp);
+
+    mut te: *mut ast.TypeExpr = nullptr;
+    if consume(p, ":") {
+        te = parse_type_expr(p);
+    }
+
+    mut is_ref_sugar: bool = false;
+    mut init_expr: *mut ast.Node = nullptr;
+    if consume(p, ".=") {
+        is_ref_sugar = true;
+        init_expr = parse_expr(p);
+    } else if consume(p, "=") {
+        init_expr = parse_expr(p);
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    if !expect(p, ";") {
+        sync_stmt(p);
+    }
+
+    let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .VarDecl, diag.span_join(start, end_sp));
+    n.*.name = vname;
+    n.*.is_mut = is_mut;
+    n.*.is_const = is_const;
+    n.*.is_ref_sugar = is_ref_sugar;
+    n.*.type_expr = te;
+    n.*.lhs = init_expr;
+    return n;
+}
+
+proc parse_stmt(p: &mut Parser): *mut ast.Node {
+    let start: diag.Span = cur_span(p);
+
+    if peek_eq(p, "{") {
+        return parse_block(p);
+    }
+    if peek_eq(p, "let") or peek_eq(p, "mut") or peek_eq(p, "const") {
+        return parse_var_decl_stmt(p);
+    }
+    if consume(p, "return") {
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Return, start);
+        if !peek_eq(p, ";") {
+            n.*.lhs = parse_expr(p);
+        }
+        let end_sp: diag.Span = cur_span(p);
+        if !expect(p, ";") {
+            sync_stmt(p);
+        }
+        n.*.span = diag.span_join(start, end_sp);
+        return n;
+    }
+    if consume(p, "if") {
+        let cond: *mut ast.Node = parse_expr(p);
+        let then_br: *mut ast.Node = parse_block(p);
+        mut else_br: *mut ast.Node = nullptr;
+        mut end_sp: diag.Span = then_br.*.span;
+        if consume(p, "else") {
+            if peek_eq(p, "if") {
+                else_br = parse_stmt(p);
+            } else {
+                else_br = parse_block(p);
+            }
+            end_sp = else_br.*.span;
+        }
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .If, diag.span_join(start, end_sp));
+        n.*.cond = cond;
+        n.*.body = then_br;
+        n.*.else_br = else_br;
+        return n;
+    }
+    if consume(p, "while") {
+        let cond: *mut ast.Node = parse_expr(p);
+        let body: *mut ast.Node = parse_block(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .While, diag.span_join(start, body.*.span));
+        n.*.cond = cond;
+        n.*.body = body;
+        return n;
+    }
+    if consume(p, "loop") {
+        let body: *mut ast.Node = parse_block(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Loop, diag.span_join(start, body.*.span));
+        n.*.body = body;
+        return n;
+    }
+    if consume(p, "for") {
+        let first: *mut ast.Node = parse_expr(p);
+        if peek_eq(p, "..") or peek_eq(p, "..=") {
+            let is_inc: bool = peek_eq(p, "..=");
+            advance(p);
+            let hi: *mut ast.Node = parse_expr(p);
+            expect(p, "->");
+            mut vsp: diag.Span = diag.span_none();
+            let vname: str = expect_ident(p, &mut vsp);
+            let body: *mut ast.Node = parse_block(p);
+
+            let n: *mut ast.Node = ast.new_node(
+                &mut p.&.arena.*,
+                .ForRange,
+                diag.span_join(start, body.*.span)
+            );
+            n.*.lhs = first;
+            n.*.rhs = hi;
+            n.*.is_inclusive = is_inc;
+            n.*.name = vname;
+            n.*.body = body;
+            return n;
+        }
+        expect(p, "->");
+        mut isp: diag.Span = diag.span_none();
+        let item_name: str = expect_ident(p, &mut isp);
+        mut idx_name: str = "";
+        if consume(p, ",") {
+            mut ksp: diag.Span = diag.span_none();
+            idx_name = expect_ident(p, &mut ksp);
+        }
+        let body: *mut ast.Node = parse_block(p);
+        let n: *mut ast.Node = ast.new_node(
+            &mut p.&.arena.*,
+            .ForEach,
+            diag.span_join(start, body.*.span)
+        );
+        n.*.lhs = first;
+        n.*.name = item_name;
+        n.*.cap_name = idx_name;
+        n.*.body = body;
+        return n;
+    }
+    if consume(p, "switch") {
+        let cond: *mut ast.Node = parse_expr(p);
+        expect(p, "{");
+        mut head: *mut ast.SwitchCase = nullptr;
+        mut tail: *mut ast.SwitchCase = nullptr;
+
+        while !at_eof(p) and !peek_eq(p, "}") {
+            let cstart: diag.Span = cur_span(p);
+            let sc: *mut ast.SwitchCase = ast.new_switch_case(&mut p.&.arena.*);
+            if consume(p, "else") {
+                sc.*.is_else = true;
+            } else {
+                mut vhead: *mut ast.Node = nullptr;
+                mut vtail: *mut ast.Node = nullptr;
+                loop {
+                    let pat: *mut ast.Node = parse_expr(p);
+                    if vhead == nullptr {
+                        vhead = pat;
+                        vtail = pat;
+                    } else {
+                        vtail.*.next = pat;
+                        vtail = pat;
+                    }
+                    if !consume(p, ",") {
+                        break;
+                    }
+                }
+                sc.*.values = vhead;
+            }
+            expect(p, "=>");
+            sc.*.body = parse_stmt(p);
+            sc.*.span = diag.span_join(cstart, sc.*.body.*.span);
+
+            if head == nullptr {
+                head = sc;
+                tail = sc;
+            } else {
+                tail.*.next = sc;
+                tail = sc;
+            }
+        }
+        let end_sp: diag.Span = cur_span(p);
+        expect(p, "}");
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Switch, diag.span_join(start, end_sp));
+        n.*.cond = cond;
+        n.*.cases = head;
+        return n;
+    }
+    if consume(p, "break") {
+        let end_sp: diag.Span = cur_span(p);
+        expect(p, ";");
+        return ast.new_node(&mut p.&.arena.*, .Break, diag.span_join(start, end_sp));
+    }
+    if consume(p, "continue") {
+        let end_sp: diag.Span = cur_span(p);
+        expect(p, ";");
+        return ast.new_node(&mut p.&.arena.*, .Continue, diag.span_join(start, end_sp));
+    }
+    if consume(p, "defer") {
+        let body: *mut ast.Node = parse_stmt(p);
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .Defer, diag.span_join(start, body.*.span));
+        n.*.body = body;
+        return n;
+    }
+    if consume(p, "errdefer") {
+        let n: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .ErrDefer, start);
+        if consume(p, "->") {
+            mut esp: diag.Span = diag.span_none();
+            n.*.cap_name = expect_ident(p, &mut esp);
+            n.*.has_catch_var = true;
+        }
+        let body: *mut ast.Node = parse_stmt(p);
+        n.*.body = body;
+        n.*.span = diag.span_join(start, body.*.span);
+        return n;
+    }
+
+    // Expression statement
+    let expr: *mut ast.Node = parse_expr(p);
+    let end_sp: diag.Span = cur_span(p);
+    if !expect(p, ";") {
+        sync_stmt(p);
+    }
+    let st: *mut ast.Node = ast.new_node(&mut p.&.arena.*, .ExprStmt, diag.span_join(start, end_sp));
+    st.*.lhs = expr;
+    return st;
+}
+
+// ----------------------------------------------------------------------------
+// Top-Level Declarations & Attributes
+// ----------------------------------------------------------------------------
+
+proc parse_tags(p: &mut Parser, mod_node: *mut ast.Module): ast.DeclTags {
+    mut tags: ast.DeclTags = .{};
+    while peek_eq(p, "#") {
+        let tstart: diag.Span = cur_span(p);
+        advance(p);
+        mut nsp: diag.Span = diag.span_none();
+        let tname: str = expect_ident(p, &mut nsp);
+
+        if tname == "packed" {
+            tags.is_packed = true;
+            tags.packed_span = diag.span_join(tstart, nsp);
+        } else if tname == "c_struct" {
+            tags.is_c_struct = true;
+        } else if tname == "align" {
+            expect(p, "(");
+            if p.&.cur != nullptr and p.&.cur.*.kind == .Num {
+                tags.align_val = @cast(u32, p.&.cur.*.val);
+                advance(p);
+            } else {
+                parse_err(p, cur_span(p), "expected integer alignment", "power-of-two integer");
+            }
+            let end_sp: diag.Span = cur_span(p);
+            expect(p, ")");
+            tags.align_span = diag.span_join(tstart, end_sp);
+        } else if tname == "cname" {
+            if p.&.cur != nullptr and p.&.cur.*.kind == .Str {
+                tags.cname = p.&.cur.*.str_val;
+                tags.cname_span = diag.span_join(tstart, p.&.cur.*.span);
+                advance(p);
+            } else {
+                parse_err(p, cur_span(p), "expected string literal after #cname", "string literal");
+            }
+        } else if tname == "link" {
+            if p.&.cur != nullptr and p.&.cur.*.kind == .Str {
+                let ll: *mut ast.LinkLib = ast.new_link_lib(&mut p.&.arena.*);
+                ll.*.name = p.&.cur.*.str_val;
+                ll.*.span = diag.span_join(tstart, p.&.cur.*.span);
+                ll.*.next = tags.link_libs;
+                tags.link_libs = ll;
+
+                let mll: *mut ast.LinkLib = ast.new_link_lib(&mut p.&.arena.*);
+                mll.*.name = ll.*.name;
+                mll.*.span = ll.*.span;
+                mll.*.next = mod_node.*.link_libs;
+                mod_node.*.link_libs = mll;
+                advance(p);
+            } else {
+                parse_err(p, cur_span(p), "expected library name after #link", "string literal");
+            }
+        } else {
+            parse_err(p, nsp, "unknown attribute tag", "#packed, #align, #cname, #c_struct, or #link");
+        }
+    }
+    return tags;
+}
+
+proc parse_vis(p: &mut Parser): ast.Vis {
+    if consume(p, "pub") {
+        return .Pub;
+    }
+    if consume(p, "pkg") {
+        return .Pkg;
+    }
+    return .Private;
+}
+
+proc parse_import_decl(p: &mut Parser, vis: ast.Vis, start: diag.Span): *mut ast.ImportDecl {
+    advance(p); // 'import'
+    let im: *mut ast.ImportDecl = ast.new_import_decl(&mut p.&.arena.*);
+    im.*.vis = vis;
+
+    while consume(p, ".") {
+        im.*.is_rel = true;
+        im.*.rel_dots += 1;
+    }
+
+    mut path_sb: string.StrBuilder = string.sb_init(p.&.arena);
+    mut last_seg: str = "";
+    mut first_seg: bool = true;
+
+    loop {
+        if peek_eq(p, "*") {
+            advance(p);
+            im.*.is_glob = true;
+            break;
+        }
+        if peek_eq(p, "{") {
+            advance(p);
+            mut ihead: *mut ast.ImportItem = nullptr;
+            mut itail: *mut ast.ImportItem = nullptr;
+            while !at_eof(p) and !peek_eq(p, "}") {
+                mut isp: diag.Span = diag.span_none();
+                let iname: str = expect_ident(p, &mut isp);
+                mut ialias: str = iname;
+                if consume(p, "as") {
+                    mut asp: diag.Span = diag.span_none();
+                    ialias = expect_ident(p, &mut asp);
+                }
+                let it: *mut ast.ImportItem = ast.new_import_item(&mut p.&.arena.*);
+                it.*.name = iname;
+                it.*.alias = ialias;
+                it.*.span = isp;
+                if ihead == nullptr {
+                    ihead = it;
+                    itail = it;
+                } else {
+                    itail.*.next = it;
+                    itail = it;
+                }
+                if !consume(p, ",") {
+                    break;
+                }
+            }
+            expect(p, "}");
+            im.*.items = ihead;
+            break;
+        }
+
+        mut seg_sp: diag.Span = diag.span_none();
+        let seg: str = expect_ident(p, &mut seg_sp);
+        if first_seg and !im.*.is_rel and seg == "std" {
+            im.*.is_std = true;
+        }
+        if !first_seg {
+            string.sb_push_str(&mut path_sb, ".");
+        }
+        string.sb_push_str(&mut path_sb, seg);
+        last_seg = seg;
+        first_seg = false;
+
+        if !consume(p, ".") {
+            break;
+        }
+    }
+
+    im.*.path = string.sb_as_str(&path_sb);
+    im.*.alias = last_seg;
+    if consume(p, "as") {
+        mut asp: diag.Span = diag.span_none();
+        im.*.alias = expect_ident(p, &mut asp);
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, ";");
+    im.*.span = diag.span_join(start, end_sp);
+    return im;
+}
+
+proc parse_struct_decl(
+    p: &mut Parser,
+    mod_node: *mut ast.Module,
+    vis: ast.Vis,
+    tags: ast.DeclTags,
+    doc: str,
+    start: diag.Span
+): *mut ast.StructDecl {
+    let is_union: bool = peek_eq(p, "union");
+    advance(p); // struct | union
+    mut nsp: diag.Span = diag.span_none();
+    let sname: str = expect_ident(p, &mut nsp);
+
+    let sd: *mut ast.StructDecl = ast.new_struct_decl(&mut p.&.arena.*);
+    sd.*.name = sname;
+    sd.*.vis = vis;
+    sd.*.is_union = is_union;
+    sd.*.is_extern = p.&.in_extern;
+    sd.*.tags = tags;
+    sd.*.doc = doc;
+    sd.*.extern_header = p.&.extern_header;
+    sd.*.extern_is_sys = p.&.extern_is_sys;
+    sd.*.mod_id = p.&.mod_id;
+    sd.*.name_span = nsp;
+
+    if consume(p, ";") {
+        sd.*.is_opaque = true;
+        sd.*.span = diag.span_join(start, nsp);
+        return sd;
+    }
+
+    expect(p, "{");
+    mut fhead: *mut ast.FieldDecl = nullptr;
+    mut ftail: *mut ast.FieldDecl = nullptr;
+
+    while !at_eof(p) and !peek_eq(p, "}") {
+        let fdoc: str = p.&.cur.*.doc;
+        let fstart: diag.Span = cur_span(p);
+        let ftags: ast.DeclTags = parse_tags(p, mod_node);
+        let fvis: ast.Vis = parse_vis(p);
+        mut fnsp: diag.Span = diag.span_none();
+        let fname: str = expect_ident(p, &mut fnsp);
+        expect(p, ":");
+        let fty: *mut ast.TypeExpr = parse_type_expr(p);
+        let fend: diag.Span = cur_span(p);
+        expect(p, ";");
+
+        let fd: *mut ast.FieldDecl = ast.new_field_decl(&mut p.&.arena.*);
+        fd.*.name = fname;
+        fd.*.vis = fvis;
+        fd.*.type_expr = fty;
+        fd.*.tags = ftags;
+        fd.*.doc = fdoc;
+        fd.*.span = diag.span_join(fstart, fend);
+        fd.*.name_span = fnsp;
+
+        if fhead == nullptr {
+            fhead = fd;
+            ftail = fd;
+        } else {
+            ftail.*.next = fd;
+            ftail = fd;
+        }
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, "}");
+    sd.*.fields = fhead;
+    sd.*.span = diag.span_join(start, end_sp);
+    return sd;
+}
+
+proc parse_enum_decl(
+    p: &mut Parser,
+    vis: ast.Vis,
+    tags: ast.DeclTags,
+    doc: str,
+    start: diag.Span
+): *mut ast.EnumDecl {
+    advance(p); // 'enum'
+    mut nsp: diag.Span = diag.span_none();
+    let ename: str = expect_ident(p, &mut nsp);
+
+    let ed: *mut ast.EnumDecl = ast.new_enum_decl(&mut p.&.arena.*);
+    ed.*.name = ename;
+    ed.*.vis = vis;
+    ed.*.tags = tags;
+    ed.*.doc = doc;
+    ed.*.mod_id = p.&.mod_id;
+    ed.*.name_span = nsp;
+
+    if consume(p, ":") {
+        if consume(p, "error") {
+            ed.*.is_error = true;
+        } else {
+            ed.*.backing_type_expr = parse_type_expr(p);
+        }
+    }
+
+    expect(p, "{");
+    mut vhead: *mut ast.EnumVariantDecl = nullptr;
+    mut vtail: *mut ast.EnumVariantDecl = nullptr;
+
+    while !at_eof(p) and !peek_eq(p, "}") {
+        let vdoc: str = p.&.cur.*.doc;
+        let vstart: diag.Span = cur_span(p);
+        mut vnsp: diag.Span = diag.span_none();
+        let vname: str = expect_ident(p, &mut vnsp);
+
+        let vd: *mut ast.EnumVariantDecl = ast.new_enum_variant_decl(&mut p.&.arena.*);
+        vd.*.name = vname;
+        vd.*.doc = vdoc;
+        vd.*.name_span = vnsp;
+        vd.*.span = vstart;
+
+        if consume(p, "=") {
+            vd.*.has_val = true;
+            vd.*.val_expr = parse_expr(p);
+            vd.*.span = diag.span_join(vstart, vd.*.val_expr.*.span);
+        }
+
+        if vhead == nullptr {
+            vhead = vd;
+            vtail = vd;
+        } else {
+            vtail.*.next = vd;
+            vtail = vd;
+        }
+        if !consume(p, ",") {
+            break;
+        }
+    }
+
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, "}");
+    ed.*.variants = vhead;
+    ed.*.span = diag.span_join(start, end_sp);
+    return ed;
+}
+
+proc parse_type_alias(
+    p: &mut Parser,
+    vis: ast.Vis,
+    doc: str,
+    start: diag.Span
+): *mut ast.TypeAliasDecl {
+    advance(p); // 'type'
+    mut nsp: diag.Span = diag.span_none();
+    let tname: str = expect_ident(p, &mut nsp);
+    expect(p, "=");
+    let target: *mut ast.TypeExpr = parse_type_expr(p);
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, ";");
+
+    let ta: *mut ast.TypeAliasDecl = ast.new_type_alias_decl(&mut p.&.arena.*);
+    ta.*.name = tname;
+    ta.*.vis = vis;
+    ta.*.target = target;
+    ta.*.doc = doc;
+    ta.*.mod_id = p.&.mod_id;
+    ta.*.name_span = nsp;
+    ta.*.span = diag.span_join(start, end_sp);
+    return ta;
+}
+
+proc parse_global_var(
+    p: &mut Parser,
+    vis: ast.Vis,
+    tags: ast.DeclTags,
+    doc: str,
+    start: diag.Span
+): *mut ast.Var {
+    let is_mut: bool = peek_eq(p, "mut");
+    let is_const: bool = peek_eq(p, "const");
+    advance(p); // let | mut | const
+    mut nsp: diag.Span = diag.span_none();
+    let vname: str = expect_ident(p, &mut nsp);
+    mut te: *mut ast.TypeExpr = nullptr;
+    if consume(p, ":") {
+        te = parse_type_expr(p);
+    }
+
+    mut init_expr: *mut ast.Node = nullptr;
+    if consume(p, "=") {
+        init_expr = parse_expr(p);
+    }
+    let end_sp: diag.Span = cur_span(p);
+    expect(p, ";");
+
+    let v: *mut ast.Var = ast.new_var(&mut p.&.arena.*);
+    v.*.name = vname;
+    v.*.vis = vis;
+    v.*.is_mut = is_mut;
+    v.*.is_const = is_const;
+    v.*.is_global = true;
+    v.*.is_extern = p.&.in_extern;
+    v.*.type_expr = te;
+    v.*.init = init_expr;
+    v.*.tags = tags;
+    v.*.doc = doc;
+    v.*.mod_id = p.&.mod_id;
+    v.*.name_span = nsp;
+    v.*.span = diag.span_join(start, end_sp);
+    return v;
+}
+
+proc parse_proc_decl(
+    p: &mut Parser,
+    vis: ast.Vis,
+    tags: ast.DeclTags,
+    doc: str,
+    start: diag.Span
+): *mut ast.Proc {
+    advance(p); // 'proc'
+    mut nsp: diag.Span = diag.span_none();
+    let pname: str = expect_ident(p, &mut nsp);
+
+    expect(p, "(");
+    mut phead: *mut ast.Var = nullptr;
+    mut ptail: *mut ast.Var = nullptr;
+    mut pcount: u32 = 0;
+    mut is_var: bool = false;
+
+    while !at_eof(p) and !peek_eq(p, ")") {
+        if consume(p, "...") {
+            is_var = true;
+            consume(p, ",");
+            break;
+        }
+        let pstart: diag.Span = cur_span(p);
+        mut pnsp: diag.Span = diag.span_none();
+        let param_name: str = expect_ident(p, &mut pnsp);
+        expect(p, ":");
+        let pty: *mut ast.TypeExpr = parse_type_expr(p);
+
+        let pv: *mut ast.Var = ast.new_var(&mut p.&.arena.*);
+        pv.*.name = param_name;
+        pv.*.is_param = true;
+        pv.*.type_expr = pty;
+        pv.*.mod_id = p.&.mod_id;
+        pv.*.name_span = pnsp;
+        pv.*.span = diag.span_join(pstart, pty.*.span);
+
+        if phead == nullptr {
+            phead = pv;
+            ptail = pv;
+        } else {
+            ptail.*.next = pv;
+            ptail = pv;
+        }
+        pcount += 1;
+        if !consume(p, ",") {
+            break;
+        }
+    }
+    expect(p, ")");
+
+    mut ret_te: *mut ast.TypeExpr = nullptr;
+    if consume(p, ":") {
+        ret_te = parse_type_expr(p);
+    } else {
+        ret_te = ast.new_type_expr(&mut p.&.arena.*, .Name, cur_span(p));
+        ret_te.*.name = "void";
+    }
+
+    let pr: *mut ast.Proc = ast.new_proc(&mut p.&.arena.*);
+    pr.*.name = pname;
+    pr.*.vis = vis;
+    pr.*.is_extern = p.&.in_extern;
+    pr.*.is_variadic = is_var;
+    pr.*.params = phead;
+    pr.*.param_count = pcount;
+    pr.*.ret_type_expr = ret_te;
+    pr.*.tags = tags;
+    pr.*.doc = doc;
+    pr.*.extern_header = p.&.extern_header;
+    pr.*.extern_is_sys = p.&.extern_is_sys;
+    pr.*.mod_id = p.&.mod_id;
+    pr.*.name_span = nsp;
+
+    if p.&.in_extern {
+        let end_sp: diag.Span = cur_span(p);
+        expect(p, ";");
+        pr.*.span = diag.span_join(start, end_sp);
+    } else {
+        pr.*.body = parse_block(p);
+        pr.*.span = diag.span_join(start, pr.*.body.*.span);
+    }
+    return pr;
+}
+
+proc parse_extern_block(p: &mut Parser, mod_node: *mut ast.Module): void {
+    let start: diag.Span = cur_span(p);
+    advance(p); // 'extern'
+    mut hdr: str = "";
+    mut is_sys: bool = false;
+    if consume(p, "<") {
+        is_sys = true;
+        mut hsb: string.StrBuilder = string.sb_init(p.&.arena);
+        while !at_eof(p) and !peek_eq(p, ">") {
+            string.sb_push_str(&mut hsb, p.&.cur.*.text);
+            advance(p);
+        }
+        expect(p, ">");
+        hdr = string.sb_as_str(&hsb);
+    } else if p.&.cur != nullptr and p.&.cur.*.kind == .Str {
+        hdr = p.&.cur.*.str_val;
+        advance(p);
+    } else {
+        parse_err(p, cur_span(p), "expected header name after 'extern'", "<header.h> or \"header.h\"");
+    }
+
+    if hdr.len > 0 {
+        let eh: *mut ast.ExternHeader = ast.new_extern_header(&mut p.&.arena.*);
+        eh.*.header = hdr;
+        eh.*.is_sys = is_sys;
+        eh.*.span = start;
+        eh.*.next = mod_node.*.extern_headers;
+        mod_node.*.extern_headers = eh;
+    }
+
+    expect(p, "{");
+    let prev_ext: bool = p.&.in_extern;
+    let prev_hdr: str = p.&.extern_header;
+    let prev_sys: bool = p.&.extern_is_sys;
+
+    p.&.in_extern = true;
+    p.&.extern_header = hdr;
+    p.&.extern_is_sys = is_sys;
+
+    while !at_eof(p) and !peek_eq(p, "}") {
+        let before: *mut lexer.Token = p.&.cur;
+        parse_top_item(p, mod_node);
+        if p.&.cur == before {
+            advance(p);
+        }
+    }
+    expect(p, "}");
+
+    p.&.in_extern = prev_ext;
+    p.&.extern_header = prev_hdr;
+    p.&.extern_is_sys = prev_sys;
+}
+
+proc parse_top_item(p: &mut Parser, mod_node: *mut ast.Module): void {
+    let doc: str = p.&.cur.*.doc;
+    let start: diag.Span = cur_span(p);
+    let tags: ast.DeclTags = parse_tags(p, mod_node);
+
+    if !p.&.in_extern and peek_eq(p, "extern") {
+        parse_extern_block(p, mod_node);
+        return;
+    }
+
+    let vis: ast.Vis = parse_vis(p);
+
+    if peek_eq(p, "import") {
+        let im: *mut ast.ImportDecl = parse_import_decl(p, vis, start);
+        im.*.next = mod_node.*.imports;
+        mod_node.*.imports = im;
+        return;
+    }
+    if peek_eq(p, "struct") or peek_eq(p, "union") {
+        let sd: *mut ast.StructDecl = parse_struct_decl(p, mod_node, vis, tags, doc, start);
+        sd.*.next = mod_node.*.structs;
+        mod_node.*.structs = sd;
+        return;
+    }
+    if peek_eq(p, "enum") {
+        let ed: *mut ast.EnumDecl = parse_enum_decl(p, vis, tags, doc, start);
+        ed.*.next = mod_node.*.enums;
+        mod_node.*.enums = ed;
+        return;
+    }
+    if peek_eq(p, "type") {
+        let ta: *mut ast.TypeAliasDecl = parse_type_alias(p, vis, doc, start);
+        ta.*.next = mod_node.*.aliases;
+        mod_node.*.aliases = ta;
+        return;
+    }
+    if peek_eq(p, "let") or peek_eq(p, "mut") or peek_eq(p, "const") {
+        let gv: *mut ast.Var = parse_global_var(p, vis, tags, doc, start);
+        gv.*.next = mod_node.*.globals;
+        mod_node.*.globals = gv;
+        return;
+    }
+    if peek_eq(p, "proc") {
+        let pr: *mut ast.Proc = parse_proc_decl(p, vis, tags, doc, start);
+        pr.*.next = mod_node.*.procs;
+        mod_node.*.procs = pr;
+        return;
+    }
+
+    parse_err(p, cur_span(p), "unexpected token at top level", "import, struct, union, enum, type, proc, let, mut, const, or extern");
+    advance(p);
+    sync_top_level(p);
+}
+
+/// Parses a tokenized Tinoc source file into an `ast.Module`, recovering
+/// across syntax errors and recording all diagnostics in `eng`.
+pub proc parse_module(
+    arena: &mut mem.Arena,
+    eng: &mut diag.DiagEngine,
+    mod_id: u32,
+    file_id: u32,
+    path: str,
+    name: str,
+    tokens: *mut lexer.Token
+): *mut ast.Module {
+    let mod_node: *mut ast.Module = ast.new_module(arena, mod_id, file_id, path, name);
+    mut p: Parser = .{
+        .arena = &raw mut arena.&,
+        .eng = &raw mut eng.&,
+        .cur = tokens,
+        .mod_id = mod_id,
+        .file_id = file_id,
+    };
+
+    while !at_eof(&p) {
+        let before: *mut lexer.Token = p.cur;
+        parse_top_item(&mut p, mod_node);
+        if p.cur == before {
+            advance(&mut p);
+        }
+    }
+
+    return mod_node;
+}
