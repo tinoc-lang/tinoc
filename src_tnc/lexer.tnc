@@ -1,0 +1,841 @@
+//
+// tinoc-p2: Lexer, literal decoders, `///` doc-comment attachment,
+// and multi-error lexical recovery.
+//
+
+import std.mem;
+import std.string;
+import .diag;
+
+const U64_MAX: u64 = 0xFFFFFFFFFFFFFFFF;
+
+/// Token classification matching Stage 0 (`src/lexer.h`).
+pub enum TokenKind {
+    /// Identifiers and contextual keywords (`pub`, `pkg`, `union`, `import`, `as`, `raw`, `error`).
+    Ident,
+    /// Single- and multi-character punctuators (`+`, `.*`, `.&`, `.=`, `..=`, `...`, etc.).
+    Punct,
+    /// Reserved language keywords (`proc`, `let`, `mut`, `try`, `catch`, `defer`, ...).
+    Keyword,
+    /// Integer literal (decimal, `0x`, `0b`, `0o`).
+    Num,
+    /// Floating-point literal (`3.14`, `1e-5`, `1_000.5`).
+    Float,
+    /// Single-byte character literal (`'a'`, `'\n'`, `'\x41'`).
+    Char,
+    /// Decoded string literal (`"hello\n"`).
+    Str,
+    /// End-of-file sentinel token.
+    Eof,
+}
+
+/// Intrusive linked-list token node allocated in the compiler arena.
+pub struct Token {
+    /// Classification of this token.
+    pub kind: TokenKind;
+    /// Next token in the stream (`nullptr` on `Eof`).
+    pub next: *mut Token;
+    /// Decoded integer or character byte value (`Num` / `Char`).
+    pub val: i64;
+    /// Decoded floating-point value (`Float`).
+    pub fval: f64;
+    /// Raw source slice for this token.
+    pub text: str;
+    /// Decoded string contents (`Str`).
+    pub str_val: str;
+    /// Attached `///` doc comments immediately preceding this token.
+    pub doc: str;
+    /// Source span in `DiagEngine`.
+    pub span: diag.Span;
+}
+
+/// Internal lexer cursor state.
+struct Lexer {
+    arena: *mut mem.Arena;
+    eng: *mut diag.DiagEngine;
+    file_id: u32;
+    src: str;
+    pos: usize;
+}
+
+/// Returns `true` if `tok` is non-null and its raw text equals `op`.
+pub proc tok_eq(tok: *mut Token, op: str): bool {
+    if tok == nullptr {
+        return false;
+    }
+    return tok.*.text == op;
+}
+
+/// Returns `true` if `tok` is null or an `Eof` token.
+pub proc tok_is_eof(tok: *mut Token): bool {
+    return tok == nullptr or tok.*.kind == .Eof;
+}
+
+/// Returns a printable name for `kind` (useful for diagnostics and tests).
+pub proc token_kind_name(kind: TokenKind): str {
+    switch kind {
+        .Ident => return "IDENT";
+        .Punct => return "PUNCT";
+        .Keyword => return "KEYWORD";
+        .Num => return "NUM";
+        .Float => return "FLOAT";
+        .Char => return "CHAR";
+        .Str => return "STR";
+        .Eof => return "EOF";
+        else => return "UNKNOWN";
+    }
+}
+
+proc sb_push_u8(sb: &mut string.StrBuilder, b: u8): void {
+    let one: [1]u8 = [b];
+    string.sb_push_str(sb, @cast(str, one[0..1]));
+}
+
+proc peek(lx: &Lexer): u8 {
+    if lx.&.pos >= lx.&.src.len {
+        return 0;
+    }
+    return lx.&.src[lx.&.pos];
+}
+
+proc peek_at(lx: &Lexer, delta: usize): u8 {
+    let idx: usize = lx.&.pos + delta;
+    if idx >= lx.&.src.len {
+        return 0;
+    }
+    return lx.&.src[idx];
+}
+
+proc is_space(b: u8): bool {
+    return b == 32 or b == 9 or b == 10 or b == 13 or b == 11 or b == 12;
+}
+
+proc is_digit(b: u8): bool {
+    return b >= 48 and b <= 57;
+}
+
+proc is_alpha(b: u8): bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
+}
+
+proc is_ident_start(b: u8): bool {
+    return is_alpha(b) or b == 95; // '_'
+}
+
+proc is_ident_cont(b: u8): bool {
+    return is_alpha(b) or is_digit(b) or b == 95;
+}
+
+proc hex_digit_val(b: u8): i32 {
+    if b >= 48 and b <= 57 {
+        return @cast(i32, b - 48);
+    }
+    if b >= 97 and b <= 102 {
+        return 10 + @cast(i32, b - 97);
+    }
+    if b >= 65 and b <= 70 {
+        return 10 + @cast(i32, b - 65);
+    }
+    return -1;
+}
+
+proc is_keyword(text: str): bool {
+    let keywords: [26]str = [
+        "proc", "return", "true", "false", "and", "or",
+        "nullptr", "let", "mut", "const", "if", "else",
+        "while", "loop", "for", "switch", "break", "continue",
+        "struct", "enum", "type", "extern", "defer", "errdefer",
+        "try", "catch",
+    ];
+    for keywords -> kw {
+        if text == kw {
+            return true;
+        }
+    }
+    return false;
+}
+
+proc lex_span(lx: &Lexer, start: usize, end: usize): diag.Span {
+    mut len: usize = 1;
+    if end > start {
+        len = end - start;
+    }
+    return diag.span_make(lx.&.file_id, @cast(u32, start), @cast(u32, len));
+}
+
+proc lex_err(lx: &mut Lexer, start: usize, end: usize, msg: str): void {
+    let d: diag.Diag = .{
+        .stage = .Lex,
+        .primary = lex_span(lx, start, end),
+        .primary_msg = msg,
+    };
+    let d_ref: &diag.Diag .= d;
+    diag.diag_report(&mut lx.&.eng.*, &mut lx.&.arena.*, d_ref);
+}
+
+proc new_token(
+    lx: &mut Lexer,
+    kind: TokenKind,
+    start: usize,
+    end: usize,
+    doc: str
+): *mut Token {
+    let raw: *mut void = mem.arena_alloc_aligned(&mut lx.&.arena.*, @size_of(Token), @align_of(Token));
+    let tok: *mut Token = @cast(*mut Token, raw);
+    let sp_len: u32 = @cast(u32, end - start);
+    tok.* = .{
+        .kind = kind,
+        .next = nullptr,
+        .val = 0,
+        .fval = 0.0,
+        .text = lx.&.src[start..end],
+        .str_val = "",
+        .doc = doc,
+        .span = diag.span_make(lx.&.file_id, @cast(u32, start), sp_len),
+    };
+    return tok;
+}
+
+proc is_float_ahead(lx: &Lexer): bool {
+    let b0: u8 = peek_at(lx, 0);
+    let b1: u8 = peek_at(lx, 1);
+    if b0 == 48 and (b1 == 120 or b1 == 88 or b1 == 98 or b1 == 66 or b1 == 111 or b1 == 79) {
+        return false;
+    }
+
+    mut i: usize = lx.&.pos;
+    while i < lx.&.src.len and (is_digit(lx.&.src[i]) or lx.&.src[i] == 95) {
+        i += 1;
+    }
+
+    if i < lx.&.src.len and lx.&.src[i] == 46 and (i + 1) < lx.&.src.len and is_digit(lx.&.src[i + 1]) {
+        return true;
+    }
+    if i < lx.&.src.len and (lx.&.src[i] == 101 or lx.&.src[i] == 69) {
+        return true;
+    }
+    return false;
+}
+
+proc skip_bad_number_tail(lx: &mut Lexer): void {
+    while lx.&.pos < lx.&.src.len and is_ident_cont(peek(lx)) {
+        lx.&.pos += 1;
+    }
+}
+
+proc read_int_literal(lx: &mut Lexer): i64 {
+    let start: usize = lx.&.pos;
+    mut base: u64 = 10;
+
+    let b0: u8 = peek_at(lx, 0);
+    let b1: u8 = peek_at(lx, 1);
+    if b0 == 48 and (b1 == 120 or b1 == 88) {
+        base = 16;
+        lx.&.pos += 2;
+    } else if b0 == 48 and (b1 == 98 or b1 == 66) {
+        base = 2;
+        lx.&.pos += 2;
+    } else if b0 == 48 and (b1 == 111 or b1 == 79) {
+        base = 8;
+        lx.&.pos += 2;
+    }
+
+    mut val: u64 = 0;
+    mut digits: usize = 0;
+    mut prev_under: bool = false;
+    mut had_err: bool = false;
+
+    while lx.&.pos < lx.&.src.len {
+        let b: u8 = peek(lx);
+        if b == 95 {
+            // '_'
+            if digits == 0 or prev_under {
+                if !had_err {
+                    lex_err(lx, lx.&.pos, lx.&.pos + 1, "invalid '_' separator in integer literal");
+                    had_err = true;
+                }
+            }
+            prev_under = true;
+            lx.&.pos += 1;
+            continue;
+        }
+
+        let d: i32 = hex_digit_val(b);
+        if d < 0 {
+            break;
+        }
+
+        let du: u64 = @cast(u64, d);
+        if du >= base {
+            if !had_err {
+                diag.diag_errorf(
+                    &mut lx.&.eng.*,
+                    &mut lx.&.arena.*,
+                    .Lex,
+                    lex_span(lx, lx.&.pos, lx.&.pos + 1),
+                    "invalid digit '%c' for base %llu literal",
+                    @cast(c_int, b),
+                    @cast(c_uint, base)
+                );
+                had_err = true;
+            }
+            lx.&.pos += 1;
+            digits += 1;
+            prev_under = false;
+            continue;
+        }
+
+        if val > (U64_MAX - du) / base {
+            if !had_err {
+                lex_err(lx, start, lx.&.pos + 1, "integer literal overflows 64 bits");
+                had_err = true;
+            }
+        } else {
+            val = (val * base) + du;
+        }
+
+        digits += 1;
+        prev_under = false;
+        lx.&.pos += 1;
+    }
+
+    if digits == 0 and !had_err {
+        lex_err(lx, start, lx.&.pos, "expected digits after base prefix");
+        had_err = true;
+    }
+
+    if prev_under and !had_err {
+        lex_err(lx, lx.&.pos - 1, lx.&.pos, "trailing '_' in integer literal");
+        had_err = true;
+    }
+
+    if lx.&.pos < lx.&.src.len and is_ident_start(peek(lx)) {
+        if !had_err {
+            diag.diag_errorf(
+                &mut lx.&.eng.*,
+                &mut lx.&.arena.*,
+                .Lex,
+                lex_span(lx, lx.&.pos, lx.&.pos + 1),
+                "invalid suffix '%c' on integer literal",
+                @cast(c_int, peek(lx))
+            );
+        }
+        skip_bad_number_tail(lx);
+    }
+
+    return @cast(i64, val);
+}
+
+proc read_float_literal(lx: &mut Lexer): f64 {
+    let start: usize = lx.&.pos;
+    mut buf: [128]u8 = .{};
+    mut len: usize = 0;
+    mut prev_under: bool = false;
+    mut had_err: bool = false;
+
+    // Integer part
+    while lx.&.pos < lx.&.src.len and (is_digit(peek(lx)) or peek(lx) == 95) {
+        let b: u8 = peek(lx);
+        if b == 95 {
+            if prev_under and !had_err {
+                lex_err(lx, lx.&.pos, lx.&.pos + 1, "invalid '_' separator in float literal");
+                had_err = true;
+            }
+            prev_under = true;
+            lx.&.pos += 1;
+            continue;
+        }
+        if len + 1 >= 128 {
+            if !had_err {
+                lex_err(lx, start, lx.&.pos, "float literal is too long");
+                had_err = true;
+            }
+        } else {
+            buf[len] = b;
+            len += 1;
+        }
+        prev_under = false;
+        lx.&.pos += 1;
+    }
+    if prev_under and !had_err {
+        lex_err(lx, lx.&.pos - 1, lx.&.pos, "trailing '_' before decimal point");
+        had_err = true;
+    }
+
+    // Fractional part
+    if lx.&.pos < lx.&.src.len and peek(lx) == 46 {
+        // '.'
+        if len + 1 < 128 {
+            buf[len] = 46;
+            len += 1;
+        }
+        lx.&.pos += 1;
+
+        mut frac_digits: usize = 0;
+        prev_under = false;
+        while lx.&.pos < lx.&.src.len and (is_digit(peek(lx)) or peek(lx) == 95) {
+            let b: u8 = peek(lx);
+            if b == 95 {
+                if (frac_digits == 0 or prev_under) and !had_err {
+                    lex_err(lx, lx.&.pos, lx.&.pos + 1, "invalid '_' separator in float literal");
+                    had_err = true;
+                }
+                prev_under = true;
+                lx.&.pos += 1;
+                continue;
+            }
+            if len + 1 >= 128 {
+                if !had_err {
+                    lex_err(lx, start, lx.&.pos, "float literal is too long");
+                    had_err = true;
+                }
+            } else {
+                buf[len] = b;
+                len += 1;
+            }
+            frac_digits += 1;
+            prev_under = false;
+            lx.&.pos += 1;
+        }
+        if prev_under and !had_err {
+            lex_err(lx, lx.&.pos - 1, lx.&.pos, "trailing '_' in float literal");
+            had_err = true;
+        }
+    }
+
+    // Optional exponent part
+    if lx.&.pos < lx.&.src.len and (peek(lx) == 101 or peek(lx) == 69) {
+        if len + 1 < 128 {
+            buf[len] = peek(lx);
+            len += 1;
+        }
+        lx.&.pos += 1;
+
+        if lx.&.pos < lx.&.src.len and (peek(lx) == 43 or peek(lx) == 45) {
+            if len + 1 < 128 {
+                buf[len] = peek(lx);
+                len += 1;
+            }
+            lx.&.pos += 1;
+        }
+
+        mut exp_digits: usize = 0;
+        prev_under = false;
+        while lx.&.pos < lx.&.src.len and (is_digit(peek(lx)) or peek(lx) == 95) {
+            let b: u8 = peek(lx);
+            if b == 95 {
+                if (exp_digits == 0 or prev_under) and !had_err {
+                    lex_err(lx, lx.&.pos, lx.&.pos + 1, "invalid '_' separator in float exponent");
+                    had_err = true;
+                }
+                prev_under = true;
+                lx.&.pos += 1;
+                continue;
+            }
+            if len + 1 >= 128 {
+                if !had_err {
+                    lex_err(lx, start, lx.&.pos, "float literal is too long");
+                    had_err = true;
+                }
+            } else {
+                buf[len] = b;
+                len += 1;
+            }
+            exp_digits += 1;
+            prev_under = false;
+            lx.&.pos += 1;
+        }
+        if exp_digits == 0 and !had_err {
+            lex_err(lx, lx.&.pos, lx.&.pos + 1, "expected digits in float exponent");
+            had_err = true;
+        }
+        if prev_under and !had_err {
+            lex_err(lx, lx.&.pos - 1, lx.&.pos, "trailing '_' in float exponent");
+            had_err = true;
+        }
+    }
+
+    if lx.&.pos < lx.&.src.len and is_ident_start(peek(lx)) {
+        if !had_err {
+            diag.diag_errorf(
+                &mut lx.&.eng.*,
+                &mut lx.&.arena.*,
+                .Lex,
+                lex_span(lx, lx.&.pos, lx.&.pos + 1),
+                "invalid suffix '%c' on float literal",
+                @cast(c_int, peek(lx))
+            );
+            had_err = true;
+        }
+        skip_bad_number_tail(lx);
+    }
+
+    if had_err {
+        return 0.0;
+    }
+
+    let cleaned: str = @cast(str, buf[0..len]);
+    let val: f64 = string.parse_f64(cleaned) catch -> _ {
+        lex_err(lx, start, lx.&.pos, "invalid floating-point literal");
+        return 0.0;
+    };
+    return val;
+}
+
+proc read_escaped_byte(lx: &mut Lexer): u8 {
+    let esc_start: usize = lx.&.pos - 1;
+    if lx.&.pos >= lx.&.src.len {
+        lex_err(lx, esc_start, lx.&.pos, "unterminated escape sequence");
+        return 0;
+    }
+
+    let b: u8 = peek(lx);
+    let ch: char = @cast(char, b);
+    switch ch {
+        'n' => {
+            lx.&.pos += 1;
+            return 10;
+        }
+        'r' => {
+            lx.&.pos += 1;
+            return 13;
+        }
+        't' => {
+            lx.&.pos += 1;
+            return 9;
+        }
+        '0' => {
+            lx.&.pos += 1;
+            return 0;
+        }
+        '\\' => {
+            lx.&.pos += 1;
+            return 92;
+        }
+        '\'' => {
+            lx.&.pos += 1;
+            return 39;
+        }
+        '"' => {
+            lx.&.pos += 1;
+            return 34;
+        }
+        'x' => {
+            let hi: i32 = hex_digit_val(peek_at(lx, 1));
+            let lo: i32 = hex_digit_val(peek_at(lx, 2));
+            if hi < 0 or lo < 0 {
+                lex_err(lx, esc_start, lx.&.pos + 1, "invalid hex escape sequence");
+                lx.&.pos += 1;
+                return 0;
+            }
+            lx.&.pos += 3;
+            return @cast(u8, (hi << 4) | lo);
+        } else => {
+            diag.diag_errorf(
+                &mut lx.&.eng.*,
+                &mut lx.&.arena.*,
+                .Lex,
+                lex_span(lx, esc_start, lx.&.pos + 1),
+                "unknown escape sequence '\\%c'",
+                @cast(c_int, b)
+            );
+            lx.&.pos += 1;
+            return b;
+        }
+    }
+}
+
+proc read_punct_len(lx: &Lexer): usize {
+    let rem: usize = lx.&.src.len - lx.&.pos;
+
+    if rem >= 3 {
+        let s3: str = lx.&.src[lx.&.pos..lx.&.pos + 3];
+        let multi3: [4]str = ["<<=", ">>=", "..=", "..."];
+        for multi3 -> op {
+            if s3 == op {
+                return 3;
+            }
+        }
+    }
+
+    if rem >= 2 {
+        let s2: str = lx.&.src[lx.&.pos..lx.&.pos + 2];
+        let multi2: [22]str = [
+            "==", "!=", "<=", ">=", "<<", ">>", "=>", "->", "..", ".*", ".&",
+            ".=", "+=", "-=", "*=", "/=", "%=", "&=", "^=", "|=", "&&", "||",
+        ];
+        for multi2 -> op {
+            if s2 == op {
+                return 2;
+            }
+        }
+    }
+
+    let b: u8 = peek(lx);
+    let singles: str = "+-*/%&|^~!<>(){}[]:;,.=@#";
+    for singles -> sb {
+        if b == sb {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// Tokenizes `src` (registered under `file_id`) into `arena`, reporting any
+/// lexical errors to `eng` while recovering to produce a complete token list
+/// terminated by `TokenKind.Eof`.
+pub proc lexme(
+    arena: &mut mem.Arena,
+    eng: &mut diag.DiagEngine,
+    file_id: u32,
+    src: str
+): *mut Token {
+    mut lx: Lexer = .{
+        .arena = &raw mut arena.&,
+        .eng = &raw mut eng.&,
+        .file_id = file_id,
+        .src = src,
+        .pos = 0,
+    };
+
+    mut head: Token = .{};
+    mut cur: *mut Token = &raw mut head;
+    mut doc_sb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    mut has_doc: bool = false;
+    mut nl_streak: u32 = 0;
+
+    while lx.pos < lx.src.len {
+        let b: u8 = peek(&lx);
+
+        if is_space(b) {
+            if b == 10 {
+                nl_streak += 1;
+                if nl_streak >= 2 and has_doc {
+                    doc_sb = string.sb_init(&raw mut arena.&);
+                    has_doc = false;
+                }
+            }
+            lx.pos += 1;
+            continue;
+        }
+
+        // Line comments (`//`) and doc comments (`///`)
+        if b == 47 and peek_at(&lx, 1) == 47 {
+            if peek_at(&lx, 2) == 47 and peek_at(&lx, 3) != 47 {
+                lx.pos += 3;
+                if lx.pos < lx.src.len and peek(&lx) == 32 {
+                    lx.pos += 1;
+                }
+                let line_start: usize = lx.pos;
+                while lx.pos < lx.src.len and peek(&lx) != 10 {
+                    lx.pos += 1;
+                }
+                mut line_end: usize = lx.pos;
+                while line_end > line_start and lx.src[line_end - 1] == 13 {
+                    line_end -= 1;
+                }
+                if has_doc {
+                    sb_push_u8(&mut doc_sb, 10);
+                }
+                string.sb_push_str(&mut doc_sb, lx.src[line_start..line_end]);
+                has_doc = true;
+                nl_streak = 0;
+            } else {
+                lx.pos += 2;
+                while lx.pos < lx.src.len and peek(&lx) != 10 {
+                    lx.pos += 1;
+                }
+                nl_streak = 0;
+            }
+            continue;
+        }
+
+        // Block comments (`/* ... */`)
+        if b == 47 and peek_at(&lx, 1) == 42 {
+            let cstart: usize = lx.pos;
+            lx.pos += 2;
+            while lx.pos < lx.src.len and !(peek(&lx) == 42 and peek_at(&lx, 1) == 47) {
+                lx.pos += 1;
+            }
+            if lx.pos >= lx.src.len {
+                let d: diag.Diag = .{
+                    .stage = .Lex,
+                    .primary = lex_span(&lx, cstart, cstart + 2),
+                    .primary_msg = "unclosed block comment",
+                    .expected = "'*/' before end of file",
+                };
+                let d_ref: &diag.Diag .= d;
+                diag.diag_report(eng, arena, d_ref);
+            } else {
+                lx.pos += 2;
+            }
+            nl_streak = 0;
+            continue;
+        }
+
+        mut pending_doc: str = "";
+        if has_doc {
+            pending_doc = string.sb_as_str(&doc_sb);
+            doc_sb = string.sb_init(&raw mut arena.&);
+            has_doc = false;
+        }
+        nl_streak = 0;
+
+        // Numeric literals
+        if is_digit(b) {
+            let start: usize = lx.pos;
+            if is_float_ahead(&lx) {
+                let fval: f64 = read_float_literal(&mut lx);
+                let tok: *mut Token = new_token(&mut lx, .Float, start, lx.pos, pending_doc);
+                tok.*.fval = fval;
+                cur.*.next = tok;
+                cur = tok;
+            } else {
+                let val: i64 = read_int_literal(&mut lx);
+                let tok: *mut Token = new_token(&mut lx, .Num, start, lx.pos, pending_doc);
+                tok.*.val = val;
+                cur.*.next = tok;
+                cur = tok;
+            }
+            continue;
+        }
+
+        // Character literals
+        if b == 39 {
+            // '\''
+            let start: usize = lx.pos;
+            lx.pos += 1;
+            if lx.pos >= lx.src.len or peek(&lx) == 10 {
+                lex_err(&mut lx, start, lx.pos, "unclosed character literal");
+                let tok: *mut Token = new_token(&mut lx, .Char, start, lx.pos, pending_doc);
+                cur.*.next = tok;
+                cur = tok;
+                continue;
+            }
+            if peek(&lx) == 39 {
+                lx.pos += 1;
+                lex_err(&mut lx, start, lx.pos, "empty character literal");
+                let tok: *mut Token = new_token(&mut lx, .Char, start, lx.pos, pending_doc);
+                cur.*.next = tok;
+                cur = tok;
+                continue;
+            }
+
+            mut ch_val: u8 = 0;
+            if peek(&lx) == 92 {
+                // '\\'
+                lx.pos += 1;
+                ch_val = read_escaped_byte(&mut lx);
+            } else {
+                ch_val = peek(&lx);
+                lx.pos += 1;
+            }
+
+            if lx.pos >= lx.src.len or peek(&lx) != 39 {
+                lex_err(&mut lx, start, lx.pos, "unclosed character literal");
+                while lx.pos < lx.src.len and peek(&lx) != 39 and peek(&lx) != 10 {
+                    lx.pos += 1;
+                }
+                if lx.pos < lx.src.len and peek(&lx) == 39 {
+                    lx.pos += 1;
+                }
+            } else {
+                lx.pos += 1;
+            }
+
+            let tok: *mut Token = new_token(&mut lx, .Char, start, lx.pos, pending_doc);
+            tok.*.val = @cast(i64, ch_val);
+            cur.*.next = tok;
+            cur = tok;
+            continue;
+        }
+
+        // String literals
+        if b == 34 {
+            // '"'
+            let start: usize = lx.pos;
+            lx.pos += 1;
+            mut sb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+            mut closed: bool = false;
+
+            while lx.pos < lx.src.len {
+                let c: u8 = peek(&lx);
+                if c == 34 {
+                    lx.pos += 1;
+                    closed = true;
+                    break;
+                }
+                if c == 10 {
+                    break;
+                }
+                if c == 92 {
+                    lx.pos += 1;
+                    let esc: u8 = read_escaped_byte(&mut lx);
+                    sb_push_u8(&mut sb, esc);
+                } else {
+                    sb_push_u8(&mut sb, c);
+                    lx.pos += 1;
+                }
+            }
+
+            if !closed {
+                let d: diag.Diag = .{
+                    .stage = .Lex,
+                    .primary = lex_span(&lx, start, lx.pos),
+                    .primary_msg = "unclosed string literal",
+                    .expected = "closing '\"'",
+                };
+                let d_ref: &diag.Diag .= d;
+                diag.diag_report(eng, arena, d_ref);
+            }
+
+            let tok: *mut Token = new_token(&mut lx, .Str, start, lx.pos, pending_doc);
+            tok.*.str_val = string.sb_as_str(&sb);
+            cur.*.next = tok;
+            cur = tok;
+            continue;
+        }
+
+        // Identifiers & reserved keywords
+        if is_ident_start(b) {
+            let start: usize = lx.pos;
+            while lx.pos < lx.src.len and is_ident_cont(peek(&lx)) {
+                lx.pos += 1;
+            }
+            let text: str = lx.src[start..lx.pos];
+            mut kind: TokenKind = .Ident;
+            if is_keyword(text) {
+                kind = .Keyword;
+            }
+            let tok: *mut Token = new_token(&mut lx, kind, start, lx.pos, pending_doc);
+            cur.*.next = tok;
+            cur = tok;
+            continue;
+        }
+
+        // Punctuators
+        let plen: usize = read_punct_len(&lx);
+        if plen > 0 {
+            let start: usize = lx.pos;
+            lx.pos += plen;
+            let tok: *mut Token = new_token(&mut lx, .Punct, start, lx.pos, pending_doc);
+            cur.*.next = tok;
+            cur = tok;
+            continue;
+        }
+
+        // Recovery on unknown character
+        diag.diag_errorf(
+            eng,
+            arena,
+            .Lex,
+            lex_span(&lx, lx.pos, lx.pos + 1),
+            "invalid token: '%c'",
+            @cast(c_int, b)
+        );
+        lx.pos += 1;
+    }
+
+    cur.*.next = new_token(&mut lx, .Eof, lx.pos, lx.pos, "");
+    return head.next;
+}

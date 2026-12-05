@@ -1,0 +1,182 @@
+// ============================================================================
+// Tinoc (p3) — Generic Syntax Specification & Reference
+// ============================================================================
+//
+// Core Rules:
+//   1. `$Name` is always a compile-time generic variable (type or const).
+//      It is used identically in headers, parameters, return types, bodies,
+//      and builtins (`@size_of($T)`, `@cast(*mut $T, p)`).
+//   2. No separate generic brackets (`<T>` or `$[T]`):
+//      - `struct`, `union`, `enum`, and `type` declare generics in `(...)`.
+//      - `proc` declares generics inline inside its normal parameter list.
+//   3. Bare `$T` is a type parameter; `$N: usize` (with `: Type`) is a
+//      compile-time constant parameter.
+//   4. Sema binds each `$X` left-to-right at call/instantiation sites,
+//      enforces `ty_eq` on repeated `$X`, and rejects unbound `$X` in returns.
+//   5. Codegen monomorphizes each unique instantiation into concrete C23
+//      symbols with zero runtime overhead.
+//
+
+import std.mem;
+
+// ----------------------------------------------------------------------------
+// 1. Generic Structs & Unions
+// ----------------------------------------------------------------------------
+
+/// Generic dynamic array backed by an optional `mem.Arena`.
+pub struct Vec($T) {
+    pub arena: *mut mem.Arena;
+    pub items: [*]mut $T;
+    pub len: usize;
+    pub cap: usize;
+}
+
+/// Multiple type parameters.
+pub struct Person($T, $U) {
+    pub first: $T;
+    pub second: $U;
+}
+
+/// Mixed type parameter (`$T`) and compile-time constant parameter (`$N`).
+pub struct RingBuf($T, $N: usize) {
+    pub data: [$N]$T;
+    pub head: usize;
+    pub len: usize;
+}
+
+/// Generic C-ABI union.
+pub union Either($A, $B) {
+    pub left: $A;
+    pub right: $B;
+}
+
+// ----------------------------------------------------------------------------
+// 2. Generic Enums
+// ----------------------------------------------------------------------------
+
+/// Integer-backed enum with a generic backing integer type.
+pub enum Flags($T) : $T {
+    None = 0,
+    Read = 1,
+    Write = 2,
+    Exec = 4,
+}
+
+/// Data-carrying tagged enum (planned for p3).
+pub enum Option($T) {
+    None,
+    Some($T),
+}
+
+// ----------------------------------------------------------------------------
+// 3. Generic Type Aliases
+// ----------------------------------------------------------------------------
+
+/// Homogeneous pair alias.
+pub type Pair($T) = Person($T, $T);
+
+/// Mutable slice alias.
+pub type MutSlice($T) = []mut $T;
+
+/// Generic function pointer comparator.
+pub type Comparator($T) = proc(a: &$T, b: &$T): i32;
+
+// ----------------------------------------------------------------------------
+// 4. Generic Procedures
+// ----------------------------------------------------------------------------
+
+/// Type parameter `$T` inferred from `val` and returned as `$T`.
+pub proc identity(val: $T): $T {
+    return val;
+}
+
+/// Repeated `$T` enforces that both arguments have the exact same type.
+pub proc swap(a: &mut $T, b: &mut $T): void {
+    let tmp: $T = a.&;
+    a.& = b.&;
+    b.& = tmp;
+}
+
+/// Multiple inferred type parameters returning a generic struct.
+pub proc make_person(first: $T, second: $U): Person($T, $U) {
+    return .{
+        .first = first,
+        .second = second,
+    };
+}
+
+/// Explicit type parameter (bare `$T`, no `name:`) — no turbofish needed.
+pub proc arena_push(a: &mut mem.Arena, $T): *mut $T {
+    let raw: *mut void = mem.arena_alloc_aligned(a, @size_of($T), @align_of($T));
+    return @cast(*mut $T, raw);
+}
+
+/// Generic procedure operating on a generic struct (`$T` inferred from `v`).
+pub proc vec_push(v: &mut Vec($T), val: $T): void {
+    // Growth / reservation omitted in syntax reference
+    v.&.items[v.&.len] = val;
+    v.&.len += 1;
+}
+
+/// Const generic `$N` and element type `$T` inferred from a fixed array.
+pub proc sum_array(arr: [$N]$T): $T {
+    mut total: $T = 0;
+    for 0..$N -> i {
+        total += arr[i];
+    }
+    return total;
+}
+
+/// Explicit const generic parameter (`$N: usize`) passed as a compile-time value.
+pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
+    return .{};
+}
+
+// ----------------------------------------------------------------------------
+// 5. Instantiation & Call-Site Usage
+// ----------------------------------------------------------------------------
+
+struct Node {
+    id: u32;
+    value: i32;
+}
+
+proc main(): i32 {
+    // Inferred generic calls
+    let x: i32 = identity(42);
+    let s: str = identity("tinoc");
+
+    mut a: i32 = 10;
+    mut b: i32 = 20;
+    swap(&mut a, &mut b);
+
+    // Generic structs & contextual `.{}` initialization
+    let p: Person(str, i32) = make_person("Ren", 18);
+    let pair: Pair(i32) = .{ .first = a, .second = b };
+    mut ring: RingBuf(u8, 1024) = make_ring(u8, 1024);
+
+    // Explicit type argument in normal parameter position
+    mut arena: mem.Arena = mem.arena_create(mem.kb(64));
+    defer mem.arena_destroy(&mut arena);
+    let node: *mut Node = arena_push(&mut arena, Node);
+    node.*.id = 1;
+    node.*.value = x;
+
+    // Const generic + element type inferred from array literal
+    let nums: [4]i32 = [1, 2, 3, 4];
+    let total: i32 = sum_array(nums);
+
+    // Generic union & enum
+    let e: Either(i32, f64) = .{ .left = total };
+    let fl: Flags(u8) = .Read;
+
+    @assert(p.second == 18);
+    @assert(pair.first == 20 and pair.second == 10);
+    @assert(ring.len == 0);
+    @assert(s == "tinoc");
+    @assert(e.left == 10);
+    @assert(fl == .Read);
+
+    return 0;
+}
+

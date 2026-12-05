@@ -2,7 +2,7 @@
 set -eu
 
 CC="${CC:-clang}"
-TINOC="./out/tinoc"
+TINOC="${TINOC:-./out/tinoc}"
 TMP_DIR="./out/test_tmp"
 
 passed=0

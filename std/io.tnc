@@ -292,6 +292,11 @@ pub proc print_hex(v: u64): void {
     write_hex_fd(STDOUT_FD, v);
 }
 
+pub proc println_hex(v: u64): void {
+    write_hex_fd(STDOUT_FD, v);
+    write_str_fd(STDOUT_FD, "\n");
+}
+
 pub proc print_f64(v: f64): void {
     write_f64_fd(STDOUT_FD, v);
 }

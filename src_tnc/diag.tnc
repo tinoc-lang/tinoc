@@ -1,0 +1,930 @@
+//
+// tinoc-p2: Diagnostic engine, source spans, UTF-16/visual columns,
+// multi-error collector, variadic formatting, and typo suggestions.
+//
+
+import std.io;
+import std.mem;
+import std.string;
+import std.term;
+
+#link "c"
+extern <stdio.h> {
+    proc vsnprintf(buf: [*]mut char, n: usize, fmt: c_str, ap: va_list): c_int;
+}
+
+/// Maximum number of source files tracked by a single `DiagEngine`.
+pub const MAX_DIAG_FILES: usize = 256;
+
+/// Maximum number of diagnostics captured per check pass in collector mode.
+pub const MAX_DIAG_CAPTURES: usize = 64;
+
+/// Error set for diagnostic engine operations.
+pub enum DiagErr : error {
+    /// Raised when more than `MAX_DIAG_FILES` files are registered.
+    TooManyFiles,
+    /// Raised when an invalid or empty file path is supplied.
+    InvalidFile,
+}
+
+/// Compiler pipeline stage that produced a diagnostic.
+pub enum DiagStage {
+    /// Lexical analysis error.
+    Lex,
+    /// Syntax / parsing error.
+    Parse,
+    /// Semantic analysis error.
+    Sema,
+    /// Type checking error.
+    Type,
+    /// C23 code generation error.
+    Codegen,
+    /// CLI / build / module loader error.
+    Build,
+}
+
+/// Half-open byte range inside a registered source file.
+pub struct Span {
+    /// 1-based index into `DiagEngine.files` (`0` means no location).
+    pub file_id: u32;
+    /// Byte offset from the start of the source file.
+    pub offset: u32;
+    /// Byte length of the span.
+    pub len: u32;
+}
+
+/// Structured compiler diagnostic with optional secondary span and quickfix.
+pub struct Diag {
+    /// Pipeline stage where the error occurred.
+    pub stage: DiagStage;
+    /// Optional header title (falls back to `primary_msg`).
+    pub title: str;
+    /// Primary error span highlighted with red `^^^`.
+    pub primary: Span;
+    /// Inline label rendered beside the primary underline.
+    pub primary_msg: str;
+    /// Optional secondary span highlighted with cyan `───`.
+    pub secondary: Span;
+    /// Inline label rendered below the secondary underline.
+    pub secondary_msg: str;
+    /// Optional `found:` detail line.
+    pub found: str;
+    /// Optional `expected:` detail line.
+    pub expected: str;
+    /// Optional `note:` explanation line.
+    pub note: str;
+    /// Optional `help:` actionable hint line.
+    pub help: str;
+    /// Optional 1-based fix line override (`0` derives from `fix_span` or `primary`).
+    pub fix_line: u32;
+    /// Optional span to derive `fix_line` from.
+    pub fix_span: Span;
+    /// Optional replacement source line for `fix:` and LSP quickfixes.
+    pub fix_text: str;
+}
+
+/// Registered source file entry owned by `DiagEngine`.
+pub struct DiagFile {
+    /// Display or canonical path of the source file.
+    pub path: str;
+    /// Full UTF-8 source buffer.
+    pub source: str;
+}
+
+/// Resolved 0-based UTF-16 LSP range for a `Span`.
+pub struct SpanLoc {
+    /// `true` if the span resolved to a valid registered file.
+    pub ok: bool;
+    /// Path of the containing file.
+    pub path: str;
+    /// 0-based start line.
+    pub line: u32;
+    /// 0-based UTF-16 start column.
+    pub col: u32;
+    /// 0-based end line.
+    pub end_line: u32;
+    /// 0-based UTF-16 end column.
+    pub end_col: u32;
+}
+
+/// Captured diagnostic record used by LSP and multi-error testing.
+pub struct DiagCapture {
+    /// `true` when this slot holds an active error.
+    pub has_error: bool;
+    /// Stage that emitted the error.
+    pub stage: DiagStage;
+    /// 0-based LSP start line.
+    pub line: u32;
+    /// 0-based UTF-16 start column.
+    pub col: u32;
+    /// 0-based LSP end line.
+    pub end_line: u32;
+    /// 0-based UTF-16 end column.
+    pub end_col: u32;
+    /// Source file path for the diagnostic.
+    pub path: str;
+    /// Formatted diagnostic message.
+    pub message: str;
+    /// `true` if a suggested replacement line is attached.
+    pub has_fix: bool;
+    /// 0-based LSP line number for `fix_text`.
+    pub fix_line: u32;
+    /// Suggested replacement line text.
+    pub fix_text: str;
+}
+
+/// Stateful diagnostic registry and multi-error collector.
+pub struct DiagEngine {
+    /// Registered source buffers indexed by `file_id - 1`.
+    pub files: [256]DiagFile;
+    /// Number of registered files.
+    pub file_count: u32;
+    /// Total number of diagnostics reported since the last reset.
+    pub error_count: u32;
+    /// When `true`, diagnostics are stored in `captures` instead of printed to stderr.
+    pub collecting: bool;
+    /// Captured diagnostics in collector mode.
+    pub captures: [64]DiagCapture;
+    /// Number of captured diagnostics currently stored.
+    pub capture_count: u32;
+    /// `true` if more than `MAX_DIAG_CAPTURES` diagnostics were reported.
+    pub truncated: bool;
+}
+
+/// Creates a zero-initialized `DiagEngine`.
+pub proc diag_engine_init(): DiagEngine {
+    return .{};
+}
+
+/// Clears all registered files, error counts, and captured diagnostics.
+pub proc diag_reset(eng: &mut DiagEngine): void {
+    eng.&.file_count = 0;
+    eng.&.error_count = 0;
+    eng.&.capture_count = 0;
+    eng.&.truncated = false;
+}
+
+/// Registers a source file and returns its 1-based `file_id`.
+/// Updates the source buffer in place if `path` is already registered.
+pub proc diag_add_file(eng: &mut DiagEngine, path: str, source: str): DiagErr!u32 {
+    if path.len == 0 {
+        return .InvalidFile;
+    }
+    for 0..@cast(usize, eng.&.file_count) -> i {
+        if eng.&.files[i].path == path {
+            eng.&.files[i].source = source;
+            return @cast(u32, i + 1);
+        }
+    }
+    if @cast(usize, eng.&.file_count) >= MAX_DIAG_FILES {
+        return .TooManyFiles;
+    }
+    let idx: usize = @cast(usize, eng.&.file_count);
+    eng.&.files[idx] = .{
+        .path = path,
+        .source = source,
+    };
+    eng.&.file_count += 1;
+    return eng.&.file_count;
+}
+
+/// Returns an empty, location-less `Span`.
+pub proc span_none(): Span {
+    return .{ .file_id = 0, .offset = 0, .len = 0 };
+}
+
+/// Constructs a `Span` from a 1-based `file_id`, byte `offset`, and byte `len`.
+pub proc span_make(file_id: u32, offset: u32, len: u32): Span {
+    return .{ .file_id = file_id, .offset = offset, .len = len };
+}
+
+/// Joins two spans from the same file into a single covering span.
+pub proc span_join(a: Span, b: Span): Span {
+    if a.file_id == 0 {
+        return b;
+    }
+    if b.file_id == 0 or b.file_id != a.file_id {
+        return a;
+    }
+    let lo: u32 = @min(a.offset, b.offset);
+    let hi: u32 = @max(a.offset + a.len, b.offset + b.len);
+    return .{ .file_id = a.file_id, .offset = lo, .len = hi - lo };
+}
+
+/// Returns the short uppercase stage label (e.g. `"PARSE"`, `"SEMA"`).
+pub proc stage_name(stage: DiagStage): str {
+    switch stage {
+        .Lex => return "LEX";
+        .Parse => return "PARSE";
+        .Sema => return "SEMA";
+        .Type => return "TYPE";
+        .Codegen => return "CODEGEN";
+        .Build => return "BUILD";
+        else => return "ERROR";
+    }
+}
+
+proc digit_count(n: u32): u32 {
+    mut v: u32 = n;
+    mut d: u32 = 1;
+    while v >= 10 {
+        v /= 10;
+        d += 1;
+    }
+    return d;
+}
+
+proc eprint_spaces(count: u32): void {
+    for 0..count -> _ {
+        io.eprint(" ");
+    }
+}
+
+proc eprint_repeat(glyph: str, count: u32): void {
+    for 0..count -> _ {
+        io.eprint(glyph);
+    }
+}
+
+proc eprint_u32_padded(val: u32, width: u32): void {
+    let d: u32 = digit_count(val);
+    if width > d {
+        eprint_spaces(width - d);
+    }
+    io.eprint_u64(@cast(u64, val));
+}
+
+proc eprint_rail(gutter_w: u32, dim: str, reset: str): void {
+    eprint_spaces(gutter_w + 1);
+    io.eprint(dim);
+    io.eprint("│");
+    io.eprint(reset);
+    io.eprint(" ");
+}
+
+proc has_valid_span(eng: &DiagEngine, sp: Span): bool {
+    if sp.file_id == 0 or sp.file_id > eng.&.file_count {
+        return false;
+    }
+    let src: str = eng.&.files[@cast(usize, sp.file_id - 1)].source;
+    return @cast(usize, sp.offset) <= src.len;
+}
+
+proc locate_line(src: str, offset: usize, out_start: &mut usize, out_end: &mut usize): u32 {
+    mut target: usize = offset;
+    if target > src.len {
+        target = src.len;
+    }
+
+    mut ls: usize = target;
+    while ls > 0 and src[ls - 1] != 10 {
+        ls -= 1;
+    }
+
+    mut le: usize = target;
+    while le < src.len and src[le] != 10 {
+        le += 1;
+    }
+    if le > ls and src[le - 1] == 13 {
+        le -= 1;
+    }
+
+    mut line_num: u32 = 1;
+    for 0..ls -> i {
+        if src[i] == 10 {
+            line_num += 1;
+        }
+    }
+
+    out_start.& = ls;
+    out_end.& = le;
+    return line_num;
+}
+
+proc find_line_bounds(src: str, target_line: u32, out_start: &mut usize, out_end: &mut usize): bool {
+    mut cur: u32 = 1;
+    mut p: usize = 0;
+    while p < src.len and cur < target_line {
+        if src[p] == 10 {
+            cur += 1;
+        }
+        p += 1;
+    }
+    if cur != target_line {
+        return false;
+    }
+
+    mut le: usize = p;
+    while le < src.len and src[le] != 10 {
+        le += 1;
+    }
+    if le > p and src[le - 1] == 13 {
+        le -= 1;
+    }
+
+    out_start.& = p;
+    out_end.& = le;
+    return true;
+}
+
+proc count_total_lines(src: str): u32 {
+    mut lines: u32 = 1;
+    for src -> b {
+        if b == 10 {
+            lines += 1;
+        }
+    }
+    return lines;
+}
+
+proc byte_to_vis_col(src: str, line_start: usize, line_end: usize, target: usize): u32 {
+    mut tgt: usize = target;
+    if tgt <= line_start {
+        return 0;
+    }
+    if tgt > line_end {
+        tgt = line_end;
+    }
+
+    mut col: u32 = 0;
+    for line_start..tgt -> i {
+        let b: u8 = src[i];
+        if b == 9 {
+            col += 4 - (col % 4);
+        } else if (b & 0xC0) != 0x80 {
+            col += 1;
+        }
+    }
+    return col;
+}
+
+proc byte_to_utf16_col(src: str, line_start: usize, line_end: usize, target: usize): u32 {
+    mut tgt: usize = target;
+    if tgt <= line_start {
+        return 0;
+    }
+    if tgt > line_end {
+        tgt = line_end;
+    }
+
+    mut col: u32 = 0;
+    mut i: usize = line_start;
+    while i < tgt {
+        let b: u8 = src[i];
+        let rem: usize = tgt - i;
+        if b < 0x80 {
+            col += 1;
+            i += 1;
+        } else if (b & 0xE0) == 0xC0 and rem >= 2 {
+            col += 1;
+            i += 2;
+        } else if (b & 0xF0) == 0xE0 and rem >= 3 {
+            col += 1;
+            i += 3;
+        } else if (b & 0xF8) == 0xF0 and rem >= 4 {
+            col += 2;
+            i += 4;
+        } else {
+            col += 1;
+            i += 1;
+        }
+    }
+    return col;
+}
+
+/// Resolves a `Span` to its file path and 0-based UTF-16 LSP range.
+pub proc diag_locate_span(eng: &DiagEngine, sp: Span): SpanLoc {
+    if !has_valid_span(eng, sp) {
+        return .{};
+    }
+
+    let f: DiagFile = eng.&.files[@cast(usize, sp.file_id - 1)];
+    let src: str = f.source;
+    let start_off: usize = @cast(usize, sp.offset);
+    let eff_len: usize = @min(@cast(usize, sp.len), src.len - start_off);
+    let end_off: usize = start_off + eff_len;
+
+    mut ls: usize = 0;
+    mut le: usize = 0;
+    let ln: u32 = locate_line(src, start_off, &mut ls, &mut le);
+    let c0: u32 = byte_to_utf16_col(src, ls, le, start_off);
+
+    mut els: usize = 0;
+    mut ele: usize = 0;
+    let end_ln: u32 = locate_line(src, end_off, &mut els, &mut ele);
+    mut c1: u32 = byte_to_utf16_col(src, els, ele, end_off);
+
+    mut l0: u32 = 0;
+    if ln > 0 {
+        l0 = ln - 1;
+    }
+    mut l1: u32 = 0;
+    if end_ln > 0 {
+        l1 = end_ln - 1;
+    }
+    if l1 == l0 and c1 <= c0 {
+        c1 = c0 + 1;
+    }
+
+    return .{
+        .ok = true,
+        .path = f.path,
+        .line = l0,
+        .col = c0,
+        .end_line = l1,
+        .end_col = c1,
+    };
+}
+
+proc eprint_expanded_line(src: str, line_start: usize, line_end: usize): void {
+    mut col: u32 = 0;
+    for line_start..line_end -> i {
+        let b: u8 = src[i];
+        if b == 9 {
+            let pad: u32 = 4 - (col % 4);
+            eprint_spaces(pad);
+            col += pad;
+        } else {
+            io.eprint_char(@cast(char, b));
+            if (b & 0xC0) != 0x80 {
+                col += 1;
+            }
+        }
+    }
+}
+
+proc render_footer(
+    d: &Diag,
+    gutter_w: u32,
+    default_fix_line: u32,
+    bold: str,
+    red: str,
+    green: str,
+    yellow: str,
+    cyan: str,
+    dim: str,
+    reset: str
+): void {
+    let has_found: bool = d.&.found.len > 0;
+    let has_exp: bool = d.&.expected.len > 0;
+    let has_note: bool = d.&.note.len > 0;
+    let has_help: bool = d.&.help.len > 0;
+    let has_fix: bool = d.&.fix_text.len > 0;
+
+    let total: u32 = @cast(u32, has_found) + @cast(u32, has_exp) + @cast(u32, has_note) + @cast(u32, has_help) + @cast(u32, has_fix);
+    if total == 0 {
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint("╰─");
+        io.eprintln(reset);
+        return;
+    }
+
+    eprint_spaces(gutter_w + 1);
+    io.eprint(dim);
+    io.eprint("│");
+    io.eprintln(reset);
+
+    mut idx: u32 = 0;
+
+    if has_found {
+        idx += 1;
+        mut arm: str = "├─";
+        if idx == total {
+            arm = "╰─";
+        }
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint(arm);
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(bold);
+        io.eprint("found:");
+        io.eprint(reset);
+        io.eprint("    ");
+        io.eprint(red);
+        io.eprint(d.&.found);
+        io.eprintln(reset);
+    }
+
+    if has_exp {
+        idx += 1;
+        mut arm: str = "├─";
+        if idx == total {
+            arm = "╰─";
+        }
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint(arm);
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(bold);
+        io.eprint("expected:");
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(green);
+        io.eprint(d.&.expected);
+        io.eprintln(reset);
+    }
+
+    if has_note {
+        idx += 1;
+        mut arm: str = "├─";
+        if idx == total {
+            arm = "╰─";
+        }
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint(arm);
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(cyan);
+        io.eprint("note:");
+        io.eprint(reset);
+        io.eprint("     ");
+        io.eprintln(d.&.note);
+    }
+
+    if has_help {
+        idx += 1;
+        mut arm: str = "├─";
+        if idx == total {
+            arm = "╰─";
+        }
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint(arm);
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(bold);
+        io.eprint(yellow);
+        io.eprint("help:");
+        io.eprint(reset);
+        io.eprint("     ");
+        io.eprintln(d.&.help);
+    }
+
+    if has_fix {
+        idx += 1;
+        mut arm: str = "├─";
+        if idx == total {
+            arm = "╰─";
+        }
+        mut fl: u32 = default_fix_line;
+        if d.&.fix_line > 0 {
+            fl = d.&.fix_line;
+        }
+        eprint_spaces(gutter_w + 1);
+        io.eprint(dim);
+        io.eprint(arm);
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(bold);
+        io.eprint(green);
+        io.eprint("fix:");
+        io.eprintln(reset);
+
+        eprint_spaces(gutter_w + 4);
+        io.eprint(dim);
+        eprint_u32_padded(fl, gutter_w);
+        io.eprint(" │");
+        io.eprint(reset);
+        io.eprint(" ");
+        io.eprint(green);
+        io.eprint(d.&.fix_text);
+        io.eprintln(reset);
+    }
+}
+
+/// Records a structured diagnostic in collector mode, or renders it to stderr.
+pub proc diag_report(eng: &mut DiagEngine, arena: &mut mem.Arena, d: &Diag): void {
+    eng.&.error_count += 1;
+
+    mut title: str = "compilation failed";
+    if d.&.title.len > 0 {
+        title = d.&.title;
+    } else if d.&.primary_msg.len > 0 {
+        title = d.&.primary_msg;
+    }
+
+    if eng.&.collecting {
+        mut sb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+        string.sb_push_str(&mut sb, "[");
+        string.sb_push_str(&mut sb, stage_name(d.&.stage));
+        string.sb_push_str(&mut sb, "] ");
+        string.sb_push_str(&mut sb, title);
+        if d.&.primary_msg.len > 0 and title != d.&.primary_msg {
+            string.sb_push_str(&mut sb, ": ");
+            string.sb_push_str(&mut sb, d.&.primary_msg);
+        }
+        if d.&.found.len > 0 {
+            string.sb_push_str(&mut sb, "\nfound: ");
+            string.sb_push_str(&mut sb, d.&.found);
+        }
+        if d.&.expected.len > 0 {
+            string.sb_push_str(&mut sb, "\nexpected: ");
+            string.sb_push_str(&mut sb, d.&.expected);
+        }
+        if d.&.help.len > 0 {
+            string.sb_push_str(&mut sb, "\nhelp: ");
+            string.sb_push_str(&mut sb, d.&.help);
+        }
+
+        mut active_sp: Span = d.&.primary;
+        if !has_valid_span(eng, active_sp) and has_valid_span(eng, d.&.secondary) {
+            active_sp = d.&.secondary;
+        }
+        let loc: SpanLoc = diag_locate_span(eng, active_sp);
+
+        mut fix_ln: u32 = loc.line;
+        if d.&.fix_line > 0 {
+            fix_ln = d.&.fix_line - 1;
+        } else if d.&.fix_span.file_id > 0 {
+            let floc: SpanLoc = diag_locate_span(eng, d.&.fix_span);
+            if floc.ok {
+                fix_ln = floc.line;
+            }
+        }
+
+        let msg_str: str = string.sb_as_str(&sb);
+        for 0..@cast(usize, eng.&.capture_count) -> i {
+            let prev: DiagCapture = eng.&.captures[i];
+            if prev.line == loc.line and prev.col == loc.col and prev.path == loc.path and prev.message == msg_str {
+                return;
+            }
+        }
+
+        if @cast(usize, eng.&.capture_count) < MAX_DIAG_CAPTURES {
+            let cidx: usize = @cast(usize, eng.&.capture_count);
+            eng.&.captures[cidx] = .{
+                .has_error = true,
+                .stage = d.&.stage,
+                .line = loc.line,
+                .col = loc.col,
+                .end_line = loc.end_line,
+                .end_col = loc.end_col,
+                .path = loc.path,
+                .message = msg_str,
+                .has_fix = d.&.fix_text.len > 0,
+                .fix_line = fix_ln,
+                .fix_text = d.&.fix_text,
+            };
+            eng.&.capture_count += 1;
+        } else {
+            eng.&.truncated = true;
+        }
+        return;
+    }
+
+    let c: bool = term.has_color(io.STDERR_FD);
+    let bold: str = term.code(c, term.BOLD);
+    let red: str = term.code(c, term.RED);
+    let green: str = term.code(c, term.GREEN);
+    let yellow: str = term.code(c, term.YELLOW);
+    let cyan: str = term.code(c, term.CYAN);
+    let dim: str = term.code(c, term.DIM);
+    let reset: str = term.code(c, term.RESET);
+
+    io.eprint(bold);
+    io.eprint(red);
+    io.eprint("error[");
+    io.eprint(stage_name(d.&.stage));
+    io.eprint("]");
+    io.eprint(reset);
+    io.eprint(bold);
+    io.eprint(": ");
+    io.eprint(title);
+    io.eprintln(reset);
+
+    let pri_ok: bool = has_valid_span(eng, d.&.primary);
+    if !pri_ok {
+        render_footer(d, 1, 1, bold, red, green, yellow, cyan, dim, reset);
+        return;
+    }
+
+    let f: DiagFile = eng.&.files[@cast(usize, d.&.primary.file_id - 1)];
+    let src: str = f.source;
+
+    mut pri_ls: usize = 0;
+    mut pri_le: usize = 0;
+    let pri_off: usize = @cast(usize, d.&.primary.offset);
+    let pri_line: u32 = locate_line(src, pri_off, &mut pri_ls, &mut pri_le);
+    let pri_col: u32 = byte_to_vis_col(src, pri_ls, pri_le, pri_off);
+    let pri_end: usize = @min(pri_off + @cast(usize, d.&.primary.len), pri_le);
+    let pri_c1: u32 = byte_to_vis_col(src, pri_ls, pri_le, pri_end);
+    mut pri_len: u32 = 1;
+    if pri_c1 > pri_col {
+        pri_len = pri_c1 - pri_col;
+    }
+
+    let sec_ok: bool = has_valid_span(eng, d.&.secondary) and d.&.secondary.file_id == d.&.primary.file_id;
+    mut sec_line: u32 = pri_line;
+    mut sec_col: u32 = 0;
+    mut sec_len: u32 = 1;
+    if sec_ok {
+        mut sec_ls: usize = 0;
+        mut sec_le: usize = 0;
+        let sec_off: usize = @cast(usize, d.&.secondary.offset);
+        sec_line = locate_line(src, sec_off, &mut sec_ls, &mut sec_le);
+        sec_col = byte_to_vis_col(src, sec_ls, sec_le, sec_off);
+        let sec_end: usize = @min(sec_off + @cast(usize, d.&.secondary.len), sec_le);
+        let sec_c1: u32 = byte_to_vis_col(src, sec_ls, sec_le, sec_end);
+        if sec_c1 > sec_col {
+            sec_len = sec_c1 - sec_col;
+        }
+    }
+
+    let total_lines: u32 = count_total_lines(src);
+    let first_line: u32 = @min(pri_line, sec_line);
+    let last_line: u32 = @max(pri_line, sec_line);
+
+    mut ctx_start: u32 = 1;
+    if first_line > 1 {
+        ctx_start = first_line - 1;
+    }
+    let ctx_end: u32 = @min(last_line + 1, total_lines);
+    let gutter_w: u32 = digit_count(@max(ctx_end, d.&.fix_line));
+
+    eprint_spaces(gutter_w + 1);
+    io.eprint(dim);
+    io.eprint("╭─[");
+    io.eprint(reset);
+    io.eprint(" ");
+    io.eprint(bold);
+    io.eprint(f.path);
+    io.eprint(":");
+    io.eprint_u64(@cast(u64, pri_line));
+    io.eprint(":");
+    io.eprint_u64(@cast(u64, pri_col + 1));
+    io.eprint(reset);
+    io.eprint(" ");
+    io.eprint(dim);
+    io.eprint("]");
+    io.eprintln(reset);
+
+    eprint_spaces(gutter_w + 1);
+    io.eprint(dim);
+    io.eprint("│");
+    io.eprintln(reset);
+
+    for ctx_start..=ctx_end -> ln {
+        mut ls: usize = 0;
+        mut le: usize = 0;
+        if !find_line_bounds(src, ln, &mut ls, &mut le) {
+            continue;
+        }
+        let is_pri: bool = ln == pri_line;
+        let is_sec: bool = sec_ok and ln == sec_line;
+        if is_pri or is_sec {
+            io.eprint(bold);
+        } else {
+            io.eprint(dim);
+        }
+        eprint_u32_padded(ln, gutter_w);
+        io.eprint(" │");
+        io.eprint(reset);
+        io.eprint(" ");
+        eprint_expanded_line(src, ls, le);
+        io.eprintln("");
+
+        if is_pri {
+            eprint_rail(gutter_w, dim, reset);
+            eprint_spaces(pri_col);
+            io.eprint(bold);
+            io.eprint(red);
+            eprint_repeat("^", pri_len);
+            if d.&.primary_msg.len > 0 {
+                io.eprint(" ");
+                io.eprint(d.&.primary_msg);
+            }
+            io.eprintln(reset);
+        }
+
+        if is_sec {
+            eprint_rail(gutter_w, dim, reset);
+            eprint_spaces(sec_col);
+            io.eprint(cyan);
+            eprint_repeat("─", sec_len);
+            if d.&.secondary_msg.len > 0 {
+                io.eprint(" ");
+                io.eprint(d.&.secondary_msg);
+            }
+            io.eprintln(reset);
+        }
+    }
+
+    render_footer(d, gutter_w, pri_line, bold, red, green, yellow, cyan, dim, reset);
+}
+
+/// Formats a printf-style diagnostic message into `arena` and reports it.
+pub proc diag_errorf(
+    eng: &mut DiagEngine,
+    arena: &mut mem.Arena,
+    stage: DiagStage,
+    sp: Span,
+    fmt: c_str,
+    ...
+): void {
+    mut ap: va_list = .{};
+    @va_start(&mut ap);
+    defer @va_end(&mut ap);
+
+    mut ap_copy: va_list = .{};
+    @va_copy(&mut ap_copy, &mut ap);
+    let needed: c_int = vsnprintf(nullptr, 0, fmt, ap_copy);
+    @va_end(&mut ap_copy);
+
+    mut msg: str = "";
+    if needed > 0 {
+        let len: usize = @cast(usize, needed);
+        let buf: []mut u8 = mem.arena_alloc_bytes_uninit(arena, len + 1);
+        vsnprintf(@cast([*]mut char, buf.ptr), len + 1, fmt, ap);
+        msg = @cast(str, buf[0..len]);
+    }
+
+    let d: Diag = .{
+        .stage = stage,
+        .primary = sp,
+        .primary_msg = msg,
+    };
+    let d_ref: &Diag .= d;
+    diag_report(eng, arena, d_ref);
+}
+
+proc ascii_lower(b: u8): u8 {
+    if b >= 65 and b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Computes case-insensitive Levenshtein edit distance, returning `max_dist + 1`
+/// early if the distance exceeds `max_dist`.
+pub proc diag_edit_distance(a: str, b: str, max_dist: u32): u32 {
+    if a.len == 0 or b.len == 0 or a.len > 64 or b.len > 64 {
+        return max_dist + 1;
+    }
+    mut diff: usize = 0;
+    if a.len > b.len {
+        diff = a.len - b.len;
+    } else {
+        diff = b.len - a.len;
+    }
+    if diff > @cast(usize, max_dist) {
+        return max_dist + 1;
+    }
+
+    mut prev: [65]u32 = .{};
+    mut curr: [65]u32 = .{};
+    for 0..=b.len -> j {
+        prev[j] = @cast(u32, j);
+    }
+
+    for 1..=a.len -> i {
+        curr[0] = @cast(u32, i);
+        mut row_min: u32 = curr[0];
+        let ca: u8 = ascii_lower(a[i - 1]);
+
+        for 1..=b.len -> j {
+            let cb: u8 = ascii_lower(b[j - 1]);
+            mut cost: u32 = 1;
+            if ca == cb {
+                cost = 0;
+            }
+            let best: u32 = @min(@min(prev[j] + 1, curr[j - 1] + 1), prev[j - 1] + cost);
+            curr[j] = best;
+            if best < row_min {
+                row_min = best;
+            }
+        }
+
+        if row_min > max_dist {
+            return max_dist + 1;
+        }
+        prev = curr;
+    }
+
+    return prev[b.len];
+}
+
+/// Returns the closest candidate to `needle` within `max_dist`, or `""` if none matches.
+pub proc diag_find_closest(needle: str, candidates: []str, max_dist: u32): str {
+    if needle.len == 0 {
+        return "";
+    }
+    mut eff_max: u32 = max_dist;
+    if needle.len <= 2 {
+        eff_max = 1;
+    }
+
+    mut best: str = "";
+    mut best_dist: u32 = eff_max + 1;
+    for candidates -> cand {
+        let d: u32 = diag_edit_distance(needle, cand, eff_max);
+        if d < best_dist {
+            best_dist = d;
+            best = cand;
+        }
+    }
+    return best;
+}
