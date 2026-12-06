@@ -517,19 +517,77 @@ def test_lsp_queries_and_code_actions(bin_path: str):
             )
             assert sh["result"]["activeParameter"] == 1, sh
 
-            # 8. Inlay hints (inferred `: Point`, `: i32` + `px:`, `py:`)
+            # 8. Inlay hints: inferred `: Point`, `: i32`, struct `.x: i32` / `.y: i32`, `px:`, `py:`
             ih = c.request(
                 "textDocument/inlayHint",
                 {
                     "textDocument": {"uri": uri},
                     "range": {
-                        "start": {"line": 9, "character": 0},
+                        "start": {"line": 5, "character": 0},
                         "end": {"line": 13, "character": 0},
                     },
                 },
             )
             labels = [h["label"] for h in ih["result"]]
             assert ": Point" in labels and "px:" in labels and "py:" in labels, labels
+            # Struct init `.x` and `.y` on line 6 should get `: i32` hints
+            line6_hints = [
+                h["label"] for h in ih["result"] if h["position"]["line"] == 6
+            ]
+            assert line6_hints.count(": i32") >= 2, line6_hints
+
+            # 8b. Capture (`-> i`, `-> v`), array index (`[0]=`, `[1]=`), & redundant param suppression
+            f2 = root / "inlays_ext.tnc"
+            uri2 = path_to_uri(f2)
+            src2 = (
+                "proc take_xy(x: i32, y: i32): i32 { return x + y; }\n"
+                "proc main(): c_int {\n"
+                "    let nums = [10, 20, 30];\n"
+                "    mut acc: i32 = 0;\n"
+                "    for 0..3 -> idx {\n"
+                "        acc += idx;\n"
+                "    }\n"
+                "    for nums -> val {\n"
+                "        acc += val;\n"
+                "    }\n"
+                "    let x: i32 = 1;\n"
+                "    return acc + take_xy(x, 2);\n"
+                "}\n"
+            )
+            f2.write_text(src2)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri2,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src2,
+                    }
+                },
+            )
+            d2 = c.wait_for_diag(uri2)
+            assert d2["params"]["diagnostics"] == [], d2
+            ih2 = c.request(
+                "textDocument/inlayHint",
+                {
+                    "textDocument": {"uri": uri2},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 12, "character": 0},
+                    },
+                },
+            )
+            l2 = ih2["result"]
+            arr_hints = [h["label"] for h in l2 if h["position"]["line"] == 2]
+            assert (
+                "[0]=" in arr_hints and "[1]=" in arr_hints and "[2]=" in arr_hints
+            ), arr_hints
+            cap_idx = [h["label"] for h in l2 if h["position"]["line"] == 4]
+            cap_val = [h["label"] for h in l2 if h["position"]["line"] == 7]
+            assert ": i32" in cap_idx and ": i32" in cap_val, (cap_idx, cap_val)
+            call_hints = [h["label"] for h in l2 if h["position"]["line"] == 11]
+            assert "y:" in call_hints and "x:" not in call_hints, call_hints
 
             # 9. Dot completion on `pt.` -> `x`, `y`
             comp = c.request(

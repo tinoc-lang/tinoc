@@ -4441,6 +4441,99 @@ static usize lsp_parse_proc_param_names(Str hover, Str out_names[32])
     return count;
 }
 
+static void lsp_emit_inlay_hint(
+    StrBuilder *sb,
+    bool       *first,
+    u32         line,
+    u32         col,
+    Str         label,
+    u32         kind,
+    bool        padding_right
+)
+{
+    if (!*first)
+    {
+        sb_append_char(sb, ',');
+    }
+    *first = false;
+    sb_append_fmt(
+        sb,
+        "{\"position\":{\"line\":%u,\"character\":%u},\"label\":",
+        line,
+        col
+    );
+    sb_append_json_str(sb, label);
+    if (padding_right)
+    {
+        sb_append_fmt(sb, ",\"kind\":%u,\"paddingRight\":true}", kind);
+    }
+    else
+    {
+        sb_append_fmt(sb, ",\"kind\":%u}", kind);
+    }
+}
+
+static bool lsp_arg_matches_param(Str arg, Str pname)
+{
+    if (arg.len == 0 || pname.len == 0)
+    {
+        return false;
+    }
+
+    const char *p   = arg.ptr;
+    const char *end = arg.ptr + arg.len;
+
+    for (;;)
+    {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '&'))
+        {
+            p++;
+        }
+        if (end - p >= 4 && memcmp(p, "raw", 3) == 0 &&
+            (p[3] == ' ' || p[3] == '\t'))
+        {
+            p += 3;
+            continue;
+        }
+        if (end - p >= 4 && memcmp(p, "mut", 3) == 0 &&
+            (p[3] == ' ' || p[3] == '\t'))
+        {
+            p += 3;
+            continue;
+        }
+        break;
+    }
+
+    for (;;)
+    {
+        while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+        {
+            end--;
+        }
+        if (end - p >= 2 && end[-2] == '.' &&
+            (end[-1] == '*' || end[-1] == '&'))
+        {
+            end -= 2;
+            continue;
+        }
+        break;
+    }
+
+    Str stripped = str_from_parts(p, (usize)(end - p));
+    if (str_eq(stripped, pname))
+    {
+        return true;
+    }
+    if (stripped.len > pname.len &&
+        stripped.ptr[stripped.len - pname.len - 1] == '.' &&
+        memcmp(stripped.ptr + stripped.len - pname.len, pname.ptr, pname.len) ==
+            0)
+    {
+        return true;
+    }
+    return false;
+}
+
 static void lsp_handle_inlay_hint(
     Arena  *req_arena,
     LspDoc *doc,
@@ -4458,11 +4551,11 @@ static void lsp_handle_inlay_hint(
     {
         Str doc_path           = { .ptr = doc->path, .len = strlen(doc->path) };
         const LspFileIndex *fi = lsp_index_find_file(&doc->index, doc_path);
+        Arena               scratch = arena_create(kb(32));
+        bool                first   = true;
+
         if (fi != nullptr)
         {
-            Arena scratch = arena_create(kb(32));
-            bool  first   = true;
-
             for (usize fidx = 0; fidx < fi->count; fidx++)
             {
                 const LspEntry *e = fi->entries[fidx];
@@ -4475,56 +4568,98 @@ static void lsp_handle_inlay_hint(
                     break;
                 }
 
-                // 1. Inferred type hint on `let x = ...` / `mut x = ...`
+                // 1. Inferred type hint on `let`/`mut`/`const` and `-> c`
+                // captures
                 if (e->is_def &&
                     (e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_GLOBAL))
                 {
-                    usize off = doc_pos_to_offset(doc, e->end_line, e->end_col);
-                    while (off < doc->text_len &&
-                           (doc->text[off] == ' ' || doc->text[off] == '\t'))
+                    bool show_type = e->is_capture;
+                    if (!show_type)
                     {
-                        off++;
+                        usize off =
+                            doc_pos_to_offset(doc, e->end_line, e->end_col);
+                        while (off < doc->text_len && (doc->text[off] == ' ' ||
+                                                       doc->text[off] == '\t'))
+                        {
+                            off++;
+                        }
+                        show_type =
+                            (off < doc->text_len && doc->text[off] == '=');
                     }
-                    if (off < doc->text_len && doc->text[off] == '=')
+                    if (show_type)
                     {
                         Str ty = e->type_name.len > 0
                                      ? e->type_name
                                      : lsp_extract_type_from_hover(e);
-
                         if (ty.len > 0)
                         {
                             arena_reset(&scratch);
                             StrBuilder lbl = sb_init(&scratch);
                             sb_append_cstr(&lbl, ": ");
                             sb_append_str(&lbl, ty);
-                            if (!first)
-                            {
-                                sb_append_char(&sb, ',');
-                            }
-                            first = false;
-                            sb_append_fmt(
+                            lsp_emit_inlay_hint(
                                 &sb,
-                                "{\"position\":{\"line\":%u,\"character\":%u},"
-                                "\"label\":",
+                                &first,
                                 e->end_line,
-                                e->end_col
+                                e->end_col,
+                                sb_as_str(&lbl),
+                                1,
+                                false
                             );
-                            sb_append_json_str(&sb, sb_as_str(&lbl));
-                            sb_append_cstr(&sb, ",\"kind\":1}");
                         }
                     }
+                    continue;
                 }
-                // 2. Call-site parameter name hints
-                else if (!e->is_def && e->kind == LSP_SYM_PROC)
+
+                // 2. Struct literal field type hint (`.x: i32 = 1`)
+                if (e->is_field_init && e->kind == LSP_SYM_FIELD)
+                {
+                    Str ty = e->type_name.len > 0
+                                 ? e->type_name
+                                 : lsp_extract_type_from_hover(e);
+                    if (ty.len > 0)
+                    {
+                        arena_reset(&scratch);
+                        StrBuilder lbl = sb_init(&scratch);
+                        sb_append_cstr(&lbl, ": ");
+                        sb_append_str(&lbl, ty);
+                        lsp_emit_inlay_hint(
+                            &sb,
+                            &first,
+                            e->end_line,
+                            e->end_col,
+                            sb_as_str(&lbl),
+                            1,
+                            false
+                        );
+                    }
+                    continue;
+                }
+
+                // 3. Call-site parameter name hints (procs + function pointers)
+                Str sig = STR_EMPTY;
+                if (!e->is_def && e->kind == LSP_SYM_PROC)
+                {
+                    sig = e->hover;
+                }
+                else if (!e->is_def &&
+                         (e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM ||
+                          e->kind == LSP_SYM_GLOBAL ||
+                          e->kind == LSP_SYM_FIELD) &&
+                         str_starts_with(e->type_name, STR_LIT("proc(")))
+                {
+                    sig = e->type_name;
+                }
+
+                if (sig.len > 0)
                 {
                     Str   pnames[32] = {};
-                    usize pcount = lsp_parse_proc_param_names(e->hover, pnames);
+                    usize pcount     = lsp_parse_proc_param_names(sig, pnames);
                     if (pcount == 0)
                     {
                         continue;
                     }
                     usize off = doc_pos_to_offset(doc, e->end_line, e->end_col);
-
                     while (off < doc->text_len &&
                            (doc->text[off] == ' ' || doc->text[off] == '\t'))
                     {
@@ -4658,32 +4793,23 @@ static void lsp_handle_inlay_hint(
                             doc->text + arg_start,
                             arg_end - arg_start
                         );
-                        if (!str_eq(arg_str, pnames[arg_idx]))
+                        if (!lsp_arg_matches_param(arg_str, pnames[arg_idx]))
                         {
                             u32 al = 0;
                             u32 ac = 0;
                             doc_offset_to_pos(doc, arg_start, &al, &ac);
-
                             arena_reset(&scratch);
                             StrBuilder lbl = sb_init(&scratch);
                             sb_append_str(&lbl, pnames[arg_idx]);
                             sb_append_char(&lbl, ':');
-                            if (!first)
-                            {
-                                sb_append_char(&sb, ',');
-                            }
-                            first = false;
-                            sb_append_fmt(
+                            lsp_emit_inlay_hint(
                                 &sb,
-                                "{\"position\":{\"line\":%u,\"character\":%u},"
-                                "\"label\":",
+                                &first,
                                 al,
-                                ac
-                            );
-                            sb_append_json_str(&sb, sb_as_str(&lbl));
-                            sb_append_cstr(
-                                &sb,
-                                ",\"kind\":2,\"paddingRight\":true}"
+                                ac,
+                                sb_as_str(&lbl),
+                                2,
+                                true
                             );
                         }
                         arg_idx++;
@@ -4698,8 +4824,35 @@ static void lsp_handle_inlay_hint(
                     }
                 }
             }
-            arena_destroy(&scratch);
         }
+
+        // 4. Array literal element index hints (`[0]=`, `[1]=`, ...)
+        for (const LspHint *h = doc->index.hints_head; h != nullptr;
+             h                = h->next)
+        {
+            if (h->kind != LSP_HINT_ARRAY_IDX || !str_eq(h->path, doc_path))
+            {
+                continue;
+            }
+            if (h->line < start_line || h->line > end_line)
+            {
+                continue;
+            }
+            arena_reset(&scratch);
+            StrBuilder lbl = sb_init(&scratch);
+            sb_append_fmt(&lbl, "[%u]=", h->index);
+            lsp_emit_inlay_hint(
+                &sb,
+                &first,
+                h->line,
+                h->col,
+                sb_as_str(&lbl),
+                2,
+                true
+            );
+        }
+
+        arena_destroy(&scratch);
     }
 
     sb_append_cstr(&sb, "]}");
