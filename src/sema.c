@@ -238,11 +238,15 @@ static void lsp_record_typed(
         return;
     }
 
-    SpanLoc dloc = diag_locate_span(def_span);
+    bool same_span =
+        (use_span.loc == def_span.loc && use_span.len == def_span.len);
+    SpanLoc dloc = same_span ? uloc : diag_locate_span(def_span);
     Arena  *a    = g_lsp_index->arena;
     Str     path = lsp_intern_cstr(g_lsp_index, uloc.path);
     Str     def_path =
-        dloc.ok ? lsp_intern_cstr(g_lsp_index, dloc.path) : STR_EMPTY;
+        same_span
+                ? path
+                : (dloc.ok ? lsp_intern_cstr(g_lsp_index, dloc.path) : STR_EMPTY);
     u32       dline    = dloc.ok ? dloc.line : 0;
     u32       dcol     = dloc.ok ? dloc.col : 0;
     bool      is_local = (kind == LSP_SYM_VAR || kind == LSP_SYM_PARAM);
@@ -258,7 +262,7 @@ static void lsp_record_typed(
                         .name             = lsp_intern(g_lsp_index, name),
                         .owner            = lsp_intern(g_lsp_index, owner),
                         .type_name        = lsp_intern_cstr(g_lsp_index, type_cstr),
-                        .hover            = lsp_dup_str(a, hover),
+                        .hover            = hover,
                         .doc              = lsp_dup_str(a, doc),
                         .path             = path,
                         .line             = uloc.line,
@@ -7548,9 +7552,28 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         }
     }
 
-    // Pass 2: analyze all procedure bodies.
+    // Pass 2: analyze procedure bodies.
+    // In LSP mode on large graphs (or stdlib deps), skip dependency bodies and
+    // analyze only the entry module's bodies (preamble model).
+    usize total_mods = 0;
+    for (const ModInfo *m_cnt = ctx.mods_head; m_cnt != nullptr;
+         m_cnt                = m_cnt->next)
+    {
+        total_mods++;
+    }
+    bool lsp_skip_deps = g_lsp_index != nullptr &&
+                         g_lsp_index->max_dep_body_mods > 0 &&
+                         total_mods > (usize)g_lsp_index->max_dep_body_mods;
+
     for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
+        if (g_lsp_index != nullptr && mi != ctx.mods_tail)
+        {
+            if (mi->mod->pkg == PKG_STD || lsp_skip_deps)
+            {
+                continue;
+            }
+        }
         for (Proc *volatile fn = mi->mod->ast.procs; fn != nullptr;
              fn                = fn->next)
         {

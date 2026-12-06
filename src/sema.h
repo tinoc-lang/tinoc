@@ -80,7 +80,8 @@ typedef struct
     LspImport *imports_head;
     LspImport *imports_tail;
     StrMap     files_by_path; // path -> LspFileIndex* (built by finalize)
-    bool       finalized;
+    u32  max_dep_body_mods; // 0 = check all; >0 = skip dep bodies when mods > N
+    bool finalized;
 } LspIndex;
 
 // Enables or disables LSP symbol indexing during semantic analysis.
