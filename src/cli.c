@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "cli.h"
 #include "arena.h"
+#include "cli.h"
 #include "codegen.h"
 #include "diag.h"
 #include "fmt.h"
@@ -16,6 +16,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
 #define TINOC_VERSION "0.2.0-p1"
 
@@ -72,8 +77,8 @@ static bool dir_exists(const char *path)
 
 static bool mkdir_p(const char *path)
 {
-    char  buf[512] = {};
-    usize len      = strlen(path);
+    char  buf[PATH_MAX] = {};
+    usize len           = strlen(path);
     if (len == 0 || len >= sizeof(buf))
     {
         return false;
@@ -109,12 +114,12 @@ static void ensure_parent_dir(const char *filepath)
     }
 
     usize dlen = (usize)(slash - filepath);
-    if (dlen >= 512)
+    if (dlen >= PATH_MAX)
     {
         return;
     }
 
-    char dir[512] = {};
+    char dir[PATH_MAX] = {};
     memcpy(dir, filepath, dlen);
     dir[dlen] = '\0';
     (void)mkdir_p(dir);
@@ -148,7 +153,7 @@ static bool remove_tree(const char *path)
             continue;
         }
 
-        char child[512] = {};
+        char child[PATH_MAX] = {};
         (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
         if (!remove_tree(child))
         {
@@ -854,12 +859,164 @@ static void dir_of_path(const char *path, char *out, usize out_cap)
     out[len] = '\0';
 }
 
+// === persistent module lex & canonical-path cache (LSP) ===
+
+constexpr usize MOD_CACHE_MAX_ENTRIES = 4096;
+
+typedef struct
+{
+    char  *canon_path;
+    Arena  arena;
+    char  *source;
+    usize  source_len;
+    u64    content_hash;
+    time_t mtime_sec;
+    long   mtime_nsec;
+    off_t  file_size;
+    bool   from_overlay;
+    Token *tokens;
+} CachedModule;
+
+typedef struct
+{
+    bool   enabled;
+    StrMap files;       // heap-backed: canon_path -> CachedModule*
+    StrMap canon_paths; // heap-backed: raw_path -> heap char* canon_path
+    Arena  pending_arena;
+    bool   has_pending;
+} ModuleCache;
+
+static ModuleCache g_mod_cache = {};
+
+static void mod_cache_discard_pending(void)
+{
+    if (g_mod_cache.has_pending)
+    {
+        arena_destroy(&g_mod_cache.pending_arena);
+        g_mod_cache.has_pending = false;
+    }
+}
+
+static void cached_module_free(CachedModule *cm)
+{
+    if (cm == nullptr)
+    {
+        return;
+    }
+    arena_destroy(&cm->arena);
+    free(cm->canon_path);
+    free(cm);
+}
+
+void tinoc_module_cache_enable(bool enabled)
+{
+    g_mod_cache.enabled = enabled;
+    if (!enabled)
+    {
+        tinoc_module_cache_clear();
+    }
+}
+
+void tinoc_module_cache_clear(void)
+{
+    mod_cache_discard_pending();
+
+    for (usize i = 0; i < g_mod_cache.files.cap; i++)
+    {
+        if (g_mod_cache.files.slots[i].occupied)
+        {
+            CachedModule *cm =
+                (CachedModule *)(uptr)g_mod_cache.files.slots[i].val;
+            cached_module_free(cm);
+        }
+    }
+    strmap_free(&g_mod_cache.files);
+
+    for (usize i = 0; i < g_mod_cache.canon_paths.cap; i++)
+    {
+        if (g_mod_cache.canon_paths.slots[i].occupied)
+        {
+            free((void *)(uptr)g_mod_cache.canon_paths.slots[i].key.ptr);
+            free((void *)(uptr)g_mod_cache.canon_paths.slots[i].val);
+        }
+    }
+    strmap_free(&g_mod_cache.canon_paths);
+}
+
+void tinoc_module_cache_invalidate(const char *path)
+{
+    if (path == nullptr || g_mod_cache.files.len == 0)
+    {
+        return;
+    }
+
+    Str           key = str_from_cstr(path);
+    CachedModule *cm  = (CachedModule *)strmap_get_ptr(&g_mod_cache.files, key);
+    if (cm != nullptr)
+    {
+        (void)strmap_remove(&g_mod_cache.files, key);
+        cached_module_free(cm);
+        return;
+    }
+
+    char *real = realpath(path, nullptr);
+    if (real != nullptr)
+    {
+        Str rkey = str_from_cstr(real);
+        cm       = (CachedModule *)strmap_get_ptr(&g_mod_cache.files, rkey);
+        if (cm != nullptr)
+        {
+            (void)strmap_remove(&g_mod_cache.files, rkey);
+            cached_module_free(cm);
+        }
+        free(real);
+    }
+}
+
 static Str canonical_module_key(Arena *arena, const char *path)
 {
+    if (g_mod_cache.enabled)
+    {
+        Str         raw_key = str_from_cstr(path);
+        const char *hit =
+            (const char *)strmap_get_ptr(&g_mod_cache.canon_paths, raw_key);
+        if (hit != nullptr)
+        {
+            return arena_push_str(arena, str_from_cstr(hit));
+        }
+    }
+
     char *real = realpath(path, nullptr);
     if (real != nullptr)
     {
         Str key = arena_push_str(arena, str_from_cstr(real));
+        if (g_mod_cache.enabled &&
+            g_mod_cache.canon_paths.len < MOD_CACHE_MAX_ENTRIES * 2)
+        {
+            usize plen = strlen(path);
+            usize rlen = strlen(real);
+            char *kbuf = (char *)malloc(plen + 1);
+            char *vbuf = (char *)malloc(rlen + 1);
+            if (kbuf != nullptr && vbuf != nullptr)
+            {
+                memcpy(kbuf, path, plen + 1);
+                memcpy(vbuf, real, rlen + 1);
+                if (!strmap_put_ptr(
+                        &g_mod_cache.canon_paths,
+                        (Str){ .ptr = kbuf, .len = plen },
+                        vbuf
+                    ))
+                {
+                    free(kbuf);
+                    free(vbuf);
+                }
+            }
+            else
+            {
+                free(kbuf);
+                free(vbuf);
+            }
+        }
         free(real);
         return key;
     }
@@ -902,6 +1059,7 @@ static bool try_module_file_candidates(
 static void resolve_import_target(
     Arena            *arena,
     const char       *project_root,
+    const char       *workspace_root,
     const char       *cur_dir,
     const char       *std_path,
     PackageKind       importer_pkg,
@@ -984,13 +1142,66 @@ static void resolve_import_target(
     {
         sb_append_char(&sb, imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]);
     }
-    (void)try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap);
+    if (try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap))
+    {
+        return;
+    }
+
+    // Fallback to workspace root (and workspace_root/src) for nested files
+    if (workspace_root != nullptr && workspace_root[0] != '\0' &&
+        strcmp(workspace_root, project_root) != 0)
+    {
+        char fallback[PATH_MAX] = {};
+
+        StrBuilder wb = sb_init(arena);
+        sb_append_cstr(&wb, workspace_root);
+        sb_append_char(&wb, '/');
+        for (usize i = 0; i < imp->path.len; i++)
+        {
+            sb_append_char(
+                &wb,
+                imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]
+            );
+        }
+        if (try_module_file_candidates(
+                arena,
+                sb_as_str(&wb),
+                fallback,
+                sizeof(fallback)
+            ))
+        {
+            (void)snprintf(out, out_cap, "%s", fallback);
+            return;
+        }
+
+        StrBuilder wsb = sb_init(arena);
+        sb_append_cstr(&wsb, workspace_root);
+        sb_append_cstr(&wsb, "/src/");
+        for (usize i = 0; i < imp->path.len; i++)
+        {
+            sb_append_char(
+                &wsb,
+                imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]
+            );
+        }
+        if (try_module_file_candidates(
+                arena,
+                sb_as_str(&wsb),
+                fallback,
+                sizeof(fallback)
+            ))
+        {
+            (void)snprintf(out, out_cap, "%s", fallback);
+            return;
+        }
+    }
 }
 
 typedef struct
 {
     Arena      *arena;
     const char *project_root;
+    const char *workspace_root;
     const char *std_path;
     StrMap      by_canon; // canon_path -> Module*
     StrMap      state;    // canon_path -> (void*)1 loading, (void*)2 loaded
@@ -999,6 +1210,175 @@ typedef struct
     Module     *tail;
     StageTimes *times;
 } ModuleLoader;
+
+static Token *load_or_lex_module_tokens(
+    Arena       *ldr_arena,
+    const char  *saved_path,
+    Str          canon,
+    const char  *path,
+    const char  *inline_source,
+    const char **out_src_text,
+    double      *out_lex_ms
+)
+{
+    const char *ov_text = inline_source;
+    if (ov_text == nullptr && g_read_overlay_fn != nullptr)
+    {
+        ov_text = g_read_overlay_fn(saved_path, g_read_overlay_ud);
+        if (ov_text == nullptr)
+        {
+            ov_text = g_read_overlay_fn(path, g_read_overlay_ud);
+        }
+    }
+
+    if (g_mod_cache.enabled)
+    {
+        mod_cache_discard_pending();
+
+        if (g_mod_cache.files.len >= MOD_CACHE_MAX_ENTRIES)
+        {
+            tinoc_module_cache_clear();
+        }
+
+        CachedModule *hit =
+            (CachedModule *)strmap_get_ptr(&g_mod_cache.files, canon);
+
+        if (ov_text != nullptr)
+        {
+            usize ov_len = strlen(ov_text);
+            u64   ov_h   = fnv1a_update(fnv1a_init(), ov_text, ov_len);
+            if (hit != nullptr && hit->from_overlay &&
+                hit->source_len == ov_len && hit->content_hash == ov_h)
+            {
+                *out_src_text = hit->source;
+                *out_lex_ms   = 0.0;
+                return hit->tokens;
+            }
+
+            g_mod_cache.pending_arena = arena_create(ov_len * 4 + kb(16));
+            g_mod_cache.has_pending   = true;
+            char *cached_src =
+                arena_strdup_mut(&g_mod_cache.pending_arena, ov_text);
+            diag_set_source(saved_path, cached_src);
+
+            usize  errs_before = diag_error_count_get();
+            double t0          = now_ms();
+            Token *tok         = lexme(&g_mod_cache.pending_arena, cached_src);
+            *out_lex_ms        = now_ms() - t0;
+
+            if (diag_error_count_get() == errs_before)
+            {
+                if (hit != nullptr)
+                {
+                    (void)strmap_remove(&g_mod_cache.files, canon);
+                    cached_module_free(hit);
+                }
+                CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
+                char         *ck = (char *)malloc(canon.len + 1);
+                if (cm != nullptr && ck != nullptr)
+                {
+                    memcpy(ck, canon.ptr, canon.len);
+                    ck[canon.len]           = '\0';
+                    cm->canon_path          = ck;
+                    cm->arena               = g_mod_cache.pending_arena;
+                    cm->source              = cached_src;
+                    cm->source_len          = ov_len;
+                    cm->content_hash        = ov_h;
+                    cm->from_overlay        = true;
+                    cm->tokens              = tok;
+                    g_mod_cache.has_pending = false;
+                    (void)strmap_put_ptr(
+                        &g_mod_cache.files,
+                        (Str){ .ptr = ck, .len = canon.len },
+                        cm
+                    );
+                    *out_src_text = cached_src;
+                    return tok;
+                }
+                free(ck);
+                free(cm);
+            }
+
+            mod_cache_discard_pending();
+        }
+        else
+        {
+            struct stat st = {};
+            if (stat(saved_path, &st) == 0 && S_ISREG(st.st_mode))
+            {
+                if (hit != nullptr && !hit->from_overlay &&
+                    hit->file_size == st.st_size &&
+                    hit->mtime_sec == st.st_mtim.tv_sec &&
+                    hit->mtime_nsec == st.st_mtim.tv_nsec)
+                {
+                    *out_src_text = hit->source;
+                    *out_lex_ms   = 0.0;
+                    return hit->tokens;
+                }
+
+                usize est_cap             = (usize)st.st_size * 4 + kb(16);
+                g_mod_cache.pending_arena = arena_create(est_cap);
+                g_mod_cache.has_pending   = true;
+                char *cached_src =
+                    read_file_text(&g_mod_cache.pending_arena, saved_path);
+                diag_set_source(saved_path, cached_src);
+
+                usize  errs_before = diag_error_count_get();
+                double t0          = now_ms();
+                Token *tok  = lexme(&g_mod_cache.pending_arena, cached_src);
+                *out_lex_ms = now_ms() - t0;
+
+                if (diag_error_count_get() == errs_before)
+                {
+                    if (hit != nullptr)
+                    {
+                        (void)strmap_remove(&g_mod_cache.files, canon);
+                        cached_module_free(hit);
+                    }
+                    CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
+                    char         *ck = (char *)malloc(canon.len + 1);
+                    if (cm != nullptr && ck != nullptr)
+                    {
+                        memcpy(ck, canon.ptr, canon.len);
+                        ck[canon.len]           = '\0';
+                        cm->canon_path          = ck;
+                        cm->arena               = g_mod_cache.pending_arena;
+                        cm->source              = cached_src;
+                        cm->source_len          = (usize)st.st_size;
+                        cm->mtime_sec           = st.st_mtim.tv_sec;
+                        cm->mtime_nsec          = st.st_mtim.tv_nsec;
+                        cm->file_size           = st.st_size;
+                        cm->from_overlay        = false;
+                        cm->tokens              = tok;
+                        g_mod_cache.has_pending = false;
+                        (void)strmap_put_ptr(
+                            &g_mod_cache.files,
+                            (Str){ .ptr = ck, .len = canon.len },
+                            cm
+                        );
+                        *out_src_text = cached_src;
+                        return tok;
+                    }
+                    free(ck);
+                    free(cm);
+                }
+
+                mod_cache_discard_pending();
+            }
+        }
+    }
+
+    const char *src_text = ov_text != nullptr
+                               ? arena_strdup_mut(ldr_arena, ov_text)
+                               : read_file_text(ldr_arena, saved_path);
+    diag_set_source(saved_path, src_text);
+
+    double t0     = now_ms();
+    Token *tok    = lexme(ldr_arena, src_text);
+    *out_lex_ms   = now_ms() - t0;
+    *out_src_text = src_text;
+    return tok;
+}
 
 static Module *load_module_recursive(
     ModuleLoader *ldr,
@@ -1032,23 +1412,17 @@ static Module *load_module_recursive(
     }
 
     const char *saved_path = arena_push_cstr(ldr->arena, canon);
-    const char *src_text   = source;
-    if (src_text == nullptr && g_read_overlay_fn != nullptr)
-    {
-        const char *ov = g_read_overlay_fn(saved_path, g_read_overlay_ud);
-        if (ov == nullptr)
-        {
-            ov = g_read_overlay_fn(path, g_read_overlay_ud);
-        }
-        if (ov != nullptr)
-        {
-            src_text = arena_strdup_mut(ldr->arena, ov);
-        }
-    }
-    if (src_text == nullptr)
-    {
-        src_text = read_file_text(ldr->arena, saved_path);
-    }
+    const char *src_text   = nullptr;
+    double      lex_dt     = 0.0;
+    Token      *tok        = load_or_lex_module_tokens(
+        ldr->arena,
+        saved_path,
+        canon,
+        path,
+        source,
+        &src_text,
+        &lex_dt
+    );
     diag_set_source(saved_path, src_text);
 
     Module *mod     = arena_push(ldr->arena, Module);
@@ -1060,25 +1434,24 @@ static Module *load_module_recursive(
     strmap_put_ptr(&ldr->by_canon, canon, mod);
     strmap_put_ptr(&ldr->state, canon, (void *)1);
 
-    double t0  = now_ms();
-    Token *tok = lexme(ldr->arena, src_text);
-    double t1  = now_ms();
-    mod->ast   = parse(ldr->arena, tok);
-    double t2  = now_ms();
+    double t1 = now_ms();
+    mod->ast  = parse(ldr->arena, tok);
+    double t2 = now_ms();
 
-    ldr->times->lex_ms += t1 - t0;
+    ldr->times->lex_ms += lex_dt;
     ldr->times->parse_ms += t2 - t1;
 
-    char cur_dir[512] = {};
+    char cur_dir[PATH_MAX] = {};
     dir_of_path(saved_path, cur_dir, sizeof(cur_dir));
 
     for (ImportDecl *imp = mod->ast.imports; imp != nullptr; imp = imp->next)
     {
-        char        imp_path[512] = {};
-        PackageKind imp_pkg       = PKG_USER;
+        char        imp_path[PATH_MAX] = {};
+        PackageKind imp_pkg            = PKG_USER;
         resolve_import_target(
             ldr->arena,
             ldr->project_root,
+            ldr->workspace_root,
             cur_dir,
             ldr->std_path,
             mod->pkg,
@@ -1179,17 +1552,18 @@ static Str run_frontend(
         diag_error_count_reset();
     }
 
-    char project_root[512] = {};
+    char project_root[PATH_MAX] = {};
     dir_of_path(diag_file, project_root, sizeof(project_root));
 
     ModuleLoader ldr = {
-        .arena        = arena,
-        .project_root = project_root,
-        .std_path     = resolve_std_path(arena, plan),
-        .by_canon     = strmap_init(arena),
-        .state        = strmap_init(arena),
-        .next_id      = 0,
-        .times        = times,
+        .arena          = arena,
+        .project_root   = project_root,
+        .workspace_root = plan != nullptr ? plan->workspace_root : nullptr,
+        .std_path       = resolve_std_path(arena, plan),
+        .by_canon       = strmap_init(arena),
+        .state          = strmap_init(arena),
+        .next_id        = 0,
+        .times          = times,
     };
 
     (void)load_module_recursive(&ldr, diag_file, source, PKG_USER, (Span){});
@@ -1358,8 +1732,9 @@ static const char *build_native_binary(
             break;
     }
 
-    char input_dir[512] = {};
+    char input_dir[PATH_MAX] = {};
     dir_of_path(input_path, input_dir, sizeof(input_dir));
+
     StrBuilder ib = sb_init(arena);
     sb_append_fmt(&ib, "-I%s", input_dir);
     cc_argv[ac++] = sb_to_cstr(&ib, arena);
@@ -1721,7 +2096,7 @@ format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
             continue;
         }
 
-        char child[512] = {};
+        char child[PATH_MAX] = {};
         (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
 
         struct stat cst = {};
@@ -1827,7 +2202,7 @@ static bool is_global_tinoc_home(const char *path)
         return false;
     }
 
-    char home_tinoc[512] = {};
+    char home_tinoc[PATH_MAX] = {};
     (void)snprintf(home_tinoc, sizeof(home_tinoc), "%s/.tinoc", home);
 
     char *real_target = realpath(path, nullptr);

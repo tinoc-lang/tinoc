@@ -32,11 +32,12 @@ typedef struct
     const char  *eval_code;  // Inline code from `-e <code>`
     const char  *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
-    const char *cc;       // C23 compiler override (`--cc`, $CC, or "clang")
-    bool        keep_c;   // Keep generated `.c` next to output binary
-    bool        no_cache; // Bypass `.tinoc/` incremental cache
-    bool        verbose;  // Print exact backend command & stage timings
-    bool        quiet;    // Suppress non-error status output
+    const char *workspace_root; // Optional LSP workspace root for imports
+    const char *cc;        // C23 compiler override (`--cc`, $CC, or "clang")
+    bool        keep_c;    // Keep generated `.c` next to output binary
+    bool        no_cache;  // Bypass `.tinoc/` incremental cache
+    bool        verbose;   // Print exact backend command & stage timings
+    bool        quiet;     // Suppress non-error status output
     FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
     bool        fmt_check; // Exit non-zero if any file needs formatting
     bool        fmt_stdin; // Read from stdin, write formatted source to stdout
@@ -50,6 +51,11 @@ typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);
 
 // Registers an optional in-memory source override for imported modules (LSP).
 void tinoc_set_read_overlay(TinocReadOverlayFn fn, void *userdata);
+
+// Enables/disables and manages the persistent module lex & path cache (LSP).
+void tinoc_module_cache_enable(bool enabled);
+void tinoc_module_cache_invalidate(const char *path);
+void tinoc_module_cache_clear(void);
 
 // Resolves the configured standard library root directory, or nullptr if unset.
 const char *tinoc_resolve_std_path(Arena *arena, const BuildPlan *plan);
