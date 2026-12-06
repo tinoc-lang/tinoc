@@ -367,6 +367,64 @@ static void lsp_record_import(Str alias, Str importer_path, Str target_path)
     }
 }
 
+static void
+lsp_record_module_ref(Str name, Span use_span, Str target_canon_path)
+{
+    if (g_lsp_index == nullptr || g_lsp_index->arena == nullptr)
+    {
+        return;
+    }
+    SpanLoc uloc = diag_locate_span(use_span);
+    if (!uloc.ok)
+    {
+        return;
+    }
+
+    Arena     *a        = g_lsp_index->arena;
+    Str        path     = lsp_intern_cstr(g_lsp_index, uloc.path);
+    Str        def_path = lsp_intern(g_lsp_index, target_canon_path);
+    StrBuilder hsb      = sb_init(a);
+    sb_append_cstr(&hsb, "module ");
+    sb_append_str(&hsb, name);
+    if (def_path.len > 0)
+    {
+        sb_append_cstr(&hsb, "\n// ");
+        sb_append_str(&hsb, def_path);
+    }
+
+    LspEntry *e = arena_push(a, LspEntry);
+    *e          = (LspEntry){
+                 .next     = nullptr,
+                 .kind     = LSP_SYM_NAMESPACE,
+                 .is_def   = false,
+                 .is_pub   = false,
+                 .sym_id   = lsp_compute_sym_id(def_path, 0, 0),
+                 .name     = lsp_intern(g_lsp_index, name),
+                 .hover    = sb_as_str(&hsb),
+                 .path     = path,
+                 .line     = uloc.line,
+                 .col      = uloc.col,
+                 .end_line = uloc.end_line,
+                 .end_col  = uloc.end_col,
+                 .def_path = def_path,
+                 .def_line = 0,
+                 .def_col  = 0,
+    };
+
+    if (g_lsp_index->tail == nullptr)
+    {
+        g_lsp_index->head = e;
+        g_lsp_index->tail = e;
+    }
+    else
+    {
+        g_lsp_index->tail->next = e;
+        g_lsp_index->tail       = e;
+    }
+    g_lsp_index->entry_count++;
+    g_lsp_index->finalized = false;
+}
+
 static int lsp_entry_cmp(const void *a, const void *b)
 {
     const LspEntry *ea = *(const LspEntry *const *)a;
@@ -794,6 +852,113 @@ static ExportEntry *lookup_mod_export(
     }
 
     return exp;
+}
+
+// Resolves a dot-separated namespace path (e.g. "std.mem") starting from
+// `ctx->cur_mod->namespaces`. Returns nullptr if the root segment is not a
+// bound namespace.
+static ModInfo *
+resolve_namespace_path(const SemaCtx *ctx, Str dotted_ns, Span span)
+{
+    if (dotted_ns.len == 0)
+    {
+        return nullptr;
+    }
+
+    const char *p   = dotted_ns.ptr;
+    const char *end = dotted_ns.ptr + dotted_ns.len;
+    const char *dot = p;
+    while (dot < end && *dot != '.')
+    {
+        dot++;
+    }
+
+    Str      first = str_from_parts(p, (usize)(dot - p));
+    ModInfo *cur = (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, first);
+    if (cur == nullptr)
+    {
+        return nullptr;
+    }
+
+    while (dot < end)
+    {
+        p   = dot + 1;
+        dot = p;
+        while (dot < end && *dot != '.')
+        {
+            dot++;
+        }
+        Str          seg = str_from_parts(p, (usize)(dot - p));
+        ExportEntry *exp = lookup_mod_export(ctx, cur, seg, span);
+        if (exp->kind != EXP_NAMESPACE)
+        {
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = span,
+                .primary_msg = "expected a module namespace",
+            };
+            diag_emit(&d);
+        }
+        cur = exp->ns_mod;
+    }
+
+    return cur;
+}
+
+static Symbol *scope_lookup(Scope *scope, Str name);
+
+// Resolves an expression chain (`std` or `std.io`) to a ModInfo* if it refers
+// to a bound module namespace (and not a local variable). Also records LSP
+// namespace spans for hover & go-to-definition.
+static ModInfo *
+resolve_namespace_expr(const SemaCtx *ctx, Scope *scope, const Node *expr)
+{
+    if (expr == nullptr)
+    {
+        return nullptr;
+    }
+    if (expr->kind == ND_IDENT)
+    {
+        if (scope_lookup(scope, expr->name) != nullptr)
+        {
+            return nullptr;
+        }
+        ModInfo *ns =
+            (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, expr->name);
+        if (ns != nullptr && g_lsp_index != nullptr)
+        {
+            lsp_record_module_ref(expr->name, expr->span, ns->mod->canon_path);
+        }
+        return ns;
+    }
+    if (expr->kind == ND_FIELD)
+    {
+        ModInfo *parent = resolve_namespace_expr(ctx, scope, expr->lhs);
+        if (parent == nullptr)
+        {
+            return nullptr;
+        }
+        ExportEntry *exp =
+            (ExportEntry *)strmap_get_ptr(&parent->exports, expr->name);
+        if (exp == nullptr || exp->kind != EXP_NAMESPACE)
+        {
+            return nullptr;
+        }
+        if (!is_vis_allowed(ctx->cur_mod, exp->source_mod, exp->vis))
+        {
+            (void)lookup_mod_export(ctx, parent, expr->name, expr->span);
+        }
+        if (g_lsp_index != nullptr)
+        {
+            lsp_record_module_ref(
+                expr->name,
+                span_make(expr->name.ptr, (u32)expr->name.len),
+                exp->ns_mod->mod->canon_path
+            );
+        }
+        return exp->ns_mod;
+    }
+    return nullptr;
 }
 
 static Str make_mangled_name(Arena *arena, u32 mod_id, Str name)
@@ -1881,8 +2046,8 @@ static Type *resolve_type_expr(
             {
                 if (te->mod_name.len > 0)
                 {
-                    ModInfo *ns = (ModInfo *)
-                        strmap_get_ptr(&ctx->cur_mod->namespaces, te->mod_name);
+                    ModInfo *ns =
+                        resolve_namespace_path(ctx, te->mod_name, te->span);
                     if (ns == nullptr)
                     {
                         char title_buf[96] = {};
@@ -3851,15 +4016,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_FIELD:
             {
-                // 1. Qualified enum variant: `ns.EnumName.Variant`
-                if (node->lhs->kind == ND_FIELD &&
-                    node->lhs->lhs->kind == ND_IDENT &&
-                    scope_lookup(scope, node->lhs->lhs->name) == nullptr)
+                // 1. Qualified enum variant: `ns.EnumName.Variant` or
+                // `std.io.IoErr.Eof`
+                if (node->lhs->kind == ND_FIELD)
                 {
-                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
-                        &ctx->cur_mod->namespaces,
-                        node->lhs->lhs->name
-                    );
+                    ModInfo *ns =
+                        resolve_namespace_expr(ctx, scope, node->lhs->lhs);
                     if (ns != nullptr)
                     {
                         ExportEntry *exp = lookup_mod_export(
@@ -3908,26 +4070,9 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     }
                 }
 
-                // 2. `extern import` C symbol (`c.errno`), qualified global
-                // (`ns.GLOBAL`), or local `Enum.Variant`
-                if (node->lhs->kind == ND_IDENT &&
-                    scope_lookup(scope, node->lhs->name) == nullptr)
+                // 2a. Qualified global (`ns.GLOBAL`, `std.io.STDOUT`)
                 {
-                    if (strmap_get_ptr(
-                            &ctx->cur_mod->c_namespaces,
-                            node->lhs->name
-                        ) != nullptr)
-                    {
-                        node->kind   = ND_IDENT;
-                        node->c_name = node->name;
-                        node->ty = expected != nullptr ? expected : &ty_c_raw;
-                        return node->ty;
-                    }
-
-                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
-                        &ctx->cur_mod->namespaces,
-                        node->lhs->name
-                    );
+                    ModInfo *ns = resolve_namespace_expr(ctx, scope, node->lhs);
                     if (ns != nullptr)
                     {
                         ExportEntry *exp =
@@ -3995,6 +4140,23 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             .help        = help,
                         };
                         diag_emit(&d);
+                    }
+                }
+
+                // 2b. `extern import` C symbol (`c.errno`) or local
+                // `Enum.Variant`
+                if (node->lhs->kind == ND_IDENT &&
+                    scope_lookup(scope, node->lhs->name) == nullptr)
+                {
+                    if (strmap_get_ptr(
+                            &ctx->cur_mod->c_namespaces,
+                            node->lhs->name
+                        ) != nullptr)
+                    {
+                        node->kind   = ND_IDENT;
+                        node->c_name = node->name;
+                        node->ty = expected != nullptr ? expected : &ty_c_raw;
+                        return node->ty;
                     }
 
                     TypeEntry *te = (TypeEntry *)
@@ -4207,15 +4369,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     return node->ty;
                 }
 
-                // 2. Qualified module proc call: `ns.foo(...)`
-                if (node->lhs != nullptr && node->lhs->kind == ND_FIELD &&
-                    node->lhs->lhs->kind == ND_IDENT &&
-                    scope_lookup(scope, node->lhs->lhs->name) == nullptr)
+                // 2. Qualified module proc call: `ns.foo(...)` or
+                // `std.io.println(...)`
+                if (node->lhs != nullptr && node->lhs->kind == ND_FIELD)
                 {
-                    ModInfo *ns = (ModInfo *)strmap_get_ptr(
-                        &ctx->cur_mod->namespaces,
-                        node->lhs->lhs->name
-                    );
+                    ModInfo *ns =
+                        resolve_namespace_expr(ctx, scope, node->lhs->lhs);
                     if (ns != nullptr)
                     {
                         ExportEntry *exp = lookup_mod_export(
@@ -7140,7 +7299,13 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                             mi->mod->canon_path,
                             target->mod->canon_path
                         );
+                        lsp_record_module_ref(
+                            imp->alias,
+                            imp->span,
+                            target->mod->canon_path
+                        );
                     }
+
                     if (imp->vis != VIS_PRIVATE)
                     {
                         ExportEntry *re = arena_push(ctx->arena, ExportEntry);

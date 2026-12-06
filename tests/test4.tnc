@@ -1,0 +1,6 @@
+import std.*;
+
+proc main(): c_int {
+    io.println("");
+    return 0;
+}

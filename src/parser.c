@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "parser.h"
 #include "diag.h"
+#include "parser.h"
 #include "str.h"
 #endif
 
@@ -393,11 +393,23 @@ static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok)
 
     if (equal(tok, "."))
     {
+        StrBuilder mb = sb_init(arena);
+        sb_append_str(&mb, first);
         tok            = tok->next;
         Token *rhs_tok = tok;
-        mod_name       = first;
         name           = consume_ident(&tok, tok);
         sp             = span_join(sp, tok_span(rhs_tok));
+
+        while (equal(tok, "."))
+        {
+            sb_append_char(&mb, '.');
+            sb_append_str(&mb, name);
+            tok     = tok->next;
+            rhs_tok = tok;
+            name    = consume_ident(&tok, tok);
+            sp      = span_join(sp, tok_span(rhs_tok));
+        }
+        mod_name = sb_to_str(&mb, arena);
     }
 
     TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
@@ -2112,18 +2124,38 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
     if (tok->kind == TK_IDENT)
     {
-        if (!g_no_struct_lit && equal(tok->next, ".") &&
-            tok->next->next->kind == TK_IDENT &&
-            equal(tok->next->next->next, "{"))
+        if (!g_no_struct_lit && equal(tok->next, "."))
         {
-            Token    *type_tok = tok->next->next;
-            Span      sp       = span_join(tok_span(tok), tok_span(type_tok));
-            TypeExpr *te       = arena_push_array(arena, TypeExpr, 1);
-            te->kind           = TYE_NAME;
-            te->mod_name       = tok_str(tok);
-            te->name           = tok_str(type_tok);
-            te->span           = sp;
-            return parse_struct_lit_fields(arena, rest, type_tok->next, te, sp);
+            Token *scan    = tok->next;
+            Token *last_id = tok;
+            usize  dot_cnt = 0;
+            while (equal(scan, ".") && scan->next->kind == TK_IDENT)
+            {
+                last_id = scan->next;
+                scan    = last_id->next;
+                dot_cnt++;
+            }
+            if (dot_cnt > 0 && equal(scan, "{"))
+            {
+                StrBuilder mb = sb_init(arena);
+                Token     *p  = tok;
+                for (usize di = 0; di < dot_cnt; di++)
+                {
+                    if (di > 0)
+                    {
+                        sb_append_char(&mb, '.');
+                    }
+                    sb_append_str(&mb, tok_str(p));
+                    p = p->next->next;
+                }
+                Span      sp = span_join(tok_span(tok), tok_span(last_id));
+                TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+                te->kind     = TYE_NAME;
+                te->mod_name = sb_to_str(&mb, arena);
+                te->name     = tok_str(last_id);
+                te->span     = sp;
+                return parse_struct_lit_fields(arena, rest, scan, te, sp);
+            }
         }
 
         if (!g_no_struct_lit && equal(tok->next, "{"))
@@ -2626,6 +2658,10 @@ static Token *parse_import_stmt(
             *icur_io = (*icur_io)->next = imp;
         }
         tok = expect_punct(tok, "}");
+        if (equal(tok, ";"))
+        {
+            tok = tok->next;
+        }
         return tok;
     }
 

@@ -1883,6 +1883,8 @@ static u32 lsp_symbol_kind(LspSymKind k)
             return 8; // Field
         case LSP_SYM_ALIAS:
             return 26; // TypeParameter
+        case LSP_SYM_NAMESPACE:
+            return 2; // Module
         case LSP_SYM_GLOBAL:
         case LSP_SYM_VAR:
         case LSP_SYM_PARAM:
@@ -1908,6 +1910,8 @@ static u32 lsp_completion_kind(LspSymKind k)
             return 5; // Field
         case LSP_SYM_ALIAS:
             return 25; // TypeParameter
+        case LSP_SYM_NAMESPACE:
+            return 9; // Module
         case LSP_SYM_GLOBAL:
         case LSP_SYM_VAR:
         case LSP_SYM_PARAM:

@@ -828,6 +828,19 @@ const char *tinoc_resolve_std_path(Arena *arena, const BuildPlan *plan)
             return candidate;
         }
     }
+
+    if (plan != nullptr && plan->workspace_root != nullptr &&
+        plan->workspace_root[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/std", plan->workspace_root);
+        const char *ws_std = sb_to_cstr(&sb, arena);
+        if (dir_exists(ws_std))
+        {
+            return ws_std;
+        }
+    }
+
     return nullptr;
 }
 
