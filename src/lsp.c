@@ -1261,11 +1261,14 @@ static const LspEntry *lsp_find_entry(const LspDoc *doc, u32 line, u32 col)
     {
         return nullptr;
     }
+    Str doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
+    if (doc->index.finalized)
+    {
+        return lsp_index_find_at(&doc->index, doc_path, line, col);
+    }
 
-    Str             doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
     const LspEntry *best     = nullptr;
     u32             best_len = UINT32_MAX;
-
     for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
     {
         if (!str_eq(e->path, doc_path))
@@ -1284,7 +1287,6 @@ static const LspEntry *lsp_find_entry(const LspDoc *doc, u32 line, u32 col)
         {
             continue;
         }
-
         u32 span_len = (e->end_line == e->line && e->end_col >= e->col)
                            ? (e->end_col - e->col)
                            : UINT32_MAX;
@@ -1294,7 +1296,6 @@ static const LspEntry *lsp_find_entry(const LspDoc *doc, u32 line, u32 col)
             best_len = span_len;
         }
     }
-
     return best;
 }
 

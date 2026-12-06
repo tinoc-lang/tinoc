@@ -1,6 +1,7 @@
 #pragma once
 
 #include "arena.h"
+#include "map.h"
 #include "parser.h"
 
 // Runs semantic analysis and type checking on the procedure list.
@@ -31,8 +32,12 @@ struct LspEntry
     LspSymKind kind;
     bool       is_def;
     bool       is_pub;
+    u64        sym_id;           // Hash of (def_path, def_line, def_col)
+    u32        scope_start_line; // Enclosing proc start line (locals/params)
+    u32        scope_end_line;   // Enclosing proc end line (locals/params)
     Str        name;
     Str        owner;
+    Str        type_name; // Canonical Tinoc type string (e.g. "Vec2", "[]u8")
     Str        hover;
     Str        doc;
     Str        path;
@@ -59,15 +64,41 @@ struct LspImport
 
 typedef struct
 {
+    Str        path;
+    LspEntry **entries; // Sorted by (line, col, end_line, end_col)
+    usize      count;
+    bool       has_multiline;
+} LspFileIndex;
+
+typedef struct
+{
     Arena     *arena;
+    StrPool    str_pool;
     LspEntry  *head;
     LspEntry  *tail;
+    usize      entry_count;
     LspImport *imports_head;
     LspImport *imports_tail;
+    StrMap     files_by_path; // path -> LspFileIndex* (built by finalize)
+    bool       finalized;
 } LspIndex;
 
 // Enables or disables LSP symbol indexing during semantic analysis.
 void sema_set_lsp_index(LspIndex *idx);
+
+// Computes a deterministic 64-bit symbol ID from a definition location.
+NODISCARD u64 lsp_compute_sym_id(Str def_path, u32 def_line, u32 def_col);
+
+// Builds per-file sorted lookup arrays for O(log N) LSP queries.
+void lsp_index_finalize(LspIndex *idx);
+
+// Returns the sorted per-file index for `path`, or nullptr if not present.
+NODISCARD const LspFileIndex *
+lsp_index_find_file(const LspIndex *idx, Str path);
+
+// Finds the tightest LspEntry covering `(line, col)` in `path` in O(log N).
+NODISCARD const LspEntry *
+lsp_index_find_at(const LspIndex *idx, Str path, u32 line, u32 col);
 
 void    sema_analyze(Arena *arena, Program *prog);
 Program sema_analyze_modules(Arena *arena, Module *entry_mod);
