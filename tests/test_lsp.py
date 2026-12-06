@@ -781,6 +781,157 @@ def test_workspace_symbols_and_pipelined_crash(bin_path: str):
             c.close()
 
 
+def test_smart_completions(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "std").mkdir()
+        (root / "std" / "mod.tnc").write_text("pub import .io;\n")
+        (root / "std" / "io.tnc").write_text(
+            "/// Prints a line\npub proc println(s: str): void {}\n"
+        )
+        (root / "std" / "mem.tnc").write_text(
+            "pub proc alloc_sz(): usize { return 0; }\n"
+        )
+
+        f = root / "comp.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "import std {\n"
+            "    io;\n"
+            "};\n"
+            "struct Inner { val: i32; }\n"
+            "struct Outer { inn: Inner; tag: i32; }\n"
+            "enum Color { Red, Blue }\n"
+            "proc make_outer(): Outer { return .{ .inn = .{ .val = 1 }, .tag = 2 }; }\n"
+            "proc main(): c_int {\n"
+            "    let o = make_outer();\n"
+            "    let c: Color = .Red;\n"
+            "    return o.inn.val;\n"
+            "}\n"
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            assert d0["params"]["diagnostics"] == [], d0
+
+            # 1. Grouped import completion inside `import std { \n    me` -> `mem`
+            s_grp = src.replace("    io;\n", "    io;\n    me\n")
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": s_grp}],
+                },
+            )
+            r_grp = c.request(
+                "textDocument/completion",
+                {"textDocument": {"uri": uri}, "position": {"line": 2, "character": 6}},
+            )
+            assert any(it["label"] == "mem" for it in r_grp["result"]["items"]), r_grp
+
+            # 2. Selective import completion: `import std { io : pr` -> `println`
+            s_sel = src.replace("    io;\n", "    io : pr\n")
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 3},
+                    "contentChanges": [{"text": s_sel}],
+                },
+            )
+            r_sel = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 11},
+                },
+            )
+            assert any(it["label"] == "println" for it in r_sel["result"]["items"]), (
+                r_sel
+            )
+
+            # 3. Struct init `.` completion (filters out already-set `.tag`)
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 4},
+                    "contentChanges": [{"text": src}],
+                },
+            )
+            c.wait_for_diag(uri, predicate=lambda ds: len(ds) == 0)
+            s_st = src.replace(
+                "let o = make_outer();", "let o2 = Outer { .tag = 1, . };"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 5},
+                    "contentChanges": [{"text": s_st}],
+                },
+            )
+            r_st = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 8, "character": 32},
+                },
+            )
+            st_labels = {it["label"] for it in r_st["result"]["items"]}
+            assert (
+                "inn" in st_labels and "tag" not in st_labels and "Red" not in st_labels
+            ), st_labels
+
+            # 4. Chained dot completion: `o.inn.` -> `val` (not `tag`)
+            s_ch = src.replace("return o.inn.val;", "return o.inn.;")
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 6},
+                    "contentChanges": [{"text": s_ch}],
+                },
+            )
+            r_ch = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 10, "character": 17},
+                },
+            )
+            ch_labels = {it["label"] for it in r_ch["result"]["items"]}
+            assert "val" in ch_labels and "tag" not in ch_labels, ch_labels
+
+            # 5. Tag completion `#al` -> `align`
+            s_tg = "#al\n" + src
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 7},
+                    "contentChanges": [{"text": s_tg}],
+                },
+            )
+            r_tg = c.request(
+                "textDocument/completion",
+                {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 3}},
+            )
+            assert any(it["label"] == "align" for it in r_tg["result"]["items"]), r_tg
+        finally:
+            c.close()
+
+
 def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -917,6 +1068,7 @@ def main():
             "workspace/symbol & pipelined crash",
             lambda: test_workspace_symbols_and_pipelined_crash(args.bin),
         ),
+        ("smart completions", lambda: test_smart_completions(args.bin)),
         (
             f"scale ({args.scale_files} files)",
             lambda: test_scale_benchmark(args.bin, args.scale_files, args.scale_lines),
