@@ -78,10 +78,17 @@ enum
 
 typedef struct
 {
-    DiagCapture items[MAX_DIAG_CAPTURES];
-    usize       count;
-    bool        truncated;
+    DiagCapture *items;
+    usize        count;
+    usize        cap;
+    bool         truncated;
 } DiagList;
+
+// Releases heap storage owned by `list` and resets it to empty.
+void diag_list_free(DiagList *list);
+
+// Resets `list->count` to 0 while keeping allocated capacity for reuse.
+void diag_list_clear(DiagList *list);
 
 // Installs/clears a non-exiting diagnostic trap for LSP mode.
 void diag_trap_begin(jmp_buf *env, DiagCapture *out);

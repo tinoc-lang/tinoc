@@ -1,9 +1,9 @@
 #ifndef TINOC_UNITY_BUILD
-#include "lsp.h"
 #include "arena.h"
 #include "cli.h"
 #include "diag.h"
 #include "fmt.h"
+#include "lsp.h"
 #include "sema.h"
 #include "str.h"
 #endif
@@ -831,6 +831,7 @@ static void doc_remove(LspState *st, Str uri)
             free(st->docs[i].path);
             free(st->docs[i].text);
             free(st->docs[i].last_foreign_uri);
+            diag_list_free(&st->docs[i].last_diags);
             if (st->docs[i].has_index)
             {
                 arena_destroy(&st->docs[i].index_arena);
@@ -850,6 +851,7 @@ static void state_destroy(LspState *st)
         free(st->docs[i].path);
         free(st->docs[i].text);
         free(st->docs[i].last_foreign_uri);
+        diag_list_free(&st->docs[i].last_diags);
         if (st->docs[i].has_index)
         {
             arena_destroy(&st->docs[i].index_arena);
@@ -1061,6 +1063,7 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
         arena_destroy(&idx_arena);
     }
 
+    diag_list_free(&doc->last_diags);
     doc->last_diags = diags;
 
     Str    doc_uri     = { .ptr = doc->uri, .len = strlen(doc->uri) };

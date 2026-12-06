@@ -15,17 +15,16 @@ typedef struct
     const char *path;
     const char *source;
     usize       len;
+    u32        *line_starts; // Lazily built byte offsets of each line start
+    u32         line_count;
 } DiagFile;
 
-enum
-{
-    MAX_DIAG_FILES = 1024,
-};
-
-static const char *diag_path                  = "<input>";
-static const char *diag_source                = nullptr;
-static DiagFile    diag_files[MAX_DIAG_FILES] = {};
-static usize       diag_file_count            = 0;
+static const char *diag_path          = "<input>";
+static const char *diag_source        = nullptr;
+static DiagFile   *diag_files         = nullptr;
+static usize       diag_file_count    = 0;
+static usize       diag_file_cap      = 0;
+static usize       diag_last_file_idx = 0;
 
 enum
 {
@@ -39,17 +38,45 @@ static usize        diag_err_count                        = 0;
 static jmp_buf     *diag_recover_stack[MAX_RECOVER_DEPTH] = {};
 static usize        diag_recover_depth                    = 0;
 
+void diag_list_free(DiagList *list)
+{
+    if (list == nullptr)
+    {
+        return;
+    }
+    free(list->items);
+    *list = (DiagList){};
+}
+
+void diag_list_clear(DiagList *list)
+{
+    if (list == nullptr)
+    {
+        return;
+    }
+    list->count     = 0;
+    list->truncated = false;
+}
+
 void diag_reset_files(void)
 {
-    diag_file_count = 0;
-    diag_path       = "<input>";
-    diag_source     = nullptr;
+    for (usize i = 0; i < diag_file_count; i++)
+    {
+        free(diag_files[i].line_starts);
+        diag_files[i].line_starts = nullptr;
+        diag_files[i].line_count  = 0;
+    }
+    diag_file_count    = 0;
+    diag_last_file_idx = 0;
+    diag_path          = "<input>";
+    diag_source        = nullptr;
 }
 
 void diag_trap_begin(jmp_buf *env, DiagCapture *out)
 {
-    diag_trap_env = env;
-    diag_trap_out = out;
+    diag_recover_depth = 0;
+    diag_trap_env      = env;
+    diag_trap_out      = out;
     if (out != nullptr)
     {
         *out = (DiagCapture){};
@@ -58,22 +85,26 @@ void diag_trap_begin(jmp_buf *env, DiagCapture *out)
 
 void diag_trap_end(void)
 {
-    diag_trap_env = nullptr;
-    diag_trap_out = nullptr;
+    diag_trap_env      = nullptr;
+    diag_trap_out      = nullptr;
+    diag_recover_depth = 0;
 }
 
 void diag_collect_begin(DiagList *out)
 {
-    diag_collect_out = out;
+    diag_recover_depth = 0;
+    diag_collect_out   = out;
     if (out != nullptr)
     {
-        *out = (DiagList){};
+        out->count     = 0;
+        out->truncated = false;
     }
 }
 
 void diag_collect_end(void)
 {
-    diag_collect_out = nullptr;
+    diag_collect_out   = nullptr;
+    diag_recover_depth = 0;
 }
 
 bool diag_is_collecting(void)
@@ -109,6 +140,55 @@ void diag_recover_pop(void)
     }
 }
 
+static void diag_file_ensure_lines(DiagFile *df)
+{
+    if (df->line_starts != nullptr)
+    {
+        return;
+    }
+
+    u32   cap = 64;
+    usize est = df->len / 32 + 16;
+    if (est > (usize)cap)
+    {
+        cap = est > (usize)UINT32_MAX ? UINT32_MAX : (u32)est;
+    }
+
+    u32 *starts = (u32 *)malloc((usize)cap * sizeof(u32));
+    if (starts == nullptr)
+    {
+        return;
+    }
+
+    u32 count       = 0;
+    starts[count++] = 0;
+
+    usize scan_len =
+        df->len < (usize)UINT32_MAX ? df->len : (usize)(UINT32_MAX - 1);
+    for (usize i = 0; i < scan_len; i++)
+    {
+        if (df->source[i] == '\n')
+        {
+            if (count >= cap)
+            {
+                u32  new_cap = cap <= UINT32_MAX / 2 ? cap * 2 : UINT32_MAX;
+                u32 *grown =
+                    (u32 *)realloc(starts, (usize)new_cap * sizeof(u32));
+                if (grown == nullptr)
+                {
+                    break;
+                }
+                starts = grown;
+                cap    = new_cap;
+            }
+            starts[count++] = (u32)(i + 1);
+        }
+    }
+
+    df->line_starts = starts;
+    df->line_count  = count;
+}
+
 void diag_set_source(const char *path, const char *source)
 {
     const char *safe_path =
@@ -121,28 +201,120 @@ void diag_set_source(const char *path, const char *source)
         return;
     }
 
-    for (usize i = 0; i < diag_file_count; i++)
+    uptr  target = (uptr)source;
+    usize lo     = 0;
+    usize hi     = diag_file_count;
+    while (lo < hi)
     {
-        if (diag_files[i].source == source)
+        usize mid = lo + (hi - lo) / 2;
+        if ((uptr)diag_files[mid].source < target)
         {
-            diag_files[i].path = safe_path;
-            diag_files[i].len  = strlen(source);
-            return;
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
         }
     }
 
-    if (diag_file_count < MAX_DIAG_FILES)
+    if (lo < diag_file_count && diag_files[lo].source == source)
     {
-        diag_files[diag_file_count++] = (DiagFile){
-            .path   = safe_path,
-            .source = source,
-            .len    = strlen(source),
-        };
+        free(diag_files[lo].line_starts);
+        diag_files[lo].path        = safe_path;
+        diag_files[lo].len         = strlen(source);
+        diag_files[lo].line_starts = nullptr;
+        diag_files[lo].line_count  = 0;
+        diag_last_file_idx         = lo;
+        return;
     }
+
+    if (diag_file_count >= diag_file_cap)
+    {
+        usize     new_cap = diag_file_cap == 0 ? 64 : diag_file_cap * 2;
+        DiagFile *grown =
+            (DiagFile *)realloc(diag_files, new_cap * sizeof(DiagFile));
+        if (grown == nullptr)
+        {
+            return;
+        }
+        diag_files    = grown;
+        diag_file_cap = new_cap;
+    }
+
+    if (lo < diag_file_count)
+    {
+        memmove(
+            &diag_files[lo + 1],
+            &diag_files[lo],
+            (diag_file_count - lo) * sizeof(DiagFile)
+        );
+    }
+
+    diag_files[lo] = (DiagFile){
+        .path        = safe_path,
+        .source      = source,
+        .len         = strlen(source),
+        .line_starts = nullptr,
+        .line_count  = 0,
+    };
+    diag_file_count++;
+    diag_last_file_idx = lo;
+}
+
+static DiagFile *find_span_file(Span sp)
+{
+    if (sp.loc == nullptr || diag_file_count == 0)
+    {
+        return nullptr;
+    }
+
+    uptr loc_addr = (uptr)sp.loc;
+
+    // O(1) hot-path check for the most recently accessed file
+    if (diag_last_file_idx < diag_file_count)
+    {
+        DiagFile *last = &diag_files[diag_last_file_idx];
+        uptr      s    = (uptr)last->source;
+        if (loc_addr >= s && loc_addr <= s + last->len)
+        {
+            return last;
+        }
+    }
+
+    // O(log F) binary search on sorted source buffer addresses
+    usize lo = 0;
+    usize hi = diag_file_count;
+    while (lo < hi)
+    {
+        usize mid = lo + (hi - lo) / 2;
+        if ((uptr)diag_files[mid].source <= loc_addr)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    if (lo > 0)
+    {
+        usize     idx = lo - 1;
+        DiagFile *df  = &diag_files[idx];
+        uptr      s   = (uptr)df->source;
+        if (loc_addr >= s && loc_addr <= s + df->len)
+        {
+            diag_last_file_idx = idx;
+            return df;
+        }
+    }
+
+    return nullptr;
 }
 
 static bool find_span_source(
     Span         sp,
+    DiagFile   **out_file,
     const char **out_path,
     const char **out_src,
     const char **out_end
@@ -153,26 +325,28 @@ static bool find_span_source(
         return false;
     }
 
-    uptr loc_addr = (uptr)sp.loc;
-
-    for (usize i = 0; i < diag_file_count; i++)
+    DiagFile *df = find_span_file(sp);
+    if (df != nullptr)
     {
-        const char *s = diag_files[i].source;
-        const char *e = s + diag_files[i].len;
-        if (loc_addr >= (uptr)s && loc_addr <= (uptr)e)
+        if (out_file != nullptr)
         {
-            *out_path = diag_files[i].path;
-            *out_src  = s;
-            *out_end  = e;
-            return true;
+            *out_file = df;
         }
+        *out_path = df->path;
+        *out_src  = df->source;
+        *out_end  = df->source + df->len;
+        return true;
     }
 
     if (diag_source != nullptr)
     {
         const char *e = diag_source + strlen(diag_source);
-        if (loc_addr >= (uptr)diag_source && loc_addr <= (uptr)e)
+        if ((uptr)sp.loc >= (uptr)diag_source && (uptr)sp.loc <= (uptr)e)
         {
+            if (out_file != nullptr)
+            {
+                *out_file = nullptr;
+            }
             *out_path = diag_path;
             *out_src  = diag_source;
             *out_end  = e;
@@ -202,7 +376,15 @@ Span span_join(Span start, Span end)
     uptr start_lo = (uptr)start.loc;
     uptr start_hi = start_lo + (uptr)start.len;
     uptr end_hi   = (uptr)end.loc + (uptr)end.len;
-    uptr hi       = end_hi > start_hi ? end_hi : start_hi;
+    if (end_hi < (uptr)end.loc)
+    {
+        return start;
+    }
+    uptr hi = end_hi > start_hi ? end_hi : start_hi;
+    if (hi < start_lo || (hi - start_lo) > (uptr)0x10000000ULL)
+    {
+        return start;
+    }
     return (Span){ .loc = start.loc, .len = (u32)(hi - start_lo) };
 }
 
@@ -265,7 +447,7 @@ static bool has_valid_span(Span sp, const char *src, const char *src_end)
            (uptr)sp.loc <= (uptr)src_end;
 }
 
-static u32 locate_line(
+static u32 locate_line_linear(
     const char  *src,
     const char  *target,
     const char **out_start,
@@ -302,13 +484,89 @@ static u32 locate_line(
     return line_num;
 }
 
+static u32 locate_line_in_file(
+    DiagFile    *df,
+    const char  *src,
+    const char  *target,
+    const char **out_start,
+    const char **out_end
+)
+{
+    if (df == nullptr)
+    {
+        return locate_line_linear(src, target, out_start, out_end);
+    }
+
+    diag_file_ensure_lines(df);
+    if (df->line_starts == nullptr || df->line_count == 0)
+    {
+        return locate_line_linear(src, target, out_start, out_end);
+    }
+
+    usize raw_off = target >= df->source ? (usize)(target - df->source) : 0;
+    u32   off     = raw_off < (usize)UINT32_MAX ? (u32)raw_off : UINT32_MAX;
+
+    u32 lo = 0;
+    u32 hi = df->line_count;
+    while (lo + 1 < hi)
+    {
+        u32 mid = lo + (hi - lo) / 2;
+        if (df->line_starts[mid] <= off)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    const char *ls = df->source + df->line_starts[lo];
+    const char *le = (lo + 1 < df->line_count)
+                         ? (df->source + df->line_starts[lo + 1] - 1)
+                         : (df->source + df->len);
+    if (le > ls && le[-1] == '\r')
+    {
+        le--;
+    }
+
+    *out_start = ls;
+    *out_end   = le;
+    return lo + 1;
+}
+
 static bool find_line_bounds(
+    DiagFile    *df,
     const char  *src,
     u32          target_line,
     const char **out_start,
     const char **out_end
 )
 {
+    if (df != nullptr)
+    {
+        diag_file_ensure_lines(df);
+        if (df->line_starts != nullptr && df->line_count > 0)
+        {
+            if (target_line == 0 || target_line > df->line_count)
+            {
+                return false;
+            }
+            u32         idx = target_line - 1;
+            const char *ls  = df->source + df->line_starts[idx];
+            const char *le  = (idx + 1 < df->line_count)
+                                  ? (df->source + df->line_starts[idx + 1] - 1)
+                                  : (df->source + df->len);
+            if (le > ls && le[-1] == '\r')
+            {
+                le--;
+            }
+            *out_start = ls;
+            *out_end   = le;
+            return true;
+        }
+    }
+
     u32         cur = 1;
     const char *p   = src;
 
@@ -341,8 +599,17 @@ static bool find_line_bounds(
     return true;
 }
 
-static u32 count_total_lines(const char *src)
+static u32 count_total_lines(DiagFile *df, const char *src)
 {
+    if (df != nullptr)
+    {
+        diag_file_ensure_lines(df);
+        if (df->line_starts != nullptr && df->line_count > 0)
+        {
+            return df->line_count;
+        }
+    }
+
     u32 lines = 1;
     for (const char *p = src; *p != '\0'; p++)
     {
@@ -402,14 +669,15 @@ static u32 byte_to_utf16_col(
     u32 col = 0;
     for (const char *p = line_start; p < target;)
     {
-        unsigned char c   = (unsigned char)*p;
-        usize         rem = (usize)(target - p);
+        unsigned char c = (unsigned char)*p;
         if (c < 0x80U)
         {
             col += 1;
             p += 1;
+            continue;
         }
-        else if ((c & 0xE0U) == 0xC0U && rem >= 2)
+        usize rem = (usize)(target - p);
+        if ((c & 0xE0U) == 0xC0U && rem >= 2)
         {
             col += 1;
             p += 2;
@@ -807,26 +1075,36 @@ static void render_footer(
 
 SpanLoc diag_locate_span(Span sp)
 {
+    DiagFile   *df      = nullptr;
     const char *path    = nullptr;
     const char *src     = nullptr;
     const char *src_end = nullptr;
-    if (!find_span_source(sp, &path, &src, &src_end) || src == nullptr)
+    if (!find_span_source(sp, &df, &path, &src, &src_end) || src == nullptr)
     {
         return (SpanLoc){};
     }
 
     const char *ls      = nullptr;
     const char *le      = nullptr;
-    u32         ln      = locate_line(src, sp.loc, &ls, &le);
+    u32         ln      = locate_line_in_file(df, src, sp.loc, &ls, &le);
     u32         c0      = byte_to_utf16_col(ls, le, sp.loc);
     usize       max_len = (usize)(src_end - sp.loc);
     usize       eff_len = (usize)sp.len <= max_len ? (usize)sp.len : max_len;
     const char *ep      = sp.loc + eff_len;
 
-    const char *els    = nullptr;
-    const char *ele    = nullptr;
-    u32         end_ln = locate_line(src, ep, &els, &ele);
-    u32         c1     = byte_to_utf16_col(els, ele, ep);
+    u32 end_ln = ln;
+    u32 c1     = c0;
+    if (ep <= le)
+    {
+        c1 = byte_to_utf16_col(ls, le, ep);
+    }
+    else
+    {
+        const char *els = nullptr;
+        const char *ele = nullptr;
+        end_ln          = locate_line_in_file(df, src, ep, &els, &ele);
+        c1              = byte_to_utf16_col(els, ele, ep);
+    }
 
     u32 l0 = ln > 0 ? ln - 1 : 0;
     u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
@@ -940,15 +1218,22 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         );
     }
 
+    DiagFile   *df          = nullptr;
     const char *active_path = diag_path;
     const char *src         = nullptr;
     const char *src_end     = nullptr;
-    bool pri_ok = find_span_source(diag->primary, &active_path, &src, &src_end);
+    bool        pri_ok =
+        find_span_source(diag->primary, &df, &active_path, &src, &src_end);
     Span active_pri = diag->primary;
     if (!pri_ok && diag->secondary.len > 0)
     {
-        pri_ok =
-            find_span_source(diag->secondary, &active_path, &src, &src_end);
+        pri_ok = find_span_source(
+            diag->secondary,
+            &df,
+            &active_path,
+            &src,
+            &src_end
+        );
         active_pri = diag->secondary;
     }
 
@@ -959,19 +1244,28 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
 
     if (pri_ok && src != nullptr)
     {
-        const char *ls      = nullptr;
-        const char *le      = nullptr;
-        u32         ln      = locate_line(src, active_pri.loc, &ls, &le);
-        u32         c0      = byte_to_utf16_col(ls, le, active_pri.loc);
+        const char *ls = nullptr;
+        const char *le = nullptr;
+        u32         ln = locate_line_in_file(df, src, active_pri.loc, &ls, &le);
+        u32         c0 = byte_to_utf16_col(ls, le, active_pri.loc);
         usize       max_len = (usize)(src_end - active_pri.loc);
         usize       eff_len =
             (usize)active_pri.len <= max_len ? (usize)active_pri.len : max_len;
         const char *end_p = active_pri.loc + eff_len;
 
-        const char *els    = nullptr;
-        const char *ele    = nullptr;
-        u32         end_ln = locate_line(src, end_p, &els, &ele);
-        u32         c1     = byte_to_utf16_col(els, ele, end_p);
+        u32 end_ln = ln;
+        u32 c1     = c0;
+        if (end_p <= le)
+        {
+            c1 = byte_to_utf16_col(ls, le, end_p);
+        }
+        else
+        {
+            const char *els = nullptr;
+            const char *ele = nullptr;
+            end_ln          = locate_line_in_file(df, src, end_p, &els, &ele);
+            c1              = byte_to_utf16_col(els, ele, end_p);
+        }
 
         u32 l0 = ln > 0 ? ln - 1 : 0;
         u32 l1 = end_ln > 0 ? end_ln - 1 : 0;
@@ -1025,14 +1319,30 @@ static void diag_record_in_list(const Diag *diag)
             return;
         }
     }
-    if (diag_collect_out->count < MAX_DIAG_CAPTURES)
-    {
-        diag_collect_out->items[diag_collect_out->count++] = cap;
-    }
-    else
+    if (diag_collect_out->count >= MAX_DIAG_CAPTURES)
     {
         diag_collect_out->truncated = true;
+        return;
     }
+    if (diag_collect_out->count >= diag_collect_out->cap)
+    {
+        usize new_cap =
+            diag_collect_out->cap == 0 ? 8 : diag_collect_out->cap * 2;
+        if (new_cap > MAX_DIAG_CAPTURES)
+        {
+            new_cap = MAX_DIAG_CAPTURES;
+        }
+        DiagCapture *grown = (DiagCapture *)
+            realloc(diag_collect_out->items, new_cap * sizeof(DiagCapture));
+        if (grown == nullptr)
+        {
+            diag_collect_out->truncated = true;
+            return;
+        }
+        diag_collect_out->items = grown;
+        diag_collect_out->cap   = new_cap;
+    }
+    diag_collect_out->items[diag_collect_out->count++] = cap;
 }
 
 NORETURN void diag_emit(const Diag *diag)
@@ -1049,9 +1359,10 @@ NORETURN void diag_emit(const Diag *diag)
         }
         if (diag_trap_env != nullptr)
         {
-            jmp_buf *env  = diag_trap_env;
-            diag_trap_env = nullptr;
-            diag_trap_out = nullptr;
+            jmp_buf *env       = diag_trap_env;
+            diag_trap_env      = nullptr;
+            diag_trap_out      = nullptr;
+            diag_recover_depth = 0;
             longjmp(*env, 1);
         }
         exit(1);
@@ -1064,9 +1375,10 @@ NORETURN void diag_emit(const Diag *diag)
             diag_fill_capture(diag, diag_trap_out);
         }
 
-        jmp_buf *env  = diag_trap_env;
-        diag_trap_env = nullptr;
-        diag_trap_out = nullptr;
+        jmp_buf *env       = diag_trap_env;
+        diag_trap_env      = nullptr;
+        diag_trap_out      = nullptr;
+        diag_recover_depth = 0;
         longjmp(*env, 1);
     }
 
@@ -1101,11 +1413,13 @@ NORETURN void diag_emit(const Diag *diag)
         reset
     );
 
+    DiagFile   *df          = nullptr;
     const char *active_path = diag_path;
     const char *src         = nullptr;
     const char *src_end     = nullptr;
 
-    bool pri_ok = find_span_source(diag->primary, &active_path, &src, &src_end);
+    bool pri_ok =
+        find_span_source(diag->primary, &df, &active_path, &src, &src_end);
     bool sec_ok = false;
 
     if (pri_ok)
@@ -1115,8 +1429,13 @@ NORETURN void diag_emit(const Diag *diag)
     }
     else if (diag->secondary.len > 0)
     {
-        sec_ok =
-            find_span_source(diag->secondary, &active_path, &src, &src_end);
+        sec_ok = find_span_source(
+            diag->secondary,
+            &df,
+            &active_path,
+            &src,
+            &src_end
+        );
     }
 
     if (!pri_ok && !sec_ok)
@@ -1132,11 +1451,12 @@ NORETURN void diag_emit(const Diag *diag)
 
     Span active_pri = pri_ok ? diag->primary : diag->secondary;
 
-    const char *pri_ls   = nullptr;
-    const char *pri_le   = nullptr;
-    u32         pri_line = locate_line(src, active_pri.loc, &pri_ls, &pri_le);
-    u32         pri_col  = 0;
-    u32         pri_len  = 1;
+    const char *pri_ls = nullptr;
+    const char *pri_le = nullptr;
+    u32         pri_line =
+        locate_line_in_file(df, src, active_pri.loc, &pri_ls, &pri_le);
+    u32 pri_col = 0;
+    u32 pri_len = 1;
     span_vis_range(active_pri, pri_ls, pri_le, &pri_col, &pri_len);
 
     const char *sec_ls   = nullptr;
@@ -1147,11 +1467,12 @@ NORETURN void diag_emit(const Diag *diag)
 
     if (sec_ok)
     {
-        sec_line = locate_line(src, diag->secondary.loc, &sec_ls, &sec_le);
+        sec_line =
+            locate_line_in_file(df, src, diag->secondary.loc, &sec_ls, &sec_le);
         span_vis_range(diag->secondary, sec_ls, sec_le, &sec_col, &sec_len);
     }
 
-    u32 total_lines = count_total_lines(src);
+    u32 total_lines = count_total_lines(df, src);
     u32 first_line  = (sec_ok && sec_line < pri_line) ? sec_line : pri_line;
     u32 last_line   = (sec_ok && sec_line > pri_line) ? sec_line : pri_line;
 
@@ -1162,9 +1483,10 @@ NORETURN void diag_emit(const Diag *diag)
     if (diag->fix_line == 0 && diag->fix_span.len > 0 &&
         has_valid_span(diag->fix_span, src, src_end))
     {
-        const char *fls  = nullptr;
-        const char *fle  = nullptr;
-        default_fix_line = locate_line(src, diag->fix_span.loc, &fls, &fle);
+        const char *fls = nullptr;
+        const char *fle = nullptr;
+        default_fix_line =
+            locate_line_in_file(df, src, diag->fix_span.loc, &fls, &fle);
     }
 
     u32 max_line = ctx_end;
@@ -1211,7 +1533,7 @@ NORETURN void diag_emit(const Diag *diag)
 
         const char *ls = nullptr;
         const char *le = nullptr;
-        if (!find_line_bounds(src, ln, &ls, &le))
+        if (!find_line_bounds(df, src, ln, &ls, &le))
         {
             continue;
         }
