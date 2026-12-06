@@ -11,6 +11,8 @@ import .types;
 import .ast;
 import .parser;
 import .sema;
+import .codegen;
+import .cli;
 
 /// Version string reported by the self-hosted Tinoc compiler.
 pub const TINOC_P2_VERSION: str = "0.2.0-p2";
@@ -284,17 +286,34 @@ proc run_sema_selftest(): diag.DiagErr!void {
     io.println("tinoc-p2 sema selftest: ok");
 }
 
+/// Runs an internal C23 codegen self-test verifying end-to-end
+/// lex -> parse -> sema -> C23 emission.
+proc run_codegen_selftest(): diag.DiagErr!void {
+    mut arena: mem.Arena = mem.arena_create(mem.mb(4));
+    defer mem.arena_destroy(&mut arena);
+
+    mut eng: diag.DiagEngine = diag.diag_engine_init();
+    eng.collecting = true;
+    let tp: *mut types.TypePool = types.type_pool_create(&mut arena);
+
+    let src: str = "struct Vec2 { x: i32; y: i32; }\nproc add(v: Vec2): i32 {\n    return v.x + v.y;\n}\nproc main(): i32 {\n    let v: Vec2 = .{ .x = 20, .y = 22 };\n    return add(v);\n}\n";
+    let fid: u32 = try diag.diag_add_file(&mut eng, "cg_ok.tnc", src);
+    let toks: *mut lexer.Token = lexer.lexme(&mut arena, &mut eng, fid, src);
+    let m: *mut ast.Module = parser.parse_module(&mut arena, &mut eng, 1, fid, "cg_ok.tnc", "cg_ok", toks);
+    mut prog: sema.Program = sema.sema_analyze_modules(&mut arena, &mut eng, tp, nullptr, m);
+    @assert(eng.error_count == 0);
+
+    let c_out: str = codegen.codegen_emit(&mut arena, &mut prog);
+    @assert(c_out.len > 100);
+    io.println("tinoc-p2 codegen selftest: ok");
+}
+
 /// Compiler CLI entry point.
 proc main(argc: c_int, argv: [*]c_str): c_int {
     let args: os.Args = os.args_init(argc, argv);
 
     if args.count >= 2 {
         let cmd: str = os.args_get(&args, 1);
-        if cmd == "version" or cmd == "--version" or cmd == "-V" {
-            io.print("tinoc ");
-            io.println(TINOC_P2_VERSION);
-            return 0;
-        }
         if cmd == "--diag-selftest" {
             run_diag_selftest() catch -> e {
                 io.eprint("selftest failed: ");
@@ -335,10 +354,15 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
             };
             return 0;
         }
+        if cmd == "--codegen-selftest" {
+            run_codegen_selftest() catch -> e {
+                io.eprint("codegen selftest failed: ");
+                io.eprintln(@error_name(e));
+                return 1;
+            };
+            return 0;
+        }
     }
 
-    io.print("tinoc ");
-    io.print(TINOC_P2_VERSION);
-    io.println(" (self-hosted bootstrap)");
-    return 0;
+    return cli.tinoc_cli_main(argc, argv);
 }

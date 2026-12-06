@@ -1,0 +1,961 @@
+//
+// tinoc-p2: CLI parser, recursive module loader, FNV-1a build cache,
+// C23 backend runner, and subcommand dispatcher.
+//
+
+import std.fs;
+import std.io;
+import std.map;
+import std.mem;
+import std.os;
+import std.string;
+import std.term;
+import .diag;
+import .lexer;
+import .types;
+import .ast;
+import .parser;
+import .sema;
+import .codegen;
+
+/// Version string reported by `tinoc-p2`.
+pub const TINOC_VERSION: str = "0.2.0-p2";
+
+/// Top-level CLI subcommand.
+pub enum CliCmd {
+    Help,
+    Version,
+    Build,
+    Run,
+    Check,
+    Emit,
+    Clean,
+}
+
+/// Optimization profile for the C23 backend.
+pub enum BuildProfile {
+    Debug,
+    Release,
+    Fast,
+}
+
+/// Parsed CLI invocation plan.
+pub struct BuildPlan {
+    pub cmd: CliCmd;
+    pub profile: BuildProfile;
+    pub input_path: str;
+    pub out_path: str;
+    pub eval_code: str;
+    pub std_path: str;
+    pub cc: str;
+    pub keep_c: bool;
+    pub no_cache: bool;
+    pub verbose: bool;
+    pub quiet: bool;
+    pub run_start: usize;
+}
+
+struct StageTimes {
+    lex_ms: f64;
+    parse_ms: f64;
+    sema_ms: f64;
+    codegen_ms: f64;
+    cc_ms: f64;
+    cache_hit: bool;
+}
+
+struct ModuleLoader {
+    arena: *mut mem.Arena;
+    eng: *mut diag.DiagEngine;
+    project_root: str;
+    std_path: str;
+    by_canon: map.StrMap;
+    state: map.StrMap;
+    next_id: u32;
+    head: *mut ast.Module;
+    tail: *mut ast.Module;
+    times: *mut StageTimes;
+}
+
+// ----------------------------------------------------------------------------
+// Hashing & Formatting Helpers
+// ----------------------------------------------------------------------------
+
+proc fnv1a_init(): u64 {
+    return 14695981039346656037;
+}
+
+proc fnv1a_str(h_in: u64, s: str): u64 {
+    mut h: u64 = h_in;
+    for s -> b {
+        h = h ^ @cast(u64, b);
+        h = h * 1099511628211;
+    }
+    return h;
+}
+
+proc u64_to_hex16(arena: &mut mem.Arena, v: u64): str {
+    let digits: str = "0123456789abcdef";
+    let buf: []mut u8 = mem.arena_alloc_bytes_uninit(arena, 16);
+    for 0..16 -> i {
+        let shift: u64 = @cast(u64, (15 - i) * 4);
+        let nib: usize = @cast(usize, (v >> shift) & 15);
+        buf[i] = digits[nib];
+    }
+    return @cast(str, buf);
+}
+
+proc profile_name(prof: BuildProfile): str {
+    switch prof {
+        .Debug => return "debug";
+        .Release => return "release";
+        .Fast => return "fast";
+        else => return "debug";
+    }
+}
+
+proc build_err(eng: &mut diag.DiagEngine, arena: &mut mem.Arena, title: str, note: str, help: str): void {
+    let d: diag.Diag = .{
+        .stage = .Build,
+        .title = title,
+        .note = note,
+        .help = help,
+    };
+    let d_ref: &diag.Diag .= d;
+    diag.diag_report(eng, arena, d_ref);
+}
+
+proc ensure_parent_dir(arena: &mut mem.Arena, filepath: str): void {
+    let dir: str = fs.path_dir(filepath);
+    if dir == "." or dir == "/" or dir.len == 0 {
+        return;
+    }
+    let dir_c: c_str = string.to_cstr(arena, dir);
+    fs.mkdir_p(dir_c) catch -> _ {};
+}
+
+// ----------------------------------------------------------------------------
+// Help & Build UI
+// ----------------------------------------------------------------------------
+
+proc print_help(): void {
+    let c: bool = term.has_color(io.STDERR_FD);
+    let bold: str = term.code(c, term.BOLD);
+    let cyan: str = term.code(c, term.CYAN);
+    let yellow: str = term.code(c, term.YELLOW);
+    let dim: str = term.code(c, term.DIM);
+    let reset: str = term.code(c, term.RESET);
+
+    io.eprint(bold);
+    io.eprint(cyan);
+    io.eprint("tinoc ");
+    io.eprint(reset);
+    io.eprint(dim);
+    io.eprint(TINOC_VERSION);
+    io.eprintln(" — self-hosted C23 compiler");
+    io.eprint(reset);
+    io.eprint("  ");
+    io.eprint(dim);
+    io.eprint("╭─[ ");
+    io.eprint(reset);
+    io.eprint(bold);
+    io.eprint("usage");
+    io.eprint(reset);
+    io.eprint(dim);
+    io.eprintln(" ]");
+    io.eprint(reset);
+    io.eprintln("  ├─ tinoc build   [file.tnc] [flags]      compile to native binary");
+    io.eprintln("  ├─ tinoc run     [file.tnc] [-- args]    build (cached) and execute");
+    io.eprintln("  ├─ tinoc check   [file.tnc]              lex, parse, and type-check only");
+    io.eprintln("  ├─ tinoc emit    [file.tnc] [-o out.c]   emit C23 source");
+    io.eprintln("  ├─ tinoc clean                           remove .tinoc/ cache");
+    io.eprintln("  ╰─ tinoc -e      \"<code>\"                emit inline snippet");
+    io.eprintln("");
+    io.eprint("  ");
+    io.eprint(yellow);
+    io.eprintln("flags: -o <path>, --debug|--release|--fast, -std=<path>, --cc <cc>, --keep-c, --no-cache, -v, -q");
+    io.eprint(reset);
+}
+
+proc print_build_report(
+    stage_tag: str,
+    input_path: str,
+    out_path: str,
+    plan: &BuildPlan,
+    cc: str,
+    times: &StageTimes
+): void {
+    if plan.&.quiet {
+        return;
+    }
+    let c: bool = term.has_color(io.STDERR_FD);
+    let bold: str = term.code(c, term.BOLD);
+    let cyan: str = term.code(c, term.CYAN);
+    let green: str = term.code(c, term.GREEN);
+    let dim: str = term.code(c, term.DIM);
+    let reset: str = term.code(c, term.RESET);
+
+    let front: f64 = times.&.lex_ms + times.&.parse_ms + times.&.sema_ms + times.&.codegen_ms;
+    let total: f64 = front + times.&.cc_ms;
+
+    io.eprint(bold);
+    io.eprint(cyan);
+    io.eprint("tinoc[");
+    io.eprint(stage_tag);
+    io.eprint("]");
+    io.eprint(reset);
+    io.eprint(bold);
+    io.eprint(": ");
+    io.eprint(input_path);
+    io.eprintln(reset);
+
+    if plan.&.cmd == .Check {
+        io.eprint("  ");
+        io.eprint(dim);
+        io.eprint("╰─ ");
+        io.eprint(reset);
+        io.eprint(bold);
+        io.eprint(green);
+        io.eprint("ok  ");
+        io.eprint(reset);
+        io.eprint_f64(total);
+        io.eprintln(" ms");
+        return;
+    }
+
+    io.eprint("  ");
+    io.eprint(dim);
+    io.eprint("╭─[ ");
+    io.eprint(cyan);
+    io.eprint(profile_name(plan.&.profile));
+    io.eprint(" · ");
+    if times.&.cache_hit {
+        io.eprint("cached");
+    } else {
+        io.eprint(cc);
+    }
+    io.eprint(dim);
+    io.eprintln(" ]");
+    io.eprint(reset);
+
+    io.eprint("  ");
+    io.eprint(dim);
+    io.eprint("├─ ");
+    io.eprint(reset);
+    io.eprint("front  ");
+    io.eprint_f64(front);
+    io.eprintln(" ms");
+
+    if !times.&.cache_hit {
+        io.eprint("  ");
+        io.eprint(dim);
+        io.eprint("├─ ");
+        io.eprint(reset);
+        io.eprint("cc     ");
+        io.eprint_f64(times.&.cc_ms);
+        io.eprint(" ms  ");
+        io.eprintln(out_path);
+    }
+
+    io.eprint("  ");
+    io.eprint(dim);
+    io.eprint("╰─ ");
+    io.eprint(reset);
+    io.eprint(bold);
+    io.eprint(green);
+    io.eprint("ok     ");
+    io.eprint(reset);
+    io.eprint_f64(total);
+    io.eprintln(" ms");
+}
+
+// ----------------------------------------------------------------------------
+// CLI Argument Parser
+// ----------------------------------------------------------------------------
+
+proc parse_cli(args: &os.Args, eng: &mut diag.DiagEngine, arena: &mut mem.Arena): BuildPlan {
+    mut plan: BuildPlan = .{
+        .cmd = .Help,
+        .profile = .Debug,
+    };
+
+    if args.&.count < 2 {
+        return plan;
+    }
+
+    let first: str = os.args_get(args, 1);
+    mut idx: usize = 2;
+    if first == "build" {
+        plan.cmd = .Build;
+    } else if first == "run" {
+        plan.cmd = .Run;
+    } else if first == "check" {
+        plan.cmd = .Check;
+    } else if first == "emit" {
+        plan.cmd = .Emit;
+    } else if first == "clean" {
+        plan.cmd = .Clean;
+    } else if first == "help" or first == "--help" or first == "-h" {
+        plan.cmd = .Help;
+        return plan;
+    } else if first == "version" or first == "--version" or first == "-V" {
+        plan.cmd = .Version;
+        return plan;
+    } else {
+        plan.cmd = .Emit;
+        idx = 1;
+    }
+
+    while idx < args.&.count {
+        let arg: str = os.args_get(args, idx);
+        if arg == "--" {
+            plan.run_start = idx + 1;
+            break;
+        }
+        if arg == "-h" or arg == "--help" {
+            plan.cmd = .Help;
+            return plan;
+        }
+        if arg == "-e" {
+            if idx + 1 >= args.&.count {
+                build_err(eng, arena, "expected source snippet after '-e'", "", "");
+                return plan;
+            }
+            idx += 1;
+            plan.eval_code = os.args_get(args, idx);
+            idx += 1;
+            continue;
+        }
+        if arg == "-o" or arg == "--out" {
+            if idx + 1 >= args.&.count {
+                build_err(eng, arena, "expected output path after '-o'", "", "");
+                return plan;
+            }
+            idx += 1;
+            plan.out_path = os.args_get(args, idx);
+            idx += 1;
+            continue;
+        }
+        if arg.len > 5 and arg[0..5] == "-std=" {
+            plan.std_path = arg[5..arg.len];
+            idx += 1;
+            continue;
+        }
+        if arg.len > 6 and arg[0..6] == "--std=" {
+            plan.std_path = arg[6..arg.len];
+            idx += 1;
+            continue;
+        }
+        if arg == "-std" or arg == "--std" {
+            if idx + 1 >= args.&.count {
+                build_err(eng, arena, "expected std library path after '-std'", "", "");
+                return plan;
+            }
+            idx += 1;
+            plan.std_path = os.args_get(args, idx);
+            idx += 1;
+            continue;
+        }
+        if arg == "--cc" {
+            if idx + 1 >= args.&.count {
+                build_err(eng, arena, "expected compiler name after '--cc'", "", "");
+                return plan;
+            }
+            idx += 1;
+            plan.cc = os.args_get(args, idx);
+            idx += 1;
+            continue;
+        }
+        if arg == "--debug" {
+            plan.profile = .Debug;
+            idx += 1;
+            continue;
+        }
+        if arg == "--release" {
+            plan.profile = .Release;
+            idx += 1;
+            continue;
+        }
+        if arg == "--fast" {
+            plan.profile = .Fast;
+            idx += 1;
+            continue;
+        }
+        if arg == "--keep-c" {
+            plan.keep_c = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "--no-cache" {
+            plan.no_cache = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "-v" or arg == "--verbose" {
+            plan.verbose = true;
+            idx += 1;
+            continue;
+        }
+        if arg == "-q" or arg == "--quiet" {
+            plan.quiet = true;
+            idx += 1;
+            continue;
+        }
+        if arg.len > 0 and arg[0] == 45 {
+            // '-'
+            build_err(eng, arena, "unknown flag", arg, "run 'tinoc help' to see available flags");
+            return plan;
+        }
+        if plan.input_path.len == 0 {
+            plan.input_path = arg;
+        } else {
+            build_err(eng, arena, "unexpected extra argument", arg, "only one entry file can be passed");
+            return plan;
+        }
+        idx += 1;
+    }
+
+    return plan;
+}
+
+// ----------------------------------------------------------------------------
+// Path & Module Loader
+// ----------------------------------------------------------------------------
+
+proc resolve_std_path(arena: &mut mem.Arena, plan: &BuildPlan): str {
+    if plan.&.std_path.len > 0 {
+        return plan.&.std_path;
+    }
+    let env_std: str = os.getenv("TINOC_STD") catch "";
+    if env_std.len > 0 {
+        return env_std;
+    }
+    let home: str = os.getenv("HOME") catch "";
+    if home.len > 0 {
+        let cand: str = fs.path_join(arena, home, ".tinoc/std");
+        if fs.dir_exists(string.to_cstr(arena, cand)) {
+            return cand;
+        }
+    }
+    return "";
+}
+
+proc resolve_cc(plan: &BuildPlan): str {
+    if plan.&.cc.len > 0 {
+        return plan.&.cc;
+    }
+    let env_cc: str = os.getenv("CC") catch "";
+    if env_cc.len > 0 {
+        return env_cc;
+    }
+    return "clang";
+}
+
+proc resolve_input_path(plan: &BuildPlan, eng: &mut diag.DiagEngine, arena: &mut mem.Arena): str {
+    if plan.&.input_path.len > 0 {
+        return plan.&.input_path;
+    }
+    if fs.file_exists("src/main.tnc") {
+        return "src/main.tnc";
+    }
+    if fs.file_exists("main.tnc") {
+        return "main.tnc";
+    }
+    build_err(
+        eng,
+        arena,
+        "no input file specified and no entry file found",
+        "checked 'src/main.tnc' and 'main.tnc'",
+        "pass a file explicitly (e.g. 'tinoc build app.tnc')"
+    );
+    return "";
+}
+
+proc try_module_candidates(arena: &mut mem.Arena, base_no_ext: str): str {
+    mut sb1: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    string.sb_push_str(&mut sb1, base_no_ext);
+    string.sb_push_str(&mut sb1, ".tnc");
+    let c1: str = string.sb_as_str(&sb1);
+    if fs.file_exists(string.to_cstr(arena, c1)) {
+        return c1;
+    }
+
+    mut sb2: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    string.sb_push_str(&mut sb2, base_no_ext);
+    string.sb_push_str(&mut sb2, "/mod.tnc");
+    let c2: str = string.sb_as_str(&sb2);
+    if fs.file_exists(string.to_cstr(arena, c2)) {
+        return c2;
+    }
+    return c1;
+}
+
+proc push_dotted_as_slash(sb: &mut string.StrBuilder, dotted: str): void {
+    for dotted -> b {
+        if b == 46 {
+            // '.'
+            string.sb_push_byte(sb, 47); // '/'
+        } else {
+            string.sb_push_byte(sb, b);
+        }
+    }
+}
+
+proc resolve_import_target(
+    ldr: &mut ModuleLoader,
+    cur_dir: str,
+    importer_pkg: u32,
+    im: *mut ast.ImportDecl,
+    out_pkg: &mut u32
+): str {
+    let arena: &mut mem.Arena .= ldr.&.arena.*;
+
+    // 1. Standard library import (`std` or `std.xxx`)
+    if im.*.is_std {
+        if ldr.&.std_path.len == 0 {
+            let d: diag.Diag = .{
+                .stage = .Build,
+                .primary = im.*.span,
+                .primary_msg = "standard library path not configured for 'std' import",
+                .help = "pass '-std=<path>' or set TINOC_STD",
+            };
+            let d_ref: &diag.Diag .= d;
+            diag.diag_report(&mut ldr.&.eng.*, arena, d_ref);
+            return "";
+        }
+        out_pkg.& = 1; // PKG_STD
+        if im.*.path == "std" {
+            let c1: str = fs.path_join(arena, ldr.&.std_path, "mod.tnc");
+            if fs.file_exists(string.to_cstr(arena, c1)) {
+                return c1;
+            }
+            return fs.path_join(arena, ldr.&.std_path, "std.tnc");
+        }
+        mut sb: string.StrBuilder = string.sb_init(ldr.&.arena);
+        string.sb_push_str(&mut sb, ldr.&.std_path);
+        string.sb_push_byte(&mut sb, 47);
+        push_dotted_as_slash(&mut sb, im.*.path[4..im.*.path.len]);
+        return try_module_candidates(arena, string.sb_as_str(&sb));
+    }
+
+    // 2. Relative import (`.foo`, `..foo`)
+    if im.*.is_rel {
+        out_pkg.& = importer_pkg;
+        mut sb: string.StrBuilder = string.sb_init(ldr.&.arena);
+        string.sb_push_str(&mut sb, cur_dir);
+        string.sb_push_byte(&mut sb, 47);
+        for 1..im.*.rel_dots -> _ {
+            string.sb_push_str(&mut sb, "../");
+        }
+        push_dotted_as_slash(&mut sb, im.*.path);
+        return try_module_candidates(arena, string.sb_as_str(&sb));
+    }
+
+    // 3. Project-root import
+    out_pkg.& = 0; // PKG_USER
+    mut sb: string.StrBuilder = string.sb_init(ldr.&.arena);
+    string.sb_push_str(&mut sb, ldr.&.project_root);
+    string.sb_push_byte(&mut sb, 47);
+    push_dotted_as_slash(&mut sb, im.*.path);
+    return try_module_candidates(arena, string.sb_as_str(&sb));
+}
+
+proc load_module_recursive(
+    ldr: &mut ModuleLoader,
+    path: str,
+    inline_src: str,
+    has_inline: bool,
+    pkg_id: u32,
+    imp_span: diag.Span
+): *mut ast.Module {
+    let arena: &mut mem.Arena .= ldr.&.arena.*;
+    let eng: &mut diag.DiagEngine .= ldr.&.eng.*;
+
+    mut canon: str = path;
+    if !has_inline {
+        let rp: str = os.realpath_str(arena, string.to_cstr(arena, path)) catch path;
+        canon = rp;
+    }
+
+    let st_val: usize = @cast(usize, map.strmap_get_ptr(&ldr.&.state, canon));
+    if st_val == 2 {
+        return @cast(*mut ast.Module, map.strmap_get_ptr(&ldr.&.by_canon, canon));
+    }
+    if st_val == 1 {
+        let d: diag.Diag = .{
+            .stage = .Build,
+            .primary = imp_span,
+            .primary_msg = "cyclic module import detected",
+        };
+        let d_ref: &diag.Diag .= d;
+        diag.diag_report(eng, arena, d_ref);
+        return nullptr;
+    }
+
+    mut src_text: str = inline_src;
+    if !has_inline {
+        src_text = fs.read_file(arena, string.to_cstr(arena, canon)) catch -> _ {
+            build_err(eng, arena, "cannot open source file", canon, "");
+            return nullptr;
+        };
+    }
+
+    let fid: u32 = diag.diag_add_file(eng, canon, src_text) catch 0;
+    ldr.&.next_id += 1;
+    let mod_id: u32 = ldr.&.next_id;
+
+    let t0: f64 = os.now_ms();
+    let toks: *mut lexer.Token = lexer.lexme(arena, eng, fid, src_text);
+    let t1: f64 = os.now_ms();
+    let mod_n: *mut ast.Module = parser.parse_module(arena, eng, mod_id, fid, canon, fs.path_stem(canon), toks);
+    let t2: f64 = os.now_ms();
+
+    mod_n.*.pkg_id = pkg_id;
+    ldr.&.times.*.lex_ms += t1 - t0;
+    ldr.&.times.*.parse_ms += t2 - t1;
+
+    map.strmap_put_ptr(&mut ldr.&.by_canon, canon, @cast(*mut void, mod_n));
+    map.strmap_put_ptr(&mut ldr.&.state, canon, @cast(*mut void, @cast(usize, 1)));
+
+    let cur_dir: str = fs.path_dir(canon);
+    mut im: *mut ast.ImportDecl = mod_n.*.imports;
+    while im != nullptr {
+        mut child_pkg: u32 = 0;
+        let child_path: str = resolve_import_target(ldr, cur_dir, pkg_id, im, &mut child_pkg);
+        if child_path.len > 0 {
+            let child_mod: *mut ast.Module = load_module_recursive(ldr, child_path, "", false, child_pkg, im.*.span);
+            if child_mod != nullptr {
+                im.*.target_mod_id = child_mod.*.mod_id;
+            }
+        }
+        im = im.*.next;
+    }
+
+    map.strmap_put_ptr(&mut ldr.&.state, canon, @cast(*mut void, @cast(usize, 2)));
+
+    // Append in post-order (dependencies before dependents)
+    mod_n.*.next = nullptr;
+    if ldr.&.tail == nullptr {
+        ldr.&.head = mod_n;
+        ldr.&.tail = mod_n;
+    } else {
+        ldr.&.tail.*.next = mod_n;
+        ldr.&.tail = mod_n;
+    }
+    return mod_n;
+}
+
+// ----------------------------------------------------------------------------
+// Native Build & Cache
+// ----------------------------------------------------------------------------
+
+proc build_native_binary(
+    arena: &mut mem.Arena,
+    eng: &mut diag.DiagEngine,
+    plan: &BuildPlan,
+    input_path: str,
+    c_src: str,
+    link_libs: *mut ast.LinkLib,
+    times: &mut StageTimes
+): str {
+    let stem: str = fs.path_stem(input_path);
+    let cc: str = resolve_cc(plan);
+
+    mut out_path: str = plan.&.out_path;
+    if out_path.len == 0 {
+        if plan.&.cmd == .Run {
+            out_path = fs.path_join(arena, ".tinoc/bin", stem);
+        } else {
+            out_path = fs.path_join(arena, ".", stem);
+        }
+    }
+
+    mut h: u64 = fnv1a_init();
+    h = fnv1a_str(h, c_src);
+    h = fnv1a_str(h, cc);
+    h = fnv1a_str(h, profile_name(plan.&.profile));
+    h = fnv1a_str(h, out_path);
+    mut ll: *mut ast.LinkLib = link_libs;
+    while ll != nullptr {
+        h = fnv1a_str(h, ll.*.name);
+        h = fnv1a_str(h, ";");
+        ll = ll.*.next;
+    }
+
+    let hex: str = u64_to_hex16(arena, h);
+    let path_hex: str = u64_to_hex16(arena, fnv1a_str(fnv1a_init(), out_path));
+
+    mut gb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    string.sb_push_str(&mut gb, ".tinoc/gen/");
+    string.sb_push_str(&mut gb, stem);
+    string.sb_push_str(&mut gb, "_");
+    string.sb_push_str(&mut gb, path_hex[0..8]);
+    string.sb_push_str(&mut gb, ".c");
+    let gen_c_path: str = string.sb_as_str(&gb);
+
+    mut hb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    string.sb_push_str(&mut hb, ".tinoc/cache/");
+    string.sb_push_str(&mut hb, stem);
+    string.sb_push_str(&mut hb, "_");
+    string.sb_push_str(&mut hb, path_hex[0..8]);
+    string.sb_push_str(&mut hb, ".hash");
+    let hash_path: str = string.sb_as_str(&hb);
+
+    if plan.&.keep_c {
+        mut kb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+        string.sb_push_str(&mut kb, out_path);
+        string.sb_push_str(&mut kb, ".c");
+        let keep_path: str = string.sb_as_str(&kb);
+        ensure_parent_dir(arena, keep_path);
+        fs.write_file(string.to_cstr(arena, keep_path), c_src) catch -> _ {};
+    }
+
+    if !plan.&.no_cache and fs.file_exists(string.to_cstr(arena, out_path)) and fs.file_exists(string.to_cstr(arena, hash_path)) {
+        let stored: str = fs.read_file(arena, string.to_cstr(arena, hash_path)) catch "";
+        if stored == hex {
+            times.&.cache_hit = true;
+            times.&.cc_ms = 0.0;
+            return out_path;
+        }
+    }
+
+    ensure_parent_dir(arena, gen_c_path);
+    fs.write_file(string.to_cstr(arena, gen_c_path), c_src) catch -> _ {
+        build_err(eng, arena, "failed to write generated C23 file", gen_c_path, "");
+        return "";
+    };
+    ensure_parent_dir(arena, out_path);
+
+    mut argv_buf: [64]c_str = .{};
+    mut ac: usize = 0;
+    argv_buf[ac] = string.to_cstr(arena, cc);
+    ac += 1;
+    argv_buf[ac] = "-std=c23";
+    ac += 1;
+    argv_buf[ac] = "-Wall";
+    ac += 1;
+    argv_buf[ac] = "-Wextra";
+    ac += 1;
+    argv_buf[ac] = "-Wno-unused-variable";
+    ac += 1;
+    argv_buf[ac] = "-Wno-unused-const-variable";
+    ac += 1;
+    argv_buf[ac] = "-Wno-unused-but-set-variable";
+    ac += 1;
+    argv_buf[ac] = "-Wno-pointer-sign";
+    ac += 1;
+    argv_buf[ac] = "-Wno-parentheses-equality";
+    ac += 1;
+
+    switch plan.&.profile {
+        .Debug => {
+            argv_buf[ac] = "-O0";
+            ac += 1;
+            argv_buf[ac] = "-g";
+            ac += 1;
+        }
+        .Release => {
+            argv_buf[ac] = "-O2";
+            ac += 1;
+            argv_buf[ac] = "-DNDEBUG";
+            ac += 1;
+        }
+        .Fast => {
+            argv_buf[ac] = "-O3";
+            ac += 1;
+            argv_buf[ac] = "-DNDEBUG";
+            ac += 1;
+        } else => {}
+    }
+
+    mut ib: string.StrBuilder = string.sb_init(&raw mut arena.&);
+    string.sb_push_str(&mut ib, "-I");
+    string.sb_push_str(&mut ib, fs.path_dir(input_path));
+    argv_buf[ac] = string.to_cstr(arena, string.sb_as_str(&ib));
+    ac += 1;
+
+    argv_buf[ac] = string.to_cstr(arena, gen_c_path);
+    ac += 1;
+
+    // Deduplicate and append #link libraries
+    mut seen_libs: map.StrMap = map.strmap_init(&raw mut arena.&);
+    ll = link_libs;
+    while ll != nullptr and ac + 3 < 64 {
+        if ll.*.name.len > 0 and map.strmap_get_ptr(&seen_libs, ll.*.name) == nullptr {
+            map.strmap_put_ptr(&mut seen_libs, ll.*.name, @cast(*mut void, @cast(usize, 1)));
+            mut lb: string.StrBuilder = string.sb_init(&raw mut arena.&);
+            string.sb_push_str(&mut lb, "-l");
+            string.sb_push_str(&mut lb, ll.*.name);
+            argv_buf[ac] = string.to_cstr(arena, string.sb_as_str(&lb));
+            ac += 1;
+        }
+        ll = ll.*.next;
+    }
+
+    argv_buf[ac] = "-o";
+    ac += 1;
+    argv_buf[ac] = string.to_cstr(arena, out_path);
+    ac += 1;
+    argv_buf[ac] = nullptr;
+
+    let t0: f64 = os.now_ms();
+    let cc_code: i32 = os.run_process(argv_buf.ptr) catch -> _ {
+        build_err(eng, arena, "failed to invoke C23 compiler", cc, "set --cc <compiler> or $CC");
+        return "";
+    };
+    times.&.cc_ms = os.now_ms() - t0;
+
+    if cc_code != 0 {
+        build_err(eng, arena, "C23 backend compilation failed", gen_c_path, "inspect generated C23 source");
+        return "";
+    }
+
+    ensure_parent_dir(arena, hash_path);
+    fs.write_file(string.to_cstr(arena, hash_path), hex) catch -> _ {};
+    return out_path;
+}
+
+// ----------------------------------------------------------------------------
+// Main CLI Entry Point
+// ----------------------------------------------------------------------------
+
+/// Runs the self-hosted `tinoc-p2` CLI and returns the process exit status.
+pub proc tinoc_cli_main(argc: c_int, argv: [*]c_str): c_int {
+    let args: os.Args = os.args_init(argc, argv);
+    mut arena: mem.Arena = mem.arena_create(mem.mb(64));
+    defer mem.arena_destroy(&mut arena);
+
+    mut eng: diag.DiagEngine = diag.diag_engine_init();
+    let plan: BuildPlan = parse_cli(&args, &mut eng, &mut arena);
+    if eng.error_count > 0 {
+        return 1;
+    }
+
+    if plan.cmd == .Help {
+        print_help();
+        if argc < 2 {
+            return 1;
+        }
+        return 0;
+    }
+
+    if plan.cmd == .Version {
+        io.print("tinoc ");
+        io.println(TINOC_VERSION);
+        return 0;
+    }
+
+    if plan.cmd == .Clean {
+        let is_home: bool = fs.dir_exists(".tinoc/std") or fs.file_exists(".tinoc/bin/tinoc");
+        if is_home {
+            fs.remove_tree(&mut arena, ".tinoc/gen") catch -> _ {};
+            fs.remove_tree(&mut arena, ".tinoc/cache") catch -> _ {};
+        } else {
+            fs.remove_tree(&mut arena, ".tinoc") catch -> _ {
+                build_err(&mut eng, &mut arena, "failed to remove '.tinoc' cache directory", "", "");
+                return 1;
+            };
+        }
+        if !plan.quiet {
+            io.eprintln("tinoc[CLEAN]: ok");
+        }
+        return 0;
+    }
+
+    mut input_path: str = "<eval>";
+    mut has_inline: bool = plan.eval_code.len > 0;
+    if !has_inline {
+        input_path = resolve_input_path(&plan, &mut eng, &mut arena);
+        if eng.error_count > 0 {
+            return 1;
+        }
+    }
+
+    mut times: StageTimes = .{};
+    mut ldr: ModuleLoader = .{
+        .arena = &raw mut arena,
+        .eng = &raw mut eng,
+        .project_root = fs.path_dir(input_path),
+        .std_path = resolve_std_path(&mut arena, &plan),
+        .by_canon = map.strmap_init(&raw mut arena),
+        .state = map.strmap_init(&raw mut arena),
+        .times = &raw mut times,
+    };
+
+    let _entry: *mut ast.Module = load_module_recursive(
+        &mut ldr,
+        input_path,
+        plan.eval_code,
+        has_inline,
+        0,
+        diag.span_none()
+    );
+    if eng.error_count > 0 or ldr.head == nullptr {
+        return 1;
+    }
+
+    let tp: *mut types.TypePool = types.type_pool_create(&mut arena);
+    let t_sema0: f64 = os.now_ms();
+    mut prog: sema.Program = sema.sema_analyze_modules(&mut arena, &mut eng, tp, nullptr, ldr.head);
+    times.sema_ms = os.now_ms() - t_sema0;
+    if eng.error_count > 0 {
+        return 1;
+    }
+
+    if plan.cmd == .Check {
+        print_build_report("CHECK", input_path, "", &plan, "", &times);
+        return 0;
+    }
+
+    let t_cg0: f64 = os.now_ms();
+    let c_src: str = codegen.codegen_emit(&mut arena, &mut prog);
+    times.codegen_ms = os.now_ms() - t_cg0;
+
+    if plan.cmd == .Emit {
+        if plan.out_path.len > 0 {
+            ensure_parent_dir(&mut arena, plan.out_path);
+            fs.write_file(string.to_cstr(&mut arena, plan.out_path), c_src) catch -> _ {
+                build_err(&mut eng, &mut arena, "failed to write output file", plan.out_path, "");
+                return 1;
+            };
+        } else {
+            io.print(c_src);
+        }
+        return 0;
+    }
+
+    let bin_path: str = build_native_binary(&mut arena, &mut eng, &plan, input_path, c_src, prog.link_libs, &mut times);
+    if eng.error_count > 0 or bin_path.len == 0 {
+        return 1;
+    }
+
+    let cc: str = resolve_cc(&plan);
+    if plan.cmd == .Build {
+        print_build_report("BUILD", input_path, bin_path, &plan, cc, &times);
+        return 0;
+    }
+
+    // CMD_RUN
+    if !plan.quiet and (!times.cache_hit or plan.verbose) {
+        print_build_report("RUN", input_path, bin_path, &plan, cc, &times);
+    }
+
+    mut run_argv: [64]c_str = .{};
+    run_argv[0] = string.to_cstr(&mut arena, bin_path);
+    mut rc: usize = 1;
+    if plan.run_start > 0 {
+        mut i: usize = plan.run_start;
+        while i < args.count and rc + 1 < 64 {
+            run_argv[rc] = os.args_get_cstr(&args, i);
+            rc += 1;
+            i += 1;
+        }
+    }
+    run_argv[rc] = nullptr;
+
+    let code: i32 = os.run_process(run_argv.ptr) catch -> _ {
+        build_err(&mut eng, &mut arena, "failed to execute compiled binary", bin_path, "");
+        return 1;
+    };
+    return @cast(c_int, code);
+}

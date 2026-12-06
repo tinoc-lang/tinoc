@@ -1115,7 +1115,14 @@ proc analyze_expr_expected(
                     return node.*.ty;
                 }
                 if node.*.name == "ptr" {
-                    node.*.ty = types.ty_ptr(ctx.&.tp, obj_ty.*.base, obj_ty.*.is_mut);
+                    mut ptr_mut: bool = obj_ty.*.is_mut;
+                    if types.ty_is_array(obj_ty) and node.*.lhs.*.kind == .Ident {
+                        let sym: *mut Symbol = scope_lookup(sc, node.*.lhs.*.name);
+                        if sym != nullptr {
+                            ptr_mut = sym.*.is_mut;
+                        }
+                    }
+                    node.*.ty = types.ty_ptr(ctx.&.tp, obj_ty.*.base, ptr_mut);
                     return node.*.ty;
                 }
                 sema_err(ctx, .Type, node.*.span, "unknown field on array/slice");
@@ -1356,11 +1363,15 @@ proc analyze_stmt(ctx: &mut SemaCtx, sc: *mut Scope, node: *mut ast.Node): void 
                 ty = resolve_type_expr(ctx, node.*.type_expr, false);
             }
             if node.*.lhs != nullptr {
-                let init_ty: *mut types.Type = analyze_expr_expected(ctx, sc, node.*.lhs, ty);
+                mut exp_ty: *mut types.Type = ty;
+                if node.*.is_ref_sugar and ty != nullptr and (types.ty_is_ref(ty) or types.ty_is_ptr(ty)) {
+                    exp_ty = ty.*.base;
+                }
+                let init_ty: *mut types.Type = analyze_expr_expected(ctx, sc, node.*.lhs, exp_ty);
                 if ty == nullptr {
                     ty = init_ty;
                 } else {
-                    check_init_type(ctx, node.*.lhs.*.span, ty, node.*.lhs, "type mismatch in variable initializer");
+                    check_init_type(ctx, node.*.lhs.*.span, exp_ty, node.*.lhs, "type mismatch in variable initializer");
                 }
             }
             if ty == nullptr {
@@ -1966,17 +1977,35 @@ pub proc sema_analyze_modules(
         mi = mi.*.next;
     }
 
-    // Pass 0d: topological sort & layout of all structs
+    // Pass 0d: snapshot & topological sort of all structs
+    mut total_st: usize = 0;
     mi = ctx.mods_head;
     while mi != nullptr {
         mut sd: *mut ast.StructDecl = mi.*.mod_node.*.structs;
         while sd != nullptr {
-            let next_sd: *mut ast.StructDecl = sd.*.next;
-            let raw: *mut void = map.strmap_get_ptr(&mi.*.types_map, sd.*.name);
-            topo_sort_struct(&mut ctx, @cast(*mut TypeEntry, raw), sd.*.span);
-            sd = next_sd;
+            total_st += 1;
+            sd = sd.*.next;
         }
         mi = mi.*.next;
+    }
+    if total_st > 0 {
+        let buf: *mut void = mem.arena_alloc_aligned(arena, total_st * @size_of(*mut TypeEntry), @align_of(*mut TypeEntry));
+        let entries: [*]mut *mut TypeEntry = @cast([*]mut *mut TypeEntry, buf);
+        mut idx: usize = 0;
+        mi = ctx.mods_head;
+        while mi != nullptr {
+            mut sd: *mut ast.StructDecl = mi.*.mod_node.*.structs;
+            while sd != nullptr {
+                let raw: *mut void = map.strmap_get_ptr(&mi.*.types_map, sd.*.name);
+                entries[idx] = @cast(*mut TypeEntry, raw);
+                idx += 1;
+                sd = sd.*.next;
+            }
+            mi = mi.*.next;
+        }
+        for 0..total_st -> i {
+            topo_sort_struct(&mut ctx, entries[i], entries[i].*.span);
+        }
     }
 
     // Pass 1: resolve globals in topological order

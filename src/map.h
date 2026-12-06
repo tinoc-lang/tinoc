@@ -21,6 +21,21 @@ NODISCARD static inline u64 u64_hash(u64 x)
     return x;
 }
 
+NODISCARD static inline usize map_cap_for_entries(usize expected)
+{
+    usize cap = MAP_INITIAL_CAP;
+    while (cap - (cap >> 2) < expected)
+    {
+        if (cap > USIZE_MAX_VAL / 2)
+        {
+            (void)fprintf(stderr, "Map error: capacity overflow\n");
+            abort();
+        }
+        cap *= 2;
+    }
+    return cap;
+}
+
 // === string-keyed open-addressing map ===
 
 typedef struct
@@ -49,15 +64,8 @@ NODISCARD static inline StrMap strmap_init(Arena *arena)
     };
 }
 
-static inline void strmap_grow(StrMap *map)
+static inline void strmap_grow_to(StrMap *map, usize new_cap)
 {
-    usize new_cap = map->cap == 0 ? MAP_INITIAL_CAP : map->cap * 2;
-    if (map->cap > USIZE_MAX_VAL / 2)
-    {
-        (void)fprintf(stderr, "StrMap error: capacity overflow\n");
-        abort();
-    }
-
     StrMapEntry *new_slots = nullptr;
     if (map->arena != nullptr)
     {
@@ -102,10 +110,51 @@ static inline void strmap_grow(StrMap *map)
     map->cap   = new_cap;
 }
 
+static inline void strmap_grow(StrMap *map)
+{
+    if (map->cap > USIZE_MAX_VAL / 2)
+    {
+        (void)fprintf(stderr, "StrMap error: capacity overflow\n");
+        abort();
+    }
+    usize new_cap = map->cap == 0 ? MAP_INITIAL_CAP : map->cap * 2;
+    strmap_grow_to(map, new_cap);
+}
+
+static inline void strmap_reserve(StrMap *map, usize additional)
+{
+    if (additional == 0)
+    {
+        return;
+    }
+    if (map->len > USIZE_MAX_VAL - additional)
+    {
+        (void)fprintf(stderr, "StrMap error: reserve overflow\n");
+        abort();
+    }
+    usize needed = map->len + additional;
+    if (map->cap > 0 && needed <= map->cap - (map->cap >> 2))
+    {
+        return;
+    }
+    strmap_grow_to(map, map_cap_for_entries(needed));
+}
+
+NODISCARD static inline StrMap
+strmap_init_cap(Arena *arena, usize expected_entries)
+{
+    StrMap map = strmap_init(arena);
+    if (expected_entries > 0)
+    {
+        strmap_reserve(&map, expected_entries);
+    }
+    return map;
+}
+
 // Inserts or updates `key`. Returns true if newly inserted, false if updated.
 static inline bool strmap_put(StrMap *map, Str key, u64 val)
 {
-    if ((map->len + 1) * 4 > map->cap * 3)
+    if (map->cap == 0 || map->len + 1 > map->cap - (map->cap >> 2))
     {
         strmap_grow(map);
     }
@@ -304,15 +353,8 @@ NODISCARD static inline U64Map u64map_init(Arena *arena)
     };
 }
 
-static inline void u64map_grow(U64Map *map)
+static inline void u64map_grow_to(U64Map *map, usize new_cap)
 {
-    usize new_cap = map->cap == 0 ? MAP_INITIAL_CAP : map->cap * 2;
-    if (map->cap > USIZE_MAX_VAL / 2)
-    {
-        (void)fprintf(stderr, "U64Map error: capacity overflow\n");
-        abort();
-    }
-
     U64MapEntry *new_slots = nullptr;
     if (map->arena != nullptr)
     {
@@ -357,9 +399,50 @@ static inline void u64map_grow(U64Map *map)
     map->cap   = new_cap;
 }
 
+static inline void u64map_grow(U64Map *map)
+{
+    if (map->cap > USIZE_MAX_VAL / 2)
+    {
+        (void)fprintf(stderr, "U64Map error: capacity overflow\n");
+        abort();
+    }
+    usize new_cap = map->cap == 0 ? MAP_INITIAL_CAP : map->cap * 2;
+    u64map_grow_to(map, new_cap);
+}
+
+static inline void u64map_reserve(U64Map *map, usize additional)
+{
+    if (additional == 0)
+    {
+        return;
+    }
+    if (map->len > USIZE_MAX_VAL - additional)
+    {
+        (void)fprintf(stderr, "U64Map error: reserve overflow\n");
+        abort();
+    }
+    usize needed = map->len + additional;
+    if (map->cap > 0 && needed <= map->cap - (map->cap >> 2))
+    {
+        return;
+    }
+    u64map_grow_to(map, map_cap_for_entries(needed));
+}
+
+NODISCARD static inline U64Map
+u64map_init_cap(Arena *arena, usize expected_entries)
+{
+    U64Map map = u64map_init(arena);
+    if (expected_entries > 0)
+    {
+        u64map_reserve(&map, expected_entries);
+    }
+    return map;
+}
+
 static inline bool u64map_put(U64Map *map, u64 key, u64 val)
 {
-    if ((map->len + 1) * 4 > map->cap * 3)
+    if (map->cap == 0 || map->len + 1 > map->cap - (map->cap >> 2))
     {
         u64map_grow(map);
     }
@@ -416,6 +499,21 @@ u64map_get(const U64Map *map, u64 key, u64 *out_val)
 NODISCARD static inline bool u64map_has(const U64Map *map, u64 key)
 {
     return u64map_get(map, key, nullptr);
+}
+
+static inline bool u64map_put_ptr(U64Map *map, u64 key, const void *ptr)
+{
+    return u64map_put(map, key, (u64)(uptr)ptr);
+}
+
+NODISCARD static inline void *u64map_get_ptr(const U64Map *map, u64 key)
+{
+    u64 raw = 0;
+    if (!u64map_get(map, key, &raw))
+    {
+        return nullptr;
+    }
+    return (void *)(uptr)raw;
 }
 
 static inline bool u64map_remove(U64Map *map, u64 key)

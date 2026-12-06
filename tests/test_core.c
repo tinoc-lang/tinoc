@@ -118,13 +118,14 @@ static void test_types_and_math(void)
 
 static void test_arena(void)
 {
-    Arena arena = arena_create(kb(64));
-    TEST_ASSERT(arena.cap == kb(64));
-    TEST_ASSERT(arena.offset == 0);
+    Arena arena = arena_create(kb(4));
+    TEST_ASSERT(arena.chunk_size == kb(4));
+    TEST_ASSERT(arena_used(&arena) == 0);
 
     // Typed allocation is zero-initialized and properly aligned
     u64 *nums = arena_push_array(&arena, u64, 4);
     TEST_ASSERT(((uptr)nums % alignof(u64)) == 0);
+    TEST_ASSERT(arena_total_cap(&arena) >= kb(4));
     for (usize i = 0; i < 4; i++)
     {
         TEST_ASSERT(nums[i] == 0);
@@ -132,8 +133,8 @@ static void test_arena(void)
     }
 
     // Reallocating the latest allocation grows in place without moving
-    usize offset_before = arena.offset;
-    u64  *grown         = (u64 *)arena_realloc_aligned(
+    usize used_before = arena_used(&arena);
+    u64  *grown       = (u64 *)arena_realloc_aligned(
         &arena,
         nums,
         4 * sizeof(u64),
@@ -141,7 +142,7 @@ static void test_arena(void)
         alignof(u64)
     );
     TEST_ASSERT(grown == nums);
-    TEST_ASSERT(arena.offset == offset_before + 4 * sizeof(u64));
+    TEST_ASSERT(arena_used(&arena) == used_before + 4 * sizeof(u64));
     TEST_ASSERT(grown[3] == 40);
     TEST_ASSERT(grown[7] == 0);
 
@@ -149,12 +150,21 @@ static void test_arena(void)
     ArenaTemp tmp     = arena_temp_begin(&arena);
     char     *scratch = arena_push_cstr(&arena, STR_LIT("temporary_cstr"));
     TEST_ASSERT(strcmp(scratch, "temporary_cstr") == 0);
-    TEST_ASSERT(arena.offset > tmp.offset);
+    TEST_ASSERT(arena_used(&arena) > tmp.offset);
     arena_temp_end(tmp);
-    TEST_ASSERT(arena.offset == tmp.offset);
+    TEST_ASSERT(arena_used(&arena) == tmp.offset);
+
+    // Multi-chunk growth beyond initial chunk capacity never OOM-aborts
+    byte *big = (byte *)arena_alloc(&arena, kb(16));
+    TEST_ASSERT(big != nullptr && big[0] == 0 && big[kb(16) - 1] == 0);
+    TEST_ASSERT(arena_total_cap(&arena) >= kb(20));
+
+    arena_trim(&arena);
+    TEST_ASSERT(arena_used(&arena) == 0);
+    TEST_ASSERT(arena.first != nullptr && arena.first->next == nullptr);
 
     arena_destroy(&arena);
-    TEST_ASSERT(arena.buf == nullptr);
+    TEST_ASSERT(arena.first == nullptr);
 }
 
 static void test_vec(void)
