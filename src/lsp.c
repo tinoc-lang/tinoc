@@ -768,6 +768,7 @@ typedef struct
     LspIndex index;
     bool     has_index;
     bool     dirty;
+    bool     quarantined;
     double   dirty_since;
     DiagList last_diags;
     char   **last_foreign_uris;
@@ -1113,8 +1114,9 @@ static LspDoc *doc_upsert(LspState *st, Str uri, Str text)
     }
 
     free(doc->text);
-    doc->text     = copy;
-    doc->text_len = text.len;
+    doc->text        = copy;
+    doc->text_len    = text.len;
+    doc->quarantined = false;
     doc_invalidate_lines(doc);
     return doc;
 }
@@ -1197,8 +1199,9 @@ static LspDoc *doc_apply_changes(LspState *st, Str uri, const JsonVal *changes)
         new_buf[new_len] = '\0';
 
         free(doc->text);
-        doc->text     = new_buf;
-        doc->text_len = new_len;
+        doc->text        = new_buf;
+        doc->text_len    = new_len;
+        doc->quarantined = false;
         doc_invalidate_lines(doc);
     }
 
@@ -5010,6 +5013,16 @@ static bool lsp_dispatch_message(
         return false;
     }
 
+    if (str_eq_cstr(method, "$/tinoc/sync") && id_val != nullptr)
+    {
+        StrBuilder sb = sb_init(req_arena);
+        sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+        sb_append_str(&sb, id_val->raw);
+        sb_append_cstr(&sb, ",\"result\":null}");
+        lsp_send(sb_as_str(&sb));
+        return false;
+    }
+
     if (str_eq_cstr(method, "initialized") ||
         str_eq_cstr(method, "$/cancelRequest") ||
         str_eq_cstr(method, "$/setTrace"))
@@ -5475,15 +5488,251 @@ enum
 
 typedef struct
 {
-    char    *init_raw;
-    usize    init_len;
-    char    *pending_id_raw;
-    bool     saw_initialized;
-    bool     saw_exit;
-    LspState mirror;
-    double   restart_times[LSP_MAX_RESTARTS];
-    usize    restart_count;
+    char **ids;
+    usize  count;
+    usize  cap;
+} PendingIdList;
+
+typedef struct
+{
+    char         *init_raw;
+    usize         init_len;
+    PendingIdList pending_ids;
+    bool          saw_initialized;
+    bool          saw_exit;
+    LspState      mirror;
+    double        restart_times[LSP_MAX_RESTARTS];
+    usize         restart_count;
 } SupervisorState;
+
+static void pending_ids_add(PendingIdList *list, Str id_raw)
+{
+    if (id_raw.len == 0)
+    {
+        return;
+    }
+    for (usize i = 0; i < list->count; i++)
+    {
+        if (str_eq_cstr(id_raw, list->ids[i]))
+        {
+            return;
+        }
+    }
+    if (list->count >= list->cap)
+    {
+        usize  ncap = list->cap == 0 ? 16 : list->cap * 2;
+        char **g    = (char **)realloc(list->ids, ncap * sizeof(char *));
+        if (g == nullptr)
+        {
+            return;
+        }
+        list->ids = g;
+        list->cap = ncap;
+    }
+    char *copy = (char *)malloc(id_raw.len + 1);
+    if (copy == nullptr)
+    {
+        return;
+    }
+    memcpy(copy, id_raw.ptr, id_raw.len);
+    copy[id_raw.len]         = '\0';
+    list->ids[list->count++] = copy;
+}
+
+static void pending_ids_remove(PendingIdList *list, Str id_raw)
+{
+    if (id_raw.len == 0)
+    {
+        return;
+    }
+    for (usize i = 0; i < list->count; i++)
+    {
+        if (str_eq_cstr(id_raw, list->ids[i]))
+        {
+            free(list->ids[i]);
+            list->ids[i] = list->ids[list->count - 1];
+            list->count--;
+            return;
+        }
+    }
+}
+
+static void pending_ids_fail_all(PendingIdList *list)
+{
+    for (usize i = 0; i < list->count; i++)
+    {
+        char err_buf[256] = {};
+        int  n            = snprintf(
+            err_buf,
+            sizeof(err_buf),
+            "{\"jsonrpc\":\"2.0\",\"id\":%s,"
+                        "\"error\":{\"code\":-32603,"
+                        "\"message\":\"Internal compiler fault (worker restarted)\"}}",
+            list->ids[i]
+        );
+        if (n > 0 && (usize)n < sizeof(err_buf))
+        {
+            (void)lsp_send_fd(
+                STDOUT_FILENO,
+                (Str){ .ptr = err_buf, .len = (usize)n }
+            );
+        }
+        free(list->ids[i]);
+    }
+    list->count = 0;
+}
+
+static void pending_ids_free(PendingIdList *list)
+{
+    for (usize i = 0; i < list->count; i++)
+    {
+        free(list->ids[i]);
+    }
+    free(list->ids);
+    *list = (PendingIdList){};
+}
+
+// Zero-allocation scanner for a top-level `"id"` value in a JSON object.
+static bool
+lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
+{
+    const char *p   = raw;
+    const char *end = raw + raw_len;
+
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+    {
+        p++;
+    }
+    if (p >= end || *p != '{')
+    {
+        return false;
+    }
+    p++;
+
+    while (p < end)
+    {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' ||
+                           *p == '\n' || *p == ','))
+        {
+            p++;
+        }
+        if (p >= end || *p == '}')
+        {
+            return false;
+        }
+        if (*p != '"')
+        {
+            return false;
+        }
+        p++;
+        const char *kstart = p;
+        while (p < end && *p != '"')
+        {
+            if (*p == '\\' && p + 1 < end)
+            {
+                p += 2;
+                continue;
+            }
+            p++;
+        }
+        if (p >= end)
+        {
+            return false;
+        }
+        Str key = str_from_parts(kstart, (usize)(p - kstart));
+        p++; // skip closing '"'
+
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        {
+            p++;
+        }
+        if (p >= end || *p != ':')
+        {
+            return false;
+        }
+        p++;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+        {
+            p++;
+        }
+        if (p >= end)
+        {
+            return false;
+        }
+
+        const char *vstart = p;
+        if (*p == '"')
+        {
+            p++;
+            while (p < end && *p != '"')
+            {
+                if (*p == '\\' && p + 1 < end)
+                {
+                    p += 2;
+                    continue;
+                }
+                p++;
+            }
+            if (p >= end)
+            {
+                return false;
+            }
+            p++;
+        }
+        else if (*p == '{' || *p == '[')
+        {
+            int  depth  = 0;
+            bool in_str = false;
+            while (p < end)
+            {
+                char ch = *p++;
+                if (in_str)
+                {
+                    if (ch == '\\' && p < end)
+                    {
+                        p++;
+                    }
+                    else if (ch == '"')
+                    {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                if (ch == '"')
+                {
+                    in_str = true;
+                }
+                else if (ch == '{' || ch == '[')
+                {
+                    depth++;
+                }
+                else if (ch == '}' || ch == ']')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        else
+        {
+            while (p < end && *p != ',' && *p != '}' && *p != ' ' &&
+                   *p != '\t' && *p != '\r' && *p != '\n')
+            {
+                p++;
+            }
+        }
+
+        if (str_eq_cstr(key, "id"))
+        {
+            *out_id = str_from_parts(vstart, (usize)(p - vstart));
+            return out_id->len > 0;
+        }
+    }
+    return false;
+}
 
 static bool supervisor_can_restart(SupervisorState *sup)
 {
@@ -5511,7 +5760,7 @@ static void supervisor_track_client_msg(
     usize            raw_len
 )
 {
-    usize      cap = raw_len * 4 + mb(1);
+    usize      cap = raw_len * 4 + kb(64);
     Arena      a   = arena_create(cap);
     JsonParser jp  = { .arena = &a, .p = raw, .end = raw + raw_len };
     JsonVal   *rt  = json_parse_val(&jp);
@@ -5524,13 +5773,7 @@ static void supervisor_track_client_msg(
     const JsonVal *id_val = json_obj_get(rt, "id");
     if (id_val != nullptr && id_val->raw.len > 0)
     {
-        free(sup->pending_id_raw);
-        sup->pending_id_raw = (char *)malloc(id_val->raw.len + 1);
-        if (sup->pending_id_raw != nullptr)
-        {
-            memcpy(sup->pending_id_raw, id_val->raw.ptr, id_val->raw.len);
-            sup->pending_id_raw[id_val->raw.len] = '\0';
-        }
+        pending_ids_add(&sup->pending_ids, id_val->raw);
     }
 
     const JsonVal *mv     = json_obj_get(rt, "method");
@@ -5583,6 +5826,19 @@ static void supervisor_track_client_msg(
             (void)doc_apply_changes(&sup->mirror, uri->sval, changes);
         }
     }
+    else if (str_eq_cstr(method, "textDocument/didSave"))
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        if (uri != nullptr && uri->kind == JSON_STR)
+        {
+            LspDoc *d = doc_find(&sup->mirror, uri->sval);
+            if (d != nullptr)
+            {
+                d->quarantined = false;
+            }
+        }
+    }
     else if (str_eq_cstr(method, "textDocument/didClose"))
     {
         const JsonVal *td  = json_obj_get(params, "textDocument");
@@ -5602,24 +5858,15 @@ static void supervisor_track_worker_msg(
     usize            raw_len
 )
 {
-    if (sup->pending_id_raw == nullptr)
+    if (sup->pending_ids.count == 0)
     {
         return;
     }
-    usize      cap = raw_len * 2 + mb(1);
-    Arena      a   = arena_create(cap);
-    JsonParser jp  = { .arena = &a, .p = raw, .end = raw + raw_len };
-    JsonVal   *rt  = json_parse_val(&jp);
-    if (rt != nullptr && rt->kind == JSON_OBJ)
+    Str id_raw = STR_EMPTY;
+    if (lsp_extract_top_level_id(raw, raw_len, &id_raw))
     {
-        const JsonVal *id_val = json_obj_get(rt, "id");
-        if (id_val != nullptr && str_eq_cstr(id_val->raw, sup->pending_id_raw))
-        {
-            free(sup->pending_id_raw);
-            sup->pending_id_raw = nullptr;
-        }
+        pending_ids_remove(&sup->pending_ids, id_raw);
     }
-    arena_destroy(&a);
 }
 
 static bool supervisor_spawn_worker(
@@ -5671,10 +5918,32 @@ static bool supervisor_spawn_worker(
     return true;
 }
 
+static void supervisor_emit_quarantine_diag(const char *uri_cstr)
+{
+    Arena      a  = arena_create(kb(4));
+    StrBuilder sb = sb_init(&a);
+    sb_append_cstr(
+        &sb,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/"
+        "publishDiagnostics\",\"params\":{\"uri\":"
+    );
+    sb_append_json_str(&sb, str_from_cstr(uri_cstr));
+    sb_append_cstr(
+        &sb,
+        ",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},"
+        "\"end\":{\"line\":0,\"character\":1}},\"severity\":1,"
+        "\"source\":\"tinoc-supervisor\","
+        "\"message\":\"Internal compiler crash while analyzing this file "
+        "(quarantined until edited)\"}]}}"
+    );
+    (void)lsp_send_fd(STDOUT_FILENO, sb_as_str(&sb));
+    arena_destroy(&a);
+}
+
 static bool supervisor_replay_session(
-    const SupervisorState *sup,
-    int                    to_worker,
-    LspReader             *worker_reader
+    SupervisorState *sup,
+    int              to_worker,
+    LspReader       *worker_reader
 )
 {
     if (sup->init_raw != nullptr && sup->init_len > 0)
@@ -5705,14 +5974,21 @@ static bool supervisor_replay_session(
         }
     }
 
+    Str sync_req = STR_LIT(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"__tinoc_replay_sync__\","
+        "\"method\":\"$/tinoc/sync\",\"params\":{}}"
+    );
+    Str sync_id = STR_LIT("\"__tinoc_replay_sync__\"");
+
     for (usize i = 0; i < sup->mirror.count; i++)
     {
-        const LspDoc *doc = &sup->mirror.docs[i];
-        if (doc->uri == nullptr || doc->text == nullptr)
+        LspDoc *doc = &sup->mirror.docs[i];
+        if (doc->uri == nullptr || doc->text == nullptr || doc->quarantined)
         {
             continue;
         }
-        usize      rcap         = doc->text_len * 4 + mb(1);
+
+        usize      rcap         = doc->text_len * 2 + kb(16);
         Arena      replay_arena = arena_create(rcap);
         StrBuilder sb           = sb_init(&replay_arena);
 
@@ -5735,24 +6011,87 @@ static bool supervisor_replay_session(
         );
         sb_append_cstr(&sb, "}}}");
 
-        if (!lsp_send_fd(to_worker, sb_as_str(&sb)))
+        bool sent = lsp_send_fd(to_worker, sb_as_str(&sb)) &&
+                    lsp_send_fd(to_worker, sync_req);
+        arena_destroy(&replay_arena);
+
+        if (!sent)
         {
-            arena_destroy(&replay_arena);
+            doc->quarantined = true;
+            supervisor_emit_quarantine_diag(doc->uri);
             return false;
         }
-        usize diag_len = 0;
-        char *diag_msg = lsp_read_message_reader(worker_reader, &diag_len);
-        if (diag_msg != nullptr)
+
+        // Forward all diagnostics produced by this didOpen until sync reply
+        for (;;)
         {
-            (void)lsp_send_fd(
-                STDOUT_FILENO,
-                (Str){ .ptr = diag_msg, .len = diag_len }
-            );
-            free(diag_msg);
+            usize mlen = 0;
+            char *msg  = lsp_read_message_reader(worker_reader, &mlen);
+            if (msg == nullptr)
+            {
+                doc->quarantined = true;
+                supervisor_emit_quarantine_diag(doc->uri);
+                return false;
+            }
+            Str id_raw = STR_EMPTY;
+            if (lsp_extract_top_level_id(msg, mlen, &id_raw) &&
+                str_eq(id_raw, sync_id))
+            {
+                free(msg);
+                break;
+            }
+            (void)lsp_send_fd(STDOUT_FILENO, (Str){ .ptr = msg, .len = mlen });
+            free(msg);
         }
-        arena_destroy(&replay_arena);
     }
     return true;
+}
+
+static bool supervisor_restart_worker(
+    BuildPlan       *plan,
+    SupervisorState *sup,
+    pid_t           *worker_pid,
+    int             *to_worker,
+    int             *from_worker,
+    LspReader       *worker_reader
+)
+{
+    for (;;)
+    {
+        if (!supervisor_can_restart(sup))
+        {
+            (void)fprintf(
+                stderr,
+                "[tinoc-lsp] crash loop detected (%d restarts in %ds), "
+                "stopping\n",
+                LSP_MAX_RESTARTS,
+                LSP_RESTART_WINDOW
+            );
+            return false;
+        }
+
+        if (!supervisor_spawn_worker(plan, worker_pid, to_worker, from_worker))
+        {
+            return false;
+        }
+        lsp_reader_init(worker_reader, *from_worker);
+
+        if (supervisor_replay_session(sup, *to_worker, worker_reader))
+        {
+            return true;
+        }
+
+        // Replay failed (poison file quarantined); clean up and retry cleanly
+        (void)close(*to_worker);
+        (void)close(*from_worker);
+        *to_worker   = -1;
+        *from_worker = -1;
+        if (*worker_pid > 0)
+        {
+            (void)waitpid(*worker_pid, nullptr, 0);
+            *worker_pid = -1;
+        }
+    }
 }
 
 int tinoc_lsp_main(BuildPlan *plan)
@@ -5829,45 +6168,11 @@ int tinoc_lsp_main(BuildPlan *plan)
             (void)waitpid(worker_pid, &status, 0);
             worker_pid = -1;
 
-            if (sup.pending_id_raw != nullptr)
-            {
-                char err_buf[256] = {};
-                int  n            = snprintf(
-                    err_buf,
-                    sizeof(err_buf),
-                    "{\"jsonrpc\":\"2.0\",\"id\":%s,"
-                                "\"error\":{\"code\":-32603,"
-                                "\"message\":\"Internal compiler fault (worker "
-                                "restarted)\"}}",
-                    sup.pending_id_raw
-                );
-                if (n > 0 && (usize)n < sizeof(err_buf))
-                {
-                    (void)lsp_send_fd(
-                        STDOUT_FILENO,
-                        (Str){ .ptr = err_buf, .len = (usize)n }
-                    );
-                }
-                free(sup.pending_id_raw);
-                sup.pending_id_raw = nullptr;
-            }
+            pending_ids_fail_all(&sup.pending_ids);
 
             if (sup.saw_exit || client_eof)
             {
                 final_code = WIFEXITED(status) ? WEXITSTATUS(status) : 0;
-                break;
-            }
-
-            if (!supervisor_can_restart(&sup))
-            {
-                (void)fprintf(
-                    stderr,
-                    "[tinoc-lsp] crash loop detected (%d restarts in %ds), "
-                    "stopping\n",
-                    LSP_MAX_RESTARTS,
-                    LSP_RESTART_WINDOW
-                );
-                final_code = 1;
                 break;
             }
 
@@ -5878,18 +6183,14 @@ int tinoc_lsp_main(BuildPlan *plan)
                 status
             );
 
-            if (!supervisor_spawn_worker(
+            if (!supervisor_restart_worker(
                     plan,
+                    &sup,
                     &worker_pid,
                     &to_worker,
-                    &from_worker
+                    &from_worker,
+                    &worker_reader
                 ))
-            {
-                final_code = 1;
-                break;
-            }
-            lsp_reader_init(&worker_reader, from_worker);
-            if (!supervisor_replay_session(&sup, to_worker, &worker_reader))
             {
                 final_code = 1;
                 break;
@@ -5933,7 +6234,7 @@ int tinoc_lsp_main(BuildPlan *plan)
         (void)waitpid(worker_pid, nullptr, 0);
     }
     free(sup.init_raw);
-    free(sup.pending_id_raw);
+    pending_ids_free(&sup.pending_ids);
     state_destroy(&sup.mirror);
     return final_code;
 }

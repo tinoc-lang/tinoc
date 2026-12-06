@@ -643,6 +643,86 @@ def test_crash_recovery(bin_path: str):
             c.close()
 
 
+def test_workspace_symbols_and_pipelined_crash(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "extra").mkdir()
+        # Closed file (never opened via didOpen) should still appear in workspace/symbol
+        closed_f = root / "extra" / "hidden_mod.tnc"
+        closed_f.write_text(
+            "pub struct SecretWidget { pub id: i32; }\npub proc secret_fn(): void {}\n"
+        )
+
+        open_f = root / "main.tnc"
+        open_uri = path_to_uri(open_f)
+        src = "proc main(): c_int { return 0; }\n"
+        open_f.write_text(src)
+
+        c = LspClient(bin_path, env_extra={"TINOC_LSP_TEST": "1"})
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": open_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.wait_for_diag(open_uri)
+
+            ws = c.request("workspace/symbol", {"query": "Secret"})
+            names = {s["name"] for s in ws["result"]}
+            assert "SecretWidget" in names and "secret_fn" in names, ws
+
+            # Pipeline a crash followed immediately by two requests (multi-ID recovery)
+            c.notify("$/tinoc/testHardCrash", {})
+            id1 = c._next_id
+            c._next_id += 1
+            id2 = c._next_id
+            c._next_id += 1
+            c.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": id1,
+                    "method": "textDocument/hover",
+                    "params": {
+                        "textDocument": {"uri": open_uri},
+                        "position": {"line": 0, "character": 5},
+                    },
+                }
+            )
+            c.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": id2,
+                    "method": "textDocument/documentSymbol",
+                    "params": {"textDocument": {"uri": open_uri}},
+                }
+            )
+
+            # Both IDs must get a response (either -32603 from crash or normal result after restart)
+            got = {}
+            deadline = time.monotonic() + 5.0
+            while len(got) < 2 and time.monotonic() < deadline:
+                msg = c._read_exact_msg(timeout=2.0)
+                if "id" in msg and msg["id"] in (id1, id2):
+                    got[msg["id"]] = msg
+            assert id1 in got and id2 in got, f"Missing pipelined responses: {got}"
+
+            # Server remains healthy after restart
+            ok = c.request(
+                "textDocument/documentSymbol", {"textDocument": {"uri": open_uri}}
+            )
+            assert any(s["name"] == "main" for s in ok["result"]), ok
+        finally:
+            c.close()
+
+
 def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -775,6 +855,10 @@ def main():
         ),
         ("queries & codeAction", lambda: test_lsp_queries_and_code_actions(args.bin)),
         ("supervisor crash recovery", lambda: test_crash_recovery(args.bin)),
+        (
+            "workspace/symbol & pipelined crash",
+            lambda: test_workspace_symbols_and_pipelined_crash(args.bin),
+        ),
         (
             f"scale ({args.scale_files} files)",
             lambda: test_scale_benchmark(args.bin, args.scale_files, args.scale_lines),
