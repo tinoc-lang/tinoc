@@ -33,6 +33,10 @@ struct LspEntry
     LspSymKind kind;
     bool       is_def;
     bool       is_pub;
+    bool       is_mut;
+    bool       is_const;
+    bool       is_capture;       // true for `-> c` in for / catch / errdefer
+    bool       is_field_init;    // true for `.f = v` inside struct literal
     u64        sym_id;           // Hash of (def_path, def_line, def_col)
     u32        scope_start_line; // Enclosing proc start line (locals/params)
     u32        scope_end_line;   // Enclosing proc end line (locals/params)
@@ -58,9 +62,28 @@ typedef struct LspImport LspImport;
 struct LspImport
 {
     LspImport *next;
-    Str        alias;
+    ImportKind kind;
+    Str        alias;     // Namespace alias or selective local alias
+    Str        orig_name; // Original symbol name (IMP_SELECTIVE)
     Str        importer_path;
     Str        target_path;
+};
+
+typedef enum
+{
+    LSP_HINT_ARRAY_IDX = 0, // [0]= before array literal element
+} LspHintKind;
+
+typedef struct LspHint LspHint;
+
+struct LspHint
+{
+    LspHint    *next;
+    LspHintKind kind;
+    Str         path;
+    u32         line;
+    u32         col;
+    u32         index;
 };
 
 typedef struct
@@ -80,6 +103,8 @@ typedef struct
     usize      entry_count;
     LspImport *imports_head;
     LspImport *imports_tail;
+    LspHint   *hints_head;
+    LspHint   *hints_tail;
     StrMap     files_by_path; // path -> LspFileIndex* (built by finalize)
     u32  max_dep_body_mods; // 0 = check all; >0 = skip dep bodies when mods > N
     bool finalized;

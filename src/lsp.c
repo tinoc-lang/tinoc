@@ -2672,6 +2672,10 @@ static void lsp_handle_completion(
                              imp != nullptr;
                              imp = imp->next)
                         {
+                            if (imp->kind != IMP_NAMESPACE)
+                            {
+                                continue;
+                            }
                             if (str_eq(imp->alias, lhs_name) &&
                                 str_eq(imp->importer_path, doc_path))
                             {
@@ -2981,7 +2985,8 @@ static void lsp_handle_completion(
                      imp != nullptr;
                      imp = imp->next)
                 {
-                    if (!str_eq(imp->importer_path, doc_path))
+                    if (imp->kind != IMP_NAMESPACE ||
+                        !str_eq(imp->importer_path, doc_path))
                     {
                         continue;
                     }
