@@ -1526,6 +1526,17 @@ static Node *add(Arena *arena, Token **rest, Token *tok)
             continue;
         }
 
+        if (equal(tok, "++"))
+        {
+            node = new_binary(
+                arena,
+                ND_STR_CONCAT,
+                node,
+                mul(arena, &tok, tok->next)
+            );
+            continue;
+        }
+
         if (equal(tok, "-"))
         {
             node = new_binary(arena, ND_SUB, node, mul(arena, &tok, tok->next));
@@ -2010,10 +2021,11 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
         bool saved      = g_no_struct_lit;
         g_no_struct_lit = false;
 
-        Node  head = {};
-        Node *cur  = &head;
+        Node  head    = {};
+        Node *cur     = &head;
+        Node *rep_cnt = nullptr;
 
-        while (!equal(tok, "]"))
+        if (!equal(tok, "]"))
         {
             if (tok->kind == TK_EOF)
             {
@@ -2023,12 +2035,35 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
                     "expected ']' before end of file"
                 );
             }
-            cur = cur->next = expr(arena, &tok, tok);
-            if (!equal(tok, ","))
+
+            Node *first = expr(arena, &tok, tok);
+            cur = cur->next = first;
+
+            if (equal(tok, ";"))
             {
-                break;
+                tok     = tok->next;
+                rep_cnt = expr(arena, &tok, tok);
             }
-            tok = tok->next;
+            else
+            {
+                while (equal(tok, ","))
+                {
+                    tok = tok->next;
+                    if (equal(tok, "]"))
+                    {
+                        break;
+                    }
+                    if (tok->kind == TK_EOF)
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "expected ']' before end of file"
+                        );
+                    }
+                    cur = cur->next = expr(arena, &tok, tok);
+                }
+            }
         }
 
         g_no_struct_lit = saved;
@@ -2037,6 +2072,7 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 
         Node *arr = new_node(arena, ND_ARRAY_LIT);
         arr->args = head.next;
+        arr->rhs  = rep_cnt;
         arr->span = span_join(start_sp, close_sp);
         *rest     = tok;
         return arr;

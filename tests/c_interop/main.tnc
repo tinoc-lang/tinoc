@@ -98,7 +98,7 @@ proc main(): c_int {
     @assert(EOF < 0);
 
     // 2. Variadic extern proc (snprintf)
-    mut buf: [32]char = .{};
+    mut buf: [32]char = [];
     let written: c_int = snprintf(buf.ptr, buf.len, "v=%d", 42);
     @assert(written == 4);
 

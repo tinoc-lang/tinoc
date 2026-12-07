@@ -26,7 +26,7 @@ proc make_arr(): [3]i32 {
 proc main(): c_int {
     // 1. Fixed arrays: literal, const length, zero-init, value copy
     mut nums: [N]i32 = [10, 20, 30, 40];
-    let zeros: [4]i32 = .{};
+    let zeros: [4]i32 = [];
     @assert(nums.len == 4 and zeros.len == 4);
     @assert(zeros[0] == 0 and zeros[3] == 0);
 
@@ -73,7 +73,7 @@ proc main(): c_int {
     @assert(nums[1] == 45);
 
     // 6. Array of structs (zero-init + field mutation)
-    mut pts: [2]Point = .{};
+    mut pts: [2]Point = [];
     pts[0] = .{ .x = 3, .y = 4 };
     pts[1].x = 9;
     @assert(pts[0].x == 3 and pts[0].y == 4);

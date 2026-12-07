@@ -416,7 +416,7 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     if s.len >= 128 {
         return .Overflow;
     }
-    mut buf: [128]char = .{};
+    mut buf: [128]char = [];
     mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
     buf[s.len] = '\0';
 
@@ -585,7 +585,7 @@ pub proc sb_push_u64(sb: &mut StrBuilder, v: u64): void {
         return;
     }
 
-    mut tmp: [24]u8 = .{};
+    mut tmp: [24]u8 = [];
     mut count: usize = 0;
     mut n: u64 = v;
 
@@ -620,7 +620,7 @@ pub proc sb_push_hex(sb: &mut StrBuilder, v: u64): void {
         sb_push_byte(sb, 48); // '0'
         return;
     }
-    mut tmp: [16]u8 = .{};
+    mut tmp: [16]u8 = [];
     mut count: usize = 0;
     mut n: u64 = v;
     while n > 0 {
@@ -638,7 +638,7 @@ pub proc sb_push_hex(sb: &mut StrBuilder, v: u64): void {
 }
 
 pub proc sb_push_f64(sb: &mut StrBuilder, v: f64): void {
-    mut buf: [64]char = .{};
+    mut buf: [64]char = [];
     let written: c_int = snprintf(buf.ptr, buf.len, "%g", v);
     if written <= 0 {
         return;

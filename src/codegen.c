@@ -710,6 +710,47 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_ARRAY_LIT:
             {
+                if (node->args == nullptr)
+                {
+                    if (!in_const)
+                    {
+                        sb_append_char(sb, '(');
+                        gen_c_type(sb, node->ty);
+                        sb_append_char(sb, ')');
+                    }
+                    if (node->ty != nullptr && node->ty->kind == TY_SLICE)
+                    {
+                        sb_append_cstr(sb, "{ .ptr = nullptr, .len = 0 }");
+                    }
+                    else
+                    {
+                        sb_append_cstr(sb, "{0}");
+                    }
+                    return;
+                }
+
+                if (node->rhs != nullptr)
+                {
+                    if (!in_const)
+                    {
+                        sb_append_fmt(sb, "tinoc_fill_%s(", node->ty->c_name);
+                        gen_expr_opt(sb, node->args, false, false);
+                        sb_append_char(sb, ')');
+                        return;
+                    }
+                    sb_append_cstr(sb, "{ .data = { ");
+                    for (usize i = 0; i < node->ty->array_len; i++)
+                    {
+                        if (i > 0)
+                        {
+                            sb_append_cstr(sb, ", ");
+                        }
+                        gen_expr_opt(sb, node->args, false, true);
+                    }
+                    sb_append_cstr(sb, " } }");
+                    return;
+                }
+
                 if (!in_const)
                 {
                     sb_append_char(sb, '(');
@@ -1159,6 +1200,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 return;
             }
 
+        case ND_STR_CONCAT:
         case ND_FIELD_INIT:
         case ND_VAR_DECL:
         case ND_ASSIGN:
@@ -2545,9 +2587,11 @@ enum
 
 typedef struct
 {
-    u32  math_mask[TY_COUNT];
-    bool need_assert;
-    bool need_stdarg;
+    u32   math_mask[TY_COUNT];
+    bool  need_assert;
+    bool  need_stdarg;
+    bool *arr_needs_fill;
+    u32   anon_count;
 } RuntimeNeeds;
 
 static void
@@ -2556,6 +2600,14 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
     if (node == nullptr)
     {
         return;
+    }
+
+    if (node->kind == ND_ARRAY_LIT && node->rhs != nullptr && !in_const &&
+        needs->arr_needs_fill != nullptr && node->ty != nullptr &&
+        node->ty->kind == TY_ARRAY && node->ty->type_id > 0 &&
+        node->ty->type_id <= needs->anon_count)
+    {
+        needs->arr_needs_fill[node->ty->type_id] = true;
     }
 
     if (node->kind == ND_VAR_DECL)
@@ -2738,7 +2790,12 @@ static void emit_array_typedef_if_needed(
 
 Str codegen(Arena *arena, const Program *prog)
 {
-    RuntimeNeeds needs = {};
+    RuntimeNeeds needs = { .anon_count = prog->anon_count };
+    if (prog->anon_count > 0)
+    {
+        needs.arr_needs_fill =
+            arena_push_array(arena, bool, (usize)prog->anon_count + 1);
+    }
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         if (fn->is_variadic)
@@ -3163,6 +3220,42 @@ Str codegen(Arena *arena, const Program *prog)
     if (has_extra_arrs)
     {
         sb_append_char(&sb, '\n');
+    }
+
+    // Array repeat helpers (`[val; N]`)
+    if (needs.arr_needs_fill != nullptr)
+    {
+        bool has_fills = false;
+        for (const TypeList *tl = prog->anon_types; tl != nullptr;
+             tl                 = tl->next)
+        {
+            const Type *t = tl->ty;
+            if (t->kind != TY_ARRAY || t->type_id == 0 ||
+                t->type_id > prog->anon_count ||
+                !needs.arr_needs_fill[t->type_id])
+            {
+                continue;
+            }
+            has_fills = true;
+            sb_append_fmt(
+                &sb,
+                "[[maybe_unused]] static inline %s tinoc_fill_%s(",
+                t->c_name,
+                t->c_name
+            );
+            gen_c_type(&sb, t->base);
+            sb_append_fmt(
+                &sb,
+                " v) { %s a; for (size_t i = 0; i < %zuULL; i++) a.data[i] = "
+                "v; return a; }\n",
+                t->c_name,
+                (size_t)t->array_len
+            );
+        }
+        if (has_fills)
+        {
+            sb_append_char(&sb, '\n');
+        }
     }
 
     // Error enum name helpers (`@error_name(e)`)

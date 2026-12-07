@@ -8,16 +8,17 @@
 typedef enum
 {
     // Arithmetic & bitwise
-    ND_ADD,    // +
-    ND_SUB,    // -
-    ND_MUL,    // *
-    ND_DIV,    // /
-    ND_MOD,    // %
-    ND_SHL,    // <<
-    ND_SHR,    // >>
-    ND_BITAND, // &
-    ND_BITXOR, // ^
-    ND_BITOR,  // |
+    ND_ADD,        // +
+    ND_STR_CONCAT, // ++ (compile-time string concatenation)
+    ND_SUB,        // -
+    ND_MUL,        // *
+    ND_DIV,        // /
+    ND_MOD,        // %
+    ND_SHL,        // <<
+    ND_SHR,        // >>
+    ND_BITAND,     // &
+    ND_BITXOR,     // ^
+    ND_BITOR,      // |
 
     // Comparisons & logical
     ND_EQ,     // ==

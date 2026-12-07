@@ -34,6 +34,8 @@ struct Symbol
     bool  is_param;
     bool  has_const_val;
     i64   const_val;
+    bool  has_const_str;
+    Str   const_str;
     Span  span;
     const Node
         *const_init; // Initializer AST for `const` bindings (for const eval)
@@ -701,6 +703,16 @@ static Str lsp_fmt_sym_hover(Arena *a, const Symbol *sym)
     if (sym->is_const && sym->has_const_val)
     {
         sb_append_fmt(&sb, " = %lld", (long long)sym->const_val);
+    }
+    else if (sym->is_const && sym->has_const_str)
+    {
+        sb_append_cstr(&sb, " = ");
+        usize show = sym->const_str.len <= 48 ? sym->const_str.len : 48;
+        sb_append_escaped_cstr(&sb, str_take(sym->const_str, show));
+        if (sym->const_str.len > 48)
+        {
+            sb_append_cstr(&sb, "...");
+        }
     }
     return sb_as_str(&sb);
 }
@@ -2462,6 +2474,65 @@ static void check_init_type(
     diag_emit(&d);
 }
 
+// Evaluates a compile-time string expression (`"a"`, `const S`, `"a" ++ "b"`).
+static bool
+eval_const_str(Arena *arena, Scope *scope, const Node *node, Str *out)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    if (node->kind == ND_STR)
+    {
+        *out = node->str;
+        return true;
+    }
+    if (node->kind == ND_IDENT)
+    {
+        Symbol *sym = scope_lookup(scope, node->name);
+        if (sym != nullptr)
+        {
+            if (!sym->is_const)
+            {
+                return false;
+            }
+            if (sym->has_const_str)
+            {
+                *out = sym->const_str;
+                return true;
+            }
+            if (sym->const_init != nullptr)
+            {
+                return eval_const_str(arena, scope, sym->const_init, out);
+            }
+            return false;
+        }
+        if (node->is_const && node->bool_val && node->ty != nullptr &&
+            node->ty->kind == TY_STR)
+        {
+            *out = node->str;
+            return true;
+        }
+        return false;
+    }
+    if (node->kind == ND_STR_CONCAT)
+    {
+        Str a = STR_EMPTY;
+        Str b = STR_EMPTY;
+        if (!eval_const_str(arena, scope, node->lhs, &a) ||
+            !eval_const_str(arena, scope, node->rhs, &b))
+        {
+            return false;
+        }
+        StrBuilder sb = sb_init(arena);
+        sb_append_str(&sb, a);
+        sb_append_str(&sb, b);
+        *out = sb_to_str(&sb, arena);
+        return true;
+    }
+    return false;
+}
+
 // Evaluates a compile-time integer/char/bool expression to `i64` for switch
 // duplicate-case checking. Returns false if the expression cannot be folded.
 static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
@@ -3469,24 +3540,19 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     return node->ty;
                 }
 
-                // Contextual zero-init `.{}` for fixed arrays `[N]T`
+                // Arrays use `[]` rather than `.{}` for zero-initialization.
                 if (node->type_expr == nullptr && node->args == nullptr &&
                     expected != nullptr && expected->kind == TY_ARRAY)
                 {
-                    if (expected->has_ref)
-                    {
-                        Diag d = {
-                            .stage       = DIAG_SEMA,
-                            .primary     = node->span,
-                            .primary_msg = "cannot zero-initialize array "
-                                           "containing references",
-                            .note        = "references are always non-null in "
-                                           "Tinoc",
-                        };
-                        diag_emit(&d);
-                    }
-                    node->ty = expected;
-                    return node->ty;
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "use '[]' instead of '.{}' to "
+                                       "zero-initialize an array",
+                        .expected    = ty_name(expected),
+                        .help        = "replace '.{}' with '[]'",
+                    };
+                    diag_emit(&d);
                 }
 
                 Type *st_ty = nullptr;
@@ -3752,18 +3818,135 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_ARRAY_LIT:
             {
+                // 1. Empty `[]`: zero-init `[N]T` or empty slice `[]T` / `[]mut
+                // T`
                 if (node->args == nullptr)
                 {
+                    if (expected != nullptr && expected->kind == TY_ARRAY)
+                    {
+                        if (expected->has_ref)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_SEMA,
+                                .primary     = node->span,
+                                .primary_msg = "cannot zero-initialize array "
+                                               "containing references",
+                                .note        = "references are always non-null "
+                                               "in Tinoc",
+                            };
+                            diag_emit(&d);
+                        }
+                        node->ty = expected;
+                        return node->ty;
+                    }
+                    if (expected != nullptr && expected->kind == TY_SLICE)
+                    {
+                        node->ty = expected;
+                        return node->ty;
+                    }
                     Diag d = {
-                        .stage       = DIAG_SEMA,
+                        .stage       = DIAG_TYPE,
                         .primary     = node->span,
-                        .primary_msg = "empty array literal is not allowed",
-                        .help        = "use '.{}' with an explicit '[N]T' "
-                                       "type to zero-initialize an array",
+                        .primary_msg = "cannot infer array or slice type for "
+                                       "'[]'",
+                        .expected    = expected != nullptr
+                                           ? ty_name(expected)
+                                           : "an array '[N]T' or slice '[]T'",
+                        .help        = "add an explicit type annotation (e.g. "
+                                       "'let a: [4]i32 = [];')",
                     };
                     diag_emit(&d);
                 }
 
+                // 2. Repeat literal `[val; N]`
+                if (node->rhs != nullptr)
+                {
+                    Type *cnt_ty =
+                        analyze_expr_expected(ctx, scope, node->rhs, &ty_usize);
+                    i64 cnt_val = 0;
+                    if (!ty_is_integer(cnt_ty) ||
+                        !is_const_expr(scope, node->rhs) ||
+                        !eval_const_int(scope, node->rhs, &cnt_val))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "array repeat count must be a "
+                                           "compile-time integer constant",
+                        };
+                        diag_emit(&d);
+                    }
+                    if (cnt_val <= 0)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "array repeat count must be greater "
+                                           "than zero",
+                        };
+                        diag_emit(&d);
+                    }
+
+                    usize count         = (usize)cnt_val;
+                    Type *elem_expected = nullptr;
+                    if (expected != nullptr && expected->kind == TY_ARRAY)
+                    {
+                        if (count != expected->array_len)
+                        {
+                            char found_buf[48] = {};
+                            char exp_buf[48]   = {};
+                            (void)snprintf(
+                                found_buf,
+                                sizeof(found_buf),
+                                "%zu elements",
+                                count
+                            );
+                            (void)snprintf(
+                                exp_buf,
+                                sizeof(exp_buf),
+                                "%zu elements",
+                                expected->array_len
+                            );
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = node->span,
+                                .primary_msg = "array literal length mismatch",
+                                .found       = found_buf,
+                                .expected    = exp_buf,
+                            };
+                            diag_emit(&d);
+                        }
+                        elem_expected = expected->base;
+                    }
+
+                    Type *elem_ty = analyze_expr_expected(
+                        ctx,
+                        scope,
+                        node->args,
+                        elem_expected
+                    );
+                    if (elem_expected != nullptr)
+                    {
+                        check_init_type(
+                            node->args->span,
+                            node->span,
+                            "array repeat literal here",
+                            elem_expected,
+                            node->args,
+                            "array element type mismatch"
+                        );
+                        elem_ty = elem_expected;
+                    }
+
+                    node->val = cnt_val;
+                    node->ty =
+                        (expected != nullptr && expected->kind == TY_ARRAY)
+                            ? expected
+                            : intern_array_type(ctx, elem_ty, count);
+                    return node->ty;
+                }
+
+                // 3. Explicit element list `[e0, e1, ...]`
                 usize count = 0;
                 for (const Node *el = node->args; el != nullptr; el = el->next)
                 {
@@ -4220,9 +4403,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             node->c_name   = ge->sym->c_name;
                             node->is_mut   = ge->sym->is_mut;
                             node->is_const = ge->sym->is_const;
-                            node->bool_val = ge->sym->has_const_val;
-                            node->val      = ge->sym->const_val;
-                            node->ty       = ge->sym->ty;
+                            node->bool_val = ge->sym->has_const_val ||
+                                             ge->sym->has_const_str;
+                            node->val = ge->sym->const_val;
+                            node->str = ge->sym->const_str;
+                            node->ty  = ge->sym->ty;
+
                             if (g_lsp_index != nullptr)
                             {
                                 lsp_record_typed(
@@ -5184,6 +5370,46 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 return node->ty;
             }
 
+        case ND_STR_CONCAT:
+            {
+                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+
+                if (lhs->kind != TY_STR || rhs->kind != TY_STR)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "'++' requires 'str' operands",
+                        .found =
+                            lhs->kind != TY_STR ? ty_name(lhs) : ty_name(rhs),
+                        .expected = "str",
+                    };
+                    diag_emit(&d);
+                }
+
+                Str folded = STR_EMPTY;
+                if (!eval_const_str(ctx->arena, scope, node, &folded))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "'++' requires compile-time constant "
+                                       "strings",
+                        .note        = "Tinoc does not perform hidden heap "
+                                       "allocations for string concatenation",
+                        .help        = "use 'const' strings with '++', or use "
+                                       "'std.string' for runtime concatenation",
+                    };
+                    diag_emit(&d);
+                }
+
+                node->kind = ND_STR;
+                node->str  = folded;
+                node->ty   = &ty_str;
+                return node->ty;
+            }
+
         case ND_ADD:
         case ND_SUB:
         case ND_MUL:
@@ -5613,6 +5839,23 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                            .span       = node->span,
                            .const_init = node->is_const ? node->init : nullptr,
                 };
+                if (node->is_const)
+                {
+                    if (ty->kind == TY_STR)
+                    {
+                        sym->has_const_str = eval_const_str(
+                            ctx->arena,
+                            scope,
+                            node->init,
+                            &sym->const_str
+                        );
+                    }
+                    else
+                    {
+                        sym->has_const_val =
+                            eval_const_int(scope, node->init, &sym->const_val);
+                    }
+                }
 
                 Proc *proc_clash =
                     (Proc *)strmap_get_ptr(&ctx->cur_mod->procs, node->name);
@@ -6658,12 +6901,25 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     entry->sym->const_init = decl->is_const ? decl->init : nullptr;
     if (decl->is_const)
     {
-        entry->sym->has_const_val = eval_const_int(
-            &entry->owner->scope,
-            decl->init,
-            &entry->sym->const_val
-        );
+        if (ty->kind == TY_STR)
+        {
+            entry->sym->has_const_str = eval_const_str(
+                ctx->arena,
+                &entry->owner->scope,
+                decl->init,
+                &entry->sym->const_str
+            );
+        }
+        else
+        {
+            entry->sym->has_const_val = eval_const_int(
+                &entry->owner->scope,
+                decl->init,
+                &entry->sym->const_val
+            );
+        }
     }
+
     if (g_lsp_index != nullptr)
     {
         Span      nsp = span_make(decl->name.ptr, (u32)decl->name.len);

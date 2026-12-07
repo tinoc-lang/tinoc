@@ -190,7 +190,7 @@ pub proc run_process(argv: [*]c_str): OsErr!i32 {
 // === Working directory & paths ===
 
 pub proc cwd(a: &mut mem.Arena): OsErr!str {
-    mut buf: [4096]char = .{};
+    mut buf: [4096]char = [];
     let res: [*]mut char = c_getcwd(buf.ptr, buf.len);
     if res == nullptr {
         return .Failed;

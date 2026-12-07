@@ -928,6 +928,55 @@ def test_smart_completions(bin_path: str):
                 {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 3}},
             )
             assert any(it["label"] == "align" for it in r_tg["result"]["items"]), r_tg
+
+            # 6. String literal dot completion (`"name".`), `++` const hover, `[]`, `[val; N]`
+            s_lit = (
+                'const FULL: str = "Name: " ++ "Prathmesh";\n'
+                "proc main(): c_int {\n"
+                '    let p = "name".ptr;\n'
+                "    let zeros: [4]i32 = [];\n"
+                "    let empty: []u8 = [];\n"
+                "    let ones: [4]i32 = [1; 4];\n"
+                "    let _p = p;\n"
+                "    return zeros[0] + ones[3] + @cast(i32, empty.len);\n"
+                "}\n"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 8},
+                    "contentChanges": [{"text": s_lit}],
+                },
+            )
+            d_lit = c.wait_for_diag(uri, predicate=lambda ds: len(ds) == 0)
+            assert d_lit["params"]["diagnostics"] == []
+
+            hov_full = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": {"line": 0, "character": 7}},
+            )
+            assert "Name: Prathmesh" in hov_full["result"]["contents"]["value"], (
+                hov_full
+            )
+
+            s_lit_dot = s_lit.replace('"name".ptr;', '"name".;')
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 9},
+                    "contentChanges": [{"text": s_lit_dot}],
+                },
+            )
+            r_sdot = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 19},
+                },
+            )
+            sdot_labels = {it["label"] for it in r_sdot["result"]["items"]}
+            assert "ptr" in sdot_labels and "len" in sdot_labels, sdot_labels
+
         finally:
             c.close()
 

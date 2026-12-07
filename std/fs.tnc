@@ -298,7 +298,7 @@ pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
     }
     defer fclose(out_f);
 
-    mut buf: [4096]u8 = .{};
+    mut buf: [4096]u8 = [];
     loop {
         let n: usize = fread(@cast(*mut void, buf.ptr), 1, buf.len, in_f);
         if n == 0 {
@@ -320,7 +320,7 @@ pub proc mkdir_p(path: c_str): FsErr!void {
         return .InvalidPath;
     }
 
-    mut buf: [1024]u8 = .{};
+    mut buf: [1024]u8 = [];
     mem.copy(@cast(*mut void, buf.ptr), @cast(*void, path), len);
     buf[len] = 0;
 

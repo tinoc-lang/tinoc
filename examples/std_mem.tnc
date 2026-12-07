@@ -194,7 +194,7 @@ proc main(): c_int {
     // wrap it with `arena_init`.
     // Important: do NOT call `arena_destroy` on an arena made with `arena_init`
     // because the buffer lives on the stack, not on the C heap.
-    mut stack_buf: [128]u8 = .{};
+    mut stack_buf: [128]u8 = [];
     mut local_arena: mem.Arena = mem.arena_init(stack_buf[..]);
 
     let tag: []mut u8 = mem.arena_alloc_bytes(&mut local_arena, 3);

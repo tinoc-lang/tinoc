@@ -60,7 +60,7 @@ proc write_u64_fd(fd: c_int, v: u64): void {
         return;
     }
 
-    mut rev: [24]u8 = .{};
+    mut rev: [24]u8 = [];
     mut count: usize = 0;
     mut n: u64 = v;
 
@@ -70,7 +70,7 @@ proc write_u64_fd(fd: c_int, v: u64): void {
         count += 1;
     }
 
-    mut out: [24]u8 = .{};
+    mut out: [24]u8 = [];
     for 0..count -> i {
         out[i] = rev[count - 1 - i];
     }
@@ -96,7 +96,7 @@ proc write_hex_fd(fd: c_int, v: u64): void {
         return;
     }
 
-    mut rev: [16]u8 = .{};
+    mut rev: [16]u8 = [];
     mut count: usize = 0;
     mut n: u64 = v;
     while n > 0 {
@@ -105,7 +105,7 @@ proc write_hex_fd(fd: c_int, v: u64): void {
         count += 1;
     }
 
-    mut out: [18]u8 = .{};
+    mut out: [18]u8 = [];
     out[0] = 48; // '0'
     out[1] = 120; // 'x'
     for 0..count -> i {
@@ -115,7 +115,7 @@ proc write_hex_fd(fd: c_int, v: u64): void {
 }
 
 proc write_f64_fd(fd: c_int, v: f64): void {
-    mut buf: [64]char = .{};
+    mut buf: [64]char = [];
     let written: c_int = snprintf(buf.ptr, buf.len, "%g", v);
     if written <= 0 {
         return;
@@ -169,7 +169,7 @@ pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mu
     errdefer mem.arena_temp_end(tmp);
 
     mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
-    mut chunk: [4096]u8 = .{};
+    mut chunk: [4096]u8 = [];
 
     loop {
         let n: isize = read(fd, @cast(*mut void, chunk.ptr), chunk.len);
@@ -205,7 +205,7 @@ pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
     errdefer mem.arena_temp_end(tmp);
 
     mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
-    mut b: [1]u8 = .{};
+    mut b: [1]u8 = [];
     mut any: bool = false;
 
     loop {

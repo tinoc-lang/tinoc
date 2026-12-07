@@ -195,7 +195,7 @@ pub proc i32vec_free(v: &mut I32Vec): void {
 
 pub proc i32vec_as_slice(v: &I32Vec): []i32 {
     if v.&.len == 0 or v.&.items == nullptr {
-        mut empty: [1]i32 = .{};
+        mut empty: [1]i32 = [];
         return empty[0..0];
     }
     return v.&.items[0..v.&.len];
@@ -257,7 +257,7 @@ pub proc u32vec_free(v: &mut U32Vec): void {
 
 pub proc u32vec_as_slice(v: &U32Vec): []u32 {
     if v.&.len == 0 or v.&.items == nullptr {
-        mut empty: [1]u32 = .{};
+        mut empty: [1]u32 = [];
         return empty[0..0];
     }
     return v.&.items[0..v.&.len];
@@ -311,7 +311,7 @@ pub proc usizevec_free(v: &mut UsizeVec): void {
 
 pub proc usizevec_as_slice(v: &UsizeVec): []usize {
     if v.&.len == 0 or v.&.items == nullptr {
-        mut empty: [1]usize = .{};
+        mut empty: [1]usize = [];
         return empty[0..0];
     }
     return v.&.items[0..v.&.len];
@@ -373,7 +373,7 @@ pub proc strvec_free(v: &mut StrVec): void {
 
 pub proc strvec_as_slice(v: &StrVec): []str {
     if v.&.len == 0 or v.&.items == nullptr {
-        mut empty: [1]str = .{};
+        mut empty: [1]str = [];
         return empty[0..0];
     }
     return v.&.items[0..v.&.len];

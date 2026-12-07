@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "fmt.h"
 #include "diag.h"
+#include "fmt.h"
 #include "lexer.h"
 #include "parser.h"
 #include "str.h"
@@ -336,12 +336,12 @@ static bool is_unary_prev(const Token *prev)
            equal(prev, "|=") || equal(prev, "<<=") || equal(prev, ">>=") ||
            equal(prev, "==") || equal(prev, "!=") || equal(prev, "<") ||
            equal(prev, "<=") || equal(prev, ">") || equal(prev, ">=") ||
-           equal(prev, "+") || equal(prev, "-") || equal(prev, "*") ||
-           equal(prev, "/") || equal(prev, "%") || equal(prev, "&") ||
-           equal(prev, "|") || equal(prev, "^") || equal(prev, "<<") ||
-           equal(prev, ">>") || equal(prev, "!") || equal(prev, "~") ||
-           equal(prev, "=>") || equal(prev, "..") || equal(prev, "..=") ||
-           equal(prev, "->");
+           equal(prev, "+") || equal(prev, "++") || equal(prev, "-") ||
+           equal(prev, "*") || equal(prev, "/") || equal(prev, "%") ||
+           equal(prev, "&") || equal(prev, "|") || equal(prev, "^") ||
+           equal(prev, "<<") || equal(prev, ">>") || equal(prev, "!") ||
+           equal(prev, "~") || equal(prev, "=>") || equal(prev, "..") ||
+           equal(prev, "..=") || equal(prev, "->");
 }
 
 static bool is_binary_op(const Token *t)
@@ -356,9 +356,9 @@ static bool is_binary_op(const Token *t)
            equal(t, "|=") || equal(t, "<<=") || equal(t, ">>=") ||
            equal(t, "==") || equal(t, "!=") || equal(t, "<") ||
            equal(t, "<=") || equal(t, ">") || equal(t, ">=") || equal(t, "+") ||
-           equal(t, "-") || equal(t, "*") || equal(t, "/") || equal(t, "%") ||
-           equal(t, "&") || equal(t, "|") || equal(t, "^") || equal(t, "<<") ||
-           equal(t, ">>") || equal(t, "=>") || equal(t, "->");
+           equal(t, "++") || equal(t, "-") || equal(t, "*") || equal(t, "/") ||
+           equal(t, "%") || equal(t, "&") || equal(t, "|") || equal(t, "^") ||
+           equal(t, "<<") || equal(t, ">>") || equal(t, "=>") || equal(t, "->");
 }
 
 static bool
@@ -521,9 +521,9 @@ static bool need_space_between(
     }
     if (equal(tok, "."))
     {
-        if (!prev_is_cap &&
-            (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]") ||
-             equal(prev, ".*") || equal(prev, ".&")))
+        if (!prev_is_cap && (prev->kind == TK_IDENT || prev->kind == TK_STR ||
+                             equal(prev, ")") || equal(prev, "]") ||
+                             equal(prev, ".*") || equal(prev, ".&")))
         {
             return false;
         }
@@ -1003,7 +1003,7 @@ Str tinoc_format_source(
         if (equal(tok, ";"))
         {
             f.in_import_stmt = false;
-            if (!f.in_for_header)
+            if (!f.in_for_header && f.bracket_depth == 0)
             {
                 const Token *nxt   = tok->next;
                 const char  *after = tok->loc + tok->len;

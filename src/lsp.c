@@ -3422,11 +3422,29 @@ static Str lsp_resolve_receiver_type(
         return inner.len > 0 ? lsp_strip_one_ptr_or_ref(inner) : STR_EMPTY;
     }
 
-    // 2. Indexing `expr[...]`
+    // 1b. String literal `"name".`
+    if (t[end_off - 1] == '"')
+    {
+        return STR_LIT("str");
+    }
+
+    // 2. Indexing `expr[...]` or array literal `[1, 2].`
     if (t[end_off - 1] == ']')
     {
         usize lb = lsp_skip_balanced_back(t, end_off, '[', ']');
-        Str   inner =
+        usize p  = lb;
+        while (p > 0 && (t[p - 1] == ' ' || t[p - 1] == '\t'))
+        {
+            p--;
+        }
+        bool is_index = p > 0 && (is_ident_char(t[p - 1]) || t[p - 1] == ')' ||
+                                  t[p - 1] == ']' || t[p - 1] == '*' ||
+                                  t[p - 1] == '&' || t[p - 1] == '"');
+        if (!is_index)
+        {
+            return STR_LIT("[1]u8");
+        }
+        Str inner =
             lsp_resolve_receiver_type(doc, doc_path, line, lb, depth + 1);
         return inner.len > 0 ? lsp_strip_one_index(inner) : STR_EMPTY;
     }
@@ -4024,7 +4042,8 @@ static void lsp_handle_completion(
             usize dot_off = start - 1;
             char  prev_ch = dot_off > 0 ? doc->text[dot_off - 1] : '\0';
             bool  has_lhs = is_ident_char(prev_ch) || prev_ch == ')' ||
-                           prev_ch == ']' || prev_ch == '*' || prev_ch == '&';
+                           prev_ch == ']' || prev_ch == '*' || prev_ch == '&' ||
+                           prev_ch == '"';
 
             if (doc->has_index)
             {
