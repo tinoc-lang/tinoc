@@ -5676,6 +5676,10 @@ static void lsp_handle_signature_help(
             { "abs", "@abs(x)" },
             { "assert", "@assert(cond): void" },
             { "error_name", "@error_name(err): str" },
+            { "va_start", "@va_start(&mut ap): void" },
+            { "va_arg", "@va_arg(T, &mut ap): T" },
+            { "va_end", "@va_end(&mut ap): void" },
+            { "va_copy", "@va_copy(&mut dst, &mut src): void" },
         };
 
         for (usize i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)
@@ -5690,7 +5694,72 @@ static void lsp_handle_signature_help(
     }
     else if (callee.len > 0)
     {
-        if (doc->has_index)
+        Str doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
+
+        // 1. Module-qualified call (`vec.add_vec(`, `std.io.println(`)
+        if (doc->has_index && name_start > 0 &&
+            doc->text[name_start - 1] == '.')
+        {
+            usize ns_end   = name_start - 1;
+            usize ns_start = ns_end;
+            while (ns_start > 0 && (is_ident_char(doc->text[ns_start - 1]) ||
+                                    doc->text[ns_start - 1] == '.'))
+            {
+                ns_start--;
+            }
+            Str ns_chain =
+                str_from_parts(doc->text + ns_start, ns_end - ns_start);
+            Str mod_path = lsp_resolve_ns_chain(doc, doc_path, ns_chain);
+            if (mod_path.len > 0)
+            {
+                const LspFileIndex *mfi =
+                    lsp_index_find_file(&doc->index, mod_path);
+                if (mfi != nullptr)
+                {
+                    for (usize i = 0; i < mfi->count; i++)
+                    {
+                        const LspEntry *e = mfi->entries[i];
+                        if (e->is_def && e->kind == LSP_SYM_PROC &&
+                            str_eq(e->name, callee))
+                        {
+                            sig_label = e->hover;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Local file proc or function-pointer variable
+        if (sig_label.len == 0 && doc->has_index)
+        {
+            const LspFileIndex *dfi =
+                lsp_index_find_file(&doc->index, doc_path);
+            if (dfi != nullptr)
+            {
+                for (usize i = 0; i < dfi->count; i++)
+                {
+                    const LspEntry *e = dfi->entries[i];
+                    if (e->is_def && e->kind == LSP_SYM_PROC &&
+                        str_eq(e->name, callee))
+                    {
+                        sig_label = e->hover;
+                        break;
+                    }
+                }
+            }
+            if (sig_label.len == 0)
+            {
+                Str vty = lsp_find_var_type(doc, doc_path, callee, line);
+                if (str_starts_with(vty, STR_LIT("proc(")))
+                {
+                    sig_label = vty;
+                }
+            }
+        }
+
+        // 3. Imported or workspace open-doc proc fallback
+        if (sig_label.len == 0 && doc->has_index)
         {
             for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
             {
@@ -6474,6 +6543,133 @@ static void lsp_handle_code_action(
     lsp_send(sb_as_str(&sb));
 }
 
+static u32 lsp_semantic_token_type(LspSymKind k)
+{
+    switch (k)
+    {
+        case LSP_SYM_NAMESPACE:
+            return 0; // namespace
+        case LSP_SYM_ALIAS:
+            return 1; // type
+        case LSP_SYM_STRUCT:
+        case LSP_SYM_UNION:
+            return 2; // struct
+        case LSP_SYM_ENUM:
+            return 3; // enum
+        case LSP_SYM_ENUM_VARIANT:
+            return 4; // enumMember
+        case LSP_SYM_PROC:
+            return 5; // function
+        case LSP_SYM_VAR:
+        case LSP_SYM_GLOBAL:
+            return 6; // variable
+        case LSP_SYM_PARAM:
+            return 7; // parameter
+        case LSP_SYM_FIELD:
+            return 8; // property
+    }
+    return 6;
+}
+
+static u32 lsp_semantic_token_mods(const LspEntry *e)
+{
+    u32 mods = 0;
+    if (e->is_def)
+    {
+        mods |= 1U << 0; // declaration
+    }
+    if (e->is_const || e->kind == LSP_SYM_PARAM ||
+        ((e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_GLOBAL) && !e->is_mut))
+    {
+        mods |= 1U << 1; // readonly
+    }
+    if (e->kind == LSP_SYM_GLOBAL)
+    {
+        mods |= 1U << 2; // static
+    }
+    return mods;
+}
+
+static void lsp_handle_semantic_tokens(
+    Arena        *req_arena,
+    const LspDoc *doc,
+    u32           start_line,
+    u32           end_line,
+    Str           id_raw
+)
+{
+    StrBuilder sb = sb_init(req_arena);
+    sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
+    sb_append_str(&sb, id_raw);
+    sb_append_cstr(&sb, ",\"result\":{\"data\":[");
+
+    if (doc != nullptr && doc->has_index)
+    {
+        Str doc_path           = { .ptr = doc->path, .len = strlen(doc->path) };
+        const LspFileIndex *fi = lsp_index_find_file(&doc->index, doc_path);
+        if (fi != nullptr)
+        {
+            bool first        = true;
+            u32  prev_line    = 0;
+            u32  prev_col     = 0;
+            u32  prev_end_col = 0;
+            bool has_prev     = false;
+
+            for (usize i = 0; i < fi->count; i++)
+            {
+                const LspEntry *e = fi->entries[i];
+                if (e->line < start_line)
+                {
+                    continue;
+                }
+                if (e->line > end_line)
+                {
+                    break;
+                }
+                if (e->end_line != e->line || e->end_col <= e->col)
+                {
+                    continue;
+                }
+                if (has_prev && e->line == prev_line && e->col < prev_end_col)
+                {
+                    continue;
+                }
+
+                u32 delta_line  = has_prev ? (e->line - prev_line) : e->line;
+                u32 delta_start = (has_prev && delta_line == 0)
+                                      ? (e->col - prev_col)
+                                      : e->col;
+                u32 tok_len     = e->end_col - e->col;
+                u32 tok_type    = lsp_semantic_token_type(e->kind);
+                u32 tok_mods    = lsp_semantic_token_mods(e);
+
+                if (!first)
+                {
+                    sb_append_char(&sb, ',');
+                }
+                first = false;
+                sb_append_fmt(
+                    &sb,
+                    "%u,%u,%u,%u,%u",
+                    delta_line,
+                    delta_start,
+                    tok_len,
+                    tok_type,
+                    tok_mods
+                );
+
+                prev_line    = e->line;
+                prev_col     = e->col;
+                prev_end_col = e->end_col;
+                has_prev     = true;
+            }
+        }
+    }
+
+    sb_append_cstr(&sb, "]}}");
+    lsp_send(sb_as_str(&sb));
+}
+
 static void
 lsp_send_error_code(Arena *arena, Str id_raw, int code, const char *msg)
 {
@@ -6596,6 +6792,12 @@ static bool lsp_dispatch_message(
             "\"inlayHintProvider\":true,"
             "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
             "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\"#\"]}"
+            ","
+            "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":["
+            "\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\","
+            "\"function\",\"variable\",\"parameter\",\"property\"],"
+            "\"tokenModifiers\":[\"declaration\",\"readonly\",\"static\"]},"
+            "\"full\":true,\"range\":true}"
             "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.3."
             "0\"}}}"
         );
@@ -6962,7 +7164,45 @@ static bool lsp_dispatch_message(
             );
         }
     }
-
+    else if (str_eq_cstr(method, "textDocument/semanticTokens/full") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
+                                 ? doc_find(state, uri->sval)
+                                 : nullptr;
+        lsp_flush_doc(plan, state, doc);
+        lsp_handle_semantic_tokens(req_arena, doc, 0, UINT32_MAX, id_val->raw);
+    }
+    else if (str_eq_cstr(method, "textDocument/semanticTokens/range") &&
+             id_val != nullptr)
+    {
+        const JsonVal *td  = json_obj_get(params, "textDocument");
+        const JsonVal *uri = json_obj_get(td, "uri");
+        const JsonVal *rng = json_obj_get(params, "range");
+        const JsonVal *st  = json_obj_get(rng, "start");
+        const JsonVal *en  = json_obj_get(rng, "end");
+        const JsonVal *sl  = json_obj_get(st, "line");
+        const JsonVal *el  = json_obj_get(en, "line");
+        LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
+                                 ? doc_find(state, uri->sval)
+                                 : nullptr;
+        lsp_flush_doc(plan, state, doc);
+        u32 start_ln = (sl != nullptr && sl->kind == JSON_NUM && sl->ival >= 0)
+                           ? (u32)sl->ival
+                           : 0;
+        u32 end_ln   = (el != nullptr && el->kind == JSON_NUM && el->ival >= 0)
+                           ? (u32)el->ival
+                           : UINT32_MAX;
+        lsp_handle_semantic_tokens(
+            req_arena,
+            doc,
+            start_ln,
+            end_ln,
+            id_val->raw
+        );
+    }
     else if (id_val != nullptr)
     {
         StrBuilder sb = sb_init(req_arena);

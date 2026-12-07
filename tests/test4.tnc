@@ -1,6 +1,9 @@
-import std.*;
+import std;
 
 proc main(): c_int {
-    io.println("");
+    let name = "Prathmesh" .ptr;
+    let arr = [1, 2, 3];
+    //arr.len = 3;
+    std.io.println("hi");
     return 0;
 }

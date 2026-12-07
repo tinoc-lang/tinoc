@@ -932,6 +932,123 @@ def test_smart_completions(bin_path: str):
             c.close()
 
 
+def test_semantic_tokens_and_signature_help(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "moda.tnc").write_text("pub proc compute(x: i32): i32 { return x; }\n")
+        (root / "modb.tnc").write_text(
+            "pub proc compute(msg: str, count: usize): i32 { return 0; }\n"
+        )
+
+        f = root / "sem.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "import moda;\n"
+            "import modb;\n"
+            "struct Box { val: i32; }\n"
+            "enum Mode { Fast, Safe }\n"
+            "const LIMIT: i32 = 10;\n"
+            "proc main(): c_int {\n"
+            "    let b = Box { .val = moda.compute(LIMIT) };\n"
+            "    let m = Mode.Fast;\n"
+            '    mut r: i32 = modb.compute("hi", 2);\n'
+            "    return b.val + r;\n"
+            "}\n"
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            st_cap = init["result"]["capabilities"]["semanticTokensProvider"]
+            assert st_cap["full"] is True and st_cap["range"] is True, st_cap
+            legend_types = st_cap["legend"]["tokenTypes"]
+            assert "struct" in legend_types and "enumMember" in legend_types, st_cap
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            assert d0["params"]["diagnostics"] == [], d0
+
+            # 1. Full semantic tokens
+            toks = c.request(
+                "textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}
+            )
+            data = toks["result"]["data"]
+            assert len(data) > 0 and len(data) % 5 == 0, data
+            seen_types = set()
+            seen_mods = set()
+            for i in range(0, len(data), 5):
+                assert data[i + 2] > 0, f"Zero-length token at {i}: {data[i : i + 5]}"
+                seen_types.add(legend_types[data[i + 3]])
+                seen_mods.add(data[i + 4])
+            for req in (
+                "struct",
+                "enum",
+                "enumMember",
+                "function",
+                "variable",
+                "property",
+                "namespace",
+            ):
+                assert req in seen_types, f"Missing token type {req} in {seen_types}"
+            # Expect readonly+static+declaration on `LIMIT` (1 | 2 | 4 = 7)
+            assert 7 in seen_mods, (
+                f"Expected static+readonly+declaration modifier (7) in {seen_mods}"
+            )
+
+            # 2. Range semantic tokens (lines 2..4 only)
+            rtoks = c.request(
+                "textDocument/semanticTokens/range",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 2, "character": 0},
+                        "end": {"line": 4, "character": 0},
+                    },
+                },
+            )
+            rdata = rtoks["result"]["data"]
+            assert 0 < len(rdata) < len(data) and len(rdata) % 5 == 0, (
+                len(rdata),
+                len(data),
+            )
+
+            # 3. Module-qualified signature help disambiguates `modb.compute` vs `moda.compute`
+            sh_b = c.request(
+                "textDocument/signatureHelp",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 8, "character": 37},
+                },
+            )
+            assert "msg: str" in sh_b["result"]["signatures"][0]["label"], sh_b
+            assert sh_b["result"]["activeParameter"] == 1, sh_b
+
+            sh_a = c.request(
+                "textDocument/signatureHelp",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 6, "character": 40},
+                },
+            )
+            assert "x: i32" in sh_a["result"]["signatures"][0]["label"], sh_a
+        finally:
+            c.close()
+
+
 def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1069,6 +1186,10 @@ def main():
             lambda: test_workspace_symbols_and_pipelined_crash(args.bin),
         ),
         ("smart completions", lambda: test_smart_completions(args.bin)),
+        (
+            "semantic tokens & qual sigHelp",
+            lambda: test_semantic_tokens_and_signature_help(args.bin),
+        ),
         (
             f"scale ({args.scale_files} files)",
             lambda: test_scale_benchmark(args.bin, args.scale_files, args.scale_lines),
