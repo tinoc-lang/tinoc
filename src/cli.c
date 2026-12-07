@@ -1629,6 +1629,13 @@ check_cache_hit(const char *hash_path, const char *out_path, const char *hex)
     return n == 16 && memcmp(stored, hex, 16) == 0;
 }
 
+static bool is_tcc_compiler(const char *cc)
+{
+    const char *slash = strrchr(cc, '/');
+    const char *base  = slash != nullptr ? slash + 1 : cc;
+    return strcmp(base, "tcc") == 0 || strncmp(base, "tcc-", 4) == 0;
+}
+
 static const char *build_native_binary(
     Arena           *arena,
     const BuildPlan *plan,
@@ -1721,28 +1728,43 @@ static const char *build_native_binary(
     usize  ac         = 0;
 
     cc_argv[ac++] = arena_strdup_mut(arena, cc);
-    cc_argv[ac++] = arena_strdup_mut(arena, "-std=c23");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wall");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wextra");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-const-variable");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
-    cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-pointer-sign");
-
-    switch (plan->profile)
+    if (is_tcc_compiler(cc))
     {
-        case PROF_DEBUG:
-            cc_argv[ac++] = arena_strdup_mut(arena, "-O0");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-w");
+        if (plan->profile == PROF_DEBUG)
+        {
             cc_argv[ac++] = arena_strdup_mut(arena, "-g");
-            break;
-        case PROF_RELEASE:
-            cc_argv[ac++] = arena_strdup_mut(arena, "-O2");
+        }
+        else
+        {
             cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
-            break;
-        case PROF_FAST:
-            cc_argv[ac++] = arena_strdup_mut(arena, "-O3");
-            cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
-            break;
+        }
+    }
+    else
+    {
+        cc_argv[ac++] = arena_strdup_mut(arena, "-std=c11");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wall");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wextra");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-const-variable");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
+        cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-pointer-sign");
+
+        switch (plan->profile)
+        {
+            case PROF_DEBUG:
+                cc_argv[ac++] = arena_strdup_mut(arena, "-O0");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-g");
+                break;
+            case PROF_RELEASE:
+                cc_argv[ac++] = arena_strdup_mut(arena, "-O2");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
+                break;
+            case PROF_FAST:
+                cc_argv[ac++] = arena_strdup_mut(arena, "-O3");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
+                break;
+        }
     }
 
     char input_dir[PATH_MAX] = {};

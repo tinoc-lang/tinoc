@@ -323,6 +323,8 @@ static void gen_expr_top(StrBuilder *sb, const Node *node)
     gen_expr_opt(sb, node, false, false);
 }
 
+static const Proc *codegen_cur_proc(void);
+
 static void
 gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
@@ -386,7 +388,7 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_ALIGN_OF:
             {
-                sb_append_cstr(sb, "alignof(");
+                sb_append_cstr(sb, "_Alignof(");
                 gen_c_type(sb, node->target_ty);
                 sb_append_char(sb, ')');
                 return;
@@ -511,9 +513,24 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_VA_START:
             {
+                const Proc  *cur_fn = codegen_cur_proc();
+                const Param *last_p = nullptr;
+                if (cur_fn != nullptr)
+                {
+                    for (const Param *p = cur_fn->params; p != nullptr;
+                         p              = p->next)
+                    {
+                        last_p = p;
+                    }
+                }
                 sb_append_cstr(sb, "va_start(*(");
                 gen_expr_top(sb, node->args);
-                sb_append_cstr(sb, "))");
+                sb_append_cstr(sb, "), ");
+                if (last_p != nullptr)
+                {
+                    gen_ident(sb, last_p->name);
+                }
+                sb_append_char(sb, ')');
                 return;
             }
         case BLT_VA_ARG:
@@ -551,6 +568,52 @@ typedef struct HoistEntry
     bool        is_try;
     bool        is_void;
 } HoistEntry;
+
+enum
+{
+    MAX_CONST_BINDINGS = 4096,
+};
+
+typedef struct
+{
+    Str         key;
+    const Type *ty;
+    const Node *init;
+} ConstBinding;
+
+static ConstBinding g_const_bindings[MAX_CONST_BINDINGS];
+static usize        g_const_count = 0;
+
+static void const_map_reset(void)
+{
+    g_const_count = 0;
+}
+
+static void const_map_push(Str key, const Type *ty, const Node *init)
+{
+    if (key.len == 0 || ty == nullptr || init == nullptr ||
+        g_const_count >= MAX_CONST_BINDINGS)
+    {
+        return;
+    }
+    g_const_bindings[g_const_count++] = (ConstBinding){
+        .key  = key,
+        .ty   = ty,
+        .init = init,
+    };
+}
+
+static const ConstBinding *const_map_lookup(Str key)
+{
+    for (usize i = g_const_count; i > 0; i--)
+    {
+        if (str_eq(g_const_bindings[i - 1].key, key))
+        {
+            return &g_const_bindings[i - 1];
+        }
+    }
+    return nullptr;
+}
 
 static const HoistEntry *hoist_lookup(const Node *node);
 
@@ -662,9 +725,10 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_NULL:
             {
-                sb_append_cstr(sb, "nullptr");
+                sb_append_cstr(sb, "NULL");
                 return;
             }
+
         case ND_ENUM_LIT:
             {
                 const char *cname = node->ty->c_name != nullptr
@@ -720,7 +784,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     if (node->ty != nullptr && node->ty->kind == TY_SLICE)
                     {
-                        sb_append_cstr(sb, "{ .ptr = nullptr, .len = 0 }");
+                        sb_append_cstr(sb, "{ .ptr = NULL, .len = 0 }");
                     }
                     else
                     {
@@ -938,6 +1002,20 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_IDENT:
             {
+                if (in_const)
+                {
+                    Str key = node->c_name.len > 0 ? node->c_name : node->name;
+                    const ConstBinding *cb = const_map_lookup(key);
+                    if (cb != nullptr && cb->init != nullptr)
+                    {
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, cb->ty);
+                        sb_append_cstr(sb, ")(");
+                        gen_expr_opt(sb, cb->init, false, true);
+                        sb_append_cstr(sb, "))");
+                        return;
+                    }
+                }
                 if (node->c_name.len > 0)
                 {
                     sb_append_str(sb, node->c_name);
@@ -1027,7 +1105,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_char(sb, '(');
                 }
                 sb_append_char(sb, '&');
-                gen_expr_opt(sb, node->lhs, true, in_const);
+                gen_expr_opt(sb, node->lhs, true, false);
                 if (parens)
                 {
                     sb_append_char(sb, ')');
@@ -1271,22 +1349,6 @@ static void gen_var_decl_head(
     bool        raw_name
 )
 {
-    if (is_const && type_supports_c23_constexpr(ty))
-    {
-        sb_append_cstr(sb, "constexpr ");
-        gen_c_type(sb, ty);
-        sb_append_char(sb, ' ');
-        if (raw_name)
-        {
-            sb_append_str(sb, name);
-        }
-        else
-        {
-            gen_ident(sb, name);
-        }
-        return;
-    }
-
     gen_c_type(sb, ty);
     if (is_const || !is_mut)
     {
@@ -1340,6 +1402,11 @@ typedef struct
 } DeferCtx;
 
 static DeferCtx g_defer = {};
+
+static const Proc *codegen_cur_proc(void)
+{
+    return g_defer.cur_proc;
+}
 
 static void defer_reset(const Proc *fn)
 {
@@ -1517,6 +1584,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 static void
 gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 {
+    usize saved_consts = g_const_count;
     defer_push_scope();
     const Node *last = nullptr;
     for (const Node *s = block->body; s != nullptr; s = s->next)
@@ -1542,16 +1610,18 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
     }
 
     defer_pop_scope();
+    g_const_count = saved_consts;
 }
 
 static void
 gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 {
     bool has_cname = node->c_name.len > 0;
+    Str  bind_key  = has_cname ? node->c_name : node->name;
     gen_var_decl_head(
         sb,
         node->ty,
-        has_cname ? node->c_name : node->name,
+        bind_key,
         node->is_const,
         node->is_mut,
         has_cname
@@ -1562,7 +1632,7 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
         (node->init == nullptr ||
          (node->init->kind == ND_STRUCT_LIT && node->init->args == nullptr)))
     {
-        sb_append_cstr(sb, "{}");
+        sb_append_cstr(sb, "{0}");
         return;
     }
     if (node->init != nullptr)
@@ -1580,6 +1650,10 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
                 is_global ||
                 (node->is_const && type_supports_c23_constexpr(node->ty));
             gen_expr_opt(sb, node->init, false, use_const);
+        }
+        if (node->is_const && type_supports_c23_constexpr(node->ty))
+        {
+            const_map_push(bind_key, node->ty, node->init);
         }
     }
     else
@@ -2501,8 +2575,9 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     }
     else if (!fn->is_exported && !str_eq_cstr(fn->name, "main"))
     {
-        sb_append_cstr(sb, "[[maybe_unused]] static ");
+        sb_append_cstr(sb, "TNC_UNUSED static ");
     }
+
     if (str_eq_cstr(fn->name, "main"))
     {
         sb_append_cstr(sb, "int");
@@ -2790,6 +2865,8 @@ static void emit_array_typedef_if_needed(
 
 Str codegen(Arena *arena, const Program *prog)
 {
+    const_map_reset();
+
     RuntimeNeeds needs = { .anon_count = prog->anon_count };
     if (prog->anon_count > 0)
     {
@@ -2842,13 +2919,21 @@ Str codegen(Arena *arena, const Program *prog)
         sb_append_cstr(&sb, eh->is_system ? ">\n" : "\"\n");
     }
     sb_append_char(&sb, '\n');
+    sb_append_cstr(
+        &sb,
+        "#if defined(__GNUC__) || defined(__clang__) || defined(__TINYC__)\n"
+        "#define TNC_UNUSED __attribute__((unused))\n"
+        "#else\n"
+        "#define TNC_UNUSED\n"
+        "#endif\n\n"
+    );
     sb_append_cstr(&sb, "typedef struct {\n");
     sb_append_cstr(&sb, "    const uint8_t *ptr;\n");
     sb_append_cstr(&sb, "    size_t len;\n");
     sb_append_cstr(&sb, "} str_t;\n\n");
     sb_append_cstr(
         &sb,
-        "[[maybe_unused]] static inline bool tinoc_str_eq(str_t a, str_t b)\n"
+        "TNC_UNUSED static inline bool tinoc_str_eq(str_t a, str_t b)\n"
     );
     sb_append_cstr(&sb, "{\n");
     sb_append_cstr(
@@ -2859,13 +2944,13 @@ Str codegen(Arena *arena, const Program *prog)
     sb_append_cstr(&sb, "}\n");
     sb_append_cstr(
         &sb,
-        "[[maybe_unused]] static inline str_t tinoc_str_slice("
+        "TNC_UNUSED static inline str_t tinoc_str_slice("
         "str_t s, size_t lo, size_t hi)\n"
         "{ return (str_t){ .ptr = s.ptr + lo, .len = hi - lo }; }\n"
     );
     sb_append_cstr(
         &sb,
-        "[[maybe_unused]] static inline str_t tinoc_str_tail("
+        "TNC_UNUSED static inline str_t tinoc_str_tail("
         "str_t s, size_t lo)\n"
         "{ return (str_t){ .ptr = s.ptr + lo, .len = s.len - lo }; }\n\n"
     );
@@ -2887,19 +2972,29 @@ Str codegen(Arena *arena, const Program *prog)
         }
     }
 
-    // User-defined enums (C23 fixed underlying types)
+    // User-defined enums (portable C11 fixed-width typedef + typed macros)
     if (prog->enums != nullptr)
     {
         for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
         {
             const char *ecname = ed->ty->c_name;
-            sb_append_cstr(&sb, "typedef enum : ");
+            sb_append_cstr(&sb, "typedef ");
             gen_c_type(&sb, ed->ty->base);
-            sb_append_cstr(&sb, "\n{\n");
+            sb_append_char(&sb, ' ');
+            if (ecname != nullptr)
+            {
+                sb_append_cstr(&sb, ecname);
+            }
+            else
+            {
+                gen_ident(&sb, ed->name);
+            }
+            sb_append_cstr(&sb, ";\n");
+
             for (const EnumVariant *v = ed->ty->variants; v != nullptr;
                  v                    = v->next)
             {
-                sb_append_cstr(&sb, "    ");
+                sb_append_cstr(&sb, "#define ");
                 if (ecname != nullptr)
                 {
                     sb_append_cstr(&sb, ecname);
@@ -2910,29 +3005,34 @@ Str codegen(Arena *arena, const Program *prog)
                 }
                 sb_append_char(&sb, '_');
                 sb_append_str(&sb, v->name);
+                sb_append_cstr(&sb, " ((");
+                if (ecname != nullptr)
+                {
+                    sb_append_cstr(&sb, ecname);
+                }
+                else
+                {
+                    gen_ident(&sb, ed->name);
+                }
+                sb_append_char(&sb, ')');
                 if (ty_is_unsigned(ed->ty->base))
                 {
                     sb_append_fmt(
                         &sb,
-                        " = %lluULL,\n",
+                        "%lluULL)\n",
                         (unsigned long long)(u64)v->val
                     );
                 }
+                else if (v->val == INT64_MIN)
+                {
+                    sb_append_cstr(&sb, "(-9223372036854775807LL - 1))\n");
+                }
                 else
                 {
-                    sb_append_fmt(&sb, " = %lldLL,\n", (long long)v->val);
+                    sb_append_fmt(&sb, "%lldLL)\n", (long long)v->val);
                 }
             }
-            sb_append_cstr(&sb, "} ");
-            if (ecname != nullptr)
-            {
-                sb_append_cstr(&sb, ecname);
-            }
-            else
-            {
-                gen_ident(&sb, ed->name);
-            }
-            sb_append_cstr(&sb, ";\n\n");
+            sb_append_char(&sb, '\n');
         }
     }
 
@@ -3085,7 +3185,7 @@ Str codegen(Arena *arena, const Program *prog)
         }
         sb_append_fmt(
             &sb,
-            "[[maybe_unused]] static inline %s tinoc_mk_%s(",
+            "TNC_UNUSED static inline %s tinoc_mk_%s(",
             t->c_name,
             t->c_name
         );
@@ -3099,7 +3199,7 @@ Str codegen(Arena *arena, const Program *prog)
         );
         sb_append_fmt(
             &sb,
-            "[[maybe_unused]] static inline %s tinoc_tail_%s(%s s, size_t lo) "
+            "TNC_UNUSED static inline %s tinoc_tail_%s(%s s, size_t lo) "
             "{ return (%s){ .ptr = s.ptr + lo, .len = s.len - lo }; }\n",
             t->c_name,
             t->c_name,
@@ -3110,7 +3210,7 @@ Str codegen(Arena *arena, const Program *prog)
         {
             sb_append_fmt(
                 &sb,
-                "[[maybe_unused]] static inline %s tinoc_ro_%s(%s s) "
+                "TNC_UNUSED static inline %s tinoc_ro_%s(%s s) "
                 "{ return (%s){ .ptr = s.ptr, .len = s.len }; }\n",
                 t->ro_pair->c_name,
                 t->c_name,
@@ -3172,7 +3272,7 @@ Str codegen(Arena *arena, const Program *prog)
                 {
                     sb_append_fmt(
                         &sb,
-                        "alignas(%llu) ",
+                        "_Alignas(%llu) ",
                         (unsigned long long)align_tag->int_val
                     );
                 }
@@ -3188,10 +3288,11 @@ Str codegen(Arena *arena, const Program *prog)
                     {
                         sb_append_fmt(
                             &sb,
-                            "alignas(%llu) ",
+                            "_Alignas(%llu) ",
                             (unsigned long long)align_tag->int_val
                         );
                     }
+
                     gen_c_type(&sb, sf->ty);
                     sb_append_char(&sb, ' ');
                     gen_ident(&sb, sf->name);
@@ -3239,10 +3340,11 @@ Str codegen(Arena *arena, const Program *prog)
             has_fills = true;
             sb_append_fmt(
                 &sb,
-                "[[maybe_unused]] static inline %s tinoc_fill_%s(",
+                "TNC_UNUSED static inline %s tinoc_fill_%s(",
                 t->c_name,
                 t->c_name
             );
+
             gen_c_type(&sb, t->base);
             sb_append_fmt(
                 &sb,
@@ -3269,11 +3371,12 @@ Str codegen(Arena *arena, const Program *prog)
             ed->ty->c_name != nullptr ? ed->ty->c_name : ed->ty->name;
         sb_append_fmt(
             &sb,
-            "[[maybe_unused]] static inline str_t tinoc_err_name_%s(%s e)\n{\n"
+            "TNC_UNUSED static inline str_t tinoc_err_name_%s(%s e)\n{\n"
             "    switch (e)\n    {\n",
             cname,
             cname
         );
+
         for (const EnumVariant *v = ed->ty->variants; v != nullptr; v = v->next)
         {
             sb_append_fmt(
