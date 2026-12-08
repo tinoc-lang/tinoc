@@ -100,13 +100,18 @@ struct Type
     PackageKind owner_pkg;      // Defining package for nominal types
     Type *base; // Pointee/elem, backing int (TY_ENUM), ok type (TY_ERR_UNION),
                 // or return (TY_FN)
-    Type            *err_ty;   // Error enum type E for TY_ERR_UNION
-    Type            *ro_pair;  // Non-null on []mut T when downgraded to []T
-    const char      *name;     // Cached printable Tinoc name
-    const char      *c_name;   // Canonical C23 typedef/tag name
-    StructField     *fields;   // Field list for TY_STRUCT / TY_UNION
-    EnumVariant     *variants; // Variant list for TY_ENUM
-    struct TypeList *params;   // Parameter types for TY_FN
+    Type            *err_ty;     // Error enum type E for TY_ERR_UNION
+    Type            *ro_pair;    // Non-null on []mut T when downgraded to []T
+    const char      *name;       // Cached printable Tinoc name
+    const char      *c_name;     // Canonical C23 typedef/tag name
+    StructField     *fields;     // Field list for TY_STRUCT / TY_UNION
+    EnumVariant     *variants;   // Variant list for TY_ENUM
+    struct TypeList *params;     // Parameter types for TY_FN
+    const void      *gen_origin; // Generic template TypeEntry* (if mono)
+    Type           **gen_type_args;    // Bound concrete type args (if mono)
+    i64             *gen_const_args;   // Bound concrete const args (if mono)
+    bool            *gen_arg_is_const; // Per-arg kind flags (if mono)
+    usize            gen_arg_count;    // Number of bound generic args
 };
 
 typedef struct TypeList TypeList;
@@ -397,3 +402,6 @@ NODISCARD const EnumVariant *ty_find_variant(const Type *ty, Str name);
 // Resolves a Tinoc type name (e.g. "i32", "f64", "str", "c_str") to a Type*.
 // Returns nullptr if unknown.
 NODISCARD Type *ty_from_name(Str name);
+
+// Produces a deterministic C-identifier-safe mangled suffix for `ty`.
+NODISCARD Str ty_mangle(Arena *arena, const Type *ty);

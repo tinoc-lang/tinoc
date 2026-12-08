@@ -159,6 +159,8 @@ run_build_test "examples/std_os.tnc" 0 -std=std
 run_pass_test "tests/test_new_features.tnc" 0 -std=std
 run_build_test "tests/test_new_features.tnc" 0 --release -std=std
 run_build_test "tests/unit_suite.tnc" 77
+run_pass_test "syntax/generics.tnc" 0 -std=std
+run_build_test "syntax/generics.tnc" 0 --release -std=std
 
 # Strict ISO C11 compliance checks (`-std=c11 -pedantic -Wall -Wextra -Werror`)
 run_c11_pedantic_test() {
@@ -210,6 +212,7 @@ run_c11_pedantic_test "tests/test_tags.tnc"
 run_c11_pedantic_test "tests/defer_test.tnc"
 run_c11_pedantic_test "tests/error_enum_test.tnc"
 run_c11_pedantic_test "tests/error_handling_test.tnc"
+run_c11_pedantic_test "syntax/generics.tnc" -std=std
 
 run_cli_expect() {
     label="$1"
@@ -245,6 +248,7 @@ run_cli_expect "jit:test1" 12 "" run -q tests/test1.tnc
 run_cli_expect "jit:variables" 133 "" run -q syntax/variables.tnc
 run_cli_expect "jit:new_features" 0 "" run -q -std=std tests/test_new_features.tnc
 run_cli_expect "jit:std_string" 0 "" run -q -std=std examples/std_string.tnc
+run_cli_expect "jit:generics" 0 "" run -q -std=std syntax/generics.tnc
 run_cli_expect "check:new_features" 0 "ok" check -std=std tests/test_new_features.tnc
 run_cli_expect "check:unit_suite" 0 "ok" check tests/unit_suite.tnc
 run_cli_expect "test:unit_suite_jit" 0 "5/5 passed" test tests/unit_suite.tnc
@@ -407,6 +411,19 @@ run_diag_test "err_try_non_eu_proc" "enum E : error { Fail } proc f(): E!i32 { r
 run_diag_test "err_try_in_defer" "enum E : error { Fail } proc f(): E!void { return; } proc g(): E!void { defer { try f(); } } proc main(): i32 { return 0; }" "'try' is not allowed inside 'defer' or 'errdefer'"
 run_diag_test "err_catch_no_diverge" "enum E : error { Fail } proc f(): E!i32 { return 1; } proc main(): i32 { let _x: i32 = f() catch { let _y: i32 = 1; }; return 0; }" "catch block for non-void error union must return, break, or continue"
 run_diag_test "errdefer_non_eu_proc" "proc main(): i32 { errdefer { let _x: i32 = 1; } return 0; }" "'errdefer' can only be used inside a procedure returning an error union"
+
+# === Phase 3A generics negative & diagnostic tests ===
+run_fail_test "gen_missing_type_args" "struct Box(\$T) { v: \$T; } proc main(): c_int { let b: Box = .{}; return 0; }"
+run_fail_test "gen_wrong_arg_count" "struct Pair(\$T, \$U) { a: \$T; b: \$U; } proc main(): c_int { let p: Pair(i32) = .{}; return 0; }"
+run_fail_test "gen_non_generic_args" "struct S { x: i32; } proc main(): c_int { let s: S(i32) = .{}; return 0; }"
+run_fail_test "gen_conflicting_T" "proc same(a: \$T, b: \$T): \$T { return a; } proc main(): c_int { let _x = same(1, \"hi\"); return 0; }"
+run_fail_test "gen_unbound_ret_T" "proc bad(): \$T { return 0; } proc main(): c_int { let _x: i32 = bad(); return 0; }"
+run_fail_test "gen_const_as_type" "struct Bad(\$N: usize) { x: \$N; } proc main(): c_int { let b: Bad(4) = .{}; return 0; }"
+run_fail_test "gen_type_as_val" "proc bad(\$T): i32 { return \$T; } proc main(): c_int { return bad(i32); }"
+run_fail_test "gen_non_const_N" "struct Buf(\$T, \$N: usize) { d: [\$N]\$T; } proc main(): c_int { mut n: usize = 4; let b: Buf(u8, n) = .{}; return 0; }"
+run_diag_test "gen_conflict_hint" "proc same(a: \$T, b: \$T): void {} proc main(): c_int { let a: i32 = 1; let b: u32 = 2; same(a, b); return 0; }" "type mismatch"
+run_diag_test "gen_missing_args_hint" "struct Box(\$T) { v: \$T; } proc main(): c_int { let b: Box = .{}; return 0; }" "requires type arguments"
+run_diag_test "gen_unbound_hint" "proc bad(x: i32): \$U { return x; } proc main(): c_int { let _y: i32 = bad(1); return 0; }" "unbound generic type parameter"
 
 # === formatter idempotency tests ===
 run_fmt_test() {

@@ -183,6 +183,131 @@ static Str consume_ident(Token **rest, Token *tok)
 //           | "&&" "mut"? type_expr
 //           | ident
 static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok);
+static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok);
+
+static bool is_const_binop_tok(const Token *tok)
+{
+    return equal(tok, "+") || equal(tok, "-") || equal(tok, "*") ||
+           equal(tok, "/") || equal(tok, "%") || equal(tok, "<<") ||
+           equal(tok, ">>") || equal(tok, "&") || equal(tok, "|") ||
+           equal(tok, "^");
+}
+
+static bool looks_like_const_type_arg(const Token *tok)
+{
+    if (tok->kind == TK_NUM || tok->kind == TK_CHAR || tok->kind == TK_STR ||
+        tok->kind == TK_FLOAT || equal(tok, "true") || equal(tok, "false") ||
+        equal(tok, "-") || equal(tok, "+") || equal(tok, "~") ||
+        equal(tok, "!") || equal(tok, "(") || equal(tok, "@"))
+    {
+        return true;
+    }
+    if (equal(tok, "$") && tok->next->kind == TK_IDENT &&
+        is_const_binop_tok(tok->next->next))
+    {
+        return true;
+    }
+    if (tok->kind == TK_IDENT)
+    {
+        const Token *p = tok->next;
+        while (equal(p, ".") && p->next->kind == TK_IDENT)
+        {
+            p = p->next->next;
+        }
+        if (is_const_binop_tok(p))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static TypeArg *parse_type_args(Arena *arena, Token **rest, Token *tok)
+{
+    tok = expect_punct(tok, "(");
+
+    TypeArg  head = {};
+    TypeArg *cur  = &head;
+
+    if (!equal(tok, ")"))
+    {
+        for (;;)
+        {
+            TypeArg *arg = arena_push_array(arena, TypeArg, 1);
+            if (looks_like_const_type_arg(tok))
+            {
+                arg->expr = expr(arena, &tok, tok);
+                arg->span = arg->expr->span;
+            }
+            else
+            {
+                arg->type_expr = parse_type_expr(arena, &tok, tok);
+                arg->span      = arg->type_expr->span;
+            }
+            cur = cur->next = arg;
+
+            if (!equal(tok, ","))
+            {
+                break;
+            }
+            tok = tok->next;
+            if (equal(tok, ")"))
+            {
+                break;
+            }
+        }
+    }
+
+    *rest = expect_punct(tok, ")");
+    return head.next;
+}
+
+static GenericParam *
+parse_generic_params(Arena *arena, Token **rest, Token *tok)
+{
+    tok = expect_punct(tok, "(");
+
+    GenericParam  head = {};
+    GenericParam *cur  = &head;
+
+    if (!equal(tok, ")"))
+    {
+        for (;;)
+        {
+            Span start_sp = tok_span(tok);
+            tok           = expect_punct(tok, "$");
+            Token *nm_tok = tok;
+            Str    name   = consume_ident(&tok, tok);
+
+            GenericParam *gp = arena_push_array(arena, GenericParam, 1);
+            gp->name         = name;
+            gp->span         = span_join(start_sp, tok_span(nm_tok));
+
+            if (equal(tok, ":"))
+            {
+                tok           = tok->next;
+                gp->is_const  = true;
+                gp->type_expr = parse_type_expr(arena, &tok, tok);
+                gp->span      = span_join(start_sp, gp->type_expr->span);
+            }
+
+            cur = cur->next = gp;
+
+            if (!equal(tok, ","))
+            {
+                break;
+            }
+            tok = tok->next;
+            if (equal(tok, ")"))
+            {
+                break;
+            }
+        }
+    }
+
+    *rest = expect_punct(tok, ")");
+    return head.next;
+}
 
 static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
 {
@@ -386,6 +511,21 @@ static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok)
         return te;
     }
 
+    if (equal(tok, "$"))
+    {
+        Span start_sp = tok_span(tok);
+        tok           = tok->next;
+        Token *nm_tok = tok;
+        Str    name   = consume_ident(&tok, tok);
+
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = TYE_GENERIC_PARAM;
+        te->name     = name;
+        te->span     = span_join(start_sp, tok_span(nm_tok));
+        *rest        = tok;
+        return te;
+    }
+
     Span sp       = tok_span(tok);
     Str  first    = consume_ident(&tok, tok);
     Str  mod_name = STR_EMPTY;
@@ -410,6 +550,19 @@ static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok)
             sp      = span_join(sp, tok_span(rhs_tok));
         }
         mod_name = sb_to_str(&mb, arena);
+    }
+
+    if (equal(tok, "("))
+    {
+        TypeArg  *targs = parse_type_args(arena, &tok, tok);
+        TypeExpr *te    = arena_push_array(arena, TypeExpr, 1);
+        te->kind        = TYE_GENERIC_INST;
+        te->mod_name    = mod_name;
+        te->name        = name;
+        te->type_args   = targs;
+        te->span        = sp;
+        *rest           = tok;
+        return te;
     }
 
     TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
@@ -1725,7 +1878,26 @@ static Node *postfix(Arena *arena, Token **rest, Token *tok)
             {
                 for (;;)
                 {
-                    cur = cur->next = expr(arena, &tok, tok);
+                    bool is_type_only =
+                        equal(tok, "*") || equal(tok, "proc") ||
+                        (equal(tok, "[") && equal(tok->next, "*")) ||
+                        (equal(tok, "[") && equal(tok->next, "]") &&
+                         !equal(tok->next->next, ",") &&
+                         !equal(tok->next->next, ")"));
+
+                    if (is_type_only)
+                    {
+                        TypeExpr *arg_te = parse_type_expr(arena, &tok, tok);
+                        Node     *ta     = new_node(arena, ND_TYPE_ARG);
+                        ta->type_expr    = arg_te;
+                        ta->span         = arg_te->span;
+                        cur = cur->next = ta;
+                    }
+                    else
+                    {
+                        cur = cur->next = expr(arena, &tok, tok);
+                    }
+
                     if (!equal(tok, ","))
                     {
                         break;
@@ -2169,8 +2341,67 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
         return node;
     }
 
+    if (equal(tok, "$"))
+    {
+        Span start_sp = tok_span(tok);
+        tok           = tok->next;
+        Token *nm_tok = tok;
+        Str    name   = consume_ident(&tok, tok);
+
+        Node *node = new_node(arena, ND_GENERIC_VAL);
+        node->name = name;
+        node->span = span_join(start_sp, tok_span(nm_tok));
+        *rest      = tok;
+        return node;
+    }
+
     if (tok->kind == TK_IDENT)
     {
+        // Generic struct literal: `Person(str, i32) { ... }` or `ns.Vec(i32) {
+        // ... }`
+        if (!g_no_struct_lit)
+        {
+            Token *scan = tok->next;
+            while (equal(scan, ".") && scan->next->kind == TK_IDENT)
+            {
+                scan = scan->next->next;
+            }
+            if (equal(scan, "("))
+            {
+                int    depth = 0;
+                Token *p     = scan;
+                while (p->kind != TK_EOF)
+                {
+                    if (equal(p, "("))
+                    {
+                        depth++;
+                    }
+                    else if (equal(p, ")"))
+                    {
+                        depth--;
+                        if (depth == 0)
+                        {
+                            p = p->next;
+                            break;
+                        }
+                    }
+                    p = p->next;
+                }
+                if (depth == 0 && equal(p, "{"))
+                {
+                    Span      start_sp = tok_span(tok);
+                    TypeExpr *te       = parse_type_atom(arena, &tok, tok);
+                    return parse_struct_lit_fields(
+                        arena,
+                        rest,
+                        tok,
+                        te,
+                        start_sp
+                    );
+                }
+            }
+        }
+
         if (!g_no_struct_lit && equal(tok->next, "."))
         {
             Token *scan    = tok->next;
@@ -2280,16 +2511,42 @@ static Proc *proc_def_ext(
                 break;
             }
 
-            Span psp      = tok_span(tok);
-            Str  pnm      = consume_ident(&tok, tok);
-            tok           = expect_punct(tok, ":");
-            TypeExpr *pte = parse_type_expr(arena, &tok, tok);
+            if (equal(tok, "$"))
+            {
+                Span psp      = tok_span(tok);
+                tok           = tok->next;
+                Token *nm_tok = tok;
+                Str    pnm    = consume_ident(&tok, tok);
 
-            Param *p     = arena_push_array(arena, Param, 1);
-            p->name      = pnm;
-            p->type_expr = pte;
-            p->span      = span_join(psp, pte->span);
-            pcur = pcur->next = p;
+                Param *p = arena_push_array(arena, Param, 1);
+                p->name  = pnm;
+                if (equal(tok, ":"))
+                {
+                    tok               = tok->next;
+                    p->is_const_param = true;
+                    p->type_expr      = parse_type_expr(arena, &tok, tok);
+                    p->span           = span_join(psp, p->type_expr->span);
+                }
+                else
+                {
+                    p->is_type_param = true;
+                    p->span          = span_join(psp, tok_span(nm_tok));
+                }
+                pcur = pcur->next = p;
+            }
+            else
+            {
+                Span psp      = tok_span(tok);
+                Str  pnm      = consume_ident(&tok, tok);
+                tok           = expect_punct(tok, ":");
+                TypeExpr *pte = parse_type_expr(arena, &tok, tok);
+
+                Param *p     = arena_push_array(arena, Param, 1);
+                p->name      = pnm;
+                p->type_expr = pte;
+                p->span      = span_join(psp, pte->span);
+                pcur = pcur->next = p;
+            }
 
             if (!equal(tok, ","))
             {
@@ -2361,8 +2618,13 @@ static StructDecl *struct_decl_ext(
     bool is_union = equal(tok, "union");
     tok           = expect_punct(tok, is_union ? "union" : "struct");
 
-    Token *name_tok = tok;
-    Str    name     = consume_ident(&tok, tok);
+    Token        *name_tok   = tok;
+    Str           name       = consume_ident(&tok, tok);
+    GenericParam *gen_params = nullptr;
+    if (equal(tok, "("))
+    {
+        gen_params = parse_generic_params(arena, &tok, tok);
+    }
 
     if (!is_union && equal(tok, ";"))
     {
@@ -2428,6 +2690,7 @@ static StructDecl *struct_decl_ext(
     sd->is_union         = is_union;
     sd->is_header_extern = is_header_extern;
     sd->name             = name;
+    sd->gen_params       = gen_params;
     sd->fields           = fhead.next;
     sd->span             = span_join(start_sp, tok_span(name_tok));
     *rest                = tok;
@@ -2444,10 +2707,15 @@ struct_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 //             "{" (ident ("=" expr)? ("," ident ("=" expr)?)* ","?)? "}"
 static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 {
-    Span start_sp   = tok_span(tok);
-    tok             = expect_punct(tok, "enum");
-    Token *name_tok = tok;
-    Str    name     = consume_ident(&tok, tok);
+    Span start_sp            = tok_span(tok);
+    tok                      = expect_punct(tok, "enum");
+    Token        *name_tok   = tok;
+    Str           name       = consume_ident(&tok, tok);
+    GenericParam *gen_params = nullptr;
+    if (equal(tok, "("))
+    {
+        gen_params = parse_generic_params(arena, &tok, tok);
+    }
 
     bool      is_error = false;
     TypeExpr *backing  = nullptr;
@@ -2510,6 +2778,7 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     EnumDecl *ed     = arena_push_array(arena, EnumDecl, 1);
     ed->tags         = tags;
     ed->name         = name;
+    ed->gen_params   = gen_params;
     ed->backing_type = backing;
     ed->is_error     = is_error;
     ed->variants     = vhead.next;
@@ -2522,9 +2791,14 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 static TypeAliasDecl *
 type_alias_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 {
-    Span start_sp    = tok_span(tok);
-    tok              = expect_punct(tok, "type");
-    Str name         = consume_ident(&tok, tok);
+    Span start_sp            = tok_span(tok);
+    tok                      = expect_punct(tok, "type");
+    Str           name       = consume_ident(&tok, tok);
+    GenericParam *gen_params = nullptr;
+    if (equal(tok, "("))
+    {
+        gen_params = parse_generic_params(arena, &tok, tok);
+    }
     tok              = expect_punct(tok, "=");
     TypeExpr *target = parse_type_expr(arena, &tok, tok);
     tok              = expect_punct(tok, ";");
@@ -2532,6 +2806,7 @@ type_alias_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     TypeAliasDecl *td = arena_push_array(arena, TypeAliasDecl, 1);
     td->tags          = tags;
     td->name          = name;
+    td->gen_params    = gen_params;
     td->target        = target;
     td->span          = span_join(start_sp, target->span);
     *rest             = tok;

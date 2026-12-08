@@ -705,6 +705,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
     switch (node->kind)
     {
         case ND_NUM:
+        case ND_GENERIC_VAL:
             {
                 if (node->ty != nullptr)
                 {
@@ -1343,6 +1344,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
 
         case ND_STR_CONCAT:
+        case ND_TYPE_ARG:
         case ND_FIELD_INIT:
         case ND_VAR_DECL:
         case ND_ASSIGN:

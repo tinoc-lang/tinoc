@@ -59,9 +59,11 @@ typedef enum
     ND_SLICE,     // expr[lo..hi], expr[..hi], expr[lo..], expr[..]
 
     // Names & storage
-    ND_IDENT,    // Variable / identifier reference
-    ND_VAR_DECL, // let / mut / const declaration
-    ND_ASSIGN,   // Assignment statement
+    ND_IDENT,       // Variable / identifier reference
+    ND_GENERIC_VAL, // Compile-time generic value reference (`$N`)
+    ND_TYPE_ARG,    // Explicit type argument in a generic call (`*mut Node`)
+    ND_VAR_DECL,    // let / mut / const declaration
+    ND_ASSIGN,      // Assignment statement
 
     // Statements & control flow
     ND_RETURN,    // return expr? ;
@@ -100,21 +102,42 @@ typedef enum
 
 typedef enum
 {
-    TYE_NAME = 0,  // Primitive or named type (e.g. i32, str, void)
-    TYE_PTR,       // *T or *mut T
-    TYE_MPTR,      // [*]T or [*]mut T
-    TYE_REF,       // &T or &mut T
-    TYE_ARRAY,     // [N]T
-    TYE_SLICE,     // []T or []mut T
-    TYE_ERR_UNION, // E!T or E!void
-    TYE_FN,        // proc(a: T, ...): R
+    TYE_NAME = 0,      // Primitive or named type (e.g. i32, str, void)
+    TYE_PTR,           // *T or *mut T
+    TYE_MPTR,          // [*]T or [*]mut T
+    TYE_REF,           // &T or &mut T
+    TYE_ARRAY,         // [N]T
+    TYE_SLICE,         // []T or []mut T
+    TYE_ERR_UNION,     // E!T or E!void
+    TYE_FN,            // proc(a: T, ...): R
+    TYE_GENERIC_PARAM, // $T
+    TYE_GENERIC_INST,  // Vec(i32), RingBuf(u8, 1024)
 } TypeExprKind;
 
-typedef struct Module   Module;
-typedef struct Node     Node;
-typedef struct Param    Param;
-typedef struct Proc     Proc;
-typedef struct TypeExpr TypeExpr;
+typedef struct GenericParam GenericParam;
+typedef struct Module       Module;
+typedef struct Node         Node;
+typedef struct Param        Param;
+typedef struct Proc         Proc;
+typedef struct TypeArg      TypeArg;
+typedef struct TypeExpr     TypeExpr;
+
+struct GenericParam
+{
+    GenericParam *next;
+    Str           name;      // Parameter name without leading '$'
+    bool          is_const;  // true for `$N: Type`, false for `$T`
+    TypeExpr     *type_expr; // Const type annotation (nullptr for type params)
+    Span          span;
+};
+
+struct TypeArg
+{
+    TypeArg  *next;
+    TypeExpr *type_expr; // Non-null if parsed as type expression
+    Node     *expr;      // Non-null if parsed as const value expression
+    Span      span;
+};
 
 struct TypeExpr
 {
@@ -122,13 +145,14 @@ struct TypeExpr
     bool         is_mut;      // true for *mut T, [*]mut T, &mut T, []mut T
     bool         is_variadic; // true for variadic TYE_FN
     Str          mod_name;    // Optional namespace qualifier (`vec.Vec2`)
-    Str          name;        // For TYE_NAME
-    Node        *len_expr;    // Compile-time length expression for TYE_ARRAY
-    TypeExpr    *err_type;    // Error enum type E for TYE_ERR_UNION
+    Str          name; // For TYE_NAME / TYE_GENERIC_PARAM / TYE_GENERIC_INST
+    Node        *len_expr; // Compile-time length expression for TYE_ARRAY
+    TypeExpr    *err_type; // Error enum type E for TYE_ERR_UNION
     TypeExpr
-          *inner;  // Pointee/elem, ok type (TYE_ERR_UNION), or return (TYE_FN)
-    Param *params; // Parameter list for TYE_FN
-    Span   span;
+            *inner; // Pointee/elem, ok type (TYE_ERR_UNION), or return (TYE_FN)
+    Param   *params;    // Parameter list for TYE_FN
+    TypeArg *type_args; // Generic arguments for TYE_GENERIC_INST
+    Span     span;
 };
 
 typedef enum
@@ -226,20 +250,24 @@ struct Param
     Str       name;
     TypeExpr *type_expr;
     Type     *ty;
+    bool      is_type_param;  // true for bare `$T` parameter
+    bool      is_const_param; // true for `$N: Type` parameter
     Span      span;
 };
 
 struct Proc
 {
-    Proc      *next;             // Next procedure in translation unit
-    Tag       *tags;             // Attribute tags (#export, #cname, ...)
-    Visibility vis;              // Module visibility
-    bool       is_exported;      // true if #export / #cname / main
-    bool       is_test;          // true if #test
-    bool       is_entry_mod;     // true if defined in the entry module
-    bool       is_variadic;      // true if parameter list ends with `...`
-    bool       is_extern;        // true if `extern proc`
+    Proc      *next;         // Next procedure in translation unit
+    Tag       *tags;         // Attribute tags (#export, #cname, ...)
+    Visibility vis;          // Module visibility
+    bool       is_exported;  // true if #export / #cname / main
+    bool       is_test;      // true if #test
+    bool       is_entry_mod; // true if defined in the entry module
+    bool       is_generic;   // true if proc has any `$T` / `$N` generic param
+    bool       is_variadic;  // true if parameter list ends with `...`
+    bool       is_extern;    // true if `extern proc`
     bool       is_header_extern; // true if inside `extern <hdr> { ... }`
+    u32        owner_mod_id;     // Defining module ID (for cross-module mono)
     Str        doc;              // Optional `///` doc comment
     Str        name;             // Procedure name
     Str        test_name;        // Custom label from `#test "..."` (or `name`)
@@ -267,17 +295,18 @@ typedef struct StructDecl StructDecl;
 
 struct StructDecl
 {
-    StructDecl *next;
-    Tag        *tags; // #c_struct, #align, ...
-    Visibility  vis;
-    bool        is_union;         // true for `union Name { ... }`
-    bool        is_opaque;        // true for `struct Name;`
-    bool        is_header_extern; // true if inside `extern <hdr> { ... }`
-    Str         doc;
-    Str         name;
-    FieldDecl  *fields;
-    Type       *ty; // Resolved TY_STRUCT / TY_UNION (filled by sema)
-    Span        span;
+    StructDecl   *next;
+    Tag          *tags; // #c_struct, #align, ...
+    Visibility    vis;
+    bool          is_union;         // true for `union Name { ... }`
+    bool          is_opaque;        // true for `struct Name;`
+    bool          is_header_extern; // true if inside `extern <hdr> { ... }`
+    Str           doc;
+    Str           name;
+    GenericParam *gen_params; // Optional `($T, $N: usize)` generic params
+    FieldDecl    *fields;
+    Type         *ty; // Resolved TY_STRUCT / TY_UNION (filled by sema)
+    Span          span;
 };
 
 typedef struct VariantDecl VariantDecl;
@@ -295,13 +324,14 @@ typedef struct EnumDecl EnumDecl;
 
 struct EnumDecl
 {
-    EnumDecl  *next;
-    Tag       *tags;
-    Visibility vis;
-    bool       is_error; // true for `enum Name : error { ... }`
-    Str        doc;
-    Str        name;
-    TypeExpr  *backing_type; // Optional explicit integer type (nullptr -> i32)
+    EnumDecl     *next;
+    Tag          *tags;
+    Visibility    vis;
+    bool          is_error; // true for `enum Name : error { ... }`
+    Str           doc;
+    Str           name;
+    GenericParam *gen_params; // Optional `($T)` generic params
+    TypeExpr *backing_type;   // Optional explicit integer type (nullptr -> i32)
     VariantDecl *variants;
     Type        *ty; // Resolved TY_ENUM (filled by sema)
     Span         span;
@@ -316,6 +346,7 @@ struct TypeAliasDecl
     Visibility     vis;
     Str            doc;
     Str            name;
+    GenericParam  *gen_params; // Optional `($T)` generic params
     TypeExpr      *target;
     Span           span;
 };

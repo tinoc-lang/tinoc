@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "type.h"
 #include "str.h"
+#include "type.h"
 #endif
 
 #include <stdarg.h>
@@ -639,4 +639,115 @@ Type *ty_from_name(Str name)
     }
 
     return nullptr;
+}
+
+static void ty_mangle_into(StrBuilder *sb, const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        sb_append_cstr(sb, "null");
+        return;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_VOID:
+            sb_append_cstr(sb, "void");
+            return;
+        case TY_BOOL:
+            sb_append_cstr(sb, "bool");
+            return;
+        case TY_CHAR:
+            sb_append_cstr(sb, "char");
+            return;
+        case TY_I8:
+            sb_append_cstr(sb, "i8");
+            return;
+        case TY_I16:
+            sb_append_cstr(sb, "i16");
+            return;
+        case TY_I32:
+            sb_append_cstr(sb, "i32");
+            return;
+        case TY_I64:
+            sb_append_cstr(sb, "i64");
+            return;
+        case TY_ISIZE:
+            sb_append_cstr(sb, "isize");
+            return;
+        case TY_U8:
+            sb_append_cstr(sb, "u8");
+            return;
+        case TY_U16:
+            sb_append_cstr(sb, "u16");
+            return;
+        case TY_U32:
+            sb_append_cstr(sb, "u32");
+            return;
+        case TY_U64:
+            sb_append_cstr(sb, "u64");
+            return;
+        case TY_USIZE:
+            sb_append_cstr(sb, "usize");
+            return;
+        case TY_F32:
+            sb_append_cstr(sb, "f32");
+            return;
+        case TY_F64:
+            sb_append_cstr(sb, "f64");
+            return;
+        case TY_STR:
+            sb_append_cstr(sb, "str");
+            return;
+        case TY_CSTR:
+            sb_append_cstr(sb, "cstr");
+            return;
+        case TY_VA_LIST:
+            sb_append_cstr(sb, "valist");
+            return;
+        case TY_PTR:
+            sb_append_cstr(sb, ty->is_mut ? "pm_" : "p_");
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_MPTR:
+            sb_append_cstr(sb, ty->is_mut ? "mpm_" : "mp_");
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_REF:
+            sb_append_cstr(sb, ty->is_mut ? "rm_" : "r_");
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_ARRAY:
+            sb_append_fmt(sb, "a%zu_", ty->array_len);
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_SLICE:
+            sb_append_cstr(sb, ty->is_mut ? "sm_" : "s_");
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_ERR_UNION:
+            sb_append_cstr(sb, "eu_");
+            ty_mangle_into(sb, ty->err_ty);
+            sb_append_char(sb, '_');
+            ty_mangle_into(sb, ty->base);
+            return;
+        case TY_FN:
+            sb_append_fmt(sb, "fn_%u", ty->type_id);
+            return;
+        case TY_STRUCT:
+        case TY_UNION:
+        case TY_ENUM:
+            sb_append_cstr(sb, ty->c_name != nullptr ? ty->c_name : ty->name);
+            return;
+        default:
+            sb_append_cstr(sb, "err");
+            return;
+    }
+}
+
+Str ty_mangle(Arena *arena, const Type *ty)
+{
+    StrBuilder sb = sb_init(arena);
+    ty_mangle_into(&sb, ty);
+    return sb_to_str(&sb, arena);
 }
