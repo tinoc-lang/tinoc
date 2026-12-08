@@ -345,8 +345,10 @@ static void print_help(void)
         "  %s╭─[%s %susage%s %s]%s\n"
         "  %s├─%s %stinoc build%s   [file.tnc] [flags]      compile to native "
         "binary\n"
-        "  %s├─%s %stinoc run%s     [file.tnc] [-- args]    build (cached) and "
+        "  %s├─%s %stinoc run%s     [file.tnc] [-- args]    build (or JIT) and "
         "execute\n"
+        "  %s├─%s %stinoc test%s    [path] [--filter str]   run '#test' "
+        "procedures\n"
         "  %s├─%s %stinoc check%s   [file.tnc]              lex, parse, and "
         "type-check only\n"
         "  %s├─%s %stinoc emit%s    [file.tnc] [-o out.c]   emit C23 source\n"
@@ -411,6 +413,10 @@ static void print_help(void)
         t.bold,
         t.reset,
         t.dim,
+        t.reset,
+        t.dim,
+        t.reset,
+        t.yellow,
         t.reset,
         t.dim,
         t.reset,
@@ -540,6 +546,11 @@ static BuildPlan parse_cli(int argc, char **argv)
     else if (strcmp(argv[1], "run") == 0)
     {
         plan.cmd = CMD_RUN;
+        idx      = 2;
+    }
+    else if (strcmp(argv[1], "test") == 0)
+    {
+        plan.cmd = CMD_TEST;
         idx      = 2;
     }
     else if (strcmp(argv[1], "check") == 0)
@@ -674,6 +685,28 @@ static BuildPlan parse_cli(int argc, char **argv)
         if (strcmp(arg, "--no-cache") == 0)
         {
             plan.no_cache = true;
+            continue;
+        }
+        if (strcmp(arg, "--all") == 0)
+        {
+            plan.test_all = true;
+            continue;
+        }
+        if (strncmp(arg, "--filter=", 9) == 0)
+        {
+            plan.test_filter = arg + 9;
+            continue;
+        }
+        if (strcmp(arg, "--filter") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected filter substring after '--filter'"
+                );
+            }
+            plan.test_filter = argv[++i];
             continue;
         }
         if (strcmp(arg, "-v") == 0 || strcmp(arg, "--verbose") == 0)
@@ -1563,12 +1596,27 @@ collect_program_links(Arena *arena, const Program *prg, StrVec *libs)
     }
 }
 
-static Str run_frontend(
+static usize count_program_tests(const Program *prg, bool all_mods)
+{
+    usize cnt = 0;
+    for (const Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
+    {
+        if (fn->is_test && !fn->is_extern && (all_mods || fn->is_entry_mod))
+        {
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static Str run_frontend_ext(
     Arena           *arena,
     const BuildPlan *plan,
     const char      *diag_file,
     const char      *source,
     bool             do_codegen,
+    CodegenOpts      cg_opts,
+    usize           *out_test_count,
     StrVec          *link_libs,
     StageTimes      *times
 )
@@ -1607,6 +1655,11 @@ static Str run_frontend(
         exit(1);
     }
 
+    if (out_test_count != nullptr)
+    {
+        *out_test_count = count_program_tests(&prg, cg_opts.test_all_mods);
+    }
+
     if (link_libs != nullptr)
     {
         collect_program_links(arena, &prg, link_libs);
@@ -1618,10 +1671,33 @@ static Str run_frontend(
         return STR_EMPTY;
     }
 
-    Str    c_src      = codegen(arena, &prg);
+    Str    c_src      = codegen_with_opts(arena, &prg, cg_opts);
     double t4         = now_ms();
     times->codegen_ms = t4 - t3;
     return c_src;
+}
+
+static Str run_frontend(
+    Arena           *arena,
+    const BuildPlan *plan,
+    const char      *diag_file,
+    const char      *source,
+    bool             do_codegen,
+    StrVec          *link_libs,
+    StageTimes      *times
+)
+{
+    return run_frontend_ext(
+        arena,
+        plan,
+        diag_file,
+        source,
+        do_codegen,
+        (CodegenOpts){},
+        nullptr,
+        link_libs,
+        times
+    );
 }
 
 static bool
@@ -1777,6 +1853,144 @@ static void build_with_libtcc(
     tcc_delete(tcc);
     (void)chmod(out_path, 0755U);
     times->cc_ms = now_ms() - t0;
+}
+
+static void print_build_report(
+    const char       *stage_tag,
+    const char       *input_path,
+    const char       *out_path,
+    const BuildPlan  *plan,
+    const StageTimes *times
+);
+
+// Compiles and executes `c_src` directly in memory (`TCC_OUTPUT_MEMORY` +
+// `tcc_run`), skipping binary file emission and fork/exec. Returns false if
+// the host OS denies executable memory mapping so caller can fall back cleanly.
+static bool run_with_libtcc_jit(
+    Arena           *arena,
+    const BuildPlan *plan,
+    const char      *input_path,
+    Str              c_src,
+    const StrVec    *link_libs,
+    int              prog_argc,
+    char           **prog_argv,
+    StageTimes      *times,
+    int             *out_exit_code
+)
+{
+    double    t0  = now_ms();
+    TCCState *tcc = tcc_new();
+    if (tcc == nullptr)
+    {
+        return false;
+    }
+
+    TccErrBuf err_buf = {};
+    tcc_set_error_func(tcc, &err_buf, tcc_error_cb);
+
+    const char *tcc_dir = getenv("TINOC_TCC_DIR");
+    if (tcc_dir == nullptr || tcc_dir[0] == '\0')
+    {
+        const char *prefix = getenv("PREFIX");
+        if (prefix != nullptr && prefix[0] != '\0')
+        {
+            StrBuilder pb = sb_init(arena);
+            sb_append_fmt(&pb, "%s/lib/tcc", prefix);
+            const char *cand = sb_to_cstr(&pb, arena);
+            if (dir_exists(cand))
+            {
+                tcc_dir = cand;
+            }
+        }
+    }
+    if ((tcc_dir == nullptr || tcc_dir[0] == '\0') &&
+        dir_exists("third_party/tinycc"))
+    {
+        tcc_dir = "third_party/tinycc";
+    }
+    if (tcc_dir != nullptr && tcc_dir[0] != '\0')
+    {
+        tcc_set_lib_path(tcc, tcc_dir);
+    }
+
+    (void)tcc_set_options(tcc, "-w");
+    if (plan->profile != PROF_DEBUG)
+    {
+        tcc_define_symbol(tcc, "NDEBUG", "1");
+    }
+
+    if (tcc_set_output_type(tcc, TCC_OUTPUT_MEMORY) < 0)
+    {
+        tcc_delete(tcc);
+        return false;
+    }
+
+    char input_dir[PATH_MAX] = {};
+    dir_of_path(input_path, input_dir, sizeof(input_dir));
+    (void)tcc_add_include_path(tcc, input_dir);
+
+    const char *c_src_z = arena_push_cstr(arena, c_src);
+    if (tcc_compile_string(tcc, c_src_z) < 0)
+    {
+        tcc_delete(tcc);
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "built-in libtcc JIT compilation failed",
+            .note  = err_buf.has_err ? err_buf.msg : nullptr,
+            .help  = "re-run with '--keep-c' to inspect generated C11 or try "
+                     "'--cc clang'",
+        };
+        diag_emit(&d);
+    }
+
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            const char *lib = arena_push_cstr(arena, link_libs->items[i]);
+            if (tcc_add_library(tcc, lib) < 0)
+            {
+                tcc_delete(tcc);
+                Diag d = {
+                    .stage = DIAG_BUILD,
+                    .title = "built-in libtcc failed to link library",
+                    .note  = err_buf.has_err ? err_buf.msg : lib,
+                };
+                diag_emit(&d);
+            }
+        }
+    }
+
+    if (tcc_relocate(tcc) < 0)
+    {
+        tcc_delete(tcc);
+        return false;
+    }
+
+    int (*entry_fn)(int, char **) =
+        (int (*)(int, char **))tcc_get_symbol(tcc, "main");
+    if (entry_fn == nullptr)
+    {
+        tcc_delete(tcc);
+        return false;
+    }
+
+    times->cc_ms = now_ms() - t0;
+
+    if (!plan->quiet && plan->cmd == CMD_RUN)
+    {
+        print_build_report("RUN", input_path, "<jit>", plan, times);
+    }
+
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+    int rc = entry_fn(prog_argc, prog_argv);
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+
+    tcc_delete(tcc);
+    *out_exit_code = rc;
+    return true;
 }
 #endif
 
@@ -2430,6 +2644,250 @@ void tinoc_check_buffer(
     (void)run_frontend(arena, plan, path, source, false, nullptr, &times);
 }
 
+static int run_single_test_file(
+    const BuildPlan *plan,
+    const char      *file_path,
+    bool             skip_if_no_tests,
+    usize           *out_suites_run
+)
+{
+    Arena       arena      = arena_create(mb(64));
+    const char *source     = read_file_text(&arena, file_path);
+    StageTimes  times      = {};
+    StrVec      link_libs  = {};
+    usize       test_count = 0;
+
+    CodegenOpts cg_opts = {
+        .test_mode       = true,
+        .test_all_mods   = plan->test_all,
+        .test_suite_name = str_from_cstr(file_path),
+        .test_filter     = plan->test_filter != nullptr
+                               ? str_from_cstr(plan->test_filter)
+                               : STR_EMPTY,
+        .use_color       = term_has_color(STDERR_FILENO),
+    };
+
+    Str c_src = run_frontend_ext(
+        &arena,
+        plan,
+        file_path,
+        source,
+        true,
+        cg_opts,
+        &test_count,
+        &link_libs,
+        &times
+    );
+
+    if (skip_if_no_tests && test_count == 0)
+    {
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    if (out_suites_run != nullptr)
+    {
+        (*out_suites_run)++;
+    }
+
+    const char *cc = resolve_cc(plan);
+
+#ifdef TINOC_HAS_LIBTCC
+    if (is_builtin_cc(cc) && !plan->keep_c)
+    {
+        char *jit_argv[4] = {};
+        int   jit_argc    = 1;
+        jit_argv[0]       = arena_strdup_mut(&arena, file_path);
+        if (plan->test_filter != nullptr)
+        {
+            jit_argv[jit_argc++] = arena_strdup_mut(&arena, "--filter");
+            jit_argv[jit_argc++] = arena_strdup_mut(&arena, plan->test_filter);
+        }
+        jit_argv[jit_argc] = nullptr;
+
+        int jit_rc = 0;
+        if (run_with_libtcc_jit(
+                &arena,
+                plan,
+                file_path,
+                c_src,
+                &link_libs,
+                jit_argc,
+                jit_argv,
+                &times,
+                &jit_rc
+            ))
+        {
+            arena_destroy(&arena);
+            return jit_rc;
+        }
+    }
+#endif
+
+    BuildPlan bin_plan = *plan;
+    bin_plan.cmd       = CMD_RUN;
+    Str        stem    = path_stem(file_path);
+    StrBuilder out_sb  = sb_init(&arena);
+    sb_append_fmt(&out_sb, ".tinoc/bin/" STR_FMT "_test", STR_ARG(stem));
+    bin_plan.out_path = sb_to_cstr(&out_sb, &arena);
+
+    const char *bin_path = build_native_binary(
+        &arena,
+        &bin_plan,
+        file_path,
+        c_src,
+        &link_libs,
+        &times
+    );
+
+    char *run_argv[4] = {};
+    int   run_argc    = 1;
+    run_argv[0]       = arena_strdup_mut(&arena, bin_path);
+    if (plan->test_filter != nullptr)
+    {
+        run_argv[run_argc++] = arena_strdup_mut(&arena, "--filter");
+        run_argv[run_argc++] = arena_strdup_mut(&arena, plan->test_filter);
+    }
+    run_argv[run_argc] = nullptr;
+
+    int  exit_code = 0;
+    bool ran       = run_process(run_argv, &exit_code);
+    arena_destroy(&arena);
+
+    if (!ran)
+    {
+        diag_fatal(DIAG_BUILD, "failed to execute test runner '%s'", bin_path);
+    }
+    return exit_code;
+}
+
+static int cmp_cstr_ptr(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void
+collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
+{
+    DIR *dir = opendir(dir_path);
+    if (dir == nullptr)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "cannot open test directory '%s': %s",
+            dir_path,
+            strerror(errno)
+        );
+    }
+
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr)
+    {
+        if (should_skip_fmt_dir(ent->d_name))
+        {
+            continue;
+        }
+        char child[PATH_MAX] = {};
+        (void)snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+
+        struct stat st = {};
+        if (stat(child, &st) != 0)
+        {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode))
+        {
+            collect_test_files_recursive(arena, child, out);
+        }
+        else if (S_ISREG(st.st_mode) && has_tnc_ext(ent->d_name))
+        {
+            vec_push(out, arena, arena_push_str(arena, str_from_cstr(child)));
+        }
+    }
+    (void)closedir(dir);
+}
+
+static int run_test_command(const BuildPlan *plan)
+{
+    const char *target = plan->input_path;
+    if (target == nullptr)
+    {
+        if (dir_exists("tests"))
+        {
+            target = "tests";
+        }
+        else if (file_exists("src/main.tnc"))
+        {
+            target = "src/main.tnc";
+        }
+        else if (file_exists("main.tnc"))
+        {
+            target = "main.tnc";
+        }
+        else
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "no test file or directory found",
+                .help  = "pass a file or directory (e.g. 'tinoc test "
+                         "math.tnc')",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    if (!dir_exists(target))
+    {
+        return run_single_test_file(plan, target, false, nullptr);
+    }
+
+    Arena  arena = arena_create(mb(8));
+    StrVec files = {};
+    collect_test_files_recursive(&arena, target, &files);
+
+    const char **sorted = arena_push_array(&arena, const char *, files.len + 1);
+    for (usize i = 0; i < files.len; i++)
+    {
+        sorted[i] = arena_push_cstr(&arena, files.items[i]);
+    }
+    if (files.len > 1)
+    {
+        qsort(sorted, files.len, sizeof(const char *), cmp_cstr_ptr);
+    }
+
+    usize suites_run    = 0;
+    usize suites_failed = 0;
+    for (usize i = 0; i < files.len; i++)
+    {
+        int rc = run_single_test_file(plan, sorted[i], true, &suites_run);
+        if (rc != 0)
+        {
+            suites_failed++;
+        }
+    }
+
+    if (suites_run == 0 && !plan->quiet)
+    {
+        UiTheme t = ui_theme();
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[TEST]%s%s: %s%s\n"
+            "  %s╰─%s no '#test' procedures found\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            t.bold,
+            target,
+            t.reset,
+            t.dim,
+            t.reset
+        );
+    }
+
+    arena_destroy(&arena);
+    return suites_failed > 0 ? 1 : 0;
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -2502,6 +2960,11 @@ int tinoc_cli_main(int argc, char **argv)
         return tinoc_lsp_main(&plan);
     }
 
+    if (plan.cmd == CMD_TEST)
+    {
+        return run_test_command(&plan);
+    }
+
     Arena       arena      = arena_create(mb(128));
     const char *input_path = nullptr;
     const char *source     = nullptr;
@@ -2556,6 +3019,37 @@ int tinoc_cli_main(int argc, char **argv)
         arena_destroy(&arena);
         return 0;
     }
+
+#ifdef TINOC_HAS_LIBTCC
+    if (plan.cmd == CMD_RUN && is_builtin_cc(resolve_cc(&plan)) && !plan.keep_c)
+    {
+        usize  jit_total = (usize)plan.run_argc + 2;
+        char **jit_argv  = arena_push_array(&arena, char *, jit_total);
+        jit_argv[0]      = arena_strdup_mut(&arena, input_path);
+        for (int i = 0; i < plan.run_argc; i++)
+        {
+            jit_argv[i + 1] = plan.run_argv[i];
+        }
+        jit_argv[plan.run_argc + 1] = nullptr;
+
+        int jit_exit = 0;
+        if (run_with_libtcc_jit(
+                &arena,
+                &plan,
+                input_path,
+                c_src,
+                &link_libs,
+                plan.run_argc + 1,
+                jit_argv,
+                &times,
+                &jit_exit
+            ))
+        {
+            arena_destroy(&arena);
+            return jit_exit;
+        }
+    }
+#endif
 
     const char *bin_path = build_native_binary(
         &arena,

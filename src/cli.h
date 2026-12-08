@@ -9,6 +9,7 @@ typedef enum
     CMD_CHECK,    // tinoc check [file.tnc]
     CMD_BUILD,    // tinoc build [file.tnc] [-o out]
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
+    CMD_TEST,     // tinoc test [file_or_dir] [--filter <name>] [--all]
     CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
                   // [--stdin]
     CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
@@ -41,6 +42,8 @@ typedef struct
     FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
     bool        fmt_check; // Exit non-zero if any file needs formatting
     bool        fmt_stdin; // Read from stdin, write formatted source to stdout
+    const char *test_filter; // Optional substring filter for `tinoc test`
+    bool        test_all;    // Include `#test` procs from imported modules
     const char *fmt_paths[256];
     usize       fmt_path_count;
     int         run_argc; // Arguments after `--` for `tinoc run`

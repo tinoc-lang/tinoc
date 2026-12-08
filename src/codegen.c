@@ -491,16 +491,80 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_ASSERT:
             {
                 const Node *cond = node->args;
-                Str         msg  = cond->span.loc != nullptr
-                                       ? str_from_parts(cond->span.loc, cond->span.len)
-                                       : STR_LIT("assertion");
+                Str         expr_s =
+                    cond->span.loc != nullptr
+                                ? str_from_parts(cond->span.loc, cond->span.len)
+                                : STR_LIT("assertion");
+                SpanLoc loc      = diag_locate_span(node->span);
+                char    buf[256] = {};
+                if (loc.ok)
+                {
+                    (void)snprintf(
+                        buf,
+                        sizeof(buf),
+                        "line %u: " STR_FMT,
+                        loc.line + 1,
+                        STR_ARG(expr_s)
+                    );
+                }
+                else
+                {
+                    (void)snprintf(buf, sizeof(buf), STR_FMT, STR_ARG(expr_s));
+                }
                 sb_append_cstr(sb, "tinoc_assert(");
                 gen_expr_top(sb, cond);
                 sb_append_cstr(sb, ", ");
-                sb_append_escaped_cstr(sb, msg);
+                sb_append_escaped_cstr(sb, str_from_cstr(buf));
                 sb_append_char(sb, ')');
                 return;
             }
+        case BLT_ASSERT_EQ:
+            {
+                const Node *a = node->args;
+                const Node *b = a->next;
+                Str         expr_s =
+                    node->span.loc != nullptr
+                                ? str_from_parts(node->span.loc, node->span.len)
+                                : STR_LIT("@assert_eq");
+                SpanLoc loc      = diag_locate_span(node->span);
+                char    buf[256] = {};
+                if (loc.ok)
+                {
+                    (void)snprintf(
+                        buf,
+                        sizeof(buf),
+                        "line %u: " STR_FMT,
+                        loc.line + 1,
+                        STR_ARG(expr_s)
+                    );
+                }
+                else
+                {
+                    (void)snprintf(buf, sizeof(buf), STR_FMT, STR_ARG(expr_s));
+                }
+                sb_append_cstr(sb, "tinoc_assert(");
+                if (a->ty != nullptr && a->ty->kind == TY_STR)
+                {
+                    sb_append_cstr(sb, "tinoc_str_eq(");
+                    gen_expr_top(sb, a);
+                    sb_append_cstr(sb, ", ");
+                    gen_expr_top(sb, b);
+                    sb_append_char(sb, ')');
+                }
+                else
+                {
+                    sb_append_char(sb, '(');
+                    gen_expr(sb, a);
+                    sb_append_cstr(sb, " == ");
+                    gen_expr(sb, b);
+                    sb_append_char(sb, ')');
+                }
+                sb_append_cstr(sb, ", ");
+                sb_append_escaped_cstr(sb, str_from_cstr(buf));
+                sb_append_char(sb, ')');
+                return;
+            }
+
         case BLT_ERROR_NAME:
             {
                 const Type *ety = node->args->ty;
@@ -2720,6 +2784,7 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
                 needs->math_mask[node->ty->kind] |= HLP_ABS;
                 break;
             case BLT_ASSERT:
+            case BLT_ASSERT_EQ:
                 needs->need_assert = true;
                 break;
             case BLT_VA_START:
@@ -2751,9 +2816,33 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
     }
 }
 
-static void emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs)
+static void
+emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
 {
-    if (needs->need_assert)
+    if (test_mode)
+    {
+        sb_append_cstr(
+            sb,
+            "static jmp_buf     g_tnc_test_jmp;\n"
+            "static bool        g_tnc_test_active = false;\n"
+            "static const char *g_tnc_test_fail   = NULL;\n\n"
+            "TNC_UNUSED static inline void tinoc_assert(bool cond, const char "
+            "*msg)\n"
+            "{\n"
+            "    if (!cond)\n"
+            "    {\n"
+            "        if (g_tnc_test_active)\n"
+            "        {\n"
+            "            g_tnc_test_fail = msg;\n"
+            "            longjmp(g_tnc_test_jmp, 1);\n"
+            "        }\n"
+            "        (void)fprintf(stderr, \"assertion failed: %s\\n\", msg);\n"
+            "        abort();\n"
+            "    }\n"
+            "}\n\n"
+        );
+    }
+    else if (needs->need_assert)
     {
         sb_append_cstr(
             sb,
@@ -2863,7 +2952,292 @@ static void emit_array_typedef_if_needed(
     emitted[ty->type_id] = true;
 }
 
+static void
+emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
+{
+    const char *bold  = opts.use_color ? "\033[1m" : "";
+    const char *dim   = opts.use_color ? "\033[2m" : "";
+    const char *red   = opts.use_color ? "\033[31m" : "";
+    const char *green = opts.use_color ? "\033[32m" : "";
+    const char *cyan  = opts.use_color ? "\033[36m" : "";
+    const char *reset = opts.use_color ? "\033[0m" : "";
+
+    sb_append_cstr(
+        sb,
+        "\nstatic double tnc_test_now_ms(void)\n"
+        "{\n"
+        "#if defined(CLOCK_MONOTONIC)\n"
+        "    struct timespec ts;\n"
+        "    (void)clock_gettime(CLOCK_MONOTONIC, &ts);\n"
+        "    return ((double)ts.tv_sec * 1000.0) + ((double)ts.tv_nsec / "
+        "1000000.0);\n"
+        "#else\n"
+        "    return ((double)clock() * 1000.0) / (double)CLOCKS_PER_SEC;\n"
+        "#endif\n"
+        "}\n\n"
+        "int main(int argc, char **argv)\n"
+        "{\n"
+        "    const char *filter = "
+    );
+    if (opts.test_filter.len > 0)
+    {
+        sb_append_escaped_cstr(sb, opts.test_filter);
+    }
+    else
+    {
+        sb_append_cstr(sb, "NULL");
+    }
+    sb_append_cstr(
+        sb,
+        ";\n"
+        "    for (int i = 1; i < argc; i++)\n"
+        "    {\n"
+        "        if (strcmp(argv[i], \"--filter\") == 0 && i + 1 < argc)\n"
+        "        {\n"
+        "            filter = argv[++i];\n"
+        "        }\n"
+        "        else if (strncmp(argv[i], \"--filter=\", 9) == 0)\n"
+        "        {\n"
+        "            filter = argv[i] + 9;\n"
+        "        }\n"
+        "    }\n\n"
+        "    size_t passed = 0;\n"
+        "    size_t failed = 0;\n"
+        "    double suite_t0 = tnc_test_now_ms();\n\n"
+    );
+
+    sb_append_cstr(sb, "    (void)fprintf(stderr, \"");
+    sb_append_cstr(sb, bold);
+    sb_append_cstr(sb, cyan);
+    sb_append_cstr(sb, "tinoc[TEST]");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, bold);
+    sb_append_cstr(sb, ": ");
+    if (opts.test_suite_name.len > 0)
+    {
+        for (usize i = 0; i < opts.test_suite_name.len; i++)
+        {
+            char c = opts.test_suite_name.ptr[i];
+            if (c == '"' || c == '\\')
+            {
+                sb_append_char(sb, '\\');
+            }
+            sb_append_char(sb, c);
+        }
+    }
+    else
+    {
+        sb_append_cstr(sb, "<test>");
+    }
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, "\\n\");\n");
+
+    usize idx = 0;
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (!fn->is_test || fn->is_extern)
+        {
+            continue;
+        }
+        if (!opts.test_all_mods && !fn->is_entry_mod)
+        {
+            continue;
+        }
+
+        Str label = fn->test_name.len > 0 ? fn->test_name : fn->name;
+        sb_append_fmt(sb, "    if (filter == NULL || strstr(");
+        sb_append_escaped_cstr(sb, label);
+        sb_append_cstr(sb, ", filter) != NULL)\n    {\n");
+        sb_append_cstr(
+            sb,
+            "        g_tnc_test_fail   = NULL;\n"
+            "        g_tnc_test_active = true;\n"
+            "        double t0 = tnc_test_now_ms();\n"
+            "        int jumped = setjmp(g_tnc_test_jmp);\n"
+        );
+
+        bool is_eu = ty_is_err_union(fn->ret_ty);
+        if (is_eu)
+        {
+            sb_append_fmt(
+                sb,
+                "        %s err_%zu = (%s)0;\n"
+                "        if (jumped == 0)\n"
+                "        {\n"
+                "            err_%zu = ",
+                fn->ret_ty->c_name,
+                idx,
+                fn->ret_ty->c_name,
+                idx
+            );
+            gen_export_name(sb, fn);
+            sb_append_cstr(sb, "();\n        }\n");
+        }
+        else
+        {
+            sb_append_cstr(
+                sb,
+                "        if (jumped == 0)\n        {\n            "
+            );
+            gen_export_name(sb, fn);
+            sb_append_cstr(sb, "();\n        }\n");
+        }
+
+        sb_append_cstr(
+            sb,
+            "        double dt = tnc_test_now_ms() - t0;\n"
+            "        g_tnc_test_active = false;\n"
+            "        (void)fflush(stdout);\n"
+        );
+
+        if (is_eu)
+        {
+            sb_append_fmt(
+                sb,
+                "        if (jumped == 0 && err_%zu == 0)\n",
+                idx
+            );
+        }
+        else
+        {
+            sb_append_cstr(sb, "        if (jumped == 0)\n");
+        }
+
+        sb_append_cstr(sb, "        {\n            passed++;\n");
+        sb_append_cstr(sb, "            (void)fprintf(stderr, \"  ");
+        sb_append_cstr(sb, dim);
+        sb_append_cstr(sb, "├─");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, " ");
+        sb_append_cstr(sb, green);
+        sb_append_cstr(sb, "✓");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, " %-36s ");
+        sb_append_cstr(sb, dim);
+        sb_append_cstr(sb, "%6.2f ms");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, "\\n\", ");
+        sb_append_escaped_cstr(sb, label);
+        sb_append_cstr(sb, ", dt);\n        }\n        else\n        {\n");
+        sb_append_cstr(sb, "            failed++;\n");
+        sb_append_cstr(sb, "            (void)fprintf(stderr, \"  ");
+        sb_append_cstr(sb, dim);
+        sb_append_cstr(sb, "├─");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, " ");
+        sb_append_cstr(sb, bold);
+        sb_append_cstr(sb, red);
+        sb_append_cstr(sb, "✗");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, " %-36s ");
+        sb_append_cstr(sb, dim);
+        sb_append_cstr(sb, "%6.2f ms");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, "\\n\", ");
+        sb_append_escaped_cstr(sb, label);
+        sb_append_cstr(sb, ", dt);\n");
+        sb_append_cstr(
+            sb,
+            "            if (g_tnc_test_fail != NULL)\n"
+            "            {\n"
+            "                (void)fprintf(stderr, \"  "
+        );
+        sb_append_cstr(sb, dim);
+        sb_append_cstr(sb, "│");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, "    ");
+        sb_append_cstr(sb, red);
+        sb_append_cstr(sb, "assertion failed:");
+        sb_append_cstr(sb, reset);
+        sb_append_cstr(sb, " %s\\n\", g_tnc_test_fail);\n            }\n");
+
+        if (is_eu)
+        {
+            const Type *ety = fn->ret_ty->err_ty;
+            const char *cname =
+                ety->c_name != nullptr ? ety->c_name : ety->name;
+            sb_append_fmt(
+                sb,
+                "            else if (err_%zu != 0)\n"
+                "            {\n"
+                "                str_t en = tinoc_err_name_%s(err_%zu);\n"
+                "                (void)fprintf(stderr, \"  ",
+                idx,
+                cname,
+                idx
+            );
+            sb_append_cstr(sb, dim);
+            sb_append_cstr(sb, "│");
+            sb_append_cstr(sb, reset);
+            sb_append_cstr(sb, "    ");
+            sb_append_cstr(sb, red);
+            sb_append_cstr(sb, "returned error:");
+            sb_append_cstr(sb, reset);
+            sb_append_fmt(
+                sb,
+                " %s.%%.*s\\n\", (int)en.len, (const char *)en.ptr);\n"
+                "            }\n",
+                ety->name
+            );
+        }
+
+        sb_append_cstr(sb, "        }\n    }\n");
+        idx++;
+    }
+
+    sb_append_cstr(
+        sb,
+        "\n    double suite_ms = tnc_test_now_ms() - suite_t0;\n"
+        "    size_t total = passed + failed;\n"
+        "    if (failed == 0)\n"
+        "    {\n"
+        "        (void)fprintf(stderr, \"  "
+    );
+    sb_append_cstr(sb, dim);
+    sb_append_cstr(sb, "╰─");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, " ");
+    sb_append_cstr(sb, bold);
+    sb_append_cstr(sb, green);
+    sb_append_cstr(sb, "ok");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, "  %zu/%zu passed ");
+    sb_append_cstr(sb, dim);
+    sb_append_cstr(sb, "(%.2f ms)");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(
+        sb,
+        "\\n\", passed, total, suite_ms);\n"
+        "        return 0;\n"
+        "    }\n"
+        "    (void)fprintf(stderr, \"  "
+    );
+    sb_append_cstr(sb, dim);
+    sb_append_cstr(sb, "╰─");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, " ");
+    sb_append_cstr(sb, bold);
+    sb_append_cstr(sb, red);
+    sb_append_cstr(sb, "failed");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(sb, "  %zu/%zu passed, %zu failed ");
+    sb_append_cstr(sb, dim);
+    sb_append_cstr(sb, "(%.2f ms)");
+    sb_append_cstr(sb, reset);
+    sb_append_cstr(
+        sb,
+        "\\n\", passed, total, failed, suite_ms);\n"
+        "    return 1;\n"
+        "}\n"
+    );
+}
+
 Str codegen(Arena *arena, const Program *prog)
+{
+    return codegen_with_opts(arena, prog, (CodegenOpts){});
+}
+
+Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
 {
     const_map_reset();
 
@@ -2875,6 +3249,10 @@ Str codegen(Arena *arena, const Program *prog)
     }
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (!opts.test_mode && fn->is_test)
+        {
+            continue;
+        }
         if (fn->is_variadic)
         {
             needs.need_stdarg = true;
@@ -2883,6 +3261,10 @@ Str codegen(Arena *arena, const Program *prog)
     }
 
     StrBuilder sb = sb_init(arena);
+    if (opts.test_mode)
+    {
+        sb_append_cstr(&sb, "#include <setjmp.h>\n");
+    }
     if (needs.need_stdarg)
     {
         sb_append_cstr(&sb, "#include <stdarg.h>\n");
@@ -2890,12 +3272,16 @@ Str codegen(Arena *arena, const Program *prog)
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
     sb_append_cstr(&sb, "#include <stddef.h>\n");
     sb_append_cstr(&sb, "#include <stdint.h>\n");
-    if (needs.need_assert)
+    if (needs.need_assert || opts.test_mode)
     {
         sb_append_cstr(&sb, "#include <stdio.h>\n");
         sb_append_cstr(&sb, "#include <stdlib.h>\n");
     }
     sb_append_cstr(&sb, "#include <string.h>\n");
+    if (opts.test_mode)
+    {
+        sb_append_cstr(&sb, "#include <time.h>\n");
+    }
     for (const ExternHeader *eh = prog->extern_headers; eh != nullptr;
          eh                     = eh->next)
     {
@@ -2955,8 +3341,8 @@ Str codegen(Arena *arena, const Program *prog)
         "{ return (str_t){ .ptr = s.ptr + lo, .len = s.len - lo }; }\n\n"
     );
 
-    emit_runtime_helpers(&sb, &needs);
-    if (needs.need_assert)
+    emit_runtime_helpers(&sb, &needs, opts.test_mode);
+    if (needs.need_assert || opts.test_mode)
     {
         // already ends with blank line
     }
@@ -3432,6 +3818,10 @@ Str codegen(Arena *arena, const Program *prog)
     bool has_protos = false;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (!opts.test_mode && fn->is_test)
+        {
+            continue;
+        }
         if (!str_eq_cstr(fn->name, "main") && !fn->is_header_extern)
         {
             gen_proc_sig(&sb, fn);
@@ -3451,12 +3841,25 @@ Str codegen(Arena *arena, const Program *prog)
         {
             continue;
         }
+        if (!opts.test_mode && fn->is_test)
+        {
+            continue;
+        }
+        if (opts.test_mode && str_eq_cstr(fn->name, "main"))
+        {
+            continue;
+        }
         if (!first_body)
         {
             sb_append_char(&sb, '\n');
         }
         first_body = false;
         gen_proc(&sb, fn);
+    }
+
+    if (opts.test_mode)
+    {
+        emit_test_harness(&sb, prog, opts);
     }
 
     return sb_as_str(&sb);

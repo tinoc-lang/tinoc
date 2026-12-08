@@ -1,23 +1,43 @@
 // ============================================================================
-// Tinoc (p3) — Generic Syntax Specification & Reference
+// Tinoc (p3) - Generic Syntax Specification & Reference
 // ============================================================================
 //
 // Core Rules:
-//   1. `$Name` is always a compile-time generic variable (type or const).
+//   1. `$Name` is always a compile-time generic parameter (type or const).
 //      It is used identically in headers, parameters, return types, bodies,
-//      and builtins (`@size_of($T)`, `@cast(*mut $T, p)`).
+//      and builtins (`@size_of($T)`, `@align_of($T)`, `@cast(*mut $T, p)`).
 //   2. No separate generic brackets (`<T>` or `$[T]`):
-//      - `struct`, `union`, `enum`, and `type` declare generics in `(...)`.
-//      - `proc` declares generics inline inside its normal parameter list.
-//   3. Bare `$T` is a type parameter; `$N: usize` (with `: Type`) is a
-//      compile-time constant parameter.
+//      - `struct`, `union`, `enum`, `type`, and generic `const` declare
+//        generic parameters in `(...)`.
+//      - `proc` declares generic parameters inline in its parameter list.
+//   3. Bare `$T` is a type parameter; `$N: Type` (with `: Type`) is a
+//      compile-time constant parameter. Both support default arguments
+//      (`$N: usize = 64`, `$T = i32`) in Phase 3B.
 //   4. Sema binds each `$X` left-to-right at call/instantiation sites,
 //      enforces `ty_eq` on repeated `$X`, and rejects unbound `$X` in returns.
-//   5. Codegen monomorphizes each unique instantiation into concrete C23
-//      symbols with zero runtime overhead.
+//   5. Explicit type arguments use normal parameter positions with bare `$T`
+//      (`arena_push(&mut arena, Node)`) so no turbofish (`::<T>`) is needed.
+//   6. All generic instantiations are monomorphized in `sema.c` into concrete
+//      C11 symbols (e.g. `tnc_m1__Vec__i32`) with zero runtime overhead.
+//   7. Receiver procs (`proc (v: &mut Vec($T)) push(...)`) and associated
+//      procs (`proc Vec($T).init(...)`) keep `struct`/`enum` definitions pure
+//      data while binding `$T` left-to-right.
+//
+// Phased Rollout:
+//   - Phase 3A (Core): Generic struct/union/enum/type/proc, `$T`, `$N: Type`,
+//     type & const inference, bare `$T` params, monomorphization cache.
+//   - Phase 3B (Power): `when` / `else when` / `else`, `@compile_error`,
+//     `where` clauses, generic `const` concepts, default generic arguments,
+//     type predicates (`@is_int`, `@is_float`, `@is_struct`, `@has_field`).
+//   - Phase 3C (Meta): `when for @fields_of($T)`, `@field`, `@type_name`,
+//     variadic generic packs (`...$Args`), tagged `enum Option($T)`.
 //
 
 import std.mem;
+
+// ============================================================================
+// PHASE 3A: Core Monomorphized Generics
+// ============================================================================
 
 // ----------------------------------------------------------------------------
 // 1. Generic Structs & Unions
@@ -62,12 +82,6 @@ pub enum Flags($T) : $T {
     Exec = 4,
 }
 
-/// Data-carrying tagged enum (planned for p3).
-pub enum Option($T) {
-    None,
-    Some($T),
-}
-
 // ----------------------------------------------------------------------------
 // 3. Generic Type Aliases
 // ----------------------------------------------------------------------------
@@ -105,7 +119,7 @@ pub proc make_person(first: $T, second: $U): Person($T, $U) {
     };
 }
 
-/// Explicit type parameter (bare `$T`, no `name:`) — no turbofish needed.
+/// Explicit type parameter (bare `$T`, no `name:`) - no turbofish needed.
 pub proc arena_push(a: &mut mem.Arena, $T): *mut $T {
     let raw: *mut void = mem.arena_alloc_aligned(a, @size_of($T), @align_of($T));
     return @cast(*mut $T, raw);
@@ -113,7 +127,6 @@ pub proc arena_push(a: &mut mem.Arena, $T): *mut $T {
 
 /// Generic procedure operating on a generic struct (`$T` inferred from `v`).
 pub proc vec_push(v: &mut Vec($T), val: $T): void {
-    // Growth / reservation omitted in syntax reference
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
@@ -133,8 +146,107 @@ pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
 }
 
 // ----------------------------------------------------------------------------
-// 5. Instantiation & Call-Site Usage
+// 5. Associated & Receiver Procs (Planned right after Phase 3A)
 // ----------------------------------------------------------------------------
+//
+// Rules:
+//   - Associated proc: `proc Type($T).name(...)` (no receiver).
+//   - Receiver proc:   `proc (v: &mut Type($T)) name(...)` (receiver is `T`,
+//     `&T`, or `&mut T`; raw pointers `*T`/`*mut T` are forbidden as receivers).
+//   - Receiver procs are also callable as qualified procs:
+//     `Vec(i32).push(&mut v, 42)` and assignable to function pointers.
+//   - Must be declared in the same module as `Type`.
+//
+// pub proc Vec($T).init(arena: &mut mem.Arena): Vec($T) {
+//     return .{
+//         .arena = &raw mut arena.&,
+//         .items = nullptr,
+//         .len = 0,
+//         .cap = 0,
+//     };
+// }
+//
+// pub proc (v: &mut Vec($T)) push(val: $T): void {
+//     v.&.items[v.&.len] = val;
+//     v.&.len += 1;
+// }
+//
+// pub proc (v: &Vec($T)) is_empty(): bool {
+//     return v.&.len == 0;
+// }
+
+// ============================================================================
+// PHASE 3B: Compile-Time Branching, `where` Concepts & Default Args
+// ============================================================================
+//
+// // Reusable concepts are just generic compile-time `const` booleans:
+// pub const Numeric($T): bool = @is_int($T) or @is_float($T);
+// pub const SmallCopy($T): bool = @size_of($T) <= 16;
+//
+// // Default generic arguments:
+// pub struct SmallBuf($T, $N: usize = 64) {
+//     pub data: [$N]$T;
+//     pub len: usize;
+// }
+//
+// // Call-site `where` constraint checked before body instantiation:
+// pub proc sum_checked(arr: [$N]$T): $T
+//     where Numeric($T), $N > 0
+// {
+//     mut total: $T = 0;
+//     for 0..$N -> i {
+//         total += arr[i];
+//     }
+//     return total;
+// }
+//
+// // Compile-time branching (`when`) - untaken branches are not type-checked:
+// pub proc hash_val(val: $T): u64 {
+//     when @is_int($T) {
+//         return @cast(u64, val) * 11400714819323198485;
+//     } else when $T == str {
+//         return fnv1a_bytes(val.ptr, val.len);
+//     } else when @is_pointer($T) {
+//         return @cast(u64, @cast(usize, val));
+//     } else {
+//         @compile_error("hash_val() does not support this type");
+//     }
+// }
+
+// ============================================================================
+// PHASE 3C: Compile-Time Reflection, Variadic Packs & Tagged Enums
+// ============================================================================
+//
+// // Data-carrying tagged enum:
+// pub enum Option($T) {
+//     None,
+//     Some($T),
+// }
+//
+// // Zero-cost compile-time struct reflection:
+// pub proc deep_eq(a: &$T, b: &$T): bool {
+//     when @is_struct($T) {
+//         when for @fields_of($T) -> f {
+//             if !deep_eq(&@field(a.&, f.name), &@field(b.&, f.name)) {
+//                 return false;
+//             }
+//         }
+//         return true;
+//     } else {
+//         return a.& == b.&;
+//     }
+// }
+//
+// // Type-safe variadic generic pack (replaces C `va_list`):
+// pub proc println(args: ...$Args): void {
+//     when for args -> arg {
+//         print_one(arg);
+//     }
+// }
+
+// ============================================================================
+// 6. Phase 3A Instantiation & Call-Site Usage
+// ============================================================================
 
 struct Node {
     id: u32;
@@ -170,13 +282,13 @@ proc main(): i32 {
     let e: Either(i32, f64) = .{ .left = total };
     let fl: Flags(u8) = .Read;
 
-    @assert(p.second == 18);
-    @assert(pair.first == 20 and pair.second == 10);
-    @assert(ring.len == 0);
-    @assert(s == "tinoc");
-    @assert(e.left == 10);
+    @assert_eq(p.second, 18);
+    @assert_eq(pair.first, 20);
+    @assert_eq(pair.second, 10);
+    @assert_eq(ring.len, 0);
+    @assert_eq(s, "tinoc");
+    @assert_eq(e.left, 10);
     @assert(fl == .Read);
 
     return 0;
 }
-

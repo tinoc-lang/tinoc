@@ -1593,6 +1593,7 @@ static bool is_const_expr(Scope *scope, const Node *node)
                            is_const_expr(scope, node->args->next->next);
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
+                case BLT_ASSERT_EQ:
                 case BLT_ERROR_NAME:
                 case BLT_VA_START:
                 case BLT_VA_ARG:
@@ -3229,6 +3230,67 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_ASSERT:
             {
                 check_condition(ctx, scope, node->args, "@assert");
+                node->ty = &ty_void;
+                return node->ty;
+            }
+
+        case BLT_ASSERT_EQ:
+            {
+                Node *a  = node->args;
+                Node *b  = a->next;
+                Type *ta = analyze_expr(ctx, scope, a);
+                Type *tb = analyze_expr_expected(ctx, scope, b, ta);
+
+                if (ta->kind == TY_VOID || tb->kind == TY_VOID)
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "@assert_eq cannot compare 'void' values",
+                    };
+                    diag_emit(&d);
+                }
+
+                bool both_int   = ty_is_integer(ta) && ty_is_integer(tb);
+                bool both_float = ty_is_float(ta) && ty_is_float(tb);
+                bool cstr_null = (ta->kind == TY_CSTR && tb->kind == TY_NULL) ||
+                                 (ta->kind == TY_NULL && tb->kind == TY_CSTR);
+                bool ptr_null = ((ty_is_any_ptr(ta) || ta->kind == TY_FN) &&
+                                 tb->kind == TY_NULL) ||
+                                (ta->kind == TY_NULL &&
+                                 (ty_is_any_ptr(tb) || tb->kind == TY_FN));
+                bool compat_indir = ty_is_ptr_or_ref(ta) &&
+                                    tb->kind == ta->kind &&
+                                    ty_eq(ta->base, tb->base);
+
+                if (both_int || both_float)
+                {
+                    adopt_numeric_literal_type(a, &ta, b, &tb);
+                    if (both_int)
+                    {
+                        check_int_sign_compat(
+                            node->span,
+                            ta,
+                            tb,
+                            "@assert_eq cannot mix signed and unsigned integers"
+                        );
+                    }
+                }
+                else if (!ty_eq(ta, tb) && !cstr_null && !ptr_null &&
+                         !compat_indir)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@assert_eq operands must have "
+                                       "compatible types",
+                        .found       = ty_name(tb),
+                        .expected    = ty_name(ta),
+                    };
+                    diag_emit(&d);
+                }
+
                 node->ty = &ty_void;
                 return node->ty;
             }
@@ -7059,6 +7121,28 @@ static void validate_tags(const Tag *tags, TagTarget target, bool is_main)
                     diag_emit(&d);
                 }
                 break;
+
+            case TAG_TEST:
+                if (target != TAG_TARGET_PROC)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "'#test' is only valid on procedure "
+                                       "declarations",
+                    };
+                    diag_emit(&d);
+                }
+                if (is_main)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = "cannot apply '#test' to 'main'",
+                    };
+                    diag_emit(&d);
+                }
+                break;
         }
     }
 }
@@ -7190,6 +7274,21 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
                 c_name = t->str_val;
             }
         }
+        if (t->kind == TAG_TEST)
+        {
+            if (fn->is_extern)
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = t->span,
+                    .primary_msg = "'#test' cannot be applied to an "
+                                   "'extern' procedure",
+                };
+                diag_emit(&d);
+            }
+            fn->is_test   = true;
+            fn->test_name = t->str_val.len > 0 ? t->str_val : fn->name;
+        }
     }
 
     if (is_main)
@@ -7264,6 +7363,37 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
                 .primary_msg = "invalid 'main' parameters",
                 .expected    = "proc main(): c_int or proc main(argc: c_int, "
                                "argv: [*]c_str): c_int",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    if (fn->is_test)
+    {
+        if (fn->params != nullptr || fn->is_variadic)
+        {
+            Diag d = {
+                .stage   = DIAG_SEMA,
+                .primary = fn->params != nullptr ? fn->params->span : fn->span,
+                .primary_msg = "'#test' procedure cannot take parameters",
+                .expected    = "proc test_name(): void",
+            };
+            diag_emit(&d);
+        }
+        bool valid_ret =
+            fn->ret_ty->kind == TY_VOID ||
+            (ty_is_err_union(fn->ret_ty) && fn->ret_ty->base->kind == TY_VOID);
+        if (!valid_ret)
+        {
+            Diag d = {
+                .stage       = DIAG_TYPE,
+                .primary     = fn->ret_type_expr != nullptr
+                                   ? fn->ret_type_expr->span
+                                   : fn->span,
+                .primary_msg = "'#test' procedure must return 'void' or "
+                               "'E!void'",
+                .found       = ty_name(fn->ret_ty),
+                .expected    = "void or E!void",
             };
             diag_emit(&d);
         }
@@ -8461,10 +8591,12 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
             ecur = ecur->next = ed;
             ed                = next;
         }
+        bool is_entry = (mi == ctx.mods_tail);
         for (Proc *fn = prg->procs; fn != nullptr;)
         {
-            Proc *next = fn->next;
-            fn->next   = nullptr;
+            Proc *next       = fn->next;
+            fn->is_entry_mod = is_entry;
+            fn->next         = nullptr;
             pcur = pcur->next = fn;
             fn                = next;
         }

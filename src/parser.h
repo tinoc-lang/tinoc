@@ -142,6 +142,7 @@ typedef enum
     BLT_CLAMP,      // @clamp(x, lo, hi)
     BLT_ABS,        // @abs(x)
     BLT_ASSERT,     // @assert(cond)
+    BLT_ASSERT_EQ,  // @assert_eq(a, b)
     BLT_ERROR_NAME, // @error_name(err_val) -> str
     BLT_VA_START,   // @va_start(&mut ap)
     BLT_VA_ARG,     // @va_arg(T, &mut ap) -> T
@@ -157,6 +158,7 @@ typedef enum
     TAG_C_STRUCT, // #c_struct
     TAG_ALIGN,    // #align N
     TAG_EXPORT,   // #export or #export "symbol"
+    TAG_TEST,     // #test or #test "label"
 } TagKind;
 
 typedef struct Tag Tag;
@@ -233,12 +235,15 @@ struct Proc
     Tag       *tags;             // Attribute tags (#export, #cname, ...)
     Visibility vis;              // Module visibility
     bool       is_exported;      // true if #export / #cname / main
+    bool       is_test;          // true if #test
+    bool       is_entry_mod;     // true if defined in the entry module
     bool       is_variadic;      // true if parameter list ends with `...`
     bool       is_extern;        // true if `extern proc`
     bool       is_header_extern; // true if inside `extern <hdr> { ... }`
     Str        doc;              // Optional `///` doc comment
     Str        name;             // Procedure name
-    Str        c_name;           // Emitted C23 symbol name (filled by sema)
+    Str        test_name;        // Custom label from `#test "..."` (or `name`)
+    Str        c_name;           // Emitted C symbol name (filled by sema)
     Param     *params;           // Parameter list
     TypeExpr  *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
     Type      *ret_ty;           // Resolved return type (filled by sema)

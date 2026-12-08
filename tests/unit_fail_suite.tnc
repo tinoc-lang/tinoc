@@ -1,0 +1,27 @@
+enum SampleErr : error {
+    Boom,
+}
+
+proc fail_proc(): SampleErr!void {
+    return .Boom;
+}
+
+#test "1. intentional assert failure"
+proc first_fails(): void {
+    @assert(1 == 2);
+}
+
+#test "2. intentional assert_eq failure"
+proc second_fails(): void {
+    @assert_eq("abc", "xyz");
+}
+
+#test "3. intentional error union failure"
+proc third_fails(): SampleErr!void {
+    try fail_proc();
+}
+
+#test "4. passing test still executes after earlier failures"
+proc fourth_passes(): void {
+    @assert_eq(3 * 3, 9);
+}

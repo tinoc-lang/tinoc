@@ -494,6 +494,16 @@ static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
             tok     = tok->next;
         }
     }
+    else if (str_eq_cstr(name, "test"))
+    {
+        kind = TAG_TEST;
+        if (tok->kind == TK_STR)
+        {
+            str_val = tok->str;
+            end_sp  = tok_span(tok);
+            tok     = tok->next;
+        }
+    }
     else
     {
         diag_error(
@@ -1823,6 +1833,7 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
         { "clamp", BLT_CLAMP, false, 3 },
         { "abs", BLT_ABS, false, 1 },
         { "assert", BLT_ASSERT, false, 1 },
+        { "assert_eq", BLT_ASSERT_EQ, false, 2 },
         { "error_name", BLT_ERROR_NAME, false, 1 },
         { "va_start", BLT_VA_START, false, 1 },
         { "va_arg", BLT_VA_ARG, true, 1 },
@@ -1848,9 +1859,9 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
     if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
     {
         static const char *const BLT_NAMES[] = {
-            "cast",     "bit_cast", "size_of", "align_of", "min",
-            "max",      "clamp",    "abs",     "assert",   "error_name",
-            "va_start", "va_arg",   "va_end",  "va_copy",
+            "cast",       "bit_cast", "size_of", "align_of", "min",
+            "max",        "clamp",    "abs",     "assert",   "assert_eq",
+            "error_name", "va_start", "va_arg",  "va_end",   "va_copy",
         };
 
         char found_buf[64] = {};
