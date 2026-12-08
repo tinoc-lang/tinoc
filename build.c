@@ -225,6 +225,113 @@ static void cmd_push_common_flags(Cmd *cmd)
     cmd_push(cmd, "-Wundef");
     cmd_push(cmd, "-Wdouble-promotion");
     cmd_push(cmd, "-Wformat=2");
+    cmd_push(cmd, "-fvisibility=hidden");
+}
+
+typedef struct
+{
+    bool enabled;
+    char inc_dir[MAX_PATH_LEN];
+    char lib_arg[MAX_PATH_LEN];
+    bool is_path_arg;
+} LibTccInfo;
+
+static LibTccInfo detect_libtcc(void)
+{
+    LibTccInfo info = {};
+
+    const char *disable = getenv("TINOC_NO_LIBTCC");
+    if (disable != nullptr && disable[0] != '\0' && strcmp(disable, "0") != 0)
+    {
+        return info;
+    }
+
+    // 1. Vendored third_party/tinycc
+    if (file_exists("third_party/tinycc/libtcc.h") &&
+        file_exists("third_party/tinycc/libtcc.a"))
+    {
+        info.enabled     = true;
+        info.is_path_arg = true;
+        (
+            void
+        )snprintf(info.inc_dir, sizeof(info.inc_dir), "third_party/tinycc");
+        (void)snprintf(
+            info.lib_arg,
+            sizeof(info.lib_arg),
+            "third_party/tinycc/libtcc.a"
+        );
+        return info;
+    }
+
+    // 2. Termux / custom $PREFIX
+    const char *prefix = getenv("PREFIX");
+    if (prefix != nullptr && prefix[0] != '\0')
+    {
+        char hdr[MAX_PATH_LEN]    = {};
+        char stat_a[MAX_PATH_LEN] = {};
+        char shar_s[MAX_PATH_LEN] = {};
+        (void)snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
+        (void)snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
+        (void)snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+
+        if (file_exists(hdr) && (file_exists(stat_a) || file_exists(shar_s)))
+        {
+            info.enabled = true;
+            if (file_exists(stat_a))
+            {
+                info.is_path_arg = true;
+                (
+                    void
+                )snprintf(info.lib_arg, sizeof(info.lib_arg), "%s", stat_a);
+            }
+            else
+            {
+                (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
+            }
+            return info;
+        }
+    }
+
+    // 3. Standard Linux / macOS locations
+    if ((file_exists("/usr/include/libtcc.h") ||
+         file_exists("/usr/local/include/libtcc.h")) &&
+        (file_exists("/usr/lib/libtcc.a") ||
+         file_exists("/usr/lib/libtcc.so") ||
+         file_exists("/usr/lib/aarch64-linux-gnu/libtcc.a") ||
+         file_exists("/usr/lib/x86_64-linux-gnu/libtcc.a") ||
+         file_exists("/usr/local/lib/libtcc.a") ||
+         file_exists("/usr/local/lib/libtcc.so")))
+    {
+        info.enabled = true;
+        (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
+        return info;
+    }
+
+    return info;
+}
+
+static void cmd_push_tcc_compile_flags(Cmd *cmd, const LibTccInfo *tcc)
+{
+    if (!tcc->enabled)
+    {
+        return;
+    }
+    cmd_push(cmd, "-DTINOC_HAS_LIBTCC");
+    if (tcc->inc_dir[0] != '\0')
+    {
+        cmd_push(cmd, "-isystem");
+        cmd_push(cmd, tcc->inc_dir);
+    }
+}
+
+static void cmd_push_tcc_link_flags(Cmd *cmd, const LibTccInfo *tcc)
+{
+    if (!tcc->enabled)
+    {
+        return;
+    }
+    cmd_push(cmd, tcc->lib_arg);
+    cmd_push(cmd, "-ldl");
 }
 
 static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
@@ -404,9 +511,21 @@ static void write_compdb_entry(
     }
     *first = false;
 
+    static LibTccInfo tcc_compdb = {};
+    static bool       tcc_inited = false;
+    if (!tcc_inited)
+    {
+        tcc_compdb = detect_libtcc();
+        tcc_inited = true;
+    }
+
     Cmd cmd = {};
     cmd_push(&cmd, CC);
     cmd_push_common_flags(&cmd);
+    if (strncmp(file, "src/", 4) == 0)
+    {
+        cmd_push_tcc_compile_flags(&cmd, &tcc_compdb);
+    }
     cmd_push_mode_flags(&cmd, mode);
     cmd_push(&cmd, "-c");
     cmd_push(&cmd, file);
@@ -663,14 +782,18 @@ static bool build_unity(BuildMode mode, bool force)
 
     generate_compdb(mode);
 
+    LibTccInfo tcc = detect_libtcc();
+
     Cmd cmd = {};
     cmd_push(&cmd, CC);
     cmd_push_common_flags(&cmd);
+    cmd_push_tcc_compile_flags(&cmd, &tcc);
     cmd_push_mode_flags(&cmd, mode);
     cmd_push(&cmd, UNITY_FILE);
     cmd_push(&cmd, "-o");
     cmd_push(&cmd, OUT_BIN);
     cmd_push_link_flags(&cmd);
+    cmd_push_tcc_link_flags(&cmd, &tcc);
 
     if (!cmd_run(&cmd))
     {
@@ -764,9 +887,12 @@ static int cmd_check(int argc, char **argv)
             continue;
         }
 
+        LibTccInfo tcc = detect_libtcc();
+
         Cmd cmd = {};
         cmd_push(&cmd, CC);
         cmd_push_common_flags(&cmd);
+        cmd_push_tcc_compile_flags(&cmd, &tcc);
         cmd_push(&cmd, "-fsyntax-only");
         cmd_push(&cmd, c_files.paths[i]);
 

@@ -25,6 +25,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef TINOC_HAS_LIBTCC
+#include <libtcc.h>
+#endif
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
@@ -494,6 +498,17 @@ static const char *resolve_cc(const BuildPlan *plan)
     {
         return plan->cc;
     }
+    const char *tinoc_cc = getenv("TINOC_CC");
+    if (tinoc_cc != nullptr && tinoc_cc[0] != '\0')
+    {
+        return tinoc_cc;
+    }
+#ifdef TINOC_HAS_LIBTCC
+    if (plan->profile == PROF_DEBUG)
+    {
+        return "builtin";
+    }
+#endif
     const char *env_cc = getenv("CC");
     if (env_cc != nullptr && env_cc[0] != '\0')
     {
@@ -1636,6 +1651,135 @@ static bool is_tcc_compiler(const char *cc)
     return strcmp(base, "tcc") == 0 || strncmp(base, "tcc-", 4) == 0;
 }
 
+static bool is_builtin_cc(const char *cc)
+{
+    return strcmp(cc, "builtin") == 0 || strcmp(cc, "libtcc") == 0;
+}
+
+#ifdef TINOC_HAS_LIBTCC
+typedef struct
+{
+    char msg[512];
+    bool has_err;
+} TccErrBuf;
+
+static void tcc_error_cb(void *opaque, const char *msg)
+{
+    TccErrBuf *eb = (TccErrBuf *)opaque;
+    if (eb != nullptr && !eb->has_err && msg != nullptr)
+    {
+        (void)snprintf(eb->msg, sizeof(eb->msg), "%s", msg);
+        eb->has_err = true;
+    }
+}
+
+static void build_with_libtcc(
+    Arena           *arena,
+    const BuildPlan *plan,
+    const char      *input_path,
+    const char      *out_path,
+    Str              c_src,
+    const StrVec    *link_libs,
+    StageTimes      *times
+)
+{
+    double    t0  = now_ms();
+    TCCState *tcc = tcc_new();
+    if (tcc == nullptr)
+    {
+        diag_fatal(DIAG_BUILD, "failed to initialize built-in libtcc backend");
+    }
+
+    TccErrBuf err_buf = {};
+    tcc_set_error_func(tcc, &err_buf, tcc_error_cb);
+
+    const char *tcc_dir = getenv("TINOC_TCC_DIR");
+    if (tcc_dir == nullptr || tcc_dir[0] == '\0')
+    {
+        const char *prefix = getenv("PREFIX");
+        if (prefix != nullptr && prefix[0] != '\0')
+        {
+            StrBuilder pb = sb_init(arena);
+            sb_append_fmt(&pb, "%s/lib/tcc", prefix);
+            const char *cand = sb_to_cstr(&pb, arena);
+            if (dir_exists(cand))
+            {
+                tcc_dir = cand;
+            }
+        }
+    }
+    if ((tcc_dir == nullptr || tcc_dir[0] == '\0') &&
+        dir_exists("third_party/tinycc"))
+    {
+        tcc_dir = "third_party/tinycc";
+    }
+    if (tcc_dir != nullptr && tcc_dir[0] != '\0')
+    {
+        tcc_set_lib_path(tcc, tcc_dir);
+    }
+
+    (void)tcc_set_options(tcc, "-w");
+    if (plan->profile != PROF_DEBUG)
+    {
+        tcc_define_symbol(tcc, "NDEBUG", "1");
+    }
+
+    (void)tcc_set_output_type(tcc, TCC_OUTPUT_EXE);
+
+    char input_dir[PATH_MAX] = {};
+    dir_of_path(input_path, input_dir, sizeof(input_dir));
+    (void)tcc_add_include_path(tcc, input_dir);
+
+    const char *c_src_z = arena_push_cstr(arena, c_src);
+    if (tcc_compile_string(tcc, c_src_z) < 0)
+    {
+        tcc_delete(tcc);
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "built-in libtcc compilation failed",
+            .note  = err_buf.has_err ? err_buf.msg : nullptr,
+            .help  = "re-run with '--keep-c' to inspect generated C11 or try "
+                     "'--cc clang'",
+        };
+        diag_emit(&d);
+    }
+
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            const char *lib = arena_push_cstr(arena, link_libs->items[i]);
+            if (tcc_add_library(tcc, lib) < 0)
+            {
+                tcc_delete(tcc);
+                Diag d = {
+                    .stage = DIAG_BUILD,
+                    .title = "built-in libtcc failed to link library",
+                    .note  = err_buf.has_err ? err_buf.msg : lib,
+                };
+                diag_emit(&d);
+            }
+        }
+    }
+
+    ensure_parent_dir(out_path);
+    if (tcc_output_file(tcc, out_path) < 0)
+    {
+        tcc_delete(tcc);
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "built-in libtcc failed to emit executable",
+            .note  = err_buf.has_err ? err_buf.msg : out_path,
+        };
+        diag_emit(&d);
+    }
+
+    tcc_delete(tcc);
+    (void)chmod(out_path, 0755U);
+    times->cc_ms = now_ms() - t0;
+}
+#endif
+
 static const char *build_native_binary(
     Arena           *arena,
     const BuildPlan *plan,
@@ -1664,7 +1808,7 @@ static const char *build_native_binary(
         out_path = sb_to_cstr(&ob, arena);
     }
 
-    // Content hash: generated C23 + CC + profile + output path + #link libs
+    // Content hash: generated C11 + CC + profile + output path + #link libs
     u64 h = fnv1a_init();
     h     = fnv1a_update(h, c_src.ptr, c_src.len);
     h     = fnv1a_cstr(h, cc);
@@ -1718,6 +1862,31 @@ static const char *build_native_binary(
         times->cache_hit = true;
         times->cc_ms     = 0.0;
         return out_path;
+    }
+
+    if (is_builtin_cc(cc))
+    {
+#ifdef TINOC_HAS_LIBTCC
+        build_with_libtcc(
+            arena,
+            plan,
+            input_path,
+            out_path,
+            c_src,
+            link_libs,
+            times
+        );
+        write_file_bytes(hash_path, hex, 16);
+        return out_path;
+#else
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "built-in libtcc backend is not enabled in this build",
+            .help  = "rebuild tinoc with '-DTINOC_HAS_LIBTCC -ltcc' or use "
+                     "'--cc clang'",
+        };
+        diag_emit(&d);
+#endif
     }
 
     write_file_bytes(gen_c_path, c_src.ptr, c_src.len);
