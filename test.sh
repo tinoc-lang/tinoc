@@ -532,6 +532,10 @@ run_fmt_test "std_io_modern" "std/io.tnc" "modern"
 run_fmt_test "std_fs_modern" "std/fs.tnc" "modern"
 run_fmt_test "std_os_modern" "std/os.tnc" "modern"
 run_fmt_test "std_mem_modern" "std/mem.tnc" "modern"
+run_fmt_test "generics" "syntax/generics.tnc" "modern"
+run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "modern"
+run_fmt_test "generics" "syntax/generics.tnc" "classic"
+run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "classic"
 
 total=$((passed + failed))
 printf "%s\n" "$RULE"

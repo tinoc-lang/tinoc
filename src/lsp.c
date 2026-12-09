@@ -3234,6 +3234,42 @@ static bool lsp_type_has_len_ptr(Str ty)
     return false;
 }
 
+static Str lsp_strip_type_wrappers(Str ty)
+{
+    const char *p   = ty.ptr;
+    const char *end = ty.ptr + ty.len;
+    for (;;)
+    {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '*' || *p == '&'))
+        {
+            p++;
+        }
+        if (end - p >= 4 && memcmp(p, "mut ", 4) == 0)
+        {
+            p += 4;
+            continue;
+        }
+        if (p < end && *p == '[')
+        {
+            while (p < end && *p != ']')
+            {
+                p++;
+            }
+            if (p < end && *p == ']')
+            {
+                p++;
+            }
+            continue;
+        }
+        break;
+    }
+    while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
+    {
+        end--;
+    }
+    return str_from_parts(p, (usize)(end - p));
+}
+
 static Str lsp_find_field_type(const LspDoc *doc, Str struct_name, Str fname)
 {
     if (doc == nullptr || !doc->has_index || struct_name.len == 0 ||
@@ -3241,10 +3277,12 @@ static Str lsp_find_field_type(const LspDoc *doc, Str struct_name, Str fname)
     {
         return STR_EMPTY;
     }
+    Str full = lsp_strip_type_wrappers(struct_name);
+    Str base = lsp_unwrap_base_type(struct_name);
     for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
     {
-        if (e->is_def && e->kind == LSP_SYM_FIELD &&
-            str_eq(e->owner, struct_name) && str_eq(e->name, fname))
+        if (e->is_def && e->kind == LSP_SYM_FIELD && str_eq(e->name, fname) &&
+            (str_eq(e->owner, full) || str_eq(e->owner, base)))
         {
             return e->type_name.len > 0 ? e->type_name
                                         : lsp_extract_type_from_hover(e);
@@ -3621,7 +3659,30 @@ static Str lsp_resolve_struct_lit_type(
         return STR_EMPTY;
     }
 
-    // 1. Explicit `TypeName {` or `mod.TypeName {`
+    // 1. Explicit `TypeName {`, `mod.TypeName {`, or `GenericType(Args) {`
+    if (t[p - 1] == ')')
+    {
+        usize lp = lsp_skip_balanced_back(t, p, '(', ')');
+        usize ie = lp;
+        while (ie > 0 && (t[ie - 1] == ' ' || t[ie - 1] == '\t'))
+        {
+            ie--;
+        }
+        if (ie > 0 && is_ident_char(t[ie - 1]))
+        {
+            usize is = ie;
+            while (is > 0 && is_ident_char(t[is - 1]))
+            {
+                is--;
+            }
+            Str base = str_from_parts(t + is, ie - is);
+            if (!lsp_is_keyword(base))
+            {
+                return str_from_parts(t + is, p - is);
+            }
+        }
+        return STR_EMPTY;
+    }
     if (is_ident_char(t[p - 1]))
     {
         usize s = p;
@@ -3785,18 +3846,22 @@ static bool lsp_try_struct_init_completion(
         return false;
     }
 
+    Str st_full = lsp_strip_type_wrappers(st_name);
+    Str st_base = lsp_unwrap_base_type(st_name);
+
     // Verify `st_name` is a known struct/union in the index
     bool is_struct = false;
     for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
     {
         if (e->is_def &&
             (e->kind == LSP_SYM_STRUCT || e->kind == LSP_SYM_UNION) &&
-            str_eq(e->name, st_name))
+            (str_eq(e->name, st_full) || str_eq(e->name, st_base)))
         {
             is_struct = true;
             break;
         }
     }
+
     if (!is_struct)
     {
         return false;
@@ -3844,10 +3909,11 @@ static bool lsp_try_struct_init_completion(
     for (const LspEntry *e = doc->index.head; e != nullptr; e = e->next)
     {
         if (!e->is_def || e->kind != LSP_SYM_FIELD ||
-            !str_eq(e->owner, st_name))
+            (!str_eq(e->owner, st_full) && !str_eq(e->owner, st_base)))
         {
             continue;
         }
+
         if (!str_eq(e->path, doc_path) && !e->is_pub)
         {
             continue;
@@ -3992,11 +4058,27 @@ static void lsp_handle_completion(
                 { "clamp", "@clamp(x, lo, hi)" },
                 { "abs", "@abs(x)" },
                 { "assert", "@assert(cond): void" },
+                { "assert_eq", "@assert_eq(a, b): void" },
                 { "error_name", "@error_name(err): str" },
                 { "va_start", "@va_start(&mut ap): void" },
                 { "va_arg", "@va_arg(T, &mut ap): T" },
                 { "va_end", "@va_end(&mut ap): void" },
                 { "va_copy", "@va_copy(&mut dst, &mut src): void" },
+                { "compile_error", "@compile_error(msg): void" },
+                { "is_int", "@is_int(T): bool" },
+                { "is_float", "@is_float(T): bool" },
+                { "is_signed", "@is_signed(T): bool" },
+                { "is_unsigned", "@is_unsigned(T): bool" },
+                { "is_bool", "@is_bool(T): bool" },
+                { "is_pointer", "@is_pointer(T): bool" },
+                { "is_ref", "@is_ref(T): bool" },
+                { "is_slice", "@is_slice(T): bool" },
+                { "is_array", "@is_array(T): bool" },
+                { "is_struct", "@is_struct(T): bool" },
+                { "is_union", "@is_union(T): bool" },
+                { "is_enum", "@is_enum(T): bool" },
+                { "has_field", "@has_field(T, field_name): bool" },
+                { "type_name", "@type_name(T): str" },
             };
 
             for (usize bi = 0; bi < sizeof(BUILTINS) / sizeof(BUILTINS[0]);
@@ -4012,6 +4094,97 @@ static void lsp_handle_completion(
                 }
             }
         }
+        else if (trigger == '$')
+        {
+            // Collect in-scope `$Name` generic parameters from enclosing decl
+            Arena  scratch = arena_create(kb(16));
+            StrMap seen    = strmap_init(&scratch);
+
+            usize decl_start = 0;
+            int   bdepth     = 0;
+            for (usize i = start; i > 0; i--)
+            {
+                char ch = doc->text[i - 1];
+                if (ch == '}')
+                {
+                    bdepth++;
+                }
+                else if (ch == '{')
+                {
+                    if (bdepth > 0)
+                    {
+                        bdepth--;
+                    }
+                }
+                else if (bdepth == 0 && (i == 1 || doc->text[i - 2] == '\n'))
+                {
+                    const char *lp = doc->text + (i - 1);
+                    while (*lp == ' ' || *lp == '\t')
+                    {
+                        lp++;
+                    }
+                    if (strncmp(lp, "pub ", 4) == 0 ||
+                        strncmp(lp, "pkg ", 4) == 0)
+                    {
+                        lp += 4;
+                        while (*lp == ' ' || *lp == '\t')
+                        {
+                            lp++;
+                        }
+                    }
+                    if (strncmp(lp, "proc ", 5) == 0 ||
+                        strncmp(lp, "struct ", 7) == 0 ||
+                        strncmp(lp, "union ", 6) == 0 ||
+                        strncmp(lp, "enum ", 5) == 0 ||
+                        strncmp(lp, "type ", 5) == 0 ||
+                        strncmp(lp, "const ", 6) == 0)
+                    {
+                        decl_start = (usize)(lp - doc->text);
+                        break;
+                    }
+                }
+            }
+
+            usize scan_end = start - 1;
+            for (usize i = decl_start; i < scan_end; i++)
+            {
+                if (doc->text[i] == '$' && i + 1 < scan_end &&
+                    (isalpha((unsigned char)doc->text[i + 1]) ||
+                     doc->text[i + 1] == '_'))
+                {
+                    usize ns = i + 1;
+                    usize ne = ns;
+                    while (ne < scan_end && is_ident_char(doc->text[ne]))
+                    {
+                        ne++;
+                    }
+                    Str gname = str_from_parts(doc->text + ns, ne - ns);
+                    if (str_starts_with_ci(gname, prefix) &&
+                        strmap_get_ptr(&seen, gname) == nullptr)
+                    {
+                        Str dup = arena_push_str(&scratch, gname);
+                        strmap_put_ptr(&seen, dup, (void *)1);
+                        usize p = ne;
+                        while (p < scan_end &&
+                               (doc->text[p] == ' ' || doc->text[p] == '\t'))
+                        {
+                            p++;
+                        }
+                        bool is_const = (p < scan_end && doc->text[p] == ':');
+                        emit_completion_item(
+                            &sb,
+                            &first,
+                            dup,
+                            is_const ? 21 : 25,
+                            is_const ? STR_LIT("const generic parameter")
+                                     : STR_LIT("generic type parameter")
+                        );
+                    }
+                    i = ne;
+                }
+            }
+            arena_destroy(&scratch);
+        }
         else if (trigger == '#')
         {
             static const struct
@@ -4024,6 +4197,7 @@ static void lsp_handle_completion(
                 { "cname", "#cname \"sym\" — bind to exact C symbol name" },
                 { "c_struct", "#c_struct — emit unmangled C struct layout" },
                 { "link", "#link \"lib\" — link native library (-llib)" },
+                { "test", "#test \"label\" — register unit test procedure" },
             };
 
             for (usize ti = 0; ti < sizeof(TAGS) / sizeof(TAGS[0]); ti++)
@@ -4037,6 +4211,7 @@ static void lsp_handle_completion(
                 }
             }
         }
+
         else if (trigger == '.')
         {
             usize dot_off = start - 1;
@@ -4246,6 +4421,7 @@ static void lsp_handle_completion(
                             }
                             else
                             {
+                                Str full_ty = lsp_strip_type_wrappers(ty);
                                 Str base_ty = lsp_unwrap_base_type(ty);
                                 for (const LspEntry *e = doc->index.head;
                                      e != nullptr;
@@ -4253,10 +4429,12 @@ static void lsp_handle_completion(
                                 {
                                     if (!e->is_def ||
                                         e->kind != LSP_SYM_FIELD ||
-                                        !str_eq(e->owner, base_ty))
+                                        (!str_eq(e->owner, full_ty) &&
+                                         !str_eq(e->owner, base_ty)))
                                     {
                                         continue;
                                     }
+
                                     if (!str_eq(e->path, doc_path) &&
                                         !e->is_pub)
                                     {
@@ -4479,12 +4657,14 @@ static void lsp_handle_completion(
             }
 
             static const char *const KEYWORDS[] = {
-                "proc",     "struct", "union", "enum",     "type",   "let",
-                "mut",      "const",  "if",    "else",     "while",  "loop",
-                "for",      "switch", "break", "continue", "return", "defer",
-                "errdefer", "try",    "catch", "import",   "extern", "pub",
-                "pkg",      "and",    "or",    "true",     "false",  "nullptr",
+                "proc",   "struct",  "union",    "enum",   "type",  "let",
+                "mut",    "const",   "if",       "else",   "when",  "where",
+                "while",  "loop",    "for",      "switch", "break", "continue",
+                "return", "defer",   "errdefer", "try",    "catch", "import",
+                "extern", "pub",     "pkg",      "and",    "or",    "true",
+                "false",  "nullptr",
             };
+
             for (usize ki = 0; ki < sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);
                  ki++)
             {
@@ -4570,11 +4750,11 @@ static bool str_contains_ci(Str hay, Str needle)
 static bool lsp_is_keyword(Str s)
 {
     static const char *const KWS[] = {
-        "proc",     "struct", "union", "enum",     "type",   "let",
-        "mut",      "const",  "if",    "else",     "while",  "loop",
-        "for",      "switch", "break", "continue", "return", "defer",
-        "errdefer", "try",    "catch", "import",   "extern", "pub",
-        "pkg",      "and",    "or",    "true",     "false",  "nullptr",
+        "proc",  "struct", "union",  "enum",     "type",   "let",   "mut",
+        "const", "if",     "else",   "when",     "where",  "while", "loop",
+        "for",   "switch", "break",  "continue", "return", "defer", "errdefer",
+        "try",   "catch",  "import", "extern",   "pub",    "pkg",   "and",
+        "or",    "true",   "false",  "nullptr",
     };
     for (usize i = 0; i < sizeof(KWS) / sizeof(KWS[0]); i++)
     {
@@ -5694,11 +5874,27 @@ static void lsp_handle_signature_help(
             { "clamp", "@clamp(x, lo, hi)" },
             { "abs", "@abs(x)" },
             { "assert", "@assert(cond): void" },
+            { "assert_eq", "@assert_eq(a, b): void" },
             { "error_name", "@error_name(err): str" },
             { "va_start", "@va_start(&mut ap): void" },
             { "va_arg", "@va_arg(T, &mut ap): T" },
             { "va_end", "@va_end(&mut ap): void" },
             { "va_copy", "@va_copy(&mut dst, &mut src): void" },
+            { "compile_error", "@compile_error(msg): void" },
+            { "is_int", "@is_int(T): bool" },
+            { "is_float", "@is_float(T): bool" },
+            { "is_signed", "@is_signed(T): bool" },
+            { "is_unsigned", "@is_unsigned(T): bool" },
+            { "is_bool", "@is_bool(T): bool" },
+            { "is_pointer", "@is_pointer(T): bool" },
+            { "is_ref", "@is_ref(T): bool" },
+            { "is_slice", "@is_slice(T): bool" },
+            { "is_array", "@is_array(T): bool" },
+            { "is_struct", "@is_struct(T): bool" },
+            { "is_union", "@is_union(T): bool" },
+            { "is_enum", "@is_enum(T): bool" },
+            { "has_field", "@has_field(T, field_name): bool" },
+            { "type_name", "@type_name(T): str" },
         };
 
         for (usize i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)
@@ -5749,7 +5945,7 @@ static void lsp_handle_signature_help(
             }
         }
 
-        // 2. Local file proc or function-pointer variable
+        // 2. Local file proc, generic type/concept, or function-pointer var
         if (sig_label.len == 0 && doc->has_index)
         {
             const LspFileIndex *dfi =
@@ -5759,14 +5955,25 @@ static void lsp_handle_signature_help(
                 for (usize i = 0; i < dfi->count; i++)
                 {
                     const LspEntry *e = dfi->entries[i];
-                    if (e->is_def && e->kind == LSP_SYM_PROC &&
-                        str_eq(e->name, callee))
+                    if (!e->is_def || !str_eq(e->name, callee))
+                    {
+                        continue;
+                    }
+                    bool is_callable_decl =
+                        e->kind == LSP_SYM_PROC ||
+                        ((e->kind == LSP_SYM_STRUCT ||
+                          e->kind == LSP_SYM_UNION || e->kind == LSP_SYM_ENUM ||
+                          e->kind == LSP_SYM_ALIAS ||
+                          e->kind == LSP_SYM_GLOBAL) &&
+                         memchr(e->hover.ptr, '(', e->hover.len) != nullptr);
+                    if (is_callable_decl)
                     {
                         sig_label = e->hover;
                         break;
                     }
                 }
             }
+
             if (sig_label.len == 0)
             {
                 Str vty = lsp_find_var_type(doc, doc_path, callee, line);
@@ -5951,15 +6158,28 @@ static usize lsp_parse_proc_param_names(Str hover, Str out_names[32])
         {
             p++;
         }
-        const char *ns = p;
-        while (p < rp && is_ident_char(*p))
+        if (p < rp && *p == '$')
         {
-            p++;
-        }
-        if (p > ns && p < rp && *p == ':')
-        {
+            const char *ns = p++;
+            while (p < rp && is_ident_char(*p))
+            {
+                p++;
+            }
             out_names[count++] = str_from_parts(ns, (usize)(p - ns));
         }
+        else
+        {
+            const char *ns = p;
+            while (p < rp && is_ident_char(*p))
+            {
+                p++;
+            }
+            if (p > ns && p < rp && *p == ':')
+            {
+                out_names[count++] = str_from_parts(ns, (usize)(p - ns));
+            }
+        }
+
         int nd = 0;
         while (p < rp)
         {
@@ -6810,7 +7030,8 @@ static bool lsp_dispatch_message(
             "},"
             "\"inlayHintProvider\":true,"
             "\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},"
-            "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\"#\"]}"
+            "\"completionProvider\":{\"triggerCharacters\":[\".\",\"@\",\"#\","
+            "\"$\"]}"
             ","
             "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":["
             "\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\","

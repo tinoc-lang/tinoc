@@ -318,6 +318,7 @@ static bool is_unary_prev(const Token *prev)
     if (prev->kind == TK_KEYWORD)
     {
         return equal(prev, "return") || equal(prev, "if") ||
+               equal(prev, "when") || equal(prev, "where") ||
                equal(prev, "while") || equal(prev, "switch") ||
                equal(prev, "and") || equal(prev, "or") || equal(prev, "for") ||
                equal(prev, "break") || equal(prev, "mut") ||
@@ -368,7 +369,7 @@ is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
     {
         return true;
     }
-    if (prev == nullptr || prev->kind != TK_IDENT)
+    if (prev == nullptr || (prev->kind != TK_IDENT && !equal(prev, ")")))
     {
         return false;
     }
@@ -378,7 +379,7 @@ is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
     {
         return true;
     }
-    if (tok_is(n1, "}") && prev2 != nullptr &&
+    if (tok_is(n1, "}") && prev->kind == TK_IDENT && prev2 != nullptr &&
         (equal(prev2, "=") || equal(prev2, "(") || equal(prev2, ",") ||
          equal(prev2, "[") || equal(prev2, "return") || equal(prev2, "=>") ||
          equal(prev2, "catch")))
@@ -480,7 +481,7 @@ static bool need_space_between(
     // Never space after these
     if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
         equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||
-        equal(prev, "..") || equal(prev, "..="))
+        equal(prev, "$") || equal(prev, "..") || equal(prev, "..="))
     {
         return false;
     }
@@ -503,7 +504,7 @@ static bool need_space_between(
     // and `enum IoError : error` / `enum Color : u8` have space before `:`
     if (equal(tok, ":"))
     {
-        return f->in_import_stmt || f->in_enum_decl ||
+        return f->in_import_stmt || (f->in_enum_decl && f->paren_depth == 0) ||
                current_brace_kind(f) == BRACE_IMPORT_GROUP;
     }
     if (equal(prev, ":"))
@@ -560,7 +561,7 @@ static bool need_space_between(
     {
         if (tok->kind == TK_IDENT || is_primitive_type_tok(tok) ||
             equal(tok, "mut") || equal(tok, "*") || equal(tok, "&") ||
-            equal(tok, "["))
+            equal(tok, "[") || equal(tok, "$"))
         {
             return false;
         }
