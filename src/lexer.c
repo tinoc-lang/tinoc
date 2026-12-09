@@ -89,7 +89,7 @@ static bool is_keyword(const Token *tok)
         "nullptr", "let",    "mut",  "const",  "if",    "else",
         "while",   "loop",   "for",  "switch", "break", "continue",
         "struct",  "enum",   "type", "extern", "defer", "errdefer",
-        "try",     "catch",
+        "try",     "catch",  "when", "where",
     };
 
     size_t count = sizeof(KEYWORDS) / sizeof(KEYWORDS[0]);

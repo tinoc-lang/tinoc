@@ -1,0 +1,99 @@
+// Phase 3B: when, @compile_error, where, generic const concepts, defaults,
+// type equality ($T == U), and type predicates (@is_*, @has_field, @type_name)
+
+pub const Numeric($ T): bool = @is_int($ T) or @is_float($ T);
+pub const SmallCopy($ T): bool = @size_of($ T) <= 16;
+
+pub struct SmallBuf($ T, $ N: usize = 16) where $ N > 0 {
+    pub data: [$ N] $ T;
+    pub len: usize;
+}
+
+pub struct Box($ T = i32) {
+    pub value: $ T;
+}
+
+struct User {
+    id: u32;
+    name: str;
+}
+
+pub proc sum_checked(arr: [$ N] $ T): $ T where Numeric($ T), $ N > 0 {
+    mut total: $ T = 0;
+    for 0..$ N -> i {
+        total += arr[i];
+    }
+    return total;
+}
+
+pub proc get_id(item: $ T): u32 where @has_field($ T, "id") {
+    return item.id;
+}
+
+pub proc describe(val: $ T): str {
+    when @is_int($ T) {
+        let _doubled = val + val;
+        return "int:" ++ @type_name($ T);
+    } else when @is_float($ T) {
+        return "float:" ++ @type_name($ T);
+    } else when $ T == str {
+        let _n = val.len;
+        return "str";
+    } else when @is_pointer($ T) {
+        return "ptr";
+    } else {
+        @compile_error("describe() does not support this type");
+    }
+}
+
+proc run_when_and_predicates(): void {
+    @assert_eq(describe(42), "int:i32");
+    @assert_eq(describe(3.14), "float:f64");
+    @assert_eq(describe("tinoc"), "str");
+
+    let x: i32 = 10;
+    let p: *i32 = &raw x;
+    @assert_eq(describe(p), "ptr");
+
+    @assert(Numeric(i32));
+    @assert(Numeric(f64));
+    @assert(!Numeric(str));
+    @assert(SmallCopy(i64));
+    @assert(@has_field(User, "id"));
+    @assert(!@has_field(User, "missing"));
+    @assert(@is_struct(User));
+    @assert(!@is_struct(i32));
+}
+
+proc run_defaults_and_where(): void {
+    let sb: SmallBuf(u8) = .{};
+    @assert_eq(sb.data.len, 16);
+
+    let custom: SmallBuf(u8, 32) = .{};
+    @assert_eq(custom.data.len, 32);
+
+    let b: Box(i64) = .{ .value = 99 };
+    @assert_eq(b.value, 99);
+
+    let nums: [4]i32 = [10, 20, 30, 40];
+    @assert_eq(sum_checked(nums), 100);
+
+    let u = User { .id = 7, .name = "Ren" };
+    @assert_eq(get_id(u), 7);
+}
+
+#test "when branching & type predicates"
+proc test_when_and_predicates(): void {
+    run_when_and_predicates();
+}
+
+#test "default generic arguments & where clauses"
+proc test_defaults_and_where(): void {
+    run_defaults_and_where();
+}
+
+proc main(): c_int {
+    run_when_and_predicates();
+    run_defaults_and_where();
+    return 0;
+}

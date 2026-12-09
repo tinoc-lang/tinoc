@@ -70,6 +70,7 @@ typedef enum
     ND_EXPR_STMT, // Expression stmt
     ND_BLOCK,     // { ... }
     ND_IF,        // if cond { ... } else ...
+    ND_WHEN,      // when const_cond { ... } else when ... else ...
     ND_WHILE,     // while cond { ... }
     ND_LOOP,      // loop { ... }
     ND_FOR,       // for init; cond; step { ... }
@@ -128,7 +129,9 @@ struct GenericParam
     Str           name;      // Parameter name without leading '$'
     bool          is_const;  // true for `$N: Type`, false for `$T`
     TypeExpr     *type_expr; // Const type annotation (nullptr for type params)
-    Span          span;
+    TypeExpr     *default_type; // Optional default type (`$T = i32`)
+    Node *default_expr; // Optional default const expr (`$N: usize = 64`)
+    Span  span;
 };
 
 struct TypeArg
@@ -157,21 +160,36 @@ struct TypeExpr
 
 typedef enum
 {
-    BLT_CAST = 0,   // @cast(T, expr)
-    BLT_BIT_CAST,   // @bit_cast(T, expr)
-    BLT_SIZE_OF,    // @size_of(T)
-    BLT_ALIGN_OF,   // @align_of(T)
-    BLT_MIN,        // @min(a, b)
-    BLT_MAX,        // @max(a, b)
-    BLT_CLAMP,      // @clamp(x, lo, hi)
-    BLT_ABS,        // @abs(x)
-    BLT_ASSERT,     // @assert(cond)
-    BLT_ASSERT_EQ,  // @assert_eq(a, b)
-    BLT_ERROR_NAME, // @error_name(err_val) -> str
-    BLT_VA_START,   // @va_start(&mut ap)
-    BLT_VA_ARG,     // @va_arg(T, &mut ap) -> T
-    BLT_VA_END,     // @va_end(&mut ap)
-    BLT_VA_COPY,    // @va_copy(&mut dst, &mut src)
+    BLT_CAST = 0,      // @cast(T, expr)
+    BLT_BIT_CAST,      // @bit_cast(T, expr)
+    BLT_SIZE_OF,       // @size_of(T)
+    BLT_ALIGN_OF,      // @align_of(T)
+    BLT_MIN,           // @min(a, b)
+    BLT_MAX,           // @max(a, b)
+    BLT_CLAMP,         // @clamp(x, lo, hi)
+    BLT_ABS,           // @abs(x)
+    BLT_ASSERT,        // @assert(cond)
+    BLT_ASSERT_EQ,     // @assert_eq(a, b)
+    BLT_ERROR_NAME,    // @error_name(err_val) -> str
+    BLT_VA_START,      // @va_start(&mut ap)
+    BLT_VA_ARG,        // @va_arg(T, &mut ap) -> T
+    BLT_VA_END,        // @va_end(&mut ap)
+    BLT_VA_COPY,       // @va_copy(&mut dst, &mut src)
+    BLT_COMPILE_ERROR, // @compile_error("msg")
+    BLT_IS_INT,        // @is_int(T) -> bool
+    BLT_IS_FLOAT,      // @is_float(T) -> bool
+    BLT_IS_SIGNED,     // @is_signed(T) -> bool
+    BLT_IS_UNSIGNED,   // @is_unsigned(T) -> bool
+    BLT_IS_BOOL,       // @is_bool(T) -> bool
+    BLT_IS_POINTER,    // @is_pointer(T) -> bool
+    BLT_IS_REF,        // @is_ref(T) -> bool
+    BLT_IS_SLICE,      // @is_slice(T) -> bool
+    BLT_IS_ARRAY,      // @is_array(T) -> bool
+    BLT_IS_STRUCT,     // @is_struct(T) -> bool
+    BLT_IS_UNION,      // @is_union(T) -> bool
+    BLT_IS_ENUM,       // @is_enum(T) -> bool
+    BLT_HAS_FIELD,     // @has_field(T, "field") -> bool
+    BLT_TYPE_NAME,     // @type_name(T) -> str
 } BuiltinKind;
 
 // === Tags / Attributes ===
@@ -221,7 +239,8 @@ struct Node
     Str       doc;    // Optional `///` doc comment (top-level globals)
     Str       name;   // Identifier / field / range capture name
     Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
-    TypeExpr *type_expr; // Explicit type annotation or builtin type argument
+    TypeExpr *type_expr;      // Explicit type annotation or builtin type arg
+    GenericParam *gen_params; // Optional `($T)` for generic `const` concepts
 
     bool bool_val;         // Value if kind == ND_BOOL
     bool is_mut;           // true for `mut` declarations and `&mut`/`&raw mut`
@@ -275,6 +294,7 @@ struct Proc
     Param     *params;           // Parameter list
     TypeExpr  *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
     Type      *ret_ty;           // Resolved return type (filled by sema)
+    Node      *where_clauses;    // Optional `where expr1, expr2` constraints
     Node      *body;             // ND_BLOCK body (nullptr for extern)
     Span       span;             // Source span of the procedure
 };
@@ -303,7 +323,8 @@ struct StructDecl
     bool          is_header_extern; // true if inside `extern <hdr> { ... }`
     Str           doc;
     Str           name;
-    GenericParam *gen_params; // Optional `($T, $N: usize)` generic params
+    GenericParam *gen_params;    // Optional `($T, $N: usize)` generic params
+    Node         *where_clauses; // Optional `where expr1, expr2` constraints
     FieldDecl    *fields;
     Type         *ty; // Resolved TY_STRUCT / TY_UNION (filled by sema)
     Span          span;
@@ -332,6 +353,7 @@ struct EnumDecl
     Str           name;
     GenericParam *gen_params; // Optional `($T)` generic params
     TypeExpr *backing_type;   // Optional explicit integer type (nullptr -> i32)
+    Node     *where_clauses;  // Optional `where expr1, expr2` constraints
     VariantDecl *variants;
     Type        *ty; // Resolved TY_ENUM (filled by sema)
     Span         span;
@@ -346,7 +368,8 @@ struct TypeAliasDecl
     Visibility     vis;
     Str            doc;
     Str            name;
-    GenericParam  *gen_params; // Optional `($T)` generic params
+    GenericParam  *gen_params;    // Optional `($T)` generic params
+    Node          *where_clauses; // Optional `where expr1, expr2` constraints
     TypeExpr      *target;
     Span           span;
 };

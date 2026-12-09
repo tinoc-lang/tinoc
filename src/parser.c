@@ -291,6 +291,21 @@ parse_generic_params(Arena *arena, Token **rest, Token *tok)
                 gp->span      = span_join(start_sp, gp->type_expr->span);
             }
 
+            if (equal(tok, "="))
+            {
+                tok = tok->next;
+                if (gp->is_const)
+                {
+                    gp->default_expr = expr(arena, &tok, tok);
+                    gp->span = span_join(start_sp, gp->default_expr->span);
+                }
+                else
+                {
+                    gp->default_type = parse_type_expr(arena, &tok, tok);
+                    gp->span = span_join(start_sp, gp->default_type->span);
+                }
+            }
+
             cur = cur->next = gp;
 
             if (!equal(tok, ","))
@@ -306,6 +321,30 @@ parse_generic_params(Arena *arena, Token **rest, Token *tok)
     }
 
     *rest = expect_punct(tok, ")");
+    return head.next;
+}
+
+static Node *parse_where_clauses(Arena *arena, Token **rest, Token *tok)
+{
+    if (!equal(tok, "where"))
+    {
+        *rest = tok;
+        return nullptr;
+    }
+    tok = tok->next;
+
+    Node  head = {};
+    Node *cur  = &head;
+    for (;;)
+    {
+        cur = cur->next = expr_no_struct(arena, &tok, tok);
+        if (!equal(tok, ","))
+        {
+            break;
+        }
+        tok = tok->next;
+    }
+    *rest = tok;
     return head.next;
 }
 
@@ -726,6 +765,11 @@ static Node *var_decl_ext(
     node->name      = consume_ident(&tok, tok);
     node->span      = span_join(start_sp, tok_span(name_tok));
 
+    if (is_const && !is_extern && equal(tok, "("))
+    {
+        node->gen_params = parse_generic_params(arena, &tok, tok);
+    }
+
     if (equal(tok, ":"))
     {
         tok              = tok->next;
@@ -964,6 +1008,34 @@ static Node *if_stmt(Arena *arena, Token **rest, Token *tok)
         if (equal(tok, "if"))
         {
             node->else_branch = if_stmt(arena, &tok, tok);
+        }
+        else
+        {
+            node->else_branch = compound_stmt(arena, &tok, tok);
+        }
+    }
+
+    *rest = tok;
+    return node;
+}
+
+// when_stmt = "when" expr compound_stmt ("else" (when_stmt | compound_stmt))?
+static Node *when_stmt(Arena *arena, Token **rest, Token *tok)
+{
+    Span start_sp = tok_span(tok);
+    tok           = expect_punct(tok, "when");
+
+    Node *node        = new_node(arena, ND_WHEN);
+    node->span        = start_sp;
+    node->cond        = expr_no_struct(arena, &tok, tok);
+    node->then_branch = compound_stmt(arena, &tok, tok);
+
+    if (equal(tok, "else"))
+    {
+        tok = tok->next;
+        if (equal(tok, "when"))
+        {
+            node->else_branch = when_stmt(arena, &tok, tok);
         }
         else
         {
@@ -1223,6 +1295,11 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
     if (equal(tok, "if"))
     {
         return if_stmt(arena, rest, tok);
+    }
+
+    if (equal(tok, "when"))
+    {
+        return when_stmt(arena, rest, tok);
     }
 
     if (equal(tok, "while"))
@@ -2011,6 +2088,21 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
         { "va_arg", BLT_VA_ARG, true, 1 },
         { "va_end", BLT_VA_END, false, 1 },
         { "va_copy", BLT_VA_COPY, false, 2 },
+        { "compile_error", BLT_COMPILE_ERROR, false, 1 },
+        { "is_int", BLT_IS_INT, true, 0 },
+        { "is_float", BLT_IS_FLOAT, true, 0 },
+        { "is_signed", BLT_IS_SIGNED, true, 0 },
+        { "is_unsigned", BLT_IS_UNSIGNED, true, 0 },
+        { "is_bool", BLT_IS_BOOL, true, 0 },
+        { "is_pointer", BLT_IS_POINTER, true, 0 },
+        { "is_ref", BLT_IS_REF, true, 0 },
+        { "is_slice", BLT_IS_SLICE, true, 0 },
+        { "is_array", BLT_IS_ARRAY, true, 0 },
+        { "is_struct", BLT_IS_STRUCT, true, 0 },
+        { "is_union", BLT_IS_UNION, true, 0 },
+        { "is_enum", BLT_IS_ENUM, true, 0 },
+        { "has_field", BLT_HAS_FIELD, true, 1 },
+        { "type_name", BLT_TYPE_NAME, true, 0 },
     };
 
     Span start_sp   = tok_span(tok);
@@ -2031,9 +2123,14 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
     if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
     {
         static const char *const BLT_NAMES[] = {
-            "cast",       "bit_cast", "size_of", "align_of", "min",
-            "max",        "clamp",    "abs",     "assert",   "assert_eq",
-            "error_name", "va_start", "va_arg",  "va_end",   "va_copy",
+            "cast",      "bit_cast",   "size_of",    "align_of",
+            "min",       "max",        "clamp",      "abs",
+            "assert",    "assert_eq",  "error_name", "va_start",
+            "va_arg",    "va_end",     "va_copy",    "compile_error",
+            "is_int",    "is_float",   "is_signed",  "is_unsigned",
+            "is_bool",   "is_pointer", "is_ref",     "is_slice",
+            "is_array",  "is_struct",  "is_union",   "is_enum",
+            "has_field", "type_name",
         };
 
         char found_buf[64] = {};
@@ -2567,6 +2664,11 @@ static Proc *proc_def_ext(
         ret_sp            = fn->ret_type_expr->span;
     }
 
+    if (!is_extern)
+    {
+        fn->where_clauses = parse_where_clauses(arena, &tok, tok);
+    }
+
     if (is_extern)
     {
         *rest = expect_punct(tok, ";");
@@ -2639,7 +2741,8 @@ static StructDecl *struct_decl_ext(
         return sd;
     }
 
-    tok = expect_punct(tok, "{");
+    Node *where_clauses = parse_where_clauses(arena, &tok, tok);
+    tok                 = expect_punct(tok, "{");
 
     FieldDecl  fhead = {};
     FieldDecl *fcur  = &fhead;
@@ -2691,6 +2794,7 @@ static StructDecl *struct_decl_ext(
     sd->is_header_extern = is_header_extern;
     sd->name             = name;
     sd->gen_params       = gen_params;
+    sd->where_clauses    = where_clauses;
     sd->fields           = fhead.next;
     sd->span             = span_join(start_sp, tok_span(name_tok));
     *rest                = tok;
@@ -2733,7 +2837,8 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
         }
     }
 
-    tok = expect_punct(tok, "{");
+    Node *where_clauses = parse_where_clauses(arena, &tok, tok);
+    tok                 = expect_punct(tok, "{");
 
     VariantDecl  vhead = {};
     VariantDecl *vcur  = &vhead;
@@ -2775,15 +2880,16 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 
     tok = expect_punct(tok, "}");
 
-    EnumDecl *ed     = arena_push_array(arena, EnumDecl, 1);
-    ed->tags         = tags;
-    ed->name         = name;
-    ed->gen_params   = gen_params;
-    ed->backing_type = backing;
-    ed->is_error     = is_error;
-    ed->variants     = vhead.next;
-    ed->span         = span_join(start_sp, tok_span(name_tok));
-    *rest            = tok;
+    EnumDecl *ed      = arena_push_array(arena, EnumDecl, 1);
+    ed->tags          = tags;
+    ed->name          = name;
+    ed->gen_params    = gen_params;
+    ed->backing_type  = backing;
+    ed->where_clauses = where_clauses;
+    ed->is_error      = is_error;
+    ed->variants      = vhead.next;
+    ed->span          = span_join(start_sp, tok_span(name_tok));
+    *rest             = tok;
     return ed;
 }
 
@@ -2799,14 +2905,16 @@ type_alias_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
     {
         gen_params = parse_generic_params(arena, &tok, tok);
     }
-    tok              = expect_punct(tok, "=");
-    TypeExpr *target = parse_type_expr(arena, &tok, tok);
-    tok              = expect_punct(tok, ";");
+    Node *where_clauses = parse_where_clauses(arena, &tok, tok);
+    tok                 = expect_punct(tok, "=");
+    TypeExpr *target    = parse_type_expr(arena, &tok, tok);
+    tok                 = expect_punct(tok, ";");
 
     TypeAliasDecl *td = arena_push_array(arena, TypeAliasDecl, 1);
     td->tags          = tags;
     td->name          = name;
     td->gen_params    = gen_params;
+    td->where_clauses = where_clauses;
     td->target        = target;
     td->span          = span_join(start_sp, target->span);
     *rest             = tok;

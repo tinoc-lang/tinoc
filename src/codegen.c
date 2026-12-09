@@ -622,6 +622,22 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 sb_append_cstr(sb, "))");
                 return;
             }
+        case BLT_COMPILE_ERROR:
+        case BLT_IS_INT:
+        case BLT_IS_FLOAT:
+        case BLT_IS_SIGNED:
+        case BLT_IS_UNSIGNED:
+        case BLT_IS_BOOL:
+        case BLT_IS_POINTER:
+        case BLT_IS_REF:
+        case BLT_IS_SLICE:
+        case BLT_IS_ARRAY:
+        case BLT_IS_STRUCT:
+        case BLT_IS_UNION:
+        case BLT_IS_ENUM:
+        case BLT_HAS_FIELD:
+        case BLT_TYPE_NAME:
+            return;
     }
 }
 
@@ -1352,6 +1368,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_EXPR_STMT:
         case ND_BLOCK:
         case ND_IF:
+        case ND_WHEN:
         case ND_WHILE:
         case ND_LOOP:
         case ND_FOR:
@@ -2239,6 +2256,14 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 }
                 return;
             }
+        case ND_WHEN:
+            {
+                if (node->then_branch != nullptr)
+                {
+                    gen_stmt(sb, node->then_branch, indent, tmp_id);
+                }
+                return;
+            }
         case ND_WHILE:
             {
                 if (expr_has_try_or_catch(node->cond))
@@ -2700,6 +2725,15 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
         sb_append_cstr(sb, "    const char * const * const ");
         gen_ident(sb, p1->name);
         sb_append_cstr(sb, " = (const char * const *)_tnc_argv;\n");
+    }
+    else
+    {
+        for (const Param *p = fn->params; p != nullptr; p = p->next)
+        {
+            sb_append_cstr(sb, "    (void)");
+            gen_ident(sb, p->name);
+            sb_append_cstr(sb, ";\n");
+        }
     }
     gen_block_body(sb, fn->body, 1, &tmp_id);
     if (ty_is_err_union(fn->ret_ty) && fn->ret_ty->base->kind == TY_VOID)

@@ -421,9 +421,17 @@ run_fail_test "gen_unbound_ret_T" "proc bad(): \$T { return 0; } proc main(): c_
 run_fail_test "gen_const_as_type" "struct Bad(\$N: usize) { x: \$N; } proc main(): c_int { let b: Bad(4) = .{}; return 0; }"
 run_fail_test "gen_type_as_val" "proc bad(\$T): i32 { return \$T; } proc main(): c_int { return bad(i32); }"
 run_fail_test "gen_non_const_N" "struct Buf(\$T, \$N: usize) { d: [\$N]\$T; } proc main(): c_int { mut n: usize = 4; let b: Buf(u8, n) = .{}; return 0; }"
-run_diag_test "gen_conflict_hint" "proc same(a: \$T, b: \$T): void {} proc main(): c_int { let a: i32 = 1; let b: u32 = 2; same(a, b); return 0; }" "type mismatch"
+run_diag_test "gen_conflict_hint" "proc same(a: \$T, b: \$T): void {} proc main(): c_int { let a: i32 = 1; let b: u32 = 2; same(a, b); return 0; }" "generic type argument mismatch"
+
 run_diag_test "gen_missing_args_hint" "struct Box(\$T) { v: \$T; } proc main(): c_int { let b: Box = .{}; return 0; }" "requires type arguments"
 run_diag_test "gen_unbound_hint" "proc bad(x: i32): \$U { return x; } proc main(): c_int { let _y: i32 = bad(1); return 0; }" "unbound generic type parameter"
+
+run_pass_test "tests/test_generics_3b.tnc" 0
+run_c11_pedantic_test "tests/test_generics_3b.tnc"
+run_cli_expect "test:generics_3b_jit" 0 "2/2 passed" test tests/test_generics_3b.tnc
+run_diag_test "gen_where_fail" "const Num(\$T): bool = @is_int(\$T); proc f(x: \$T): \$T where Num(\$T) { return x; } proc main(): c_int { let _s = f(\"no\"); return 0; }" "constraint 'Num(\$T)' not satisfied"
+run_diag_test "gen_compile_err" "proc f(x: \$T): void { when @is_int(\$T) {} else { @compile_error(\"bad type\"); } } proc main(): c_int { f(\"no\"); return 0; }" "compile error: bad type"
+run_diag_test "gen_has_field_fail" "struct S { a: i32; } proc f(x: \$T): void where @has_field(\$T, \"id\") {} proc main(): c_int { let s = S { .a = 1 }; f(s); return 0; }" "constraint '@has_field(\$T, \"id\")' not satisfied"
 
 # === formatter idempotency tests ===
 run_fmt_test() {

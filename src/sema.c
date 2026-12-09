@@ -1889,6 +1889,21 @@ static bool is_const_expr(Scope *scope, const Node *node)
                     return is_const_expr(scope, node->args) &&
                            is_const_expr(scope, node->args->next) &&
                            is_const_expr(scope, node->args->next->next);
+                case BLT_IS_INT:
+                case BLT_IS_FLOAT:
+                case BLT_IS_SIGNED:
+                case BLT_IS_UNSIGNED:
+                case BLT_IS_BOOL:
+                case BLT_IS_POINTER:
+                case BLT_IS_REF:
+                case BLT_IS_SLICE:
+                case BLT_IS_ARRAY:
+                case BLT_IS_STRUCT:
+                case BLT_IS_UNION:
+                case BLT_IS_ENUM:
+                case BLT_HAS_FIELD:
+                case BLT_TYPE_NAME:
+                    return true;
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
                 case BLT_ASSERT_EQ:
@@ -1897,8 +1912,10 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 case BLT_VA_ARG:
                 case BLT_VA_END:
                 case BLT_VA_COPY:
+                case BLT_COMPILE_ERROR:
                     return false;
             }
+
             return false;
 
         default:
@@ -2298,14 +2315,15 @@ static Type *resolve_type_expr(
 static bool eval_const_int(Scope *scope, const Node *node, i64 *out);
 static Type *
 analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected);
-static void check_init_type(
-    Span        span,
-    Span        sec_span,
-    const char *sec_msg,
-    Type       *expected,
-    Node       *init,
-    const char *msg
-);
+static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node);
+static void  check_init_type(
+     Span        span,
+     Span        sec_span,
+     const char *sec_msg,
+     Type       *expected,
+     Node       *init,
+     const char *msg
+ );
 static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed);
 static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd);
 static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
@@ -2340,25 +2358,44 @@ static Type *instantiate_generic_type(
     }
 
     usize param_count = 0;
+    usize min_args    = 0;
     for (const GenericParam *gp = gp_head; gp != nullptr; gp = gp->next)
     {
         param_count++;
+        if (gp->default_type == nullptr && gp->default_expr == nullptr)
+        {
+            min_args = param_count;
+        }
     }
     usize arg_count = 0;
     for (const TypeArg *a = type_args; a != nullptr; a = a->next)
     {
         arg_count++;
     }
-    if (arg_count != param_count)
+    if (arg_count < min_args || arg_count > param_count)
     {
         char pri_buf[96] = {};
-        (void)snprintf(
-            pri_buf,
-            sizeof(pri_buf),
-            "expected %zu generic argument(s), found %zu",
-            param_count,
-            arg_count
-        );
+        if (min_args == param_count)
+        {
+            (void)snprintf(
+                pri_buf,
+                sizeof(pri_buf),
+                "expected %zu generic argument(s), found %zu",
+                param_count,
+                arg_count
+            );
+        }
+        else
+        {
+            (void)snprintf(
+                pri_buf,
+                sizeof(pri_buf),
+                "expected %zu..%zu generic arguments, found %zu",
+                min_args,
+                param_count,
+                arg_count
+            );
+        }
         Diag d = {
             .stage         = DIAG_TYPE,
             .primary       = inst_span,
@@ -2377,28 +2414,48 @@ static Type *instantiate_generic_type(
 
     const GenericParam *gp = gp_head;
     const TypeArg      *ta = type_args;
-    for (usize idx = 0; idx < param_count; idx++, gp = gp->next, ta = ta->next)
+    for (usize idx = 0; idx < param_count; idx++, gp = gp->next)
     {
         if (!gp->is_const)
         {
-            if (ta->type_expr == nullptr)
+            Type *arg_ty = nullptr;
+            if (ta != nullptr)
             {
-                Diag d = {
-                    .stage         = DIAG_TYPE,
-                    .primary       = ta->span,
-                    .primary_msg   = "expected a type argument for generic "
-                                     "parameter",
-                    .secondary     = gp->span,
-                    .secondary_msg = "type parameter declared here",
-                };
-                diag_emit(&d);
+                if (ta->type_expr == nullptr)
+                {
+                    Diag d = {
+                        .stage         = DIAG_TYPE,
+                        .primary       = ta->span,
+                        .primary_msg   = "expected a type argument for generic "
+                                         "parameter",
+                        .secondary     = gp->span,
+                        .secondary_msg = "type parameter declared here",
+                    };
+                    diag_emit(&d);
+                }
+                arg_ty = resolve_type_expr(
+                    ctx,
+                    ta->type_expr,
+                    "unknown generic type argument",
+                    true
+                );
+                ta = ta->next;
             }
-            Type *arg_ty = resolve_type_expr(
-                ctx,
-                ta->type_expr,
-                "unknown generic type argument",
-                true
-            );
+            else
+            {
+                ModInfo *saved_mod = ctx->cur_mod;
+                GenEnv  *saved_env = ctx->gen_env;
+                ctx->cur_mod       = entry->owner;
+                ctx->gen_env       = &new_env;
+                arg_ty             = resolve_type_expr(
+                    ctx,
+                    gp->default_type,
+                    "unknown default generic type argument",
+                    true
+                );
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+            }
             bound_types[idx]    = arg_ty;
             bound_is_const[idx] = false;
             gen_env_add(ctx->arena, &new_env, gp->name, false, arg_ty, 0);
@@ -2430,39 +2487,54 @@ static Type *instantiate_generic_type(
                 diag_emit(&d);
             }
 
-            Node *cexpr = nullptr;
-            if (ta->expr != nullptr)
+            Node *cexpr   = nullptr;
+            Span  arg_sp  = gp->span;
+            bool  use_def = (ta == nullptr);
+            if (!use_def)
             {
-                cexpr = clone_node(ctx->arena, ta->expr);
-            }
-            else if (ta->type_expr != nullptr &&
-                     ta->type_expr->kind == TYE_GENERIC_PARAM)
-            {
-                cexpr       = arena_push(ctx->arena, Node);
-                cexpr->kind = ND_GENERIC_VAL;
-                cexpr->name = ta->type_expr->name;
-                cexpr->span = ta->span;
-            }
-            else if (ta->type_expr != nullptr &&
-                     ta->type_expr->kind == TYE_NAME &&
-                     ta->type_expr->mod_name.len == 0)
-            {
-                cexpr       = arena_push(ctx->arena, Node);
-                cexpr->kind = ND_IDENT;
-                cexpr->name = ta->type_expr->name;
-                cexpr->span = ta->span;
+                arg_sp = ta->span;
+                if (ta->expr != nullptr)
+                {
+                    cexpr = clone_node(ctx->arena, ta->expr);
+                }
+                else if (ta->type_expr != nullptr &&
+                         ta->type_expr->kind == TYE_GENERIC_PARAM)
+                {
+                    cexpr       = arena_push(ctx->arena, Node);
+                    cexpr->kind = ND_GENERIC_VAL;
+                    cexpr->name = ta->type_expr->name;
+                    cexpr->span = ta->span;
+                }
+                else if (ta->type_expr != nullptr &&
+                         ta->type_expr->kind == TYE_NAME &&
+                         ta->type_expr->mod_name.len == 0)
+                {
+                    cexpr       = arena_push(ctx->arena, Node);
+                    cexpr->kind = ND_IDENT;
+                    cexpr->name = ta->type_expr->name;
+                    cexpr->span = ta->span;
+                }
+                else
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = ta->span,
+                        .primary_msg = "expected a compile-time constant "
+                                       "argument",
+                        .secondary   = gp->span,
+                        .secondary_msg =
+                            "const generic parameter declared here",
+                    };
+                    diag_emit(&d);
+                }
+                ta = ta->next;
             }
             else
             {
-                Diag d = {
-                    .stage         = DIAG_TYPE,
-                    .primary       = ta->span,
-                    .primary_msg   = "expected a compile-time constant "
-                                     "argument",
-                    .secondary     = gp->span,
-                    .secondary_msg = "const generic parameter declared here",
-                };
-                diag_emit(&d);
+                cexpr        = clone_node(ctx->arena, gp->default_expr);
+                arg_sp       = gp->default_expr->span;
+                ctx->cur_mod = entry->owner;
+                ctx->gen_env = &new_env;
             }
 
             (void)analyze_expr_expected(ctx, &ctx->cur_mod->scope, cexpr, cty);
@@ -2470,16 +2542,18 @@ static Type *instantiate_generic_type(
             if (!is_const_expr(&ctx->cur_mod->scope, cexpr) ||
                 !eval_const_int(&ctx->cur_mod->scope, cexpr, &cval))
             {
-                Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = ta->span,
-                    .primary_msg = "generic const argument must be a "
-                                   "compile-time integer constant",
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+                Diag d       = {
+                          .stage       = DIAG_SEMA,
+                          .primary     = arg_sp,
+                          .primary_msg = "generic const argument must be a "
+                                         "compile-time integer constant",
                 };
                 diag_emit(&d);
             }
             check_init_type(
-                ta->span,
+                arg_sp,
                 gp->span,
                 "const generic parameter declared here",
                 cty,
@@ -2487,11 +2561,75 @@ static Type *instantiate_generic_type(
                 "generic const argument type mismatch"
             );
 
+            if (use_def)
+            {
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+            }
+
             bound_types[idx]    = cty;
             bound_consts[idx]   = cval;
             bound_is_const[idx] = true;
             gen_env_add(ctx->arena, &new_env, gp->name, true, cty, cval);
         }
+    }
+
+    const Node *where_clauses =
+        entry->kind == TY_DECL_STRUCT ? entry->struct_decl->where_clauses
+        : entry->kind == TY_DECL_ENUM ? entry->enum_decl->where_clauses
+                                      : entry->alias_decl->where_clauses;
+    if (where_clauses != nullptr)
+    {
+        ModInfo *saved_mod = ctx->cur_mod;
+        GenEnv  *saved_env = ctx->gen_env;
+        ctx->cur_mod       = entry->owner;
+        ctx->gen_env       = &new_env;
+        for (const Node *wc = where_clauses; wc != nullptr; wc = wc->next)
+        {
+            Node *cl  = clone_node(ctx->arena, wc);
+            Type *cty = analyze_expr(ctx, &entry->owner->scope, cl);
+            i64   val = 0;
+            if (cty->kind != TY_BOOL ||
+                !is_const_expr(&entry->owner->scope, cl) ||
+                !eval_const_int(&entry->owner->scope, cl, &val))
+            {
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+                Diag d       = {
+                          .stage       = DIAG_SEMA,
+                          .primary     = wc->span,
+                          .primary_msg = "'where' constraint must be a compile-time "
+                                         "bool expression",
+                };
+                diag_emit(&d);
+            }
+            if (val == 0)
+            {
+                ctx->cur_mod        = saved_mod;
+                ctx->gen_env        = saved_env;
+                Str  expr_s         = wc->span.loc != nullptr
+                                          ? str_from_parts(wc->span.loc, wc->span.len)
+                                          : STR_LIT("where");
+                char title_buf[160] = {};
+                (void)snprintf(
+                    title_buf,
+                    sizeof(title_buf),
+                    "generic 'where' constraint '" STR_FMT "' not satisfied",
+                    STR_ARG(expr_s)
+                );
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .title         = title_buf,
+                    .primary       = inst_span,
+                    .primary_msg   = "constraint failed for this instantiation",
+                    .secondary     = wc->span,
+                    .secondary_msg = "failed 'where' constraint declared here",
+                };
+                diag_emit(&d);
+            }
+        }
+        ctx->cur_mod = saved_mod;
+        ctx->gen_env = saved_env;
     }
 
     if (entry->kind == TY_DECL_ALIAS)
@@ -3719,6 +3857,10 @@ static bool stmt_always_returns(const Node *node)
                    stmt_always_returns(node->then_branch) &&
                    stmt_always_returns(node->else_branch);
 
+        case ND_WHEN:
+            return node->then_branch != nullptr &&
+                   stmt_always_returns(node->then_branch);
+
         case ND_LOOP:
             return !node->has_break;
 
@@ -3778,6 +3920,10 @@ static bool stmt_always_diverges(const Node *node)
             return node->else_branch != nullptr &&
                    stmt_always_diverges(node->then_branch) &&
                    stmt_always_diverges(node->else_branch);
+
+        case ND_WHEN:
+            return node->then_branch != nullptr &&
+                   stmt_always_diverges(node->then_branch);
 
         case ND_LOOP:
             return !node->has_break;
@@ -4321,6 +4467,157 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
                 node->ty = &ty_void;
+                return node->ty;
+            }
+
+        case BLT_COMPILE_ERROR:
+            {
+                Type *mty = analyze_expr(ctx, scope, node->args);
+                Str   msg = STR_EMPTY;
+                if (mty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &msg))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@compile_error expects a compile-time "
+                                       "string literal",
+                    };
+                    diag_emit(&d);
+                }
+                char title_buf[256] = {};
+                (void)snprintf(
+                    title_buf,
+                    sizeof(title_buf),
+                    "compile error: " STR_FMT,
+                    STR_ARG(msg)
+                );
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .title       = title_buf,
+                    .primary     = node->span,
+                    .primary_msg = "triggered here",
+                };
+                diag_emit(&d);
+            }
+
+        case BLT_IS_INT:
+        case BLT_IS_FLOAT:
+        case BLT_IS_SIGNED:
+        case BLT_IS_UNSIGNED:
+        case BLT_IS_BOOL:
+        case BLT_IS_POINTER:
+        case BLT_IS_REF:
+        case BLT_IS_SLICE:
+        case BLT_IS_ARRAY:
+        case BLT_IS_STRUCT:
+        case BLT_IS_UNION:
+        case BLT_IS_ENUM:
+            {
+                Type *t = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown type in type predicate",
+                    true
+                );
+                bool res = false;
+                switch (node->builtin)
+                {
+                    case BLT_IS_INT:
+                        res = ty_is_integer(t) && t->kind != TY_CHAR;
+                        break;
+                    case BLT_IS_FLOAT:
+                        res = ty_is_float(t);
+                        break;
+                    case BLT_IS_SIGNED:
+                        res = ty_is_signed(t);
+                        break;
+                    case BLT_IS_UNSIGNED:
+                        res = ty_is_unsigned(t) && t->kind != TY_CHAR;
+                        break;
+                    case BLT_IS_BOOL:
+                        res = t->kind == TY_BOOL;
+                        break;
+                    case BLT_IS_POINTER:
+                        res = ty_is_any_ptr(t);
+                        break;
+                    case BLT_IS_REF:
+                        res = t->kind == TY_REF;
+                        break;
+                    case BLT_IS_SLICE:
+                        res = t->kind == TY_SLICE;
+                        break;
+                    case BLT_IS_ARRAY:
+                        res = t->kind == TY_ARRAY;
+                        break;
+                    case BLT_IS_STRUCT:
+                        res = t->kind == TY_STRUCT;
+                        break;
+                    case BLT_IS_UNION:
+                        res = t->kind == TY_UNION;
+                        break;
+                    case BLT_IS_ENUM:
+                        res = t->kind == TY_ENUM;
+                        break;
+                    default:
+                        break;
+                }
+                node->kind     = ND_BOOL;
+                node->bool_val = res;
+                node->ty       = &ty_bool;
+                return node->ty;
+            }
+
+        case BLT_HAS_FIELD:
+            {
+                Type *t = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown type in @has_field",
+                    true
+                );
+                Type *fty   = analyze_expr(ctx, scope, node->args);
+                Str   fname = STR_EMPTY;
+                if (fty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &fname))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@has_field field name must be a "
+                                       "compile-time string",
+                    };
+                    diag_emit(&d);
+                }
+                bool has = false;
+                if (t->kind == TY_STRUCT || t->kind == TY_UNION)
+                {
+                    has = ty_find_field(t, fname) != nullptr;
+                }
+                else if (t->kind == TY_STR || t->kind == TY_ARRAY ||
+                         t->kind == TY_SLICE)
+                {
+                    has =
+                        str_eq_cstr(fname, "len") || str_eq_cstr(fname, "ptr");
+                }
+                node->kind     = ND_BOOL;
+                node->bool_val = has;
+                node->ty       = &ty_bool;
+                return node->ty;
+            }
+
+        case BLT_TYPE_NAME:
+            {
+                Type *t = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown type in @type_name",
+                    true
+                );
+                const char *nm = ty_name(t);
+                node->kind     = ND_STR;
+                node->str      = arena_push_str(ctx->arena, str_from_cstr(nm));
+                node->ty       = &ty_str;
                 return node->ty;
             }
     }
@@ -5012,11 +5309,55 @@ static Proc *instantiate_generic_proc_call(
         a                     = next_a;
     }
 
-    // Resolve return type and concrete runtime param types under `env`
+    // Evaluate `where` constraints before instantiating the procedure body
     ModInfo *saved_mod = ctx->cur_mod;
     GenEnv  *saved_env = ctx->gen_env;
     ctx->cur_mod       = callee_mod;
     ctx->gen_env       = &env;
+
+    for (const Node *wc = tmpl->where_clauses; wc != nullptr; wc = wc->next)
+    {
+        Node *cl  = clone_node(ctx->arena, wc);
+        Type *cty = analyze_expr(ctx, &callee_mod->scope, cl);
+        i64   val = 0;
+        if (cty->kind != TY_BOOL || !is_const_expr(&callee_mod->scope, cl) ||
+            !eval_const_int(&callee_mod->scope, cl, &val))
+        {
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+            Diag d       = {
+                      .stage       = DIAG_SEMA,
+                      .primary     = wc->span,
+                      .primary_msg = "'where' constraint must be a compile-time bool "
+                                     "expression",
+            };
+            diag_emit(&d);
+        }
+        if (val == 0)
+        {
+            ctx->cur_mod        = saved_mod;
+            ctx->gen_env        = saved_env;
+            Str  expr_s         = wc->span.loc != nullptr
+                                      ? str_from_parts(wc->span.loc, wc->span.len)
+                                      : STR_LIT("where");
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "generic 'where' constraint '" STR_FMT "' not satisfied",
+                STR_ARG(expr_s)
+            );
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .title         = title_buf,
+                .primary       = call_node->span,
+                .primary_msg   = "constraint failed for this call",
+                .secondary     = wc->span,
+                .secondary_msg = "failed 'where' constraint declared here",
+            };
+            diag_emit(&d);
+        }
+    }
 
     Type *ret_ty = tmpl->ret_type_expr != nullptr
                        ? resolve_type_expr(
@@ -5161,6 +5502,256 @@ static Proc *instantiate_generic_proc_call(
     }
 
     return inst;
+}
+
+static Type *eval_generic_const_call(
+    SemaCtx     *ctx,
+    Scope       *scope,
+    GlobalEntry *ge,
+    Node        *call_node
+)
+{
+    Node               *decl    = ge->decl;
+    const GenericParam *gp_head = decl->gen_params;
+
+    usize param_count = 0;
+    usize min_args    = 0;
+    for (const GenericParam *gp = gp_head; gp != nullptr; gp = gp->next)
+    {
+        param_count++;
+        if (gp->default_type == nullptr && gp->default_expr == nullptr)
+        {
+            min_args = param_count;
+        }
+    }
+    usize arg_count = 0;
+    for (const Node *a = call_node->args; a != nullptr; a = a->next)
+    {
+        arg_count++;
+    }
+    if (arg_count < min_args || arg_count > param_count)
+    {
+        char pri_buf[96] = {};
+        (void)snprintf(
+            pri_buf,
+            sizeof(pri_buf),
+            "expected %zu generic argument(s), found %zu",
+            param_count,
+            arg_count
+        );
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = call_node->span,
+            .primary_msg   = pri_buf,
+            .secondary     = decl->span,
+            .secondary_msg = "generic const declared here",
+        };
+        diag_emit(&d);
+    }
+
+    GenEnv new_env = { .parent = nullptr, .binds = nullptr };
+
+    const GenericParam *gp = gp_head;
+    Node               *a  = call_node->args;
+    for (; gp != nullptr; gp = gp->next)
+    {
+        if (!gp->is_const)
+        {
+            Type *arg_ty = nullptr;
+            if (a != nullptr)
+            {
+                arg_ty = resolve_call_type_arg(ctx, a, gp->span);
+                a      = a->next;
+            }
+            else
+            {
+                ModInfo *saved_mod = ctx->cur_mod;
+                GenEnv  *saved_env = ctx->gen_env;
+                ctx->cur_mod       = ge->owner;
+                ctx->gen_env       = &new_env;
+                arg_ty             = resolve_type_expr(
+                    ctx,
+                    gp->default_type,
+                    "unknown default generic type argument",
+                    true
+                );
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+            }
+            gen_env_add(ctx->arena, &new_env, gp->name, false, arg_ty, 0);
+        }
+        else
+        {
+            ModInfo *saved_mod = ctx->cur_mod;
+            GenEnv  *saved_env = ctx->gen_env;
+            ctx->cur_mod       = ge->owner;
+            ctx->gen_env       = &new_env;
+            Type *cty          = resolve_type_expr(
+                ctx,
+                gp->type_expr,
+                "unknown const generic parameter type",
+                false
+            );
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+
+            Node *cexpr   = nullptr;
+            bool  use_def = (a == nullptr);
+            if (!use_def)
+            {
+                cexpr = a;
+                a     = a->next;
+                (void)analyze_expr_expected(ctx, scope, cexpr, cty);
+            }
+            else
+            {
+                cexpr        = clone_node(ctx->arena, gp->default_expr);
+                ctx->cur_mod = ge->owner;
+                ctx->gen_env = &new_env;
+                (void)analyze_expr_expected(ctx, &ge->owner->scope, cexpr, cty);
+            }
+            Scope *eval_sc = use_def ? &ge->owner->scope : scope;
+            i64    cval    = 0;
+            if (!is_const_expr(eval_sc, cexpr) ||
+                !eval_const_int(eval_sc, cexpr, &cval))
+            {
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+                Diag d       = {
+                          .stage       = DIAG_SEMA,
+                          .primary     = cexpr->span,
+                          .primary_msg = "generic const argument must be a "
+                                         "compile-time integer constant",
+                };
+                diag_emit(&d);
+            }
+            if (use_def)
+            {
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+            }
+            gen_env_add(ctx->arena, &new_env, gp->name, true, cty, cval);
+        }
+    }
+
+    ModInfo *saved_mod = ctx->cur_mod;
+    GenEnv  *saved_env = ctx->gen_env;
+    ctx->cur_mod       = ge->owner;
+    ctx->gen_env       = &new_env;
+
+    Type *decl_ty = nullptr;
+    if (decl->type_expr != nullptr)
+    {
+        decl_ty = resolve_type_expr(
+            ctx,
+            decl->type_expr,
+            "unknown generic const type",
+            false
+        );
+    }
+
+    Node *init_cl = clone_node(ctx->arena, decl->init);
+    Type *init_ty =
+        analyze_expr_expected(ctx, &ge->owner->scope, init_cl, decl_ty);
+    if (decl_ty != nullptr)
+    {
+        check_init_type(
+            init_cl->span,
+            decl->span,
+            "generic const declared here",
+            decl_ty,
+            init_cl,
+            "type mismatch in generic const"
+        );
+        init_ty = decl_ty;
+    }
+
+    if (init_ty->kind == TY_STR)
+    {
+        Str s = STR_EMPTY;
+        if (!eval_const_str(ctx->arena, &ge->owner->scope, init_cl, &s))
+        {
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+            Diag d       = {
+                      .stage       = DIAG_SEMA,
+                      .primary     = decl->init->span,
+                      .primary_msg = "generic const did not fold to a compile-time "
+                                     "string",
+            };
+            diag_emit(&d);
+        }
+        ctx->cur_mod    = saved_mod;
+        ctx->gen_env    = saved_env;
+        call_node->kind = ND_STR;
+        call_node->str  = s;
+        call_node->ty   = &ty_str;
+        return call_node->ty;
+    }
+
+    i64 val = 0;
+    if (!is_const_expr(&ge->owner->scope, init_cl) ||
+        !eval_const_int(&ge->owner->scope, init_cl, &val))
+    {
+        ctx->cur_mod = saved_mod;
+        ctx->gen_env = saved_env;
+        Diag d       = {
+                  .stage       = DIAG_SEMA,
+                  .primary     = decl->init->span,
+                  .primary_msg = "generic const must evaluate to a compile-time "
+                                 "constant",
+        };
+        diag_emit(&d);
+    }
+
+    ctx->cur_mod = saved_mod;
+    ctx->gen_env = saved_env;
+
+    if (init_ty->kind == TY_BOOL)
+    {
+        call_node->kind     = ND_BOOL;
+        call_node->bool_val = (val != 0);
+        call_node->ty       = &ty_bool;
+    }
+    else
+    {
+        call_node->kind = ND_NUM;
+        call_node->val  = val;
+        call_node->ty   = init_ty;
+    }
+    return call_node->ty;
+}
+
+static Type *try_resolve_type_operand(SemaCtx *ctx, Scope *scope, const Node *n)
+{
+    if (n == nullptr)
+    {
+        return nullptr;
+    }
+    if (n->kind == ND_GENERIC_VAL)
+    {
+        const GenBind *b = gen_env_lookup(ctx->gen_env, n->name);
+        return (b != nullptr && !b->is_const) ? b->ty : nullptr;
+    }
+    if (n->kind == ND_TYPE_ARG)
+    {
+        return resolve_type_expr(ctx, n->type_expr, "unknown type", true);
+    }
+    if (n->kind == ND_IDENT && scope_lookup(scope, n->name) == nullptr)
+    {
+        Type *prim = ty_from_name(n->name);
+        if (prim != nullptr)
+        {
+            return prim;
+        }
+        TypeEntry *te =
+            (TypeEntry *)strmap_get_ptr(&ctx->cur_mod->types, n->name);
+        if (te != nullptr && !type_entry_is_generic(te))
+        {
+            return resolve_type_entry(ctx, te, n->span);
+        }
+    }
+    return nullptr;
 }
 
 static Type *
@@ -6485,6 +7076,47 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
             {
                 Proc *callee = nullptr;
 
+                // 0. Generic `const` concept call: `Numeric($T)` or
+                // `mod.Numeric($T)`
+                if (node->lhs != nullptr && node->lhs->kind == ND_IDENT)
+                {
+                    Symbol *gsym = scope_lookup(scope, node->lhs->name);
+                    if (gsym != nullptr && gsym->global_entry != nullptr &&
+                        gsym->global_entry->decl->gen_params != nullptr)
+                    {
+                        return eval_generic_const_call(
+                            ctx,
+                            scope,
+                            gsym->global_entry,
+                            node
+                        );
+                    }
+                }
+                else if (node->lhs != nullptr && node->lhs->kind == ND_FIELD)
+                {
+                    ModInfo *ns =
+                        resolve_namespace_expr(ctx, scope, node->lhs->lhs);
+                    if (ns != nullptr)
+                    {
+                        ExportEntry *exp = lookup_mod_export(
+                            ctx,
+                            ns,
+                            node->lhs->name,
+                            node->lhs->span
+                        );
+                        if (exp->kind == EXP_GLOBAL &&
+                            exp->global->decl->gen_params != nullptr)
+                        {
+                            return eval_generic_const_call(
+                                ctx,
+                                scope,
+                                exp->global,
+                                node
+                            );
+                        }
+                    }
+                }
+
                 // 1. `extern import c` raw call: `c.malloc(64)`, `c.free(mem)`
                 if (node->lhs != nullptr && node->lhs->kind == ND_FIELD &&
                     node->lhs->lhs->kind == ND_IDENT &&
@@ -7219,6 +7851,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_EQ:
         case ND_NE:
             {
+                Type *lt_ty = try_resolve_type_operand(ctx, scope, node->lhs);
+                Type *rt_ty = try_resolve_type_operand(ctx, scope, node->rhs);
+                if (lt_ty != nullptr && rt_ty != nullptr)
+                {
+                    bool is_eq     = (node->kind == ND_EQ);
+                    bool same      = ty_eq(lt_ty, rt_ty);
+                    node->kind     = ND_BOOL;
+                    node->bool_val = is_eq ? same : !same;
+                    node->ty       = &ty_bool;
+                    return node->ty;
+                }
+
                 Type *lhs = nullptr;
                 Type *rhs = nullptr;
 
@@ -7964,6 +8608,62 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 break;
             }
 
+        case ND_WHEN:
+            {
+                Node *cur    = node;
+                Node *chosen = nullptr;
+                while (cur != nullptr)
+                {
+                    if (cur->kind == ND_WHEN)
+                    {
+                        Type *cty = analyze_expr(ctx, scope, cur->cond);
+                        if (cty->kind != TY_BOOL)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_TYPE,
+                                .primary     = cur->cond->span,
+                                .primary_msg = "'when' condition must be a "
+                                               "bool",
+                                .found       = ty_name(cty),
+                                .expected    = "bool",
+                            };
+                            diag_emit(&d);
+                        }
+                        i64 cval = 0;
+                        if (!is_const_expr(scope, cur->cond) ||
+                            !eval_const_int(scope, cur->cond, &cval))
+                        {
+                            Diag d = {
+                                .stage       = DIAG_SEMA,
+                                .primary     = cur->cond->span,
+                                .primary_msg = "'when' condition must be a "
+                                               "compile-time constant",
+                            };
+                            diag_emit(&d);
+                        }
+                        if (cval != 0)
+                        {
+                            chosen = cur->then_branch;
+                            break;
+                        }
+                        cur = cur->else_branch;
+                    }
+                    else
+                    {
+                        chosen = cur;
+                        break;
+                    }
+                }
+
+                node->then_branch = chosen;
+                node->else_branch = nullptr;
+                if (chosen != nullptr)
+                {
+                    analyze_stmt(ctx, scope, chosen);
+                }
+                break;
+            }
+
         case ND_WHILE:
             {
                 check_condition(ctx, scope, node->cond, "while");
@@ -8491,6 +9191,12 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
             .secondary_msg = "dependency cycle starts here",
         };
         diag_emit(&d);
+    }
+
+    if (entry->decl->gen_params != nullptr)
+    {
+        entry->state = RES_RESOLVED;
+        return;
     }
 
     entry->state       = RES_VISITING;
