@@ -1,6 +1,6 @@
 import std;
 
-proc identity(val: $ T): $ T {
+proc identity(val: $T): $T {
     return val;
 }
 
@@ -8,7 +8,27 @@ proc main(): c_int {
     let name = "Prathmesh".ptr;
     let arr = [1, 2, 3];
     //arr.len = 3;
+    for 1..=100 -> i {
+        std.io.print_i64(@cast(i64, i));
+    }
+    std.io.println("");
     let result = identity("str");
     std.io.println(result);
     return 0;
+}
+
+#test "Hi"
+proc run_test1(): void {
+    TypeInfo(143);
+    TypeInfo("Hero");
+}
+
+proc TypeInfo(t: $T): void {
+    when @is_int($T) {
+        std.io.println("This is int");
+    } else when $T == str {
+        std.io.println("This is str");
+    } else when @is_struct($T) {
+        std.io.println("This is struct");
+    }
 }

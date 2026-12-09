@@ -23,6 +23,7 @@ typedef enum
     LSP_SYM_FIELD,
     LSP_SYM_ALIAS,
     LSP_SYM_NAMESPACE,
+    LSP_SYM_TYPE_PARAM,
 } LspSymKind;
 
 typedef struct LspEntry LspEntry;

@@ -1098,6 +1098,209 @@ def test_semantic_tokens_and_signature_help(bin_path: str):
             c.close()
 
 
+def test_generics_lsp(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "gen.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "/// Numeric concept\n"
+            "pub const Numeric($T): bool = @is_int($T) or @is_float($T);\n"
+            "/// Fixed ring buffer\n"
+            "pub struct RingBuf($T, $N: usize = 16) where $N > 0 {\n"
+            "    pub data: [$N]$T;\n"
+            "    pub len: usize;\n"
+            "}\n"
+            "/// Sums fixed array elements\n"
+            "pub proc sum_checked(arr: [$N]$T): $T where Numeric($T), $N > 0 {\n"
+            "    mut total: $T = 0;\n"
+            "    for 0..$N -> i {\n"
+            "        total += arr[i];\n"
+            "    }\n"
+            "    return total;\n"
+            "}\n"
+            "proc main(): c_int {\n"
+            "    let rb: RingBuf(u8) = .{};\n"
+            "    let nums: [3]i32 = [1, 2, 3];\n"
+            "    let s = sum_checked(nums);\n"
+            "    let ok = Numeric(i32);\n"
+            "    when @is_int(i32) {\n"
+            "        if ok and rb.len == 0 {\n"
+            "            return s;\n"
+            "        }\n"
+            "    }\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"][
+                "tokenTypes"
+            ]
+            assert "typeParameter" in legend, legend
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            assert d0["params"]["diagnostics"] == [], d0
+
+            # 1. Document symbols include templates and omit monomorphized clones
+            syms = c.request(
+                "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+            )
+            names = [s["name"] for s in syms["result"]]
+            for req in ("Numeric", "RingBuf", "sum_checked", "main"):
+                assert req in names, names
+            assert not any("tnc_m" in n for n in names), names
+
+            # 2. Hover & goto-def on `RingBuf` (line 16, col 13)
+            hov_rb = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 16, "character": 13},
+                },
+            )
+            assert "RingBuf(u8, 16)" in hov_rb["result"]["contents"]["value"], hov_rb
+            def_rb = c.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 16, "character": 13},
+                },
+            )
+            assert def_rb["result"]["range"]["start"]["line"] == 3, def_rb
+
+            # 3. Hover & goto-def on generic proc call `sum_checked` (line 18, col 14)
+            hov_fn = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 18, "character": 14},
+                },
+            )
+            assert "where Numeric($T)" in hov_fn["result"]["contents"]["value"], hov_fn
+            def_fn = c.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 18, "character": 14},
+                },
+            )
+            assert def_fn["result"]["range"]["start"]["line"] == 8, def_fn
+
+            # 4. Hover & goto-def on generic const concept `Numeric` (line 19, col 15)
+            hov_nc = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 19, "character": 15},
+                },
+            )
+            assert "=> true" in hov_nc["result"]["contents"]["value"], hov_nc
+            def_nc = c.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 19, "character": 15},
+                },
+            )
+            assert def_nc["result"]["range"]["start"]["line"] == 1, def_nc
+
+            # 5. Semantic tokens emit `typeParameter` for `$T` / `$N`
+            toks = c.request(
+                "textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}
+            )
+            data = toks["result"]["data"]
+            seen_types = {legend[data[i + 3]] for i in range(0, len(data), 5)}
+            assert "typeParameter" in seen_types, seen_types
+
+            # 6. Signature help on `sum_checked(` and `RingBuf(`
+            sh_fn = c.request(
+                "textDocument/signatureHelp",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 18, "character": 25},
+                },
+            )
+            assert "[$N]$T" in sh_fn["result"]["signatures"][0]["label"], sh_fn
+
+            sh_rb = c.request(
+                "textDocument/signatureHelp",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 16, "character": 20},
+                },
+            )
+            assert "$N: usize = 16" in sh_rb["result"]["signatures"][0]["label"], sh_rb
+
+            # 7. Dot completion on generic struct instance `rb.` -> `data`, `len`
+            comp_dot = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 21, "character": 21},
+                },
+            )
+
+            dot_labels = {it["label"] for it in comp_dot["result"]["items"]}
+            assert "data" in dot_labels and "len" in dot_labels, dot_labels
+
+            # 8. `@is_` builtin completion + `$` generic param completion
+            s_edit = src.replace("when @is_int(i32)", "when @is_")
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": s_edit}],
+                },
+            )
+            comp_blt = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 20, "character": 13},
+                },
+            )
+            blt_labels = {it["label"] for it in comp_blt["result"]["items"]}
+            assert "is_int" in blt_labels and "is_struct" in blt_labels, blt_labels
+
+            s_genp = src.replace("mut total: $T = 0;", "mut total: $ = 0;")
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 3},
+                    "contentChanges": [{"text": s_genp}],
+                },
+            )
+            comp_gp = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 9, "character": 16},
+                },
+            )
+            gp_labels = {it["label"] for it in comp_gp["result"]["items"]}
+            assert "T" in gp_labels and "N" in gp_labels, gp_labels
+        finally:
+            c.close()
+
+
 def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -1239,6 +1442,7 @@ def main():
             "semantic tokens & qual sigHelp",
             lambda: test_semantic_tokens_and_signature_help(args.bin),
         ),
+        ("generics (3A+3B) full LSP", lambda: test_generics_lsp(args.bin)),
         (
             f"scale ({args.scale_files} files)",
             lambda: test_scale_benchmark(args.bin, args.scale_files, args.scale_lines),

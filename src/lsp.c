@@ -1882,6 +1882,7 @@ static u32 lsp_symbol_kind(LspSymKind k)
         case LSP_SYM_FIELD:
             return 8; // Field
         case LSP_SYM_ALIAS:
+        case LSP_SYM_TYPE_PARAM:
             return 26; // TypeParameter
         case LSP_SYM_NAMESPACE:
             return 2; // Module
@@ -1909,6 +1910,7 @@ static u32 lsp_completion_kind(LspSymKind k)
         case LSP_SYM_FIELD:
             return 5; // Field
         case LSP_SYM_ALIAS:
+        case LSP_SYM_TYPE_PARAM:
             return 25; // TypeParameter
         case LSP_SYM_NAMESPACE:
             return 9; // Module
@@ -1940,7 +1942,7 @@ lsp_handle_document_symbol(Arena *req_arena, const LspDoc *doc, Str id_raw)
             {
                 const LspEntry *e = fi->entries[idx];
                 if (!e->is_def || e->kind == LSP_SYM_VAR ||
-                    e->kind == LSP_SYM_PARAM)
+                    e->kind == LSP_SYM_PARAM || e->kind == LSP_SYM_TYPE_PARAM)
                 {
                     continue;
                 }
@@ -5601,10 +5603,11 @@ static void lsp_handle_workspace_symbol(
              e                 = e->next)
         {
             if (!e->is_def || e->kind == LSP_SYM_VAR ||
-                e->kind == LSP_SYM_PARAM)
+                e->kind == LSP_SYM_PARAM || e->kind == LSP_SYM_TYPE_PARAM)
             {
                 continue;
             }
+
             if (!str_contains_ci(e->name, query))
             {
                 continue;
@@ -6806,6 +6809,8 @@ static u32 lsp_semantic_token_type(LspSymKind k)
             return 7; // parameter
         case LSP_SYM_FIELD:
             return 8; // property
+        case LSP_SYM_TYPE_PARAM:
+            return 9; // typeParameter
     }
     return 6;
 }
@@ -7035,7 +7040,8 @@ static bool lsp_dispatch_message(
             ","
             "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":["
             "\"namespace\",\"type\",\"struct\",\"enum\",\"enumMember\","
-            "\"function\",\"variable\",\"parameter\",\"property\"],"
+            "\"function\",\"variable\",\"parameter\",\"property\","
+            "\"typeParameter\"],"
             "\"tokenModifiers\":[\"declaration\",\"readonly\",\"static\"]},"
             "\"full\":true,\"range\":true}"
             "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.3."

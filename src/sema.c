@@ -1094,6 +1094,379 @@ static LspSymKind lsp_kind_for_type_entry(const TypeEntry *te, const Type *ty)
     return LSP_SYM_STRUCT;
 }
 
+static void lsp_sb_append_type_expr(StrBuilder *sb, const TypeExpr *te);
+
+static void lsp_sb_append_span_text(StrBuilder *sb, Span sp)
+{
+    if (sp.loc != nullptr && sp.len > 0)
+    {
+        sb_append_bytes(sb, sp.loc, sp.len);
+    }
+}
+
+static void lsp_sb_append_gen_params(StrBuilder *sb, const GenericParam *gp)
+{
+    sb_append_char(sb, '(');
+    for (const GenericParam *p = gp; p != nullptr; p = p->next)
+    {
+        if (p != gp)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        sb_append_char(sb, '$');
+        sb_append_str(sb, p->name);
+        if (p->is_const)
+        {
+            sb_append_cstr(sb, ": ");
+            lsp_sb_append_type_expr(sb, p->type_expr);
+            if (p->default_expr != nullptr)
+            {
+                sb_append_cstr(sb, " = ");
+                lsp_sb_append_span_text(sb, p->default_expr->span);
+            }
+        }
+        else if (p->default_type != nullptr)
+        {
+            sb_append_cstr(sb, " = ");
+            lsp_sb_append_type_expr(sb, p->default_type);
+        }
+    }
+    sb_append_char(sb, ')');
+}
+
+static void lsp_sb_append_where(StrBuilder *sb, const Node *wc)
+{
+    if (wc == nullptr)
+    {
+        return;
+    }
+    sb_append_cstr(sb, " where ");
+    for (const Node *c = wc; c != nullptr; c = c->next)
+    {
+        if (c != wc)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        lsp_sb_append_span_text(sb, c->span);
+    }
+}
+
+static void lsp_sb_append_type_expr(StrBuilder *sb, const TypeExpr *te)
+{
+    if (te == nullptr)
+    {
+        sb_append_cstr(sb, "void");
+        return;
+    }
+    switch (te->kind)
+    {
+        case TYE_NAME:
+            if (te->mod_name.len > 0)
+            {
+                sb_append_str(sb, te->mod_name);
+                sb_append_char(sb, '.');
+            }
+            sb_append_str(sb, te->name);
+            return;
+        case TYE_GENERIC_PARAM:
+            sb_append_char(sb, '$');
+            sb_append_str(sb, te->name);
+            return;
+        case TYE_GENERIC_INST:
+            if (te->mod_name.len > 0)
+            {
+                sb_append_str(sb, te->mod_name);
+                sb_append_char(sb, '.');
+            }
+            sb_append_str(sb, te->name);
+            sb_append_char(sb, '(');
+            for (const TypeArg *a = te->type_args; a != nullptr; a = a->next)
+            {
+                if (a != te->type_args)
+                {
+                    sb_append_cstr(sb, ", ");
+                }
+                if (a->type_expr != nullptr)
+                {
+                    lsp_sb_append_type_expr(sb, a->type_expr);
+                }
+                else if (a->expr != nullptr)
+                {
+                    lsp_sb_append_span_text(sb, a->expr->span);
+                }
+            }
+            sb_append_char(sb, ')');
+            return;
+        case TYE_PTR:
+            sb_append_cstr(sb, te->is_mut ? "*mut " : "*");
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_MPTR:
+            sb_append_cstr(sb, te->is_mut ? "[*]mut " : "[*]");
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_REF:
+            sb_append_cstr(sb, te->is_mut ? "&mut " : "&");
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_SLICE:
+            sb_append_cstr(sb, te->is_mut ? "[]mut " : "[]");
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_ARRAY:
+            sb_append_char(sb, '[');
+            if (te->len_expr != nullptr)
+            {
+                lsp_sb_append_span_text(sb, te->len_expr->span);
+            }
+            sb_append_char(sb, ']');
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_ERR_UNION:
+            lsp_sb_append_type_expr(sb, te->err_type);
+            sb_append_char(sb, '!');
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+        case TYE_FN:
+            sb_append_cstr(sb, "proc(");
+            for (const Param *p = te->params; p != nullptr; p = p->next)
+            {
+                if (p != te->params)
+                {
+                    sb_append_cstr(sb, ", ");
+                }
+                sb_append_str(sb, p->name);
+                sb_append_cstr(sb, ": ");
+                lsp_sb_append_type_expr(sb, p->type_expr);
+            }
+            if (te->is_variadic)
+            {
+                if (te->params != nullptr)
+                {
+                    sb_append_cstr(sb, ", ");
+                }
+                sb_append_cstr(sb, "...");
+            }
+            sb_append_cstr(sb, "): ");
+            lsp_sb_append_type_expr(sb, te->inner);
+            return;
+    }
+}
+
+static Str lsp_fmt_generic_proc_hover(Arena *a, const Proc *fn)
+{
+    StrBuilder sb = sb_init(a);
+    sb_append_cstr(&sb, "proc ");
+    sb_append_str(&sb, fn->name);
+    sb_append_char(&sb, '(');
+    for (const Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        if (p != fn->params)
+        {
+            sb_append_cstr(&sb, ", ");
+        }
+        if (p->is_type_param)
+        {
+            sb_append_char(&sb, '$');
+            sb_append_str(&sb, p->name);
+        }
+        else if (p->is_const_param)
+        {
+            sb_append_char(&sb, '$');
+            sb_append_str(&sb, p->name);
+            sb_append_cstr(&sb, ": ");
+            lsp_sb_append_type_expr(&sb, p->type_expr);
+        }
+        else
+        {
+            sb_append_str(&sb, p->name);
+            sb_append_cstr(&sb, ": ");
+            lsp_sb_append_type_expr(&sb, p->type_expr);
+        }
+    }
+    if (fn->is_variadic)
+    {
+        if (fn->params != nullptr)
+        {
+            sb_append_cstr(&sb, ", ");
+        }
+        sb_append_cstr(&sb, "...");
+    }
+    sb_append_cstr(&sb, "): ");
+    lsp_sb_append_type_expr(&sb, fn->ret_type_expr);
+    lsp_sb_append_where(&sb, fn->where_clauses);
+    return sb_as_str(&sb);
+}
+
+static Str lsp_fmt_generic_const_hover(Arena *a, const Node *decl)
+{
+    StrBuilder sb = sb_init(a);
+    sb_append_cstr(&sb, "const ");
+    sb_append_str(&sb, decl->name);
+    lsp_sb_append_gen_params(&sb, decl->gen_params);
+    if (decl->type_expr != nullptr)
+    {
+        sb_append_cstr(&sb, ": ");
+        lsp_sb_append_type_expr(&sb, decl->type_expr);
+    }
+    return sb_as_str(&sb);
+}
+
+static Str lsp_fmt_generic_type_entry_hover(Arena *a, const TypeEntry *entry)
+{
+    StrBuilder sb = sb_init(a);
+    switch (entry->kind)
+    {
+        case TY_DECL_STRUCT:
+            {
+                const StructDecl *sd = entry->struct_decl;
+                sb_append_cstr(&sb, sd->is_union ? "union " : "struct ");
+                sb_append_str(&sb, sd->name);
+                lsp_sb_append_gen_params(&sb, sd->gen_params);
+                lsp_sb_append_where(&sb, sd->where_clauses);
+                sb_append_cstr(&sb, " {\n");
+                for (const FieldDecl *fd = sd->fields; fd != nullptr;
+                     fd                  = fd->next)
+                {
+                    sb_append_cstr(&sb, "    ");
+                    sb_append_str(&sb, fd->name);
+                    sb_append_cstr(&sb, ": ");
+                    lsp_sb_append_type_expr(&sb, fd->type_expr);
+                    sb_append_cstr(&sb, ";\n");
+                }
+                sb_append_char(&sb, '}');
+                return sb_as_str(&sb);
+            }
+        case TY_DECL_ENUM:
+            {
+                const EnumDecl *ed = entry->enum_decl;
+                sb_append_cstr(&sb, "enum ");
+                sb_append_str(&sb, ed->name);
+                lsp_sb_append_gen_params(&sb, ed->gen_params);
+                if (ed->backing_type != nullptr)
+                {
+                    sb_append_cstr(&sb, " : ");
+                    lsp_sb_append_type_expr(&sb, ed->backing_type);
+                }
+                lsp_sb_append_where(&sb, ed->where_clauses);
+                sb_append_cstr(&sb, " {\n");
+                for (const VariantDecl *vd = ed->variants; vd != nullptr;
+                     vd                    = vd->next)
+                {
+                    sb_append_cstr(&sb, "    ");
+                    sb_append_str(&sb, vd->name);
+                    sb_append_cstr(&sb, ",\n");
+                }
+                sb_append_char(&sb, '}');
+                return sb_as_str(&sb);
+            }
+        case TY_DECL_ALIAS:
+            {
+                const TypeAliasDecl *td = entry->alias_decl;
+                sb_append_cstr(&sb, "type ");
+                sb_append_str(&sb, td->name);
+                lsp_sb_append_gen_params(&sb, td->gen_params);
+                lsp_sb_append_where(&sb, td->where_clauses);
+                sb_append_cstr(&sb, " = ");
+                lsp_sb_append_type_expr(&sb, td->target);
+                return sb_as_str(&sb);
+            }
+    }
+    return STR_EMPTY;
+}
+
+static void lsp_record_gen_params(const GenericParam *gp)
+{
+    if (g_lsp_index == nullptr)
+    {
+        return;
+    }
+    for (const GenericParam *p = gp; p != nullptr; p = p->next)
+    {
+        StrBuilder hsb = sb_init(g_lsp_index->arena);
+        sb_append_cstr(
+            &hsb,
+            p->is_const ? "(const generic) $" : "(type param) $"
+        );
+        sb_append_str(&hsb, p->name);
+        if (p->is_const && p->type_expr != nullptr)
+        {
+            sb_append_cstr(&hsb, ": ");
+            lsp_sb_append_type_expr(&hsb, p->type_expr);
+        }
+        Span psp = span_make(p->name.ptr, (u32)p->name.len);
+        (void)lsp_record_typed(
+            LSP_SYM_TYPE_PARAM,
+            true,
+            false,
+            p->name,
+            STR_EMPTY,
+            nullptr,
+            psp,
+            psp,
+            sb_as_str(&hsb),
+            STR_EMPTY
+        );
+    }
+}
+
+static void lsp_record_type_expr_gen_params(const TypeExpr *te)
+{
+    if (g_lsp_index == nullptr || te == nullptr)
+    {
+        return;
+    }
+    switch (te->kind)
+    {
+        case TYE_GENERIC_PARAM:
+            {
+                StrBuilder hsb = sb_init(g_lsp_index->arena);
+                sb_append_cstr(&hsb, "(type param) $");
+                sb_append_str(&hsb, te->name);
+                Span sp = span_make(te->name.ptr, (u32)te->name.len);
+                (void)lsp_record_typed(
+                    LSP_SYM_TYPE_PARAM,
+                    false,
+                    false,
+                    te->name,
+                    STR_EMPTY,
+                    nullptr,
+                    sp,
+                    sp,
+                    sb_as_str(&hsb),
+                    STR_EMPTY
+                );
+                return;
+            }
+        case TYE_GENERIC_INST:
+            for (const TypeArg *a = te->type_args; a != nullptr; a = a->next)
+            {
+                lsp_record_type_expr_gen_params(a->type_expr);
+            }
+            return;
+        case TYE_PTR:
+        case TYE_MPTR:
+        case TYE_REF:
+        case TYE_SLICE:
+        case TYE_ARRAY:
+            lsp_record_type_expr_gen_params(te->inner);
+            return;
+        case TYE_ERR_UNION:
+            lsp_record_type_expr_gen_params(te->err_type);
+            lsp_record_type_expr_gen_params(te->inner);
+            return;
+        case TYE_FN:
+            for (const Param *p = te->params; p != nullptr; p = p->next)
+            {
+                lsp_record_type_expr_gen_params(p->type_expr);
+            }
+            lsp_record_type_expr_gen_params(te->inner);
+            return;
+        case TYE_NAME:
+            return;
+    }
+}
+
 static bool
 is_vis_allowed(const ModInfo *user_mod, const ModInfo *def_mod, Visibility vis)
 {
@@ -2580,10 +2953,12 @@ static Type *instantiate_generic_type(
                                       : entry->alias_decl->where_clauses;
     if (where_clauses != nullptr)
     {
-        ModInfo *saved_mod = ctx->cur_mod;
-        GenEnv  *saved_env = ctx->gen_env;
-        ctx->cur_mod       = entry->owner;
-        ctx->gen_env       = &new_env;
+        ModInfo  *saved_mod = ctx->cur_mod;
+        GenEnv   *saved_env = ctx->gen_env;
+        LspIndex *saved_lsp = g_lsp_index;
+        g_lsp_index         = nullptr;
+        ctx->cur_mod        = entry->owner;
+        ctx->gen_env        = &new_env;
         for (const Node *wc = where_clauses; wc != nullptr; wc = wc->next)
         {
             Node *cl  = clone_node(ctx->arena, wc);
@@ -2593,6 +2968,7 @@ static Type *instantiate_generic_type(
                 !is_const_expr(&entry->owner->scope, cl) ||
                 !eval_const_int(&entry->owner->scope, cl, &val))
             {
+                g_lsp_index  = saved_lsp;
                 ctx->cur_mod = saved_mod;
                 ctx->gen_env = saved_env;
                 Diag d       = {
@@ -2605,6 +2981,7 @@ static Type *instantiate_generic_type(
             }
             if (val == 0)
             {
+                g_lsp_index         = saved_lsp;
                 ctx->cur_mod        = saved_mod;
                 ctx->gen_env        = saved_env;
                 Str  expr_s         = wc->span.loc != nullptr
@@ -2628,6 +3005,7 @@ static Type *instantiate_generic_type(
                 diag_emit(&d);
             }
         }
+        g_lsp_index  = saved_lsp;
         ctx->cur_mod = saved_mod;
         ctx->gen_env = saved_env;
     }
@@ -2748,11 +3126,14 @@ static Type *instantiate_generic_type(
                       .struct_decl = inst_sd,
         };
 
-        ModInfo *saved_mod = ctx->cur_mod;
-        GenEnv  *saved_env = ctx->gen_env;
-        ctx->cur_mod       = entry->owner;
-        ctx->gen_env       = &new_env;
+        ModInfo  *saved_mod = ctx->cur_mod;
+        GenEnv   *saved_env = ctx->gen_env;
+        LspIndex *saved_lsp = g_lsp_index;
+        g_lsp_index         = nullptr;
+        ctx->cur_mod        = entry->owner;
+        ctx->gen_env        = &new_env;
         resolve_struct_fields(ctx, entry->owner, inst_sd);
+        g_lsp_index  = saved_lsp;
         ctx->cur_mod = saved_mod;
         ctx->gen_env = saved_env;
 
@@ -2829,11 +3210,14 @@ static Type *instantiate_generic_type(
     inst_ed->variants   = vhead.next;
     inst_ed->ty         = inst_ty;
 
-    ModInfo *saved_mod = ctx->cur_mod;
-    GenEnv  *saved_env = ctx->gen_env;
-    ctx->cur_mod       = entry->owner;
-    ctx->gen_env       = &new_env;
+    ModInfo  *saved_mod = ctx->cur_mod;
+    GenEnv   *saved_env = ctx->gen_env;
+    LspIndex *saved_lsp = g_lsp_index;
+    g_lsp_index         = nullptr;
+    ctx->cur_mod        = entry->owner;
+    ctx->gen_env        = &new_env;
     resolve_enum_decl(ctx, entry->owner, inst_ed);
+    g_lsp_index  = saved_lsp;
     ctx->cur_mod = saved_mod;
     ctx->gen_env = saved_env;
 
@@ -3263,13 +3647,46 @@ static Type *resolve_type_expr(
                         diag_emit(&d);
                     }
                 }
-                return instantiate_generic_type(
+                Type *inst_ty = instantiate_generic_type(
                     ctx,
                     entry,
                     te->type_args,
                     te->span,
                     allow_void
                 );
+                if (g_lsp_index != nullptr)
+                {
+                    Span use_sp = span_make(te->name.ptr, (u32)te->name.len);
+                    Span def_sp =
+                        span_make(entry->name.ptr, (u32)entry->name.len);
+                    Str hover = (entry->kind == TY_DECL_ALIAS)
+                                    ? lsp_fmt_generic_type_entry_hover(
+                                          g_lsp_index->arena,
+                                          entry
+                                      )
+                                    : lsp_fmt_type_hover(
+                                          g_lsp_index->arena,
+                                          inst_ty,
+                                          entry
+                                      );
+                    Str doc =
+                        entry->kind == TY_DECL_STRUCT ? entry->struct_decl->doc
+                        : entry->kind == TY_DECL_ENUM ? entry->enum_decl->doc
+                                                      : entry->alias_decl->doc;
+                    (void)lsp_record_typed(
+                        lsp_kind_for_type_entry(entry, inst_ty),
+                        false,
+                        entry->vis != VIS_PRIVATE,
+                        entry->name,
+                        STR_EMPTY,
+                        ty_name(inst_ty),
+                        use_sp,
+                        def_sp,
+                        hover,
+                        doc
+                    );
+                }
+                return inst_ty;
             }
 
         case TYE_ARRAY:
@@ -5476,8 +5893,11 @@ static Proc *instantiate_generic_proc_call(
         memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
     }
 
-    ctx->gen_env = &env;
+    LspIndex *saved_lsp = g_lsp_index;
+    g_lsp_index         = nullptr;
+    ctx->gen_env        = &env;
     analyze_proc(ctx, callee_mod, inst);
+    g_lsp_index = saved_lsp;
 
     ctx->cur_mod      = saved_mod;
     ctx->cur_proc     = saved_proc;
@@ -5650,9 +6070,12 @@ static Type *eval_generic_const_call(
         );
     }
 
-    Node *init_cl = clone_node(ctx->arena, decl->init);
+    LspIndex *saved_lsp = g_lsp_index;
+    g_lsp_index         = nullptr;
+    Node *init_cl       = clone_node(ctx->arena, decl->init);
     Type *init_ty =
         analyze_expr_expected(ctx, &ge->owner->scope, init_cl, decl_ty);
+    g_lsp_index = saved_lsp;
     if (decl_ty != nullptr)
     {
         check_init_type(
@@ -5706,6 +6129,46 @@ static Type *eval_generic_const_call(
 
     ctx->cur_mod = saved_mod;
     ctx->gen_env = saved_env;
+
+    if (g_lsp_index != nullptr && call_node->lhs != nullptr)
+    {
+        Span       use_sp = call_node->lhs->kind == ND_FIELD
+                                ? span_make(
+                                call_node->lhs->name.ptr,
+                                (u32)call_node->lhs->name.len
+                            )
+                                : call_node->lhs->span;
+        Span       def_sp = span_make(decl->name.ptr, (u32)decl->name.len);
+        StrBuilder hsb    = sb_init(g_lsp_index->arena);
+        sb_append_str(
+            &hsb,
+            lsp_fmt_generic_const_hover(g_lsp_index->arena, decl)
+        );
+        if (init_ty->kind == TY_BOOL)
+        {
+            sb_append_cstr(&hsb, val != 0 ? " // => true" : " // => false");
+        }
+        else
+        {
+            sb_append_fmt(&hsb, " // => %lld", (long long)val);
+        }
+        LspEntry *ce = lsp_record_typed(
+            LSP_SYM_GLOBAL,
+            false,
+            decl->vis != VIS_PRIVATE,
+            decl->name,
+            STR_EMPTY,
+            ty_name(init_ty),
+            use_sp,
+            def_sp,
+            sb_as_str(&hsb),
+            decl->doc
+        );
+        if (ce != nullptr)
+        {
+            ce->is_const = true;
+        }
+    }
 
     if (init_ty->kind == TY_BOOL)
     {
@@ -7271,6 +7734,30 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         instantiate_generic_proc_call(ctx, scope, callee, node);
                     node->callee = inst;
                     node->ty     = inst->ret_ty;
+                    if (g_lsp_index != nullptr)
+                    {
+                        Span call_name_sp = node->lhs->kind == ND_FIELD
+                                                ? span_make(
+                                                      node->lhs->name.ptr,
+                                                      (u32)node->lhs->name.len
+                                                  )
+                                                : node->lhs->span;
+                        lsp_record_typed(
+                            LSP_SYM_PROC,
+                            false,
+                            callee->vis != VIS_PRIVATE,
+                            callee->name,
+                            STR_EMPTY,
+                            ty_name(inst->ret_ty),
+                            call_name_sp,
+                            span_make(callee->name.ptr, (u32)callee->name.len),
+                            lsp_fmt_generic_proc_hover(
+                                g_lsp_index->arena,
+                                callee
+                            ),
+                            callee->doc
+                        );
+                    }
                     return node->ty;
                 }
 
@@ -9195,6 +9682,28 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
 
     if (entry->decl->gen_params != nullptr)
     {
+        if (g_lsp_index != nullptr)
+        {
+            Span nsp =
+                span_make(entry->decl->name.ptr, (u32)entry->decl->name.len);
+            LspEntry *ge = lsp_record_typed(
+                LSP_SYM_GLOBAL,
+                true,
+                entry->decl->vis != VIS_PRIVATE,
+                entry->decl->name,
+                STR_EMPTY,
+                "bool",
+                nsp,
+                nsp,
+                lsp_fmt_generic_const_hover(g_lsp_index->arena, entry->decl),
+                entry->decl->doc
+            );
+            if (ge != nullptr)
+            {
+                ge->is_const = true;
+            }
+            lsp_record_gen_params(entry->decl->gen_params);
+        }
         entry->state = RES_RESOLVED;
         return;
     }
@@ -10698,8 +11207,29 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         {
             if (td->gen_params != nullptr)
             {
+                if (g_lsp_index != nullptr)
+                {
+                    TypeEntry *e =
+                        (TypeEntry *)strmap_get_ptr(&mi->types, td->name);
+                    Span asp = span_make(td->name.ptr, (u32)td->name.len);
+                    (void)lsp_record_typed(
+                        LSP_SYM_ALIAS,
+                        true,
+                        td->vis != VIS_PRIVATE,
+                        td->name,
+                        STR_EMPTY,
+                        nullptr,
+                        asp,
+                        asp,
+                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
+                        td->doc
+                    );
+                    lsp_record_gen_params(td->gen_params);
+                    lsp_record_type_expr_gen_params(td->target);
+                }
                 continue;
             }
+
             jmp_buf renv;
             bool    pushed = diag_recover_push(&renv);
             if (!pushed || setjmp(renv) == 0)
@@ -10748,6 +11278,45 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         {
             if (ed->gen_params != nullptr)
             {
+                if (g_lsp_index != nullptr)
+                {
+                    TypeEntry *e =
+                        (TypeEntry *)strmap_get_ptr(&mi->types, ed->name);
+                    bool is_pub = ed->vis != VIS_PRIVATE;
+                    Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
+                    lsp_record_full(
+                        LSP_SYM_ENUM,
+                        true,
+                        is_pub,
+                        ed->name,
+                        STR_EMPTY,
+                        esp,
+                        esp,
+                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
+                        ed->doc
+                    );
+                    lsp_record_gen_params(ed->gen_params);
+                    for (const VariantDecl *vd = ed->variants; vd != nullptr;
+                         vd                    = vd->next)
+                    {
+                        StrBuilder hsb = sb_init(g_lsp_index->arena);
+                        sb_append_str(&hsb, ed->name);
+                        sb_append_char(&hsb, '.');
+                        sb_append_str(&hsb, vd->name);
+                        Span vsp = span_make(vd->name.ptr, (u32)vd->name.len);
+                        lsp_record_full(
+                            LSP_SYM_ENUM_VARIANT,
+                            true,
+                            is_pub,
+                            vd->name,
+                            ed->name,
+                            vsp,
+                            vsp,
+                            sb_as_str(&hsb),
+                            vd->doc
+                        );
+                    }
+                }
                 continue;
             }
             jmp_buf renv;
@@ -10767,6 +11336,52 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         {
             if (sd->gen_params != nullptr)
             {
+                if (g_lsp_index != nullptr)
+                {
+                    TypeEntry *e =
+                        (TypeEntry *)strmap_get_ptr(&mi->types, sd->name);
+                    Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
+                    lsp_record_full(
+                        sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
+                        true,
+                        sd->vis != VIS_PRIVATE,
+                        sd->name,
+                        STR_EMPTY,
+                        ssp,
+                        ssp,
+                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
+                        sd->doc
+                    );
+                    lsp_record_gen_params(sd->gen_params);
+                    for (const FieldDecl *fd = sd->fields; fd != nullptr;
+                         fd                  = fd->next)
+                    {
+                        StrBuilder tsb = sb_init(g_lsp_index->arena);
+                        lsp_sb_append_type_expr(&tsb, fd->type_expr);
+                        Str        fty_str = sb_as_str(&tsb);
+                        StrBuilder hsb     = sb_init(g_lsp_index->arena);
+                        sb_append_cstr(&hsb, "(field) ");
+                        sb_append_str(&hsb, sd->name);
+                        sb_append_char(&hsb, '.');
+                        sb_append_str(&hsb, fd->name);
+                        sb_append_cstr(&hsb, ": ");
+                        sb_append_str(&hsb, fty_str);
+                        Span fsp = span_make(fd->name.ptr, (u32)fd->name.len);
+                        (void)lsp_record_typed(
+                            LSP_SYM_FIELD,
+                            true,
+                            fd->vis != VIS_PRIVATE,
+                            fd->name,
+                            sd->name,
+                            arena_push_cstr(g_lsp_index->arena, fty_str),
+                            fsp,
+                            fsp,
+                            sb_as_str(&hsb),
+                            fd->doc
+                        );
+                        lsp_record_type_expr_gen_params(fd->type_expr);
+                    }
+                }
                 continue;
             }
             jmp_buf renv;
@@ -10785,8 +11400,58 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         {
             if (fn->is_generic)
             {
+                if (g_lsp_index != nullptr)
+                {
+                    Span       fsp = span_make(fn->name.ptr, (u32)fn->name.len);
+                    StrBuilder rsb = sb_init(g_lsp_index->arena);
+                    lsp_sb_append_type_expr(&rsb, fn->ret_type_expr);
+                    (void)lsp_record_typed(
+                        LSP_SYM_PROC,
+                        true,
+                        fn->vis != VIS_PRIVATE,
+                        fn->name,
+                        STR_EMPTY,
+                        arena_push_cstr(g_lsp_index->arena, sb_as_str(&rsb)),
+                        fsp,
+                        fsp,
+                        lsp_fmt_generic_proc_hover(g_lsp_index->arena, fn),
+                        fn->doc
+                    );
+                    for (const Param *p = fn->params; p != nullptr; p = p->next)
+                    {
+                        if (p->is_type_param || p->is_const_param)
+                        {
+                            StrBuilder hsb = sb_init(g_lsp_index->arena);
+                            sb_append_cstr(
+                                &hsb,
+                                p->is_const_param ? "(const generic) $"
+                                                  : "(type param) $"
+                            );
+                            sb_append_str(&hsb, p->name);
+                            Span psp = span_make(p->name.ptr, (u32)p->name.len);
+                            (void)lsp_record_typed(
+                                LSP_SYM_TYPE_PARAM,
+                                true,
+                                false,
+                                p->name,
+                                STR_EMPTY,
+                                nullptr,
+                                psp,
+                                psp,
+                                sb_as_str(&hsb),
+                                STR_EMPTY
+                            );
+                        }
+                        else
+                        {
+                            lsp_record_type_expr_gen_params(p->type_expr);
+                        }
+                    }
+                    lsp_record_type_expr_gen_params(fn->ret_type_expr);
+                }
                 continue;
             }
+
             jmp_buf renv;
             bool    pushed = diag_recover_push(&renv);
             if (!pushed || setjmp(renv) == 0)
