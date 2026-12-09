@@ -1,9 +1,14 @@
 import std;
 
+proc identity(val: $ T): $ T {
+    return val;
+}
+
 proc main(): c_int {
     let name = "Prathmesh".ptr;
     let arr = [1, 2, 3];
     //arr.len = 3;
-    std.io.println("hi");
+    let result = identity("str");
+    std.io.println(result);
     return 0;
 }
