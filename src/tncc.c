@@ -1148,7 +1148,7 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
         .config_path = cfg_path_str,
         .version     = STR_LIT("0.1.0"),
         .kind        = TNCC_KIND_BIN,
-        .c_std       = STR_LIT("c23"),
+        .c_std       = STR_LIT("c11"),
         .out_dir     = STR_LIT("tinoc-out"),
         .fmt_style   = FMT_MODERN,
         .test_dir    = STR_LIT("tests"),

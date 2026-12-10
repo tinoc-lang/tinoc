@@ -336,47 +336,50 @@ static const char *profile_name(BuildProfile prof)
     return "debug";
 }
 
+static void help_section(UiTheme t, const char *title)
+{
+    (void)fprintf(
+        stderr,
+        "\n  %s╭─[%s %s%s%s %s]%s\n",
+        t.dim,
+        t.reset,
+        t.bold,
+        title,
+        t.reset,
+        t.dim,
+        t.reset
+    );
+}
+
+static void help_row(
+    UiTheme     t,
+    bool        is_last,
+    const char *color,
+    const char *item,
+    const char *desc
+)
+{
+    (void)fprintf(
+        stderr,
+        "  %s%s%s %s%-16s%s %s\n",
+        t.dim,
+        is_last ? "╰─" : "├─",
+        t.reset,
+        color,
+        item,
+        t.reset,
+        desc
+    );
+}
+
 static void print_help(void)
 {
     UiTheme t = ui_theme();
 
     (void)fprintf(
         stderr,
-        "%s%stinoc%s %s%s%s %s— zero-config C23 compiler%s\n"
-        "  %s╭─[%s %susage%s %s]%s\n"
-        "  %s├─%s %stinoc build%s   [file.tnc] [flags]      compile to native "
-        "binary\n"
-        "  %s├─%s %stinoc run%s     [file.tnc] [-- args]    build (or JIT) and "
-        "execute\n"
-        "  %s├─%s %stinoc test%s    [path] [--filter str]   run '#test' "
-        "procedures\n"
-        "  %s├─%s %stinoc check%s   [file.tnc]              lex, parse, and "
-        "type-check only\n"
-        "  %s├─%s %stinoc emit%s    [file.tnc] [-o out.c]   emit C23 source\n"
-        "  %s├─%s %stinoc fmt%s     [paths...] [--check]    format Tinoc "
-        "source\n"
-        "  %s├─%s %stinoc init%s    [--bin|--lib]           create tinoc.tncc "
-        "here\n"
-        "  %s├─%s %stinoc new%s     <name> [--bin|--lib]    create new Tinoc "
-        "project\n"
-        "  %s├─%s %stinoc clean%s   [--all]                 remove build "
-        "outputs\n"
-        "  %s╰─%s %stinoc -e%s      \"<code>\"                emit inline "
-        "snippet\n\n"
-        "  %s╭─[%s %sflags%s %s]%s\n"
-        "  %s├─%s %s-o, --out <path>%s    output file path\n"
-        "  %s├─%s %s--debug%s             unoptimized with debug info "
-        "(default)\n"
-        "  %s├─%s %s--release%s           optimized (-O2 -DNDEBUG)\n"
-        "  %s├─%s %s--fast%s              max optimization (-O3 -DNDEBUG)\n"
-        "  %s├─%s %s-std=<path>%s         standard library directory "
-        "($TINOC_STD)\n"
-        "  %s├─%s %s--cc <compiler>%s     override C23 backend ($CC or clang)\n"
-        "  %s├─%s %s--keep-c%s            write generated .c next to binary\n"
-        "  %s├─%s %s--no-cache%s          force clean C23 rebuild\n"
-        "  %s├─%s %s-v, --verbose%s       print backend command & stage "
-        "timings\n"
-        "  %s╰─%s %s-q, --quiet%s         suppress build status output\n",
+        "%s%stinoc%s %s%s%s %s— Tinoc compiler & toolchain%s\n"
+        "  %susage:%s tinoc <command> [path] [flags]\n",
         t.bold,
         t.cyan,
         t.reset,
@@ -386,96 +389,203 @@ static void print_help(void)
         t.dim,
         t.reset,
         t.dim,
-        t.reset,
+        t.reset
+    );
+
+    help_section(t, "commands");
+    help_row(t, false, t.bold, "new <name>", "create a new Tinoc project");
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
-        t.dim,
-        t.reset,
+        "init",
+        "initialize tinoc.tncc in current directory"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "build [file]",
+        "compile project or file to native binary"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "run   [file]",
+        "build (or JIT) and execute [-- args]"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "test  [path]",
+        "run '#test' procedures [--filter <str>]"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "check [file]",
+        "lex, parse, and type-check only"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "emit  [file]",
+        "emit generated C11 source [-o out.c]"
+    );
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "fmt   [paths]",
+        "format .tnc files [--check | --stdin]"
+    );
+    help_row(t, false, t.bold, "lsp", "start Tinoc Language Server (stdio)");
+    help_row(
+        t,
+        false,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
+        "clean [--all]",
+        "remove tinoc-out/ (and .tinoc/ with --all)"
+    );
+    help_row(
+        t,
+        true,
         t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
-        t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
-        t.bold,
-        t.reset,
-        t.dim,
-        t.reset,
-        t.dim,
-        t.reset,
+        "-e \"<code>\"",
+        "emit C11 for an inline snippet"
+    );
+
+    help_section(t, "build flags");
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "-o, --out <path>",
+        "output binary or C11 file path"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--debug",
+        "unoptimized with debug info (default)"
+    );
+    help_row(t, false, t.yellow, "--release", "optimized (-O2 -DNDEBUG)");
+    help_row(t, false, t.yellow, "--fast", "max optimization (-O3 -DNDEBUG)");
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--c11 / --c23",
+        "select C backend standard (default: c11)"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--cc <compiler>",
+        "override C backend (builtin, $CC, clang)"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "-std=<path>",
+        "standard library path ($TINOC_STD)"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--keep-c",
+        "write generated .c next to binary"
+    );
+    help_row(
+        t,
+        true,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--no-cache",
+        "bypass .tinoc/ incremental cache"
+    );
+
+    help_section(t, "command flags");
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--bin / --lib",
+        "project kind for 'init' / 'new'"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--name <name>",
+        "override project name for 'init' / 'new'"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
-        t.reset,
-        t.dim,
-        t.reset,
+        "--force",
+        "overwrite existing files in 'init' / 'new'"
+    );
+    help_row(
+        t,
+        false,
         t.yellow,
+        "--style <mode>",
+        "fmt/lsp style: modern (default) | classic"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--check / --stdin",
+        "fmt: check diff or read/write stdio"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--filter <str>",
+        "test: run only matching '#test' names"
+    );
+    help_row(
+        t,
+        true,
+        t.yellow,
+        "--all",
+        "test: imported mods | clean: wipe .tinoc/"
+    );
+
+    help_section(t, "general");
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "-v, --verbose",
+        "print backend command & stage timings"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "-q, --quiet",
+        "suppress non-error status output"
+    );
+    help_row(t, false, t.yellow, "-V, --version", "print compiler version");
+    help_row(t, true, t.yellow, "-h, --help", "show this help");
+
+    (void)fprintf(
+        stderr,
+        "\n  %sconfig:%s auto-discovers tinoc.tncc upward (CLI flags override "
+        "config)\n",
+        t.dim,
         t.reset
     );
 }
@@ -2295,14 +2405,14 @@ static const char *build_native_binary(
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
-            "failed to invoke C23 compiler '%s'",
+            "failed to invoke C compiler '%s'",
             cc
         );
         Diag d = {
             .stage = DIAG_BUILD,
             .title = title_buf,
-            .help  = "set --cc <compiler> or $CC to a valid C23 compiler "
-                     "(e.g. clang)",
+            .help  = "set --cc <compiler> or $CC to a valid C11 compiler "
+                     "(e.g. clang, gcc, tcc)",
         };
         diag_emit(&d);
     }
@@ -2313,12 +2423,12 @@ static const char *build_native_binary(
         (void)snprintf(
             note_buf,
             sizeof(note_buf),
-            "generated C23 source saved at '%s'",
+            "generated C11 source saved at '%s'",
             gen_c_path
         );
         Diag d = {
             .stage = DIAG_BUILD,
-            .title = "C23 backend compilation failed",
+            .title = "C11 backend compilation failed",
             .note  = note_buf,
             .help  = "re-run with '--verbose' to inspect the compiler command",
         };
@@ -3139,7 +3249,7 @@ static int scaffold_project(
         "    },\n"
         "\n"
         "    build: {\n"
-        "        c_std: \"c23\",\n"
+        "        c_std: \"c11\",\n"
         "        out_dir: \"tinoc-out\",\n"
         "        links: [],\n"
         "        c_flags: [],\n"
