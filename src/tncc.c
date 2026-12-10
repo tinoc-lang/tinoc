@@ -1,0 +1,1260 @@
+#ifndef TINOC_UNITY_BUILD
+#include "diag.h"
+#include "tncc.h"
+#endif
+
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+typedef enum
+{
+    TNCC_V_NULL = 0,
+    TNCC_V_BOOL,
+    TNCC_V_INT,
+    TNCC_V_FLOAT,
+    TNCC_V_STR,
+    TNCC_V_ARR,
+    TNCC_V_OBJ,
+} TnccValKind;
+
+typedef struct TnccVal   TnccVal;
+typedef struct TnccField TnccField;
+typedef struct TnccItem  TnccItem;
+
+struct TnccField
+{
+    Str        key;
+    Span       key_span;
+    TnccVal   *val;
+    TnccField *next;
+};
+
+struct TnccItem
+{
+    TnccVal  *val;
+    TnccItem *next;
+};
+
+struct TnccVal
+{
+    TnccValKind kind;
+    Span        span;
+    bool        bval;
+    i64         ival;
+    double      fval;
+    Str         sval;
+    TnccItem   *items;
+    TnccField  *fields;
+};
+
+typedef struct
+{
+    Arena      *arena;
+    const char *src;
+    const char *p;
+    const char *end;
+} TnccParser;
+
+static bool tncc_file_exists(const char *path)
+{
+    struct stat st = {};
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool tncc_is_ident_start(char c)
+{
+    return isalpha((unsigned char)c) || c == '_';
+}
+
+static bool tncc_is_ident_char(char c)
+{
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+static void tncc_skip_ws_and_comments(TnccParser *tp)
+{
+    while (tp->p < tp->end)
+    {
+        char ch = *tp->p;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+        {
+            tp->p++;
+            continue;
+        }
+        if (ch == '/' && tp->p + 1 < tp->end && tp->p[1] == '/')
+        {
+            tp->p += 2;
+            while (tp->p < tp->end && *tp->p != '\n')
+            {
+                tp->p++;
+            }
+            continue;
+        }
+        if (ch == '/' && tp->p + 1 < tp->end && tp->p[1] == '*')
+        {
+            const char *start = tp->p;
+            tp->p += 2;
+            bool closed = false;
+            while (tp->p + 1 < tp->end)
+            {
+                if (tp->p[0] == '*' && tp->p[1] == '/')
+                {
+                    tp->p += 2;
+                    closed = true;
+                    break;
+                }
+                tp->p++;
+            }
+            if (!closed)
+            {
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .title       = "unterminated block comment in tinoc.tncc",
+                    .primary     = span_make(start, 2),
+                    .primary_msg = "comment starts here",
+                };
+                diag_emit(&d);
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+static Span tncc_cur_span(const TnccParser *tp)
+{
+    if (tp->p < tp->end)
+    {
+        return span_make(tp->p, 1);
+    }
+    return tp->end > tp->src ? span_make(tp->end - 1, 1)
+                             : span_make(tp->src, 0);
+}
+
+static Str tncc_parse_string(TnccParser *tp, Span *out_span)
+{
+    const char *start = tp->p;
+    if (tp->p >= tp->end || *tp->p != '"')
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "expected string literal in tinoc.tncc",
+            .primary     = tncc_cur_span(tp),
+            .primary_msg = "expected '\"'",
+        };
+        diag_emit(&d);
+    }
+    tp->p++;
+
+    StrBuilder sb = sb_init(tp->arena);
+    while (tp->p < tp->end && *tp->p != '"')
+    {
+        char ch = *tp->p++;
+        if (ch == '\n')
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "unterminated string literal in tinoc.tncc",
+                .primary     = span_make(start, (u32)(tp->p - start)),
+                .primary_msg = "string is not closed before end of line",
+            };
+            diag_emit(&d);
+        }
+        if (ch != '\\')
+        {
+            sb_append_char(&sb, ch);
+            continue;
+        }
+        if (tp->p >= tp->end)
+        {
+            break;
+        }
+        char esc = *tp->p++;
+        switch (esc)
+        {
+            case '"':
+                sb_append_char(&sb, '"');
+                break;
+            case '\\':
+                sb_append_char(&sb, '\\');
+                break;
+            case '/':
+                sb_append_char(&sb, '/');
+                break;
+            case 'b':
+                sb_append_char(&sb, '\b');
+                break;
+            case 'f':
+                sb_append_char(&sb, '\f');
+                break;
+            case 'n':
+                sb_append_char(&sb, '\n');
+                break;
+            case 'r':
+                sb_append_char(&sb, '\r');
+                break;
+            case 't':
+                sb_append_char(&sb, '\t');
+                break;
+            case '0':
+                sb_append_char(&sb, '\0');
+                break;
+            default:
+                sb_append_char(&sb, esc);
+                break;
+        }
+    }
+
+    if (tp->p >= tp->end || *tp->p != '"')
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "unterminated string literal in tinoc.tncc",
+            .primary     = span_make(start, 1),
+            .primary_msg = "missing closing '\"'",
+        };
+        diag_emit(&d);
+    }
+    tp->p++;
+    if (out_span != nullptr)
+    {
+        *out_span = span_make(start, (u32)(tp->p - start));
+    }
+    return sb_as_str(&sb);
+}
+
+static Str tncc_parse_key(TnccParser *tp, Span *out_span)
+{
+    tncc_skip_ws_and_comments(tp);
+    if (tp->p < tp->end && *tp->p == '"')
+    {
+        return tncc_parse_string(tp, out_span);
+    }
+    if (tp->p < tp->end && tncc_is_ident_start(*tp->p))
+    {
+        const char *start = tp->p;
+        while (tp->p < tp->end && tncc_is_ident_char(*tp->p))
+        {
+            tp->p++;
+        }
+        usize len = (usize)(tp->p - start);
+        if (out_span != nullptr)
+        {
+            *out_span = span_make(start, (u32)len);
+        }
+        return str_from_parts(start, len);
+    }
+
+    Diag d = {
+        .stage       = DIAG_PARSE,
+        .title       = "expected key name in tinoc.tncc object",
+        .primary     = tncc_cur_span(tp),
+        .primary_msg = "expected identifier or quoted string key",
+    };
+    diag_emit(&d);
+}
+
+static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth);
+
+static TnccVal *tncc_parse_number(TnccParser *tp)
+{
+    const char *start = tp->p;
+    bool        neg   = false;
+    if (*tp->p == '-')
+    {
+        neg = true;
+        tp->p++;
+    }
+
+    int base = 10;
+    if (tp->p + 1 < tp->end && tp->p[0] == '0')
+    {
+        if (tp->p[1] == 'x' || tp->p[1] == 'X')
+        {
+            base = 16;
+            tp->p += 2;
+        }
+        else if (tp->p[1] == 'b' || tp->p[1] == 'B')
+        {
+            base = 2;
+            tp->p += 2;
+        }
+        else if (tp->p[1] == 'o' || tp->p[1] == 'O')
+        {
+            base = 8;
+            tp->p += 2;
+        }
+    }
+
+    char  clean[128] = {};
+    usize clen       = 0;
+    bool  is_float   = false;
+
+    if (neg && clen + 1 < sizeof(clean))
+    {
+        clean[clen++] = '-';
+    }
+
+    while (tp->p < tp->end)
+    {
+        char c = *tp->p;
+        if (c == '_')
+        {
+            tp->p++;
+            continue;
+        }
+        bool digit_ok = false;
+        if (base == 16)
+        {
+            digit_ok = isxdigit((unsigned char)c) != 0;
+        }
+        else if (base == 2)
+        {
+            digit_ok = (c == '0' || c == '1');
+        }
+        else if (base == 8)
+        {
+            digit_ok = (c >= '0' && c <= '7');
+        }
+        else
+        {
+            digit_ok = isdigit((unsigned char)c) != 0;
+        }
+
+        if (digit_ok)
+        {
+            if (clen + 1 < sizeof(clean))
+            {
+                clean[clen++] = c;
+            }
+            tp->p++;
+            continue;
+        }
+        if (base == 10 && c == '.' && !is_float)
+        {
+            is_float = true;
+            if (clen + 1 < sizeof(clean))
+            {
+                clean[clen++] = c;
+            }
+            tp->p++;
+            continue;
+        }
+        if (base == 10 && (c == 'e' || c == 'E'))
+        {
+            is_float = true;
+            if (clen + 1 < sizeof(clean))
+            {
+                clean[clen++] = c;
+            }
+            tp->p++;
+            if (tp->p < tp->end && (*tp->p == '+' || *tp->p == '-'))
+            {
+                if (clen + 1 < sizeof(clean))
+                {
+                    clean[clen++] = *tp->p;
+                }
+                tp->p++;
+            }
+            continue;
+        }
+        break;
+    }
+
+    clean[clen] = '\0';
+    Span sp     = span_make(start, (u32)(tp->p - start));
+
+    if (clen == 0 || (clen == 1 && clean[0] == '-'))
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "invalid number literal in tinoc.tncc",
+            .primary     = sp,
+            .primary_msg = "expected digits",
+        };
+        diag_emit(&d);
+    }
+
+    TnccVal *v = arena_push(tp->arena, TnccVal);
+    *v         = (TnccVal){ .span = sp };
+    if (is_float)
+    {
+        v->kind = TNCC_V_FLOAT;
+        v->fval = strtod(clean, nullptr);
+    }
+    else
+    {
+        v->kind = TNCC_V_INT;
+        v->ival = (i64)strtoll(clean, nullptr, base);
+    }
+    return v;
+}
+
+static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
+{
+    if (depth > 64)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "tinoc.tncc nesting exceeds maximum depth",
+            .primary     = tncc_cur_span(tp),
+            .primary_msg = "too deeply nested",
+        };
+        diag_emit(&d);
+    }
+
+    tncc_skip_ws_and_comments(tp);
+    if (tp->p >= tp->end)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "unexpected end of file in tinoc.tncc",
+            .primary     = tncc_cur_span(tp),
+            .primary_msg = "expected a value",
+        };
+        diag_emit(&d);
+    }
+
+    const char *start = tp->p;
+
+    if (*tp->p == '"')
+    {
+        TnccVal *v = arena_push(tp->arena, TnccVal);
+        *v         = (TnccVal){ .kind = TNCC_V_STR };
+        v->sval    = tncc_parse_string(tp, &v->span);
+        return v;
+    }
+
+    if (*tp->p == '{')
+    {
+        tp->p++;
+        TnccField  head = {};
+        TnccField *cur  = &head;
+
+        for (;;)
+        {
+            tncc_skip_ws_and_comments(tp);
+            if (tp->p < tp->end && *tp->p == '}')
+            {
+                tp->p++;
+                break;
+            }
+
+            Span kspan = {};
+            Str  key   = tncc_parse_key(tp, &kspan);
+
+            for (const TnccField *prev = head.next; prev != nullptr;
+                 prev                  = prev->next)
+            {
+                if (str_eq(prev->key, key))
+                {
+                    char title_buf[128] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "duplicate key '" STR_FMT "' in tinoc.tncc",
+                        STR_ARG(key)
+                    );
+                    Diag d = {
+                        .stage         = DIAG_PARSE,
+                        .title         = title_buf,
+                        .primary       = kspan,
+                        .primary_msg   = "duplicate key defined here",
+                        .secondary     = prev->key_span,
+                        .secondary_msg = "first defined here",
+                    };
+                    diag_emit(&d);
+                }
+            }
+
+            tncc_skip_ws_and_comments(tp);
+            if (tp->p >= tp->end || *tp->p != ':')
+            {
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .title       = "expected ':' after key in tinoc.tncc",
+                    .primary     = tncc_cur_span(tp),
+                    .primary_msg = "expected ':'",
+                };
+                diag_emit(&d);
+            }
+            tp->p++;
+
+            TnccVal   *fv = tncc_parse_val_depth(tp, depth + 1);
+            TnccField *f  = arena_push(tp->arena, TnccField);
+            *f            = (TnccField){
+                           .key      = key,
+                           .key_span = kspan,
+                           .val      = fv,
+                           .next     = nullptr,
+            };
+            cur = cur->next = f;
+
+            tncc_skip_ws_and_comments(tp);
+            if (tp->p < tp->end && *tp->p == ',')
+            {
+                tp->p++;
+                continue;
+            }
+            if (tp->p < tp->end && *tp->p == '}')
+            {
+                tp->p++;
+                break;
+            }
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "expected ',' or '}' in tinoc.tncc object",
+                .primary     = tncc_cur_span(tp),
+                .primary_msg = "expected ',' or '}'",
+            };
+            diag_emit(&d);
+        }
+
+        TnccVal *v = arena_push(tp->arena, TnccVal);
+        *v         = (TnccVal){
+                    .kind   = TNCC_V_OBJ,
+                    .span   = span_make(start, (u32)(tp->p - start)),
+                    .fields = head.next,
+        };
+        return v;
+    }
+
+    if (*tp->p == '[')
+    {
+        tp->p++;
+        TnccItem  head = {};
+        TnccItem *cur  = &head;
+
+        for (;;)
+        {
+            tncc_skip_ws_and_comments(tp);
+            if (tp->p < tp->end && *tp->p == ']')
+            {
+                tp->p++;
+                break;
+            }
+
+            TnccVal  *iv = tncc_parse_val_depth(tp, depth + 1);
+            TnccItem *it = arena_push(tp->arena, TnccItem);
+            *it          = (TnccItem){ .val = iv, .next = nullptr };
+            cur = cur->next = it;
+
+            tncc_skip_ws_and_comments(tp);
+            if (tp->p < tp->end && *tp->p == ',')
+            {
+                tp->p++;
+                continue;
+            }
+            if (tp->p < tp->end && *tp->p == ']')
+            {
+                tp->p++;
+                break;
+            }
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "expected ',' or ']' in tinoc.tncc array",
+                .primary     = tncc_cur_span(tp),
+                .primary_msg = "expected ',' or ']'",
+            };
+            diag_emit(&d);
+        }
+
+        TnccVal *v = arena_push(tp->arena, TnccVal);
+        *v         = (TnccVal){
+                    .kind  = TNCC_V_ARR,
+                    .span  = span_make(start, (u32)(tp->p - start)),
+                    .items = head.next,
+        };
+        return v;
+    }
+
+    if (*tp->p == '-' || isdigit((unsigned char)*tp->p))
+    {
+        return tncc_parse_number(tp);
+    }
+
+    if (tncc_is_ident_start(*tp->p))
+    {
+        while (tp->p < tp->end && tncc_is_ident_char(*tp->p))
+        {
+            tp->p++;
+        }
+        Str  word = str_from_parts(start, (usize)(tp->p - start));
+        Span sp   = span_make(start, (u32)word.len);
+
+        TnccVal *v = arena_push(tp->arena, TnccVal);
+        *v         = (TnccVal){ .span = sp };
+        if (str_eq_cstr(word, "true"))
+        {
+            v->kind = TNCC_V_BOOL;
+            v->bval = true;
+            return v;
+        }
+        if (str_eq_cstr(word, "false"))
+        {
+            v->kind = TNCC_V_BOOL;
+            v->bval = false;
+            return v;
+        }
+        if (str_eq_cstr(word, "null"))
+        {
+            v->kind = TNCC_V_NULL;
+            return v;
+        }
+
+        char title_buf[128] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "unexpected identifier '" STR_FMT "' in tinoc.tncc",
+            STR_ARG(word)
+        );
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = title_buf,
+            .primary     = sp,
+            .primary_msg = "expected a string, number, bool, array, or object",
+            .help        = "wrap string values in double quotes (e.g. \"bin\")",
+        };
+        diag_emit(&d);
+    }
+
+    Diag d = {
+        .stage       = DIAG_PARSE,
+        .title       = "unexpected token in tinoc.tncc",
+        .primary     = tncc_cur_span(tp),
+        .primary_msg = "expected a value",
+    };
+    diag_emit(&d);
+}
+
+// === Schema validation helpers ===
+
+static const char *tncc_kind_name(TnccValKind k)
+{
+    switch (k)
+    {
+        case TNCC_V_NULL:
+            return "null";
+        case TNCC_V_BOOL:
+            return "bool";
+        case TNCC_V_INT:
+            return "integer";
+        case TNCC_V_FLOAT:
+            return "float";
+        case TNCC_V_STR:
+            return "string";
+        case TNCC_V_ARR:
+            return "array";
+        case TNCC_V_OBJ:
+            return "object";
+    }
+    return "value";
+}
+
+static void
+tncc_expect_kind(const TnccVal *v, TnccValKind want, const char *field_label)
+{
+    if (v->kind == want)
+    {
+        return;
+    }
+    char title_buf[128] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "invalid type for '%s' in tinoc.tncc",
+        field_label
+    );
+    Diag d = {
+        .stage       = DIAG_BUILD,
+        .title       = title_buf,
+        .primary     = v->span,
+        .primary_msg = "type mismatch",
+        .found       = tncc_kind_name(v->kind),
+        .expected    = tncc_kind_name(want),
+    };
+    diag_emit(&d);
+}
+
+NORETURN static void tncc_unknown_key(
+    const TnccField  *f,
+    const char       *section,
+    const char *const allowed[],
+    usize             allowed_count
+)
+{
+    char title_buf[128] = {};
+    char help_buf[128]  = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "unknown key '" STR_FMT "' in tinoc.tncc%s%s",
+        STR_ARG(f->key),
+        section[0] != '\0' ? " (" : "",
+        section[0] != '\0' ? section : ""
+    );
+    if (section[0] != '\0')
+    {
+        usize tlen = strlen(title_buf);
+        if (tlen + 2 < sizeof(title_buf))
+        {
+            title_buf[tlen]     = ')';
+            title_buf[tlen + 1] = '\0';
+        }
+    }
+
+    const char *closest =
+        diag_find_closest_cstr(f->key, allowed, allowed_count, 2);
+    if (closest != nullptr)
+    {
+        (
+            void
+        )snprintf(help_buf, sizeof(help_buf), "did you mean '%s'?", closest);
+    }
+
+    Diag d = {
+        .stage       = DIAG_BUILD,
+        .title       = title_buf,
+        .primary     = f->key_span,
+        .primary_msg = "unrecognized configuration key",
+        .help        = closest != nullptr ? help_buf : nullptr,
+    };
+    diag_emit(&d);
+}
+
+static void tncc_read_str_array(
+    Arena         *arena,
+    const TnccVal *arr,
+    const char    *label,
+    StrVec        *out
+)
+{
+    tncc_expect_kind(arr, TNCC_V_ARR, label);
+    for (const TnccItem *it = arr->items; it != nullptr; it = it->next)
+    {
+        tncc_expect_kind(it->val, TNCC_V_STR, label);
+        vec_push(out, arena, arena_push_str(arena, it->val->sval));
+    }
+}
+
+static void
+tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "package");
+    static const char *const ALLOWED[] = {
+        "name", "version", "kind", "entry", "description", "license",
+    };
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "name"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.name");
+            cfg->name = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "version"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.version");
+            cfg->version = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "kind"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.kind");
+            if (str_eq_cstr(f->val->sval, "bin"))
+            {
+                cfg->kind = TNCC_KIND_BIN;
+            }
+            else if (str_eq_cstr(f->val->sval, "lib"))
+            {
+                cfg->kind = TNCC_KIND_LIB;
+            }
+            else if (str_eq_cstr(f->val->sval, "workspace"))
+            {
+                cfg->kind = TNCC_KIND_WORKSPACE;
+            }
+            else
+            {
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = "invalid 'package.kind' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected \"bin\", \"lib\", or "
+                                   "\"workspace\"",
+                };
+                diag_emit(&d);
+            }
+        }
+        else if (str_eq_cstr(f->key, "entry"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.entry");
+            cfg->entry = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "description"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.description");
+            cfg->description = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "license"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.license");
+            cfg->license = arena_push_str(arena, f->val->sval);
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "package",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "build");
+    static const char *const ALLOWED[] = {
+        "c_std", "out_dir", "cc", "links", "c_flags", "std_path",
+    };
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "c_std"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "build.c_std");
+            if (!str_eq_cstr(f->val->sval, "c23") &&
+                !str_eq_cstr(f->val->sval, "c11"))
+            {
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = "invalid 'build.c_std' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected \"c23\" or \"c11\"",
+                };
+                diag_emit(&d);
+            }
+            cfg->c_std = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "out_dir"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "build.out_dir");
+            cfg->out_dir = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "cc"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "build.cc");
+            cfg->cc = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "links"))
+        {
+            tncc_read_str_array(arena, f->val, "build.links", &cfg->links);
+        }
+        else if (str_eq_cstr(f->key, "c_flags"))
+        {
+            tncc_read_str_array(arena, f->val, "build.c_flags", &cfg->c_flags);
+        }
+        else if (str_eq_cstr(f->key, "std_path"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "build.std_path");
+            cfg->std_path = arena_push_str(arena, f->val->sval);
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "build",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+static void tncc_parse_fmt(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "fmt");
+    static const char *const ALLOWED[] = { "style", "ignore" };
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "style"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "fmt.style");
+            if (str_eq_cstr(f->val->sval, "modern"))
+            {
+                cfg->fmt_style     = FMT_MODERN;
+                cfg->has_fmt_style = true;
+            }
+            else if (str_eq_cstr(f->val->sval, "classic"))
+            {
+                cfg->fmt_style     = FMT_CLASSIC;
+                cfg->has_fmt_style = true;
+            }
+            else
+            {
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = "invalid 'fmt.style' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected \"modern\" or \"classic\"",
+                };
+                diag_emit(&d);
+            }
+        }
+        else if (str_eq_cstr(f->key, "ignore"))
+        {
+            tncc_read_str_array(arena, f->val, "fmt.ignore", &cfg->fmt_ignore);
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "fmt",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+static void tncc_parse_test(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "test");
+    static const char *const ALLOWED[] = { "dir" };
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "dir"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "test.dir");
+            cfg->test_dir = arena_push_str(arena, f->val->sval);
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "test",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+static void tncc_parse_deps(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "deps");
+    static const char *const ALLOWED[] = {
+        "path", "git", "tag", "branch", "rev", "workspace",
+    };
+
+    TnccDep  head = {};
+    TnccDep *cur  = &head;
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        tncc_expect_kind(f->val, TNCC_V_OBJ, "deps entry");
+        TnccDep *dep = arena_push(arena, TnccDep);
+        *dep         = (TnccDep){ .name = arena_push_str(arena, f->key) };
+
+        for (const TnccField *df = f->val->fields; df != nullptr; df = df->next)
+        {
+            if (str_eq_cstr(df->key, "path"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_STR, "deps.*.path");
+                dep->path = arena_push_str(arena, df->val->sval);
+            }
+            else if (str_eq_cstr(df->key, "git"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_STR, "deps.*.git");
+                dep->git = arena_push_str(arena, df->val->sval);
+            }
+            else if (str_eq_cstr(df->key, "tag"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_STR, "deps.*.tag");
+                dep->tag = arena_push_str(arena, df->val->sval);
+            }
+            else if (str_eq_cstr(df->key, "branch"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_STR, "deps.*.branch");
+                dep->branch = arena_push_str(arena, df->val->sval);
+            }
+            else if (str_eq_cstr(df->key, "rev"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_STR, "deps.*.rev");
+                dep->rev = arena_push_str(arena, df->val->sval);
+            }
+            else if (str_eq_cstr(df->key, "workspace"))
+            {
+                tncc_expect_kind(df->val, TNCC_V_BOOL, "deps.*.workspace");
+                dep->workspace = df->val->bval;
+            }
+            else
+            {
+                tncc_unknown_key(
+                    df,
+                    "deps",
+                    ALLOWED,
+                    sizeof(ALLOWED) / sizeof(ALLOWED[0])
+                );
+            }
+        }
+        cur = cur->next = dep;
+    }
+
+    cfg->deps = head.next;
+}
+
+static void
+tncc_parse_workspace(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "workspace");
+    static const char *const ALLOWED[] = { "members" };
+
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "members"))
+        {
+            tncc_read_str_array(
+                arena,
+                f->val,
+                "workspace.members",
+                &cfg->workspace_members
+            );
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "workspace",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+bool tncc_find_root(const char *start_dir, char *out_root, usize out_cap)
+{
+    char cur[PATH_MAX] = {};
+    if (start_dir == nullptr || start_dir[0] == '\0')
+    {
+        start_dir = ".";
+    }
+    if (realpath(start_dir, cur) == nullptr)
+    {
+        return false;
+    }
+
+    for (;;)
+    {
+        char cand[PATH_MAX] = {};
+        int  n = snprintf(cand, sizeof(cand), "%s/tinoc.tncc", cur);
+        if (n > 0 && (usize)n < sizeof(cand) && tncc_file_exists(cand))
+        {
+            (void)snprintf(out_root, out_cap, "%s", cur);
+            return true;
+        }
+
+        char *slash = strrchr(cur, '/');
+        if (slash == nullptr || slash == cur)
+        {
+            if (strcmp(cur, "/") != 0)
+            {
+                cur[0] = '/';
+                cur[1] = '\0';
+                continue;
+            }
+            return false;
+        }
+        *slash = '\0';
+    }
+}
+
+bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr)
+    {
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0)
+    {
+        (void)fclose(fp);
+        return false;
+    }
+    long fsz = ftell(fp);
+    if (fsz < 0)
+    {
+        (void)fclose(fp);
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0)
+    {
+        (void)fclose(fp);
+        return false;
+    }
+
+    usize sz  = (usize)fsz;
+    char *buf = arena_push_array(arena, char, sz + 1);
+    usize rd  = fread(buf, 1, sz, fp);
+    (void)fclose(fp);
+    if (rd != sz)
+    {
+        return false;
+    }
+    buf[sz] = '\0';
+
+    char        real_cfg[PATH_MAX] = {};
+    const char *canon_cfg =
+        realpath(path, real_cfg) != nullptr ? real_cfg : path;
+    Str cfg_path_str = arena_push_str(arena, str_from_cstr(canon_cfg));
+
+    char        root_buf[PATH_MAX] = {};
+    const char *slash              = strrchr(canon_cfg, '/');
+    if (slash == nullptr)
+    {
+        (void)snprintf(root_buf, sizeof(root_buf), ".");
+    }
+    else if (slash == canon_cfg)
+    {
+        (void)snprintf(root_buf, sizeof(root_buf), "/");
+    }
+    else
+    {
+        usize rlen = (usize)(slash - canon_cfg);
+        if (rlen >= sizeof(root_buf))
+        {
+            rlen = sizeof(root_buf) - 1;
+        }
+        memcpy(root_buf, canon_cfg, rlen);
+        root_buf[rlen] = '\0';
+    }
+
+    *out = (TinocConfig){
+        .root_dir    = arena_push_str(arena, str_from_cstr(root_buf)),
+        .config_path = cfg_path_str,
+        .version     = STR_LIT("0.1.0"),
+        .kind        = TNCC_KIND_BIN,
+        .c_std       = STR_LIT("c23"),
+        .out_dir     = STR_LIT("tinoc-out"),
+        .fmt_style   = FMT_MODERN,
+        .test_dir    = STR_LIT("tests"),
+    };
+
+    diag_set_source(arena_push_cstr(arena, cfg_path_str), buf);
+
+    TnccParser tp = {
+        .arena = arena,
+        .src   = buf,
+        .p     = buf,
+        .end   = buf + sz,
+    };
+
+    TnccVal *root = tncc_parse_val_depth(&tp, 0);
+    tncc_skip_ws_and_comments(&tp);
+    if (tp.p < tp.end)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "unexpected trailing tokens in tinoc.tncc",
+            .primary     = tncc_cur_span(&tp),
+            .primary_msg = "expected end of file",
+        };
+        diag_emit(&d);
+    }
+
+    tncc_expect_kind(root, TNCC_V_OBJ, "root");
+
+    static const char *const TOP_ALLOWED[] = {
+        "package", "build", "fmt", "test", "deps", "workspace",
+    };
+
+    for (const TnccField *f = root->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "package"))
+        {
+            tncc_parse_package(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "build"))
+        {
+            tncc_parse_build(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "fmt"))
+        {
+            tncc_parse_fmt(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "test"))
+        {
+            tncc_parse_test(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "deps"))
+        {
+            tncc_parse_deps(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "workspace"))
+        {
+            tncc_parse_workspace(arena, f->val, out);
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "",
+                TOP_ALLOWED,
+                sizeof(TOP_ALLOWED) / sizeof(TOP_ALLOWED[0])
+            );
+        }
+    }
+
+    if (out->name.len == 0 && out->kind != TNCC_KIND_WORKSPACE)
+    {
+        Diag d = {
+            .stage       = DIAG_BUILD,
+            .title       = "missing required 'package.name' in tinoc.tncc",
+            .primary     = root->span,
+            .primary_msg = "add `package: { name: \"my_app\", ... }`",
+        };
+        diag_emit(&d);
+    }
+
+    if (out->entry.len == 0)
+    {
+        out->entry = out->kind == TNCC_KIND_LIB ? STR_LIT("src/mod.tnc")
+                                                : STR_LIT("src/main.tnc");
+    }
+
+    return true;
+}
+
+bool tncc_discover_and_load(
+    Arena       *arena,
+    const char  *start_dir,
+    TinocConfig *out
+)
+{
+    char root_dir[PATH_MAX] = {};
+    if (!tncc_find_root(start_dir, root_dir, sizeof(root_dir)))
+    {
+        return false;
+    }
+    char cfg_path[PATH_MAX] = {};
+    int  n = snprintf(cfg_path, sizeof(cfg_path), "%s/tinoc.tncc", root_dir);
+    if (n <= 0 || (usize)n >= sizeof(cfg_path))
+    {
+        return false;
+    }
+    return tncc_load_file(arena, cfg_path, out);
+}

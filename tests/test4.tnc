@@ -17,10 +17,25 @@ proc main(): c_int {
     return 0;
 }
 
+struct Person($F, $S) {
+    name: $F;
+    age: $S;
+}
+
+enum Direction {
+    North,
+    East,
+    West,
+    South,
+}
+
 #test "Hi"
 proc run_test1(): void {
     TypeInfo(143);
     TypeInfo("Hero");
+    TypeInfo(Person(str, i32) {}
+    );
+    TypeInfo(Direction.East);
 }
 
 proc TypeInfo(t: $T): void {

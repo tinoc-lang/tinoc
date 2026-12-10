@@ -31,7 +31,7 @@ function Show-Help {
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Prefix <dir>${C_RESET}   install into custom directory"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoBuild${C_RESET}        skip build, install existing .\out\tinoc.exe"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoPath${C_RESET}         do not modify User PATH / TINOC_STD"
-    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Helix${C_RESET}          configure Helix editor for tinoc lsp"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Helix${C_RESET}          configure Helix for tinoc lsp, fmt & .tncc"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, syntax, and env vars"
     Write-Host "  ${C_DIM}╰─${C_RESET} ${C_YELLOW}.\install.ps1 -Help${C_RESET}           show this help"
     Write-Host ""
@@ -43,12 +43,51 @@ function Fail-Install([string]$Message) {
     exit 1
 }
 
+function Remove-HelixManagedBlock([string]$Path, [string]$Tag) {
+    if (-not (Test-Path $Path)) { return }
+    $Raw = Get-Content -Path $Path -Raw
+    if ([string]::IsNullOrEmpty($Raw)) { return }
+    $Pattern = "(?ms)\r?\n?# >>> $([regex]::Escape($Tag)) >>>.*?# <<< $([regex]::Escape($Tag)) <<<\r?\n?"
+    $Updated = [regex]::Replace($Raw, $Pattern, "`n")
+    Set-Content -Path $Path -Value $Updated.TrimEnd() -Encoding UTF8
+}
+
 function Configure-Helix {
-    $HxDir = Join-Path $env:APPDATA "helix"
-    $HxCfg = Join-Path $HxDir "languages.toml"
-    New-Item -ItemType Directory -Force -Path $HxDir | Out-Null
+    $HxDir   = Join-Path $env:APPDATA "helix"
+    $HxCfg   = Join-Path $HxDir "languages.toml"
+    $HxQDir  = Join-Path $HxDir "runtime\queries\tncc"
+    New-Item -ItemType Directory -Force -Path $HxDir, $HxQDir | Out-Null
+    foreach ($qf in @("highlights.scm", "indents.scm", "textobjects.scm")) {
+        $qp = Join-Path $HxQDir $qf
+        if (-not (Test-Path $qp)) {
+            Set-Content -Path $qp -Value "; inherits: json5" -Encoding UTF8
+        }
+    }
+
+    $TnccBlock = @"
+
+# >>> tinoc-tncc >>>
+[[language]]
+name = "tncc"
+scope = "source.tncc"
+file-types = ["tncc"]
+grammar = "json5"
+comment-token = "//"
+block-comment-tokens = { start = "/*", end = "*/" }
+indent = { tab-width = 4, unit = "    " }
+# <<< tinoc-tncc <<<
+"@
+
+    if ((Test-Path $HxCfg) -and (Select-String -Path $HxCfg -Pattern '# >>> tinoc-lsp >>>' -Quiet)) {
+        Remove-HelixManagedBlock -Path $HxCfg -Tag "tinoc-lsp"
+        Remove-HelixManagedBlock -Path $HxCfg -Tag "tinoc-tncc"
+    }
 
     if ((Test-Path $HxCfg) -and (Select-String -Path $HxCfg -Pattern '\[language-server\.tinoc-lsp\]' -Quiet)) {
+        if (-not (Select-String -Path $HxCfg -Pattern 'name\s*=\s*"tncc"' -Quiet)) {
+            Add-Content -Path $HxCfg -Value $TnccBlock -Encoding UTF8
+            return "added .tncc language ($HxCfg)"
+        }
         return "already configured ($HxCfg)"
     }
 
@@ -62,7 +101,10 @@ args = ["lsp"]
 # <<< tinoc-lsp <<<
 "@
         Add-Content -Path $HxCfg -Value $ServerOnly -Encoding UTF8
-        return "added server block ($HxCfg - add language-servers = [""tinoc-lsp""] to existing [[language]])"
+        if (-not (Select-String -Path $HxCfg -Pattern 'name\s*=\s*"tncc"' -Quiet)) {
+            Add-Content -Path $HxCfg -Value $TnccBlock -Encoding UTF8
+        }
+        return "added server & .tncc block ($HxCfg)"
     }
 
     $Block = @"
@@ -76,15 +118,26 @@ args = ["lsp"]
 name = "tinoc"
 scope = "source.tinoc"
 file-types = ["tnc"]
+roots = ["tinoc.tncc", ".tinoc", ".git"]
+comment-tokens = ["//", "///"]
+block-comment-tokens = { start = "/*", end = "*/" }
+indent = { tab-width = 4, unit = "    " }
+formatter = { command = "tinoc", args = ["fmt", "--stdin"] }
+auto-format = true
+language-servers = ["tinoc-lsp"]
+
+[[language]]
+name = "tncc"
+scope = "source.tncc"
+file-types = ["tncc"]
+grammar = "json5"
 comment-token = "//"
 block-comment-tokens = { start = "/*", end = "*/" }
 indent = { tab-width = 4, unit = "    " }
-auto-format = true
-language-servers = ["tinoc-lsp"]
 # <<< tinoc-lsp <<<
 "@
     Add-Content -Path $HxCfg -Value $Block -Encoding UTF8
-    return "configured ($HxCfg)"
+    return "configured tinoc + .tncc ($HxCfg)"
 }
 
 if ($Help) {

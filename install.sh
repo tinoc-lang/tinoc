@@ -38,7 +38,7 @@ print_help() {
     printf "  %s├─%s %s./install.sh --prefix <dir>%s  install into custom directory\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-build%s      skip build, install existing ./out/tinoc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-path%s       do not modify shell PATH config\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
-    printf "  %s├─%s %s./install.sh --helix%s         configure Helix editor for tinoc lsp\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --helix%s         configure Helix for tinoc lsp, fmt & .tncc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc, std, syntax, and PATH\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s╰─%s %s./install.sh --help%s          show this help\n\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %sdefault dir:%s %s\n" "$C_DIM" "$C_RESET" "$DEFAULT_HOME" >&2
@@ -160,13 +160,66 @@ cleanup_shell_env() {
     strip_rc_block "$HOME/.profile"
 }
 
+strip_helix_block() {
+    hx_file="$1"
+    tag="$2"
+    [ -f "$hx_file" ] || return 0
+    grep -q "# >>> ${tag} >>>" "$hx_file" 2> /dev/null || return 0
+    tmp_hx="${hx_file}.tinoc.tmp.$$"
+    awk -v s="# >>> ${tag} >>>" -v e="# <<< ${tag} <<<" '
+        $0 == s { skip = 1; next }
+        $0 == e { skip = 0; next }
+        !skip { print }
+    ' "$hx_file" > "$tmp_hx"
+    mv -f "$tmp_hx" "$hx_file"
+}
+
+write_helix_tncc_queries() {
+    hx_qdir="$1/runtime/queries/tncc"
+    mkdir -p "$hx_qdir"
+    for qf in highlights.scm indents.scm textobjects.scm; do
+        if [ ! -f "$hx_qdir/$qf" ]; then
+            printf '; inherits: json5\n' > "$hx_qdir/$qf"
+        fi
+    done
+}
+
+write_helix_tncc_block() {
+    hx_file="$1"
+    {
+        printf '\n# >>> tinoc-tncc >>>\n'
+        printf '[[language]]\n'
+        printf 'name = "tncc"\n'
+        printf 'scope = "source.tncc"\n'
+        printf 'file-types = ["tncc"]\n'
+        printf 'grammar = "json5"\n'
+        printf 'comment-token = "//"\n'
+        printf 'block-comment-tokens = { start = "/*", end = "*/" }\n'
+        printf 'indent = { tab-width = 4, unit = "    " }\n'
+        printf '# <<< tinoc-tncc <<<\n'
+    } >> "$hx_file"
+}
+
 configure_helix() {
     hx_dir="${XDG_CONFIG_HOME:-$HOME/.config}/helix"
     hx_cfg="$hx_dir/languages.toml"
     mkdir -p "$hx_dir"
+    write_helix_tncc_queries "$hx_dir"
 
+    # Refresh previously installer-managed block in place
+    if [ -f "$hx_cfg" ] && grep -q '# >>> tinoc-lsp >>>' "$hx_cfg" 2> /dev/null; then
+        strip_helix_block "$hx_cfg" "tinoc-lsp"
+        strip_helix_block "$hx_cfg" "tinoc-tncc"
+    fi
+
+    # Respect manual user-configured tinoc-lsp block, only add .tncc if missing
     if [ -f "$hx_cfg" ] && grep -q '\[language-server\.tinoc-lsp\]' "$hx_cfg" 2> /dev/null; then
-        HELIX_STATUS="already configured ($hx_cfg)"
+        if ! grep -q 'name[[:space:]]*=[[:space:]]*"tncc"' "$hx_cfg" 2> /dev/null; then
+            write_helix_tncc_block "$hx_cfg"
+            HELIX_STATUS="added .tncc language ($hx_cfg)"
+        else
+            HELIX_STATUS="already configured ($hx_cfg)"
+        fi
         return 0
     fi
 
@@ -178,7 +231,10 @@ configure_helix() {
             printf 'args = ["lsp"]\n'
             printf '# <<< tinoc-lsp <<<\n'
         } >> "$hx_cfg"
-        HELIX_STATUS="added server block ($hx_cfg — add language-servers = [\"tinoc-lsp\"] to existing [[language]])"
+        if ! grep -q 'name[[:space:]]*=[[:space:]]*"tncc"' "$hx_cfg" 2> /dev/null; then
+            write_helix_tncc_block "$hx_cfg"
+        fi
+        HELIX_STATUS="added server & .tncc block ($hx_cfg)"
         return 0
     fi
 
@@ -191,14 +247,24 @@ configure_helix() {
         printf 'name = "tinoc"\n'
         printf 'scope = "source.tinoc"\n'
         printf 'file-types = ["tnc"]\n'
+        printf 'roots = ["tinoc.tncc", ".tinoc", ".git"]\n'
+        printf 'comment-tokens = ["//", "///"]\n'
+        printf 'block-comment-tokens = { start = "/*", end = "*/" }\n'
+        printf 'indent = { tab-width = 4, unit = "    " }\n'
+        printf 'formatter = { command = "tinoc", args = ["fmt", "--stdin"] }\n'
+        printf 'auto-format = true\n'
+        printf 'language-servers = ["tinoc-lsp"]\n\n'
+        printf '[[language]]\n'
+        printf 'name = "tncc"\n'
+        printf 'scope = "source.tncc"\n'
+        printf 'file-types = ["tncc"]\n'
+        printf 'grammar = "json5"\n'
         printf 'comment-token = "//"\n'
         printf 'block-comment-tokens = { start = "/*", end = "*/" }\n'
         printf 'indent = { tab-width = 4, unit = "    " }\n'
-        printf 'auto-format = true\n'
-        printf 'language-servers = ["tinoc-lsp"]\n'
         printf '# <<< tinoc-lsp <<<\n'
     } >> "$hx_cfg"
-    HELIX_STATUS="configured ($hx_cfg)"
+    HELIX_STATUS="configured tinoc + .tncc ($hx_cfg)"
 }
 
 # === uninstall ===

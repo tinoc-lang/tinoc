@@ -11,6 +11,7 @@
 #include "sema.h"
 #include "str.h"
 #include "term.h"
+#include "tncc.h"
 #include "vec.h"
 #endif
 
@@ -33,7 +34,7 @@
 #define PATH_MAX 4096
 #endif
 
-#define TINOC_VERSION "0.2.0-p1"
+#define TINOC_VERSION "0.3.0-p1"
 
 // === timing & hashing ===
 
@@ -352,8 +353,14 @@ static void print_help(void)
         "  %s├─%s %stinoc check%s   [file.tnc]              lex, parse, and "
         "type-check only\n"
         "  %s├─%s %stinoc emit%s    [file.tnc] [-o out.c]   emit C23 source\n"
-        "  %s├─%s %stinoc clean%s                           remove .tinoc/ "
-        "cache\n"
+        "  %s├─%s %stinoc fmt%s     [paths...] [--check]    format Tinoc "
+        "source\n"
+        "  %s├─%s %stinoc init%s    [--bin|--lib]           create tinoc.tncc "
+        "here\n"
+        "  %s├─%s %stinoc new%s     <name> [--bin|--lib]    create new Tinoc "
+        "project\n"
+        "  %s├─%s %stinoc clean%s   [--all]                 remove build "
+        "outputs\n"
         "  %s╰─%s %stinoc -e%s      \"<code>\"                emit inline "
         "snippet\n\n"
         "  %s╭─[%s %sflags%s %s]%s\n"
@@ -383,6 +390,18 @@ static void print_help(void)
         t.bold,
         t.reset,
         t.dim,
+        t.reset,
+        t.dim,
+        t.reset,
+        t.bold,
+        t.reset,
+        t.dim,
+        t.reset,
+        t.bold,
+        t.reset,
+        t.dim,
+        t.reset,
+        t.bold,
         t.reset,
         t.dim,
         t.reset,
@@ -468,6 +487,11 @@ static const char *resolve_input_path(const BuildPlan *plan)
     if (plan->input_path != nullptr)
     {
         return plan->input_path;
+    }
+    if (plan->has_config && plan->project_entry != nullptr &&
+        file_exists(plan->project_entry))
+    {
+        return plan->project_entry;
     }
     if (file_exists("src/main.tnc"))
     {
@@ -571,6 +595,16 @@ static BuildPlan parse_cli(int argc, char **argv)
     else if (strcmp(argv[1], "lsp") == 0)
     {
         plan.cmd = CMD_LSP;
+        idx      = 2;
+    }
+    else if (strcmp(argv[1], "init") == 0)
+    {
+        plan.cmd = CMD_INIT;
+        idx      = 2;
+    }
+    else if (strcmp(argv[1], "new") == 0)
+    {
+        plan.cmd = CMD_NEW;
         idx      = 2;
     }
     else if (strcmp(argv[1], "clean") == 0)
@@ -729,14 +763,50 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.fmt_stdin = true;
             continue;
         }
+        if (strcmp(arg, "--bin") == 0)
+        {
+            plan.init_lib = false;
+            continue;
+        }
+        if (strcmp(arg, "--lib") == 0)
+        {
+            plan.init_lib = true;
+            continue;
+        }
+        if (strcmp(arg, "--force") == 0)
+        {
+            plan.init_force = true;
+            continue;
+        }
+        if (strcmp(arg, "--name") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected project name after '--name'");
+            }
+            plan.init_name = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--c11") == 0)
+        {
+            plan.c_std = "c11";
+            continue;
+        }
+        if (strcmp(arg, "--c23") == 0)
+        {
+            plan.c_std = "c23";
+            continue;
+        }
         if (strcmp(arg, "--modern") == 0)
         {
-            plan.fmt_style = FMT_MODERN;
+            plan.fmt_style     = FMT_MODERN;
+            plan.fmt_style_set = true;
             continue;
         }
         if (strcmp(arg, "--classic") == 0)
         {
-            plan.fmt_style = FMT_CLASSIC;
+            plan.fmt_style     = FMT_CLASSIC;
+            plan.fmt_style_set = true;
             continue;
         }
         if (strncmp(arg, "--style=", 8) == 0 || strcmp(arg, "--style") == 0)
@@ -2013,12 +2083,25 @@ static const char *build_native_binary(
         if (plan->cmd == CMD_RUN)
         {
             sb_append_cstr(&ob, ".tinoc/bin/");
+            sb_append_str(&ob, stem);
+        }
+        else if (plan->has_config && plan->input_path == nullptr &&
+                 plan->project_out_dir != nullptr &&
+                 plan->project_name != nullptr)
+        {
+            sb_append_fmt(
+                &ob,
+                "%s/%s/%s",
+                plan->project_out_dir,
+                profile_name(plan->profile),
+                plan->project_name
+            );
         }
         else
         {
             sb_append_cstr(&ob, "./");
+            sb_append_str(&ob, stem);
         }
-        sb_append_str(&ob, stem);
         out_path = sb_to_cstr(&ob, arena);
     }
 
@@ -2106,9 +2189,11 @@ static const char *build_native_binary(
     write_file_bytes(gen_c_path, c_src.ptr, c_src.len);
     ensure_parent_dir(out_path);
 
-    usize  extra_libs = link_libs != nullptr ? link_libs->len : 0;
-    char **cc_argv    = arena_push_array(arena, char *, 24 + extra_libs);
-    usize  ac         = 0;
+    usize  extra_libs  = link_libs != nullptr ? link_libs->len : 0;
+    usize  extra_flags = plan->config_c_flags.len;
+    char **cc_argv =
+        arena_push_array(arena, char *, 24 + extra_libs + extra_flags);
+    usize ac = 0;
 
     cc_argv[ac++] = arena_strdup_mut(arena, cc);
     if (is_tcc_compiler(cc))
@@ -2125,7 +2210,11 @@ static const char *build_native_binary(
     }
     else
     {
-        cc_argv[ac++] = arena_strdup_mut(arena, "-std=c11");
+        const char *std_flag =
+            (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
+                ? "-std=c23"
+                : "-std=c11";
+        cc_argv[ac++] = arena_strdup_mut(arena, std_flag);
         cc_argv[ac++] = arena_strdup_mut(arena, "-Wall");
         cc_argv[ac++] = arena_strdup_mut(arena, "-Wextra");
         cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
@@ -2156,6 +2245,14 @@ static const char *build_native_binary(
     StrBuilder ib = sb_init(arena);
     sb_append_fmt(&ib, "-I%s", input_dir);
     cc_argv[ac++] = sb_to_cstr(&ib, arena);
+
+    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    {
+        cc_argv[ac++] = arena_strdup_mut(
+            arena,
+            arena_push_cstr(arena, plan->config_c_flags.items[i])
+        );
+    }
 
     cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
 
@@ -2417,12 +2514,26 @@ static bool has_tnc_ext(const char *name)
     return len > 4 && strcmp(name + len - 4, ".tnc") == 0;
 }
 
-static bool should_skip_fmt_dir(const char *name)
+static bool should_skip_fmt_dir(const char *name, const BuildPlan *plan)
 {
-    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-           strcmp(name, ".git") == 0 || strcmp(name, ".tinoc") == 0 ||
-           strcmp(name, ".cache") == 0 || strcmp(name, "out") == 0 ||
-           strcmp(name, "node_modules") == 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+        strcmp(name, ".git") == 0 || strcmp(name, ".tinoc") == 0 ||
+        strcmp(name, "tinoc-out") == 0 || strcmp(name, ".cache") == 0 ||
+        strcmp(name, "out") == 0 || strcmp(name, "node_modules") == 0)
+    {
+        return true;
+    }
+    if (plan != nullptr)
+    {
+        for (usize i = 0; i < plan->config_fmt_ignore.len; i++)
+        {
+            if (str_eq_cstr(plan->config_fmt_ignore.items[i], name))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void
@@ -2509,7 +2620,7 @@ format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
     struct dirent *ent = nullptr;
     while ((ent = readdir(dir)) != nullptr)
     {
-        if (should_skip_fmt_dir(ent->d_name))
+        if (should_skip_fmt_dir(ent->d_name, plan))
         {
             continue;
         }
@@ -2644,6 +2755,9 @@ void tinoc_check_buffer(
     (void)run_frontend(arena, plan, path, source, false, nullptr, &times);
 }
 
+static void
+merge_config_links(Arena *arena, const BuildPlan *plan, StrVec *out);
+
 static int run_single_test_file(
     const BuildPlan *plan,
     const char      *file_path,
@@ -2678,6 +2792,7 @@ static int run_single_test_file(
         &link_libs,
         &times
     );
+    merge_config_links(&arena, plan, &link_libs);
 
     if (skip_if_no_tests && test_count == 0)
     {
@@ -2783,7 +2898,7 @@ collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
     struct dirent *ent = nullptr;
     while ((ent = readdir(dir)) != nullptr)
     {
-        if (should_skip_fmt_dir(ent->d_name))
+        if (should_skip_fmt_dir(ent->d_name, nullptr))
         {
             continue;
         }
@@ -2812,10 +2927,21 @@ static int run_test_command(const BuildPlan *plan)
     const char *target = plan->input_path;
     if (target == nullptr)
     {
-        if (dir_exists("tests"))
+        if (plan->has_config && plan->project_test_dir != nullptr &&
+            dir_exists(plan->project_test_dir))
+        {
+            target = plan->project_test_dir;
+        }
+        else if (plan->has_config && plan->project_entry != nullptr &&
+                 file_exists(plan->project_entry))
+        {
+            target = plan->project_entry;
+        }
+        else if (dir_exists("tests"))
         {
             target = "tests";
         }
+
         else if (file_exists("src/main.tnc"))
         {
             target = "src/main.tnc";
@@ -2888,6 +3014,294 @@ static int run_test_command(const BuildPlan *plan)
     return suites_failed > 0 ? 1 : 0;
 }
 
+// === project init / new & tinoc.tncc integration ===
+
+static const char *join_root_rel(Arena *arena, Str root, Str rel)
+{
+    if (rel.len == 0)
+    {
+        return nullptr;
+    }
+    if (rel.ptr[0] == '/')
+    {
+        return arena_push_cstr(arena, rel);
+    }
+    StrBuilder sb = sb_init(arena);
+    sb_append_str(&sb, root);
+    sb_append_char(&sb, '/');
+    sb_append_str(&sb, rel);
+    return sb_to_cstr(&sb, arena);
+}
+
+static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
+{
+    if (plan->eval_code != nullptr || plan->cmd == CMD_HELP ||
+        plan->cmd == CMD_VERSION || plan->cmd == CMD_INIT ||
+        plan->cmd == CMD_NEW)
+    {
+        return;
+    }
+
+    TinocConfig cfg = {};
+    if (!tncc_discover_and_load(cfg_arena, ".", &cfg))
+    {
+        return;
+    }
+
+    plan->has_config      = true;
+    plan->project_name    = arena_push_cstr(cfg_arena, cfg.name);
+    plan->project_entry   = join_root_rel(cfg_arena, cfg.root_dir, cfg.entry);
+    plan->project_out_dir = join_root_rel(cfg_arena, cfg.root_dir, cfg.out_dir);
+    plan->project_test_dir =
+        join_root_rel(cfg_arena, cfg.root_dir, cfg.test_dir);
+
+    if (plan->workspace_root == nullptr)
+    {
+        plan->workspace_root = arena_push_cstr(cfg_arena, cfg.root_dir);
+    }
+    if (plan->cc == nullptr && cfg.cc.len > 0)
+    {
+        plan->cc = arena_push_cstr(cfg_arena, cfg.cc);
+    }
+    if (plan->std_path == nullptr && cfg.std_path.len > 0)
+    {
+        plan->std_path = join_root_rel(cfg_arena, cfg.root_dir, cfg.std_path);
+    }
+    if (plan->c_std == nullptr && cfg.c_std.len > 0)
+    {
+        plan->c_std = arena_push_cstr(cfg_arena, cfg.c_std);
+    }
+    if (!plan->fmt_style_set && cfg.has_fmt_style)
+    {
+        plan->fmt_style = cfg.fmt_style;
+    }
+    plan->config_links      = cfg.links;
+    plan->config_c_flags    = cfg.c_flags;
+    plan->config_fmt_ignore = cfg.fmt_ignore;
+}
+
+static void merge_config_links(Arena *arena, const BuildPlan *plan, StrVec *out)
+{
+    for (usize i = 0; i < plan->config_links.len; i++)
+    {
+        Str  lib = plan->config_links.items[i];
+        bool dup = false;
+        for (usize j = 0; j < out->len; j++)
+        {
+            if (str_eq(out->items[j], lib))
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup)
+        {
+            vec_push(out, arena, arena_push_str(arena, lib));
+        }
+    }
+}
+
+static int scaffold_project(
+    const char *dir_path,
+    const char *proj_name,
+    bool        is_lib,
+    bool        force,
+    bool        quiet
+)
+{
+    char cfg_path[PATH_MAX] = {};
+    (void)snprintf(cfg_path, sizeof(cfg_path), "%s/tinoc.tncc", dir_path);
+    if (!force && file_exists(cfg_path))
+    {
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "project already initialized ('tinoc.tncc' exists)",
+            .help  = "pass '--force' to overwrite 'tinoc.tncc'",
+        };
+        diag_emit(&d);
+    }
+
+    if (!mkdir_p(dir_path))
+    {
+        diag_fatal(DIAG_BUILD, "failed to create directory '%s'", dir_path);
+    }
+
+    Arena      arena = arena_create(kb(64));
+    StrBuilder cfg   = sb_init(&arena);
+    sb_append_fmt(
+        &cfg,
+        "{\n"
+        "    package: {\n"
+        "        name: \"%s\",\n"
+        "        version: \"0.1.0\",\n"
+        "        kind: \"%s\",\n"
+        "        entry: \"%s\",\n"
+        "    },\n"
+        "\n"
+        "    build: {\n"
+        "        c_std: \"c23\",\n"
+        "        out_dir: \"tinoc-out\",\n"
+        "        links: [],\n"
+        "        c_flags: [],\n"
+        "    },\n"
+        "\n"
+        "    fmt: {\n"
+        "        style: \"modern\",\n"
+        "        ignore: [\"tinoc-out\", \".tinoc\"],\n"
+        "    },\n"
+        "\n"
+        "    test: {\n"
+        "        dir: \"tests\",\n"
+        "    },\n"
+        "\n"
+        "    deps: {},\n"
+        "}\n",
+        proj_name,
+        is_lib ? "lib" : "bin",
+        is_lib ? "src/mod.tnc" : "src/main.tnc"
+    );
+    Str cfg_s = sb_as_str(&cfg);
+    write_file_bytes(cfg_path, cfg_s.ptr, cfg_s.len);
+
+    char gi_path[PATH_MAX] = {};
+    (void)snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", dir_path);
+    if (force || !file_exists(gi_path))
+    {
+        const char *gi = ".tinoc/\ntinoc-out/\n*.o\n";
+        write_file_bytes(gi_path, gi, strlen(gi));
+    }
+
+    char src_path[PATH_MAX] = {};
+    (void)snprintf(
+        src_path,
+        sizeof(src_path),
+        "%s/%s",
+        dir_path,
+        is_lib ? "src/mod.tnc" : "src/main.tnc"
+    );
+    if (force || !file_exists(src_path))
+    {
+        const char *src_text = is_lib ? "/// Adds two integers.\n"
+                                        "pub proc add(a: i32, b: i32): i32 {\n"
+                                        "    return a + b;\n"
+                                        "}\n"
+                                        "\n"
+                                        "#test \"add works\"\n"
+                                        "proc test_add(): void {\n"
+                                        "    @assert_eq(add(2, 3), 5);\n"
+                                        "}\n"
+                                      : "proc greet(x: i32): i32 {\n"
+                                        "    return x;\n"
+                                        "}\n"
+                                        "\n"
+                                        "#test \"smoke\"\n"
+                                        "proc test_smoke(): void {\n"
+                                        "    @assert_eq(greet(0), 0);\n"
+                                        "}\n"
+                                        "\n"
+                                        "proc main(): c_int {\n"
+                                        "    return greet(0);\n"
+                                        "}\n";
+        write_file_bytes(src_path, src_text, strlen(src_text));
+    }
+
+    arena_destroy(&arena);
+
+    if (!quiet)
+    {
+        UiTheme t = ui_theme();
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[%s]%s%s: %s (%s)%s\n"
+            "  %s├─%s tinoc.tncc\n"
+            "  %s├─%s .gitignore\n"
+            "  %s╰─%s %s\n",
+            t.bold,
+            t.cyan,
+            is_lib ? "LIB" : "BIN",
+            t.reset,
+            t.bold,
+            proj_name,
+            dir_path,
+            t.reset,
+            t.dim,
+            t.reset,
+            t.dim,
+            t.reset,
+            t.dim,
+            t.reset,
+            is_lib ? "src/mod.tnc" : "src/main.tnc"
+        );
+    }
+    return 0;
+}
+
+static int run_init_or_new_command(const BuildPlan *plan)
+{
+    if (plan->cmd == CMD_NEW)
+    {
+        if (plan->input_path == nullptr || plan->input_path[0] == '\0')
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "missing project name for 'tinoc new'",
+                .help  = "usage: tinoc new <name> [--bin|--lib]",
+            };
+            diag_emit(&d);
+        }
+        if (dir_exists(plan->input_path) && !plan->init_force)
+        {
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "directory '%s' already exists",
+                plan->input_path
+            );
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = title_buf,
+                .help  = "choose another name or run 'tinoc init' inside it",
+            };
+            diag_emit(&d);
+        }
+        const char *slash = strrchr(plan->input_path, '/');
+        const char *name =
+            plan->init_name != nullptr
+                ? plan->init_name
+                : (slash != nullptr ? slash + 1 : plan->input_path);
+        return scaffold_project(
+            plan->input_path,
+            name,
+            plan->init_lib,
+            plan->init_force,
+            plan->quiet
+        );
+    }
+
+    char        cwd[PATH_MAX] = {};
+    const char *name          = plan->init_name;
+    if (name == nullptr)
+    {
+        if (getcwd(cwd, sizeof(cwd)) != nullptr)
+        {
+            const char *slash = strrchr(cwd, '/');
+            name = (slash != nullptr && slash[1] != '\0') ? slash + 1 : "app";
+        }
+        else
+        {
+            name = "app";
+        }
+    }
+    return scaffold_project(
+        ".",
+        name,
+        plan->init_lib,
+        plan->init_force,
+        plan->quiet
+    );
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -2906,25 +3320,50 @@ int tinoc_cli_main(int argc, char **argv)
         return 0;
     }
 
+    if (plan.cmd == CMD_INIT || plan.cmd == CMD_NEW)
+    {
+        return run_init_or_new_command(&plan);
+    }
+
+    Arena cfg_arena = arena_create(kb(128));
+    apply_project_config(&cfg_arena, &plan);
+
     if (plan.cmd == CMD_CLEAN)
     {
-        double t0          = now_ms();
-        bool   is_home_dir = is_global_tinoc_home(".tinoc");
-        bool   ok          = true;
-        if (is_home_dir)
+        double      t0          = now_ms();
+        bool        is_home_dir = is_global_tinoc_home(".tinoc");
+        bool        ok          = true;
+        const char *label       = ".tinoc/";
+
+        if (plan.has_config && plan.project_out_dir != nullptr)
+        {
+            ok    = remove_tree(plan.project_out_dir);
+            label = plan.project_out_dir;
+            if (plan.test_all)
+            {
+                ok    = ok && (is_home_dir ? (remove_tree(".tinoc/gen") &&
+                                           remove_tree(".tinoc/cache"))
+                                           : remove_tree(".tinoc"));
+                label = "tinoc-out/ + .tinoc/";
+            }
+        }
+        else if (is_home_dir)
         {
             // Preserve toolchain install (~/.tinoc/bin and ~/.tinoc/std)
-            ok = remove_tree(".tinoc/gen") && remove_tree(".tinoc/cache");
+            ok    = remove_tree(".tinoc/gen") && remove_tree(".tinoc/cache");
+            label = ".tinoc/{gen,cache}";
         }
         else
         {
             ok = remove_tree(".tinoc");
         }
+
         double  ms = now_ms() - t0;
         UiTheme t  = ui_theme();
         if (!ok)
         {
-            diag_fatal(DIAG_BUILD, "failed to remove '.tinoc' cache directory");
+            arena_destroy(&cfg_arena);
+            diag_fatal(DIAG_BUILD, "failed to remove build/cache directory");
         }
         if (!plan.quiet)
         {
@@ -2936,7 +3375,7 @@ int tinoc_cli_main(int argc, char **argv)
                 t.cyan,
                 t.reset,
                 t.bold,
-                is_home_dir ? ".tinoc/{gen,cache}" : ".tinoc/",
+                label,
                 t.reset,
                 t.dim,
                 t.reset,
@@ -2947,22 +3386,29 @@ int tinoc_cli_main(int argc, char **argv)
                 is_home_dir ? "  (preserved ~/.tinoc toolchain)" : ""
             );
         }
+        arena_destroy(&cfg_arena);
         return 0;
     }
 
     if (plan.cmd == CMD_FMT)
     {
-        return run_fmt_command(&plan);
+        int rc = run_fmt_command(&plan);
+        arena_destroy(&cfg_arena);
+        return rc;
     }
 
     if (plan.cmd == CMD_LSP)
     {
-        return tinoc_lsp_main(&plan);
+        int rc = tinoc_lsp_main(&plan);
+        arena_destroy(&cfg_arena);
+        return rc;
     }
 
     if (plan.cmd == CMD_TEST)
     {
-        return run_test_command(&plan);
+        int rc = run_test_command(&plan);
+        arena_destroy(&cfg_arena);
+        return rc;
     }
 
     Arena       arena      = arena_create(mb(128));
@@ -2993,6 +3439,7 @@ int tinoc_cli_main(int argc, char **argv)
         )run_frontend(&arena, &plan, diag_file, source, false, nullptr, &times);
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);
+        arena_destroy(&cfg_arena);
         return 0;
     }
 
@@ -3005,6 +3452,7 @@ int tinoc_cli_main(int argc, char **argv)
         &link_libs,
         &times
     );
+    merge_config_links(&arena, &plan, &link_libs);
 
     if (plan.cmd == CMD_EMIT)
     {
@@ -3017,6 +3465,7 @@ int tinoc_cli_main(int argc, char **argv)
             (void)fwrite(c_src.ptr, 1, c_src.len, stdout);
         }
         arena_destroy(&arena);
+        arena_destroy(&cfg_arena);
         return 0;
     }
 
@@ -3046,6 +3495,7 @@ int tinoc_cli_main(int argc, char **argv)
             ))
         {
             arena_destroy(&arena);
+            arena_destroy(&cfg_arena);
             return jit_exit;
         }
     }
@@ -3064,6 +3514,7 @@ int tinoc_cli_main(int argc, char **argv)
     {
         print_build_report("BUILD", input_path, bin_path, &plan, &times);
         arena_destroy(&arena);
+        arena_destroy(&cfg_arena);
         return 0;
     }
 
@@ -3085,6 +3536,7 @@ int tinoc_cli_main(int argc, char **argv)
     int  exit_code = 0;
     bool ran       = run_process(run_argv, &exit_code);
     arena_destroy(&arena);
+    arena_destroy(&cfg_arena);
 
     if (!ran)
     {

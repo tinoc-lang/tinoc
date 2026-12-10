@@ -6,6 +6,7 @@
 #include "lsp.h"
 #include "sema.h"
 #include "str.h"
+#include "tncc.h"
 #endif
 
 #include <ctype.h>
@@ -7013,6 +7014,24 @@ static bool lsp_dispatch_message(
                     plan->workspace_root                = state->workspace_root;
                 }
             }
+        }
+
+        if (plan->workspace_root != nullptr && plan->workspace_root[0] != '\0')
+        {
+            Arena       cfg_a = arena_create(kb(64));
+            TinocConfig cfg   = {};
+            jmp_buf     env;
+            diag_trap_begin(&env, nullptr);
+            if (setjmp(env) == 0 &&
+                tncc_discover_and_load(&cfg_a, plan->workspace_root, &cfg))
+            {
+                if (!plan->fmt_style_set && cfg.has_fmt_style)
+                {
+                    plan->fmt_style = cfg.fmt_style;
+                }
+            }
+            diag_trap_end();
+            arena_destroy(&cfg_a);
         }
 
         StrBuilder sb = sb_init(req_arena);

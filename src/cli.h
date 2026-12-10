@@ -2,6 +2,7 @@
 
 #include "fmt.h"
 #include "types.h"
+#include "vec.h"
 
 typedef enum
 {
@@ -13,7 +14,9 @@ typedef enum
     CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
                   // [--stdin]
     CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
-    CMD_CLEAN,    // tinoc clean
+    CMD_INIT,     // tinoc init [--bin|--lib] [--name <name>] [--force]
+    CMD_NEW,      // tinoc new <name> [--bin|--lib]
+    CMD_CLEAN,    // tinoc clean [--all]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -40,10 +43,23 @@ typedef struct
     bool        verbose;   // Print exact backend command & stage timings
     bool        quiet;     // Suppress non-error status output
     FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
-    bool        fmt_check; // Exit non-zero if any file needs formatting
+    bool        fmt_style_set; // true if style was explicitly passed on CLI
+    bool        fmt_check;     // Exit non-zero if any file needs formatting
     bool        fmt_stdin; // Read from stdin, write formatted source to stdout
     const char *test_filter; // Optional substring filter for `tinoc test`
-    bool        test_all;    // Include `#test` procs from imported modules
+    bool test_all; // Include `#test` procs from imported modules / clean --all
+    bool init_lib; // `tinoc init/new --lib`
+    bool init_force;        // `tinoc init --force`
+    const char *init_name;  // `tinoc init --name <name>`
+    const char *c_std;      // "c23" | "c11" (nullptr = default c11)
+    bool        has_config; // true if loaded from `tinoc.tncc`
+    const char *project_name;
+    const char *project_entry;
+    const char *project_out_dir;
+    const char *project_test_dir;
+    StrVec      config_links;
+    StrVec      config_c_flags;
+    StrVec      config_fmt_ignore;
     const char *fmt_paths[256];
     usize       fmt_path_count;
     int         run_argc; // Arguments after `--` for `tinoc run`

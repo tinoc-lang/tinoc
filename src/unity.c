@@ -20,6 +20,7 @@
 #include "lsp.h"
 #include "parser.h"
 #include "sema.h"
+#include "tncc.h"
 
 // === compiler modules ===
 
@@ -32,4 +33,5 @@
 #include "main.c"    // NOLINT(bugprone-suspicious-include)
 #include "parser.c"  // NOLINT(bugprone-suspicious-include)
 #include "sema.c"    // NOLINT(bugprone-suspicious-include)
+#include "tncc.c"    // NOLINT(bugprone-suspicious-include)
 #include "type.c"    // NOLINT(bugprone-suspicious-include)
