@@ -1,6 +1,7 @@
 #pragma once
 
 #include "fmt.h"
+#include "tncc.h"
 #include "types.h"
 #include "vec.h"
 
@@ -16,6 +17,7 @@ typedef enum
     CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
     CMD_INIT,     // tinoc init [--bin|--lib] [--name <name>] [--force]
     CMD_NEW,      // tinoc new <name> [--bin|--lib]
+    CMD_PKG,      // tinoc pkg <add|remove|list> ...
     CMD_CLEAN,    // tinoc clean [--all]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
@@ -27,6 +29,14 @@ typedef enum
     PROF_RELEASE,   // -O2 -DNDEBUG
     PROF_FAST,      // -O3 -DNDEBUG
 } BuildProfile;
+
+typedef enum
+{
+    PKG_CMD_NONE = 0,
+    PKG_CMD_LIST,
+    PKG_CMD_ADD,
+    PKG_CMD_REMOVE,
+} PkgSubcmd;
 
 typedef struct
 {
@@ -49,21 +59,28 @@ typedef struct
     const char *test_filter; // Optional substring filter for `tinoc test`
     bool test_all; // Include `#test` procs from imported modules / clean --all
     bool init_lib; // `tinoc init/new --lib`
-    bool init_force;        // `tinoc init --force`
-    const char *init_name;  // `tinoc init --name <name>`
-    const char *c_std;      // "c23" | "c11" (nullptr = default c11)
-    bool        has_config; // true if loaded from `tinoc.tncc`
-    const char *project_name;
-    const char *project_entry;
-    const char *project_out_dir;
-    const char *project_test_dir;
-    StrVec      config_links;
-    StrVec      config_c_flags;
-    StrVec      config_fmt_ignore;
-    const char *fmt_paths[256];
-    usize       fmt_path_count;
-    int         run_argc; // Arguments after `--` for `tinoc run`
-    char      **run_argv;
+    bool init_force;           // `tinoc init --force`
+    const char    *init_name;  // `tinoc init --name <name>`
+    const char    *c_std;      // "c23" | "c11" (nullptr = default c11)
+    bool           has_config; // true if loaded from `tinoc.tncc`
+    const char    *project_name;
+    const char    *project_entry;
+    const char    *project_root;
+    const char    *project_config_path;
+    const char    *project_out_dir;
+    const char    *project_test_dir;
+    const TnccDep *config_deps;
+    StrVec         config_links;
+    StrVec         config_c_flags;
+    StrVec         config_fmt_ignore;
+    PkgSubcmd      pkg_subcmd;
+    const char    *pkg_name;
+    const char    *pkg_path;
+    bool           pkg_workspace;
+    const char    *fmt_paths[256];
+    usize          fmt_path_count;
+    int            run_argc; // Arguments after `--` for `tinoc run`
+    char         **run_argv;
 } BuildPlan;
 
 typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);

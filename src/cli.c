@@ -405,6 +405,13 @@ static void print_help(void)
         t,
         false,
         t.bold,
+        "pkg <subcmd>",
+        "manage dependencies (add | remove | list)"
+    );
+    help_row(
+        t,
+        false,
+        t.bold,
         "build [file]",
         "compile project or file to native binary"
     );
@@ -717,6 +724,43 @@ static BuildPlan parse_cli(int argc, char **argv)
         plan.cmd = CMD_NEW;
         idx      = 2;
     }
+    else if (strcmp(argv[1], "pkg") == 0)
+    {
+        plan.cmd = CMD_PKG;
+        idx      = 2;
+        if (argc >= 3 && argv[2][0] != '-')
+        {
+            if (strcmp(argv[2], "list") == 0 || strcmp(argv[2], "ls") == 0)
+            {
+                plan.pkg_subcmd = PKG_CMD_LIST;
+                idx             = 3;
+            }
+            else if (strcmp(argv[2], "add") == 0)
+            {
+                plan.pkg_subcmd = PKG_CMD_ADD;
+                idx             = 3;
+            }
+            else if (strcmp(argv[2], "remove") == 0 ||
+                     strcmp(argv[2], "rm") == 0)
+            {
+                plan.pkg_subcmd = PKG_CMD_REMOVE;
+                idx             = 3;
+            }
+            else
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "unknown pkg subcommand '%s' (expected 'add', 'remove', or "
+                    "'list')",
+                    argv[2]
+                );
+            }
+        }
+        else
+        {
+            plan.pkg_subcmd = PKG_CMD_LIST;
+        }
+    }
     else if (strcmp(argv[1], "clean") == 0)
     {
         plan.cmd = CMD_CLEAN;
@@ -897,6 +941,24 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.init_name = argv[++i];
             continue;
         }
+        if (strcmp(arg, "--path") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected directory path after '--path'"
+                );
+            }
+            plan.pkg_path = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--workspace") == 0)
+        {
+            plan.pkg_workspace = true;
+            continue;
+        }
+
         if (strcmp(arg, "--c11") == 0)
         {
             plan.c_std = "c11";
@@ -970,6 +1032,19 @@ static BuildPlan parse_cli(int argc, char **argv)
             diag_emit(&d);
         }
 
+        if (plan.cmd == CMD_PKG)
+        {
+            if (plan.pkg_name == nullptr)
+            {
+                plan.pkg_name = arg;
+                continue;
+            }
+            diag_fatal(
+                DIAG_BUILD,
+                "unexpected extra argument '%s' for 'tinoc pkg'",
+                arg
+            );
+        }
         if (plan.cmd == CMD_FMT)
         {
             if (plan.fmt_path_count < 256)
@@ -1297,10 +1372,87 @@ static bool try_module_file_candidates(
     return false;
 }
 
+static bool try_dep_root_resolution(
+    Arena         *arena,
+    const char    *config_root,
+    const TnccDep *dep,
+    char          *out_dir,
+    usize          out_cap
+)
+{
+    if (dep->path.len > 0)
+    {
+        if (dep->path.ptr[0] == '/')
+        {
+            (void)snprintf(out_dir, out_cap, STR_FMT, STR_ARG(dep->path));
+        }
+        else
+        {
+            (void)snprintf(
+                out_dir,
+                out_cap,
+                "%s/" STR_FMT,
+                config_root != nullptr ? config_root : ".",
+                STR_ARG(dep->path)
+            );
+        }
+        return true;
+    }
+
+    if (dep->git.len > 0)
+    {
+        (void)snprintf(
+            out_dir,
+            out_cap,
+            "%s/.tinoc/pkgs/" STR_FMT,
+            config_root != nullptr ? config_root : ".",
+            STR_ARG(dep->name)
+        );
+        return dir_exists(out_dir);
+    }
+
+    if (dep->workspace && config_root != nullptr)
+    {
+        // Walk up from parent of config_root looking for a workspace manifest
+        char parent[PATH_MAX] = {};
+        dir_of_path(config_root, parent, sizeof(parent));
+        TinocConfig ws_cfg = {};
+        if (tncc_discover_and_load(arena, parent, &ws_cfg) &&
+            ws_cfg.kind == TNCC_KIND_WORKSPACE)
+        {
+            for (usize i = 0; i < ws_cfg.workspace_members.len; i++)
+            {
+                Str  m              = ws_cfg.workspace_members.items[i];
+                char mdir[PATH_MAX] = {};
+                char mcfg[PATH_MAX] = {};
+                (void)snprintf(
+                    mdir,
+                    sizeof(mdir),
+                    STR_FMT "/" STR_FMT,
+                    STR_ARG(ws_cfg.root_dir),
+                    STR_ARG(m)
+                );
+                (void)snprintf(mcfg, sizeof(mcfg), "%s/tinoc.tncc", mdir);
+                TinocConfig member_cfg = {};
+                if (tncc_load_file(arena, mcfg, &member_cfg) &&
+                    str_eq(member_cfg.name, dep->name))
+                {
+                    (void)snprintf(out_dir, out_cap, "%s", mdir);
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 static void resolve_import_target(
     Arena            *arena,
     const char       *project_root,
     const char       *workspace_root,
+    const char       *config_root,
+    const TnccDep    *deps,
     const char       *cur_dir,
     const char       *std_path,
     PackageKind       importer_pkg,
@@ -1374,6 +1526,122 @@ static void resolve_import_target(
         return;
     }
 
+    // 2.5. Dependency import from `tinoc.tncc` (`import <dep>;` / `import
+    // <dep>.sub;`)
+    if (deps != nullptr && imp->rel_depth == 0)
+    {
+        usize dot_pos = imp->path.len;
+        for (usize i = 0; i < imp->path.len; i++)
+        {
+            if (imp->path.ptr[i] == '.')
+            {
+                dot_pos = i;
+                break;
+            }
+        }
+        Str head = str_from_parts(imp->path.ptr, dot_pos);
+        Str tail = dot_pos < imp->path.len ? str_drop(imp->path, dot_pos + 1)
+                                           : STR_EMPTY;
+
+        for (const TnccDep *dep = deps; dep != nullptr; dep = dep->next)
+        {
+            if (!str_eq(dep->name, head))
+            {
+                continue;
+            }
+            char dep_root[PATH_MAX] = {};
+            if (!try_dep_root_resolution(
+                    arena,
+                    config_root,
+                    dep,
+                    dep_root,
+                    sizeof(dep_root)
+                ))
+            {
+                char msg[160] = {};
+                (void)snprintf(
+                    msg,
+                    sizeof(msg),
+                    "dependency '" STR_FMT "' could not be resolved",
+                    STR_ARG(dep->name)
+                );
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .primary     = imp->span,
+                    .primary_msg = msg,
+                    .help        = "check 'deps' in tinoc.tncc",
+                };
+                diag_emit(&d);
+            }
+
+            *out_pkg = PKG_USER;
+            if (tail.len == 0)
+            {
+                StrBuilder c1 = sb_init(arena);
+                sb_append_fmt(&c1, "%s/src/mod.tnc", dep_root);
+                if (file_exists(sb_as_cstr(&c1)))
+                {
+                    (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
+                    return;
+                }
+                StrBuilder c2 = sb_init(arena);
+                sb_append_fmt(&c2, "%s/mod.tnc", dep_root);
+                if (file_exists(sb_as_cstr(&c2)))
+                {
+                    (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c2));
+                    return;
+                }
+                StrBuilder c3 = sb_init(arena);
+                sb_append_fmt(
+                    &c3,
+                    "%s/src/" STR_FMT ".tnc",
+                    dep_root,
+                    STR_ARG(head)
+                );
+                if (file_exists(sb_as_cstr(&c3)))
+                {
+                    (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c3));
+                    return;
+                }
+                (void)snprintf(
+                    out,
+                    out_cap,
+                    "%s/" STR_FMT ".tnc",
+                    dep_root,
+                    STR_ARG(head)
+                );
+                return;
+            }
+
+            StrBuilder sb1 = sb_init(arena);
+            sb_append_fmt(&sb1, "%s/src/", dep_root);
+            for (usize i = 0; i < tail.len; i++)
+            {
+                sb_append_char(&sb1, tail.ptr[i] == '.' ? '/' : tail.ptr[i]);
+            }
+            if (try_module_file_candidates(
+                    arena,
+                    sb_as_str(&sb1),
+                    out,
+                    out_cap
+                ))
+            {
+                return;
+            }
+
+            StrBuilder sb2 = sb_init(arena);
+            sb_append_fmt(&sb2, "%s/", dep_root);
+            for (usize i = 0; i < tail.len; i++)
+            {
+                sb_append_char(&sb2, tail.ptr[i] == '.' ? '/' : tail.ptr[i]);
+            }
+            (
+                void
+            )try_module_file_candidates(arena, sb_as_str(&sb2), out, out_cap);
+            return;
+        }
+    }
+
     // 3. Project-root import (`import math.vec;`)
     *out_pkg      = PKG_USER;
     StrBuilder sb = sb_init(arena);
@@ -1440,16 +1708,18 @@ static void resolve_import_target(
 
 typedef struct
 {
-    Arena      *arena;
-    const char *project_root;
-    const char *workspace_root;
-    const char *std_path;
-    StrMap      by_canon; // canon_path -> Module*
-    StrMap      state;    // canon_path -> (void*)1 loading, (void*)2 loaded
-    u32         next_id;
-    Module     *head;
-    Module     *tail;
-    StageTimes *times;
+    Arena         *arena;
+    const char    *project_root;
+    const char    *workspace_root;
+    const char    *config_root;
+    const TnccDep *deps;
+    const char    *std_path;
+    StrMap         by_canon; // canon_path -> Module*
+    StrMap         state;    // canon_path -> (void*)1 loading, (void*)2 loaded
+    u32            next_id;
+    Module        *head;
+    Module        *tail;
+    StageTimes    *times;
 } ModuleLoader;
 
 static Token *load_or_lex_module_tokens(
@@ -1693,6 +1963,8 @@ static Module *load_module_recursive(
             ldr->arena,
             ldr->project_root,
             ldr->workspace_root,
+            ldr->config_root,
+            ldr->deps,
             cur_dir,
             ldr->std_path,
             mod->pkg,
@@ -1701,6 +1973,7 @@ static Module *load_module_recursive(
             sizeof(imp_path),
             &imp_pkg
         );
+
         imp->target =
             load_module_recursive(ldr, imp_path, nullptr, imp_pkg, imp->span);
     }
@@ -1815,6 +2088,8 @@ static Str run_frontend_ext(
         .arena          = arena,
         .project_root   = project_root,
         .workspace_root = plan != nullptr ? plan->workspace_root : nullptr,
+        .config_root    = plan != nullptr ? plan->project_root : nullptr,
+        .deps           = plan != nullptr ? plan->config_deps : nullptr,
         .std_path       = resolve_std_path(arena, plan),
         .by_canon       = strmap_init(arena),
         .state          = strmap_init(arena),
@@ -3158,8 +3433,11 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
         return;
     }
 
-    plan->has_config      = true;
-    plan->project_name    = arena_push_cstr(cfg_arena, cfg.name);
+    plan->has_config          = true;
+    plan->project_root        = arena_push_cstr(cfg_arena, cfg.root_dir);
+    plan->project_config_path = arena_push_cstr(cfg_arena, cfg.config_path);
+    plan->project_name        = arena_push_cstr(cfg_arena, cfg.name);
+    plan->config_deps         = cfg.deps;
     plan->project_entry   = join_root_rel(cfg_arena, cfg.root_dir, cfg.entry);
     plan->project_out_dir = join_root_rel(cfg_arena, cfg.root_dir, cfg.out_dir);
     plan->project_test_dir =
@@ -3524,6 +3802,556 @@ static int run_init_or_new_command(const BuildPlan *plan)
     );
 }
 
+// === package management (`tinoc pkg`) ===
+
+static bool find_deps_brace_span(
+    const char *src,
+    usize       len,
+    usize      *out_open,
+    usize      *out_close
+)
+{
+    usize i     = 0;
+    int   depth = 0;
+
+    while (i < len)
+    {
+        char c = src[i];
+        if (c == '/' && i + 1 < len && src[i + 1] == '/')
+        {
+            i += 2;
+            while (i < len && src[i] != '\n')
+            {
+                i++;
+            }
+            continue;
+        }
+        if (c == '/' && i + 1 < len && src[i + 1] == '*')
+        {
+            i += 2;
+            while (i + 1 < len && !(src[i] == '*' && src[i + 1] == '/'))
+            {
+                i++;
+            }
+            i = (i + 1 < len) ? i + 2 : len;
+            continue;
+        }
+        if (c == '"')
+        {
+            usize s_start = i + 1;
+            i++;
+            while (i < len && src[i] != '"')
+            {
+                if (src[i] == '\\' && i + 1 < len)
+                {
+                    i += 2;
+                    continue;
+                }
+                i++;
+            }
+            usize s_len = i - s_start;
+            if (i < len)
+            {
+                i++;
+            }
+            if (depth == 1 && s_len == 4 &&
+                memcmp(src + s_start, "deps", 4) == 0)
+            {
+                goto check_colon;
+            }
+            continue;
+        }
+        if (c == '{')
+        {
+            depth++;
+            i++;
+            continue;
+        }
+        if (c == '}')
+        {
+            depth--;
+            i++;
+            continue;
+        }
+        if (depth == 1 &&
+            ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'))
+        {
+            usize id_start = i;
+            while (i < len &&
+                   ((src[i] >= 'a' && src[i] <= 'z') ||
+                    (src[i] >= 'A' && src[i] <= 'Z') ||
+                    (src[i] >= '0' && src[i] <= '9') || src[i] == '_'))
+            {
+                i++;
+            }
+            if (i - id_start == 4 && memcmp(src + id_start, "deps", 4) == 0)
+            {
+            check_colon:
+                while (i < len && (src[i] == ' ' || src[i] == '\t' ||
+                                   src[i] == '\r' || src[i] == '\n'))
+                {
+                    i++;
+                }
+                if (i < len && src[i] == ':')
+                {
+                    i++;
+                    while (i < len && (src[i] == ' ' || src[i] == '\t' ||
+                                       src[i] == '\r' || src[i] == '\n'))
+                    {
+                        i++;
+                    }
+                    if (i < len && src[i] == '{')
+                    {
+                        usize open_idx = i;
+                        int   sub      = 1;
+                        i++;
+                        while (i < len && sub > 0)
+                        {
+                            if (src[i] == '/' && i + 1 < len &&
+                                src[i + 1] == '/')
+                            {
+                                i += 2;
+                                while (i < len && src[i] != '\n')
+                                {
+                                    i++;
+                                }
+                                continue;
+                            }
+                            if (src[i] == '/' && i + 1 < len &&
+                                src[i + 1] == '*')
+                            {
+                                i += 2;
+                                while (i + 1 < len &&
+                                       !(src[i] == '*' && src[i + 1] == '/'))
+                                {
+                                    i++;
+                                }
+                                i = (i + 1 < len) ? i + 2 : len;
+                                continue;
+                            }
+                            if (src[i] == '"')
+                            {
+                                i++;
+                                while (i < len && src[i] != '"')
+                                {
+                                    if (src[i] == '\\' && i + 1 < len)
+                                    {
+                                        i += 2;
+                                        continue;
+                                    }
+                                    i++;
+                                }
+                                if (i < len)
+                                {
+                                    i++;
+                                }
+                                continue;
+                            }
+                            if (src[i] == '{')
+                            {
+                                sub++;
+                            }
+                            else if (src[i] == '}')
+                            {
+                                sub--;
+                                if (sub == 0)
+                                {
+                                    *out_open  = open_idx;
+                                    *out_close = i;
+                                    return true;
+                                }
+                            }
+                            i++;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i++;
+    }
+    return false;
+}
+
+static bool is_bare_tncc_ident(Str s)
+{
+    if (s.len == 0)
+    {
+        return false;
+    }
+    for (usize i = 0; i < s.len; i++)
+    {
+        char c  = s.ptr[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  c == '_' || (i > 0 && c >= '0' && c <= '9');
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void
+write_updated_deps_tncc(Arena *arena, const char *cfg_path, const TnccDep *deps)
+{
+    const char *orig     = read_file_text(arena, cfg_path);
+    usize       orig_len = strlen(orig);
+
+    StrBuilder body = sb_init(arena);
+    if (deps == nullptr)
+    {
+        sb_append_cstr(&body, "{}");
+    }
+    else
+    {
+        sb_append_cstr(&body, "{\n");
+        for (const TnccDep *d = deps; d != nullptr; d = d->next)
+        {
+            if (is_bare_tncc_ident(d->name))
+            {
+                sb_append_fmt(
+                    &body,
+                    "        " STR_FMT ": { ",
+                    STR_ARG(d->name)
+                );
+            }
+            else
+            {
+                sb_append_fmt(
+                    &body,
+                    "        \"" STR_FMT "\": { ",
+                    STR_ARG(d->name)
+                );
+            }
+            bool first = true;
+            if (d->path.len > 0)
+            {
+                sb_append_fmt(&body, "path: \"" STR_FMT "\"", STR_ARG(d->path));
+                first = false;
+            }
+            if (d->workspace)
+            {
+                sb_append_fmt(&body, "%sworkspace: true", first ? "" : ", ");
+                first = false;
+            }
+            if (d->git.len > 0)
+            {
+                sb_append_fmt(
+                    &body,
+                    "%sgit: \"" STR_FMT "\"",
+                    first ? "" : ", ",
+                    STR_ARG(d->git)
+                );
+                first = false;
+            }
+            if (d->tag.len > 0)
+            {
+                sb_append_fmt(
+                    &body,
+                    "%stag: \"" STR_FMT "\"",
+                    first ? "" : ", ",
+                    STR_ARG(d->tag)
+                );
+                first = false;
+            }
+            if (d->branch.len > 0)
+            {
+                sb_append_fmt(
+                    &body,
+                    "%sbranch: \"" STR_FMT "\"",
+                    first ? "" : ", ",
+                    STR_ARG(d->branch)
+                );
+                first = false;
+            }
+            if (d->rev.len > 0)
+            {
+                sb_append_fmt(
+                    &body,
+                    "%srev: \"" STR_FMT "\"",
+                    first ? "" : ", ",
+                    STR_ARG(d->rev)
+                );
+            }
+            sb_append_cstr(&body, " },\n");
+        }
+        sb_append_cstr(&body, "    }");
+    }
+
+    Str        body_s    = sb_as_str(&body);
+    StrBuilder out       = sb_init(arena);
+    usize      open_idx  = 0;
+    usize      close_idx = 0;
+
+    if (find_deps_brace_span(orig, orig_len, &open_idx, &close_idx))
+    {
+        sb_append_bytes(&out, orig, open_idx);
+        sb_append_str(&out, body_s);
+        sb_append_bytes(&out, orig + close_idx + 1, orig_len - (close_idx + 1));
+    }
+    else
+    {
+        const char *last_brace = strrchr(orig, '}');
+        if (last_brace == nullptr)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "malformed '%s': missing closing '}'",
+                cfg_path
+            );
+        }
+        usize prefix_len = (usize)(last_brace - orig);
+        sb_append_bytes(&out, orig, prefix_len);
+        sb_append_cstr(&out, "\n    deps: ");
+        sb_append_str(&out, body_s);
+        sb_append_cstr(&out, ",\n");
+        sb_append_bytes(&out, last_brace, orig_len - prefix_len);
+    }
+
+    Str final_s = sb_as_str(&out);
+    write_file_bytes(cfg_path, final_s.ptr, final_s.len);
+}
+
+static int run_pkg_command(const BuildPlan *plan)
+{
+    if (!plan->has_config || plan->project_config_path == nullptr)
+    {
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "no 'tinoc.tncc' found in current or parent directories",
+            .help  = "run 'tinoc init' first to initialize a Tinoc project",
+        };
+        diag_emit(&d);
+    }
+
+    UiTheme t = ui_theme();
+
+    if (plan->pkg_subcmd == PKG_CMD_LIST)
+    {
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[PKG]%s%s: %s%s\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            t.bold,
+            plan->project_name != nullptr ? plan->project_name : "project",
+            t.reset
+        );
+        if (plan->config_deps == nullptr)
+        {
+            (
+                void
+            )fprintf(stderr, "  %s╰─%s (no dependencies)\n", t.dim, t.reset);
+            return 0;
+        }
+        for (const TnccDep *d = plan->config_deps; d != nullptr; d = d->next)
+        {
+            const char *branch = d->next == nullptr ? "╰─" : "├─";
+            if (d->path.len > 0)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s%s%s %s" STR_FMT "%s  %spath: " STR_FMT "%s\n",
+                    t.dim,
+                    branch,
+                    t.reset,
+                    t.bold,
+                    STR_ARG(d->name),
+                    t.reset,
+                    t.dim,
+                    STR_ARG(d->path),
+                    t.reset
+                );
+            }
+            else if (d->workspace)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s%s%s %s" STR_FMT "%s  %sworkspace%s\n",
+                    t.dim,
+                    branch,
+                    t.reset,
+                    t.bold,
+                    STR_ARG(d->name),
+                    t.reset,
+                    t.dim,
+                    t.reset
+                );
+            }
+            else if (d->git.len > 0)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s%s%s %s" STR_FMT "%s  %sgit: " STR_FMT "%s\n",
+                    t.dim,
+                    branch,
+                    t.reset,
+                    t.bold,
+                    STR_ARG(d->name),
+                    t.reset,
+                    t.dim,
+                    STR_ARG(d->git),
+                    t.reset
+                );
+            }
+        }
+        return 0;
+    }
+
+    if (plan->pkg_name == nullptr || plan->pkg_name[0] == '\0')
+    {
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "missing dependency name",
+            .help  = plan->pkg_subcmd == PKG_CMD_ADD
+                         ? "usage: tinoc pkg add <name> --path <dir> | "
+                           "--workspace"
+                         : "usage: tinoc pkg remove <name>",
+        };
+        diag_emit(&d);
+    }
+
+    Arena arena       = arena_create(kb(128));
+    Str   target_name = str_from_cstr(plan->pkg_name);
+
+    if (plan->pkg_subcmd == PKG_CMD_ADD)
+    {
+        if (plan->pkg_path == nullptr && !plan->pkg_workspace)
+        {
+            arena_destroy(&arena);
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "missing dependency source for 'tinoc pkg add'",
+                .help  = "pass '--path <dir>' or '--workspace'",
+            };
+            diag_emit(&d);
+        }
+
+        TnccDep  head     = {};
+        TnccDep *tail     = &head;
+        bool     replaced = false;
+
+        for (const TnccDep *d = plan->config_deps; d != nullptr; d = d->next)
+        {
+            TnccDep *copy = arena_push(&arena, TnccDep);
+            *copy         = *d;
+            copy->next    = nullptr;
+            if (str_eq(d->name, target_name))
+            {
+                *copy = (TnccDep){
+                    .name      = target_name,
+                    .path      = plan->pkg_path != nullptr
+                                     ? str_from_cstr(plan->pkg_path)
+                                     : STR_EMPTY,
+                    .workspace = plan->pkg_workspace,
+                };
+                replaced = true;
+            }
+            tail = tail->next = copy;
+        }
+
+        if (!replaced)
+        {
+            TnccDep *added = arena_push(&arena, TnccDep);
+            *added         = (TnccDep){
+                        .name      = target_name,
+                        .path      = plan->pkg_path != nullptr
+                                         ? str_from_cstr(plan->pkg_path)
+                                         : STR_EMPTY,
+                        .workspace = plan->pkg_workspace,
+            };
+            tail->next = added;
+        }
+
+        write_updated_deps_tncc(&arena, plan->project_config_path, head.next);
+        if (!plan->quiet)
+        {
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[PKG]%s%s: %s '%s'%s\n"
+                "  %s╰─%s %s%sok%s  updated %s\n",
+                t.bold,
+                t.cyan,
+                t.reset,
+                t.bold,
+                replaced ? "updated" : "added",
+                plan->pkg_name,
+                t.reset,
+                t.dim,
+                t.reset,
+                t.bold,
+                t.green,
+                t.reset,
+                plan->project_config_path
+            );
+        }
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    // PKG_CMD_REMOVE
+    TnccDep  head    = {};
+    TnccDep *tail    = &head;
+    bool     removed = false;
+
+    for (const TnccDep *d = plan->config_deps; d != nullptr; d = d->next)
+    {
+        if (str_eq(d->name, target_name))
+        {
+            removed = true;
+            continue;
+        }
+        TnccDep *copy = arena_push(&arena, TnccDep);
+        *copy         = *d;
+        copy->next    = nullptr;
+        tail = tail->next = copy;
+    }
+
+    if (!removed)
+    {
+        arena_destroy(&arena);
+        char title_buf[128] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "dependency '%s' not found in tinoc.tncc",
+            plan->pkg_name
+        );
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = title_buf,
+            .help  = "run 'tinoc pkg list' to see configured dependencies",
+        };
+        diag_emit(&d);
+    }
+
+    write_updated_deps_tncc(&arena, plan->project_config_path, head.next);
+    if (!plan->quiet)
+    {
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[PKG]%s%s: removed '%s'%s\n"
+            "  %s╰─%s %s%sok%s  updated %s\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            t.bold,
+            plan->pkg_name,
+            t.reset,
+            t.dim,
+            t.reset,
+            t.bold,
+            t.green,
+            t.reset,
+            plan->project_config_path
+        );
+    }
+    arena_destroy(&arena);
+    return 0;
+}
+
 // === main CLI dispatcher ===
 
 int tinoc_cli_main(int argc, char **argv)
@@ -3610,6 +4438,13 @@ int tinoc_cli_main(int argc, char **argv)
         }
         arena_destroy(&cfg_arena);
         return 0;
+    }
+
+    if (plan.cmd == CMD_PKG)
+    {
+        int rc = run_pkg_command(&plan);
+        arena_destroy(&cfg_arena);
+        return rc;
     }
 
     if (plan.cmd == CMD_FMT)
