@@ -1,9 +1,9 @@
 #ifndef TINOC_UNITY_BUILD
+#include "lsp.h"
 #include "arena.h"
 #include "cli.h"
 #include "diag.h"
 #include "fmt.h"
-#include "lsp.h"
 #include "sema.h"
 #include "str.h"
 #include "tncc.h"

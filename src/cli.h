@@ -36,6 +36,8 @@ typedef enum
     PKG_CMD_LIST,
     PKG_CMD_ADD,
     PKG_CMD_REMOVE,
+    PKG_CMD_UPDATE,
+    PKG_CMD_SYNC,
 } PkgSubcmd;
 
 typedef struct
@@ -76,7 +78,12 @@ typedef struct
     PkgSubcmd      pkg_subcmd;
     const char    *pkg_name;
     const char    *pkg_path;
+    const char    *pkg_git;
+    const char    *pkg_tag;
+    const char    *pkg_branch;
+    const char    *pkg_rev;
     bool           pkg_workspace;
+    bool           offline;
     const char    *fmt_paths[256];
     usize          fmt_path_count;
     int            run_argc; // Arguments after `--` for `tinoc run`

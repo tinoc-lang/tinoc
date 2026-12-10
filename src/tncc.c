@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "diag.h"
 #include "tncc.h"
+#include "diag.h"
 #endif
 
 #include <ctype.h>
@@ -1257,4 +1257,106 @@ bool tncc_discover_and_load(
         return false;
     }
     return tncc_load_file(arena, cfg_path, out);
+}
+
+TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
+{
+    if (path == nullptr || !tncc_file_exists(path))
+    {
+        return nullptr;
+    }
+
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr)
+    {
+        return nullptr;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+    long fsz = ftell(fp);
+    if (fsz < 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+
+    usize sz  = (usize)fsz;
+    char *buf = arena_push_array(arena, char, sz + 1);
+    usize rd  = fread(buf, 1, sz, fp);
+    (void)fclose(fp);
+    if (rd != sz)
+    {
+        return nullptr;
+    }
+    buf[sz] = '\0';
+
+    diag_set_source(arena_push_cstr(arena, str_from_cstr(path)), buf);
+
+    TnccParser tp = {
+        .arena = arena,
+        .src   = buf,
+        .p     = buf,
+        .end   = buf + sz,
+    };
+
+    TnccVal *root = tncc_parse_val_depth(&tp, 0);
+    if (root == nullptr || root->kind != TNCC_V_OBJ)
+    {
+        return nullptr;
+    }
+
+    TnccLockEntry  head = {};
+    TnccLockEntry *tail = &head;
+
+    for (const TnccField *f = root->fields; f != nullptr; f = f->next)
+    {
+        if (!str_eq_cstr(f->key, "packages") || f->val->kind != TNCC_V_OBJ)
+        {
+            continue;
+        }
+        for (const TnccField *pf = f->val->fields; pf != nullptr; pf = pf->next)
+        {
+            if (pf->val->kind != TNCC_V_OBJ)
+            {
+                continue;
+            }
+            TnccLockEntry *lp = arena_push(arena, TnccLockEntry);
+            *lp               = (TnccLockEntry){ .name = pf->key };
+            for (const TnccField *df = pf->val->fields; df != nullptr;
+                 df                  = df->next)
+            {
+                if (df->val->kind != TNCC_V_STR)
+                {
+                    continue;
+                }
+                if (str_eq_cstr(df->key, "git"))
+                {
+                    lp->git = df->val->sval;
+                }
+                else if (str_eq_cstr(df->key, "tag"))
+                {
+                    lp->tag = df->val->sval;
+                }
+                else if (str_eq_cstr(df->key, "branch"))
+                {
+                    lp->branch = df->val->sval;
+                }
+                else if (str_eq_cstr(df->key, "rev"))
+                {
+                    lp->rev = df->val->sval;
+                }
+            }
+            tail = tail->next = lp;
+        }
+    }
+
+    return head.next;
 }

@@ -1,6 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
-#include "arena.h"
 #include "cli.h"
+#include "arena.h"
 #include "codegen.h"
 #include "diag.h"
 #include "fmt.h"
@@ -406,7 +406,7 @@ static void print_help(void)
         false,
         t.bold,
         "pkg <subcmd>",
-        "manage dependencies (add | remove | list)"
+        "manage deps (add | remove | update | sync | list)"
     );
     help_row(
         t,
@@ -513,12 +513,18 @@ static void print_help(void)
     );
     help_row(
         t,
-        true,
+        false,
         t.yellow,
         "--no-cache",
         "bypass .tinoc/ incremental cache"
     );
-
+    help_row(
+        t,
+        true,
+        t.yellow,
+        "--offline",
+        "do not fetch missing git dependencies"
+    );
     help_section(t, "command flags");
     help_row(
         t,
@@ -746,12 +752,23 @@ static BuildPlan parse_cli(int argc, char **argv)
                 plan.pkg_subcmd = PKG_CMD_REMOVE;
                 idx             = 3;
             }
+            else if (strcmp(argv[2], "update") == 0 ||
+                     strcmp(argv[2], "up") == 0)
+            {
+                plan.pkg_subcmd = PKG_CMD_UPDATE;
+                idx             = 3;
+            }
+            else if (strcmp(argv[2], "sync") == 0)
+            {
+                plan.pkg_subcmd = PKG_CMD_SYNC;
+                idx             = 3;
+            }
             else
             {
                 diag_fatal(
                     DIAG_BUILD,
-                    "unknown pkg subcommand '%s' (expected 'add', 'remove', or "
-                    "'list')",
+                    "unknown pkg subcommand '%s' (expected 'add', 'remove', "
+                    "'update', 'sync', or 'list')",
                     argv[2]
                 );
             }
@@ -956,6 +973,47 @@ static BuildPlan parse_cli(int argc, char **argv)
         if (strcmp(arg, "--workspace") == 0)
         {
             plan.pkg_workspace = true;
+            continue;
+        }
+        if (strcmp(arg, "--git") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected repository URL after '--git'");
+            }
+            plan.pkg_git = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--tag") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected tag name after '--tag'");
+            }
+            plan.pkg_tag = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--branch") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected branch name after '--branch'");
+            }
+            plan.pkg_branch = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--rev") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected commit hash after '--rev'");
+            }
+            plan.pkg_rev = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--offline") == 0)
+        {
+            plan.offline = true;
             continue;
         }
 
@@ -3802,7 +3860,79 @@ static int run_init_or_new_command(const BuildPlan *plan)
     );
 }
 
-// === package management (`tinoc pkg`) ===
+// === package management (`tinoc pkg` + `tinoc.lock`) ===
+
+static bool
+run_process_capture(char *const argv[], char *out, usize out_cap, int *out_code)
+{
+    int pipefd[2] = { -1, -1 };
+    if (pipe(pipefd) != 0)
+    {
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        (void)close(pipefd[0]);
+        (void)close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0)
+    {
+        (void)close(pipefd[0]);
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        (void)close(pipefd[1]);
+        (void)execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    (void)close(pipefd[1]);
+    usize total = 0;
+    if (out != nullptr && out_cap > 0)
+    {
+        while (total + 1 < out_cap)
+        {
+            ssize_t n = read(pipefd[0], out + total, out_cap - 1 - total);
+            if (n <= 0)
+            {
+                break;
+            }
+            total += (usize)n;
+        }
+        out[total] = '\0';
+        while (total > 0 && (out[total - 1] == '\n' || out[total - 1] == '\r' ||
+                             out[total - 1] == ' ' || out[total - 1] == '\t'))
+        {
+            out[--total] = '\0';
+        }
+    }
+    (void)close(pipefd[0]);
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+        {
+            return false;
+        }
+    }
+
+    if (WIFEXITED(status))
+    {
+        *out_code = WEXITSTATUS(status);
+        return true;
+    }
+    if (WIFSIGNALED(status))
+    {
+        *out_code = 128 + WTERMSIG(status);
+        return true;
+    }
+
+    *out_code = 1;
+    return true;
+}
 
 static bool find_deps_brace_span(
     const char *src,
@@ -4113,6 +4243,455 @@ write_updated_deps_tncc(Arena *arena, const char *cfg_path, const TnccDep *deps)
     write_file_bytes(cfg_path, final_s.ptr, final_s.len);
 }
 
+static int cmp_locked_pkg_ptr(const void *a, const void *b)
+{
+    const TnccLockEntry *pa = *(const TnccLockEntry *const *)a;
+    const TnccLockEntry *pb = *(const TnccLockEntry *const *)b;
+    usize m = pa->name.len < pb->name.len ? pa->name.len : pb->name.len;
+    int   c = m > 0 ? memcmp(pa->name.ptr, pb->name.ptr, m) : 0;
+    if (c != 0)
+    {
+        return c;
+    }
+    if (pa->name.len < pb->name.len)
+    {
+        return -1;
+    }
+    if (pa->name.len > pb->name.len)
+    {
+        return 1;
+    }
+    return 0;
+}
+
+static void
+save_lockfile(Arena *arena, const char *lock_path, const TnccLockEntry *pkgs)
+{
+    if (pkgs == nullptr)
+    {
+        if (file_exists(lock_path))
+        {
+            (void)unlink(lock_path);
+        }
+        return;
+    }
+
+    usize count = 0;
+    for (const TnccLockEntry *p = pkgs; p != nullptr; p = p->next)
+    {
+        count++;
+    }
+
+    const TnccLockEntry **arr =
+        arena_push_array(arena, const TnccLockEntry *, count);
+    usize idx = 0;
+    for (const TnccLockEntry *p = pkgs; p != nullptr; p = p->next)
+    {
+        arr[idx++] = p;
+    }
+    if (count > 1)
+    {
+        qsort(arr, count, sizeof(const TnccLockEntry *), cmp_locked_pkg_ptr);
+    }
+
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(
+        &sb,
+        "// Auto-generated by `tinoc pkg` — commit this file for "
+        "reproducible builds\n"
+        "{\n"
+        "    version: 1,\n"
+        "    packages: {\n"
+    );
+
+    for (usize i = 0; i < count; i++)
+    {
+        const TnccLockEntry *p = arr[i];
+        if (is_bare_tncc_ident(p->name))
+        {
+            sb_append_fmt(&sb, "        " STR_FMT ": {\n", STR_ARG(p->name));
+        }
+        else
+        {
+            sb_append_fmt(
+                &sb,
+                "        \"" STR_FMT "\": {\n",
+                STR_ARG(p->name)
+            );
+        }
+        sb_append_fmt(
+            &sb,
+            "            git: \"" STR_FMT "\",\n",
+            STR_ARG(p->git)
+        );
+        if (p->tag.len > 0)
+        {
+            sb_append_fmt(
+                &sb,
+                "            tag: \"" STR_FMT "\",\n",
+                STR_ARG(p->tag)
+            );
+        }
+        if (p->branch.len > 0)
+        {
+            sb_append_fmt(
+                &sb,
+                "            branch: \"" STR_FMT "\",\n",
+                STR_ARG(p->branch)
+            );
+        }
+        sb_append_fmt(
+            &sb,
+            "            rev: \"" STR_FMT "\",\n",
+            STR_ARG(p->rev)
+        );
+        sb_append_cstr(&sb, "        },\n");
+    }
+
+    sb_append_cstr(&sb, "    },\n}\n");
+    Str out = sb_as_str(&sb);
+    write_file_bytes(lock_path, out.ptr, out.len);
+}
+
+static Str git_read_head_rev(Arena *arena, const char *pkg_dir)
+{
+    char *argv[] = {
+        arena_strdup_mut(arena, "git"),   arena_strdup_mut(arena, "-C"),
+        arena_strdup_mut(arena, pkg_dir), arena_strdup_mut(arena, "rev-parse"),
+        arena_strdup_mut(arena, "HEAD"),  nullptr,
+    };
+    char buf[128] = {};
+    int  rc       = 0;
+    if (run_process_capture(argv, buf, sizeof(buf), &rc) && rc == 0 &&
+        buf[0] != '\0')
+    {
+        return arena_push_str(arena, str_from_cstr(buf));
+    }
+    return STR_EMPTY;
+}
+
+static Str git_fetch_dep(
+    Arena         *arena,
+    const char    *config_root,
+    const TnccDep *dep,
+    Str            locked_rev,
+    bool           force_update,
+    bool           quiet
+)
+{
+    const char *root = config_root != nullptr ? config_root : ".";
+
+    char pkgs_dir[PATH_MAX] = {};
+    (void)snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.tinoc/pkgs", root);
+    (void)mkdir_p(pkgs_dir);
+
+    char pkg_dir[PATH_MAX] = {};
+    (void)snprintf(
+        pkg_dir,
+        sizeof(pkg_dir),
+        "%s/" STR_FMT,
+        pkgs_dir,
+        STR_ARG(dep->name)
+    );
+
+    char git_meta[PATH_MAX] = {};
+    (void)snprintf(git_meta, sizeof(git_meta), "%s/.git", pkg_dir);
+
+    const char *git_url = arena_push_cstr(arena, dep->git);
+    bool        cloned  = false;
+
+    if (!dir_exists(git_meta))
+    {
+        if (dir_exists(pkg_dir))
+        {
+            (void)remove_tree(pkg_dir);
+        }
+        if (!quiet)
+        {
+            UiTheme t = ui_theme();
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[PKG]%s%s: fetching '" STR_FMT "'%s  %s%s%s\n",
+                t.bold,
+                t.cyan,
+                t.reset,
+                t.bold,
+                STR_ARG(dep->name),
+                t.reset,
+                t.dim,
+                git_url,
+                t.reset
+            );
+        }
+
+        char *clone_argv[] = {
+            arena_strdup_mut(arena, "git"),
+            arena_strdup_mut(arena, "clone"),
+            arena_strdup_mut(arena, "--quiet"),
+            arena_strdup_mut(arena, git_url),
+            arena_strdup_mut(arena, pkg_dir),
+            nullptr,
+        };
+        int  rc = 0;
+        bool ok = run_process(clone_argv, &rc);
+        if (!ok || rc == 127)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "failed to invoke 'git' while fetching dependency '" STR_FMT
+                "'",
+                STR_ARG(dep->name)
+            );
+        }
+        if (rc != 0)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "git clone failed for dependency '" STR_FMT "' (%s)",
+                STR_ARG(dep->name),
+                git_url
+            );
+        }
+        cloned = true;
+    }
+    else if (force_update)
+    {
+        char *fetch_argv[] = {
+            arena_strdup_mut(arena, "git"),
+            arena_strdup_mut(arena, "-C"),
+            arena_strdup_mut(arena, pkg_dir),
+            arena_strdup_mut(arena, "fetch"),
+            arena_strdup_mut(arena, "--quiet"),
+            arena_strdup_mut(arena, "--all"),
+            arena_strdup_mut(arena, "--tags"),
+            arena_strdup_mut(arena, "--prune"),
+            nullptr,
+        };
+        int rc = 0;
+        if (!run_process(fetch_argv, &rc) || rc != 0)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "git fetch failed for dependency '" STR_FMT "'",
+                STR_ARG(dep->name)
+            );
+        }
+    }
+
+    const char *target_ref = nullptr;
+    if (!force_update && locked_rev.len > 0)
+    {
+        target_ref = arena_push_cstr(arena, locked_rev);
+    }
+    else if (dep->rev.len > 0)
+    {
+        target_ref = arena_push_cstr(arena, dep->rev);
+    }
+    else if (dep->tag.len > 0)
+    {
+        target_ref = arena_push_cstr(arena, dep->tag);
+    }
+    else if (dep->branch.len > 0)
+    {
+        StrBuilder br = sb_init(arena);
+        sb_append_fmt(&br, "origin/" STR_FMT, STR_ARG(dep->branch));
+        target_ref = sb_to_cstr(&br, arena);
+    }
+    else if (!cloned && force_update)
+    {
+        target_ref = "origin/HEAD";
+    }
+
+    if (target_ref != nullptr)
+    {
+        char *co_argv[] = {
+            arena_strdup_mut(arena, "git"),
+            arena_strdup_mut(arena, "-C"),
+            arena_strdup_mut(arena, pkg_dir),
+            arena_strdup_mut(arena, "checkout"),
+            arena_strdup_mut(arena, "--quiet"),
+            arena_strdup_mut(arena, target_ref),
+            nullptr,
+        };
+        int rc = 0;
+        if (!run_process(co_argv, &rc) || rc != 0)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "git checkout '%s' failed for dependency '" STR_FMT "'",
+                target_ref,
+                STR_ARG(dep->name)
+            );
+        }
+    }
+
+    Str rev = git_read_head_rev(arena, pkg_dir);
+    if (rev.len == 0)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "failed to resolve HEAD commit for dependency '" STR_FMT "'",
+            STR_ARG(dep->name)
+        );
+    }
+    return rev;
+}
+
+static bool lock_matches_dep(const TnccLockEntry *lp, const TnccDep *dep)
+{
+    if (lp == nullptr || dep == nullptr)
+    {
+        return false;
+    }
+    if (!str_eq(lp->git, dep->git))
+    {
+        return false;
+    }
+    if (!str_eq(lp->tag, dep->tag))
+    {
+        return false;
+    }
+    if (!str_eq(lp->branch, dep->branch))
+    {
+        return false;
+    }
+    if (dep->rev.len > 0 && !str_eq(lp->rev, dep->rev))
+    {
+        return false;
+    }
+    return lp->rev.len > 0;
+}
+
+static void sync_all_git_deps(
+    Arena         *arena,
+    const char    *config_root,
+    const TnccDep *deps,
+    bool           force_update,
+    const char    *only_pkg,
+    bool           quiet
+)
+{
+    const char *root = config_root != nullptr ? config_root : ".";
+    char        lock_path[PATH_MAX] = {};
+    (void)snprintf(lock_path, sizeof(lock_path), "%s/tinoc.lock", root);
+
+    TnccLockEntry *existing     = tncc_load_lockfile(arena, lock_path);
+    TnccLockEntry  new_head     = {};
+    TnccLockEntry *new_tail     = &new_head;
+    bool           has_any_git  = false;
+    bool           lock_changed = false;
+
+    for (const TnccDep *d = deps; d != nullptr; d = d->next)
+    {
+        if (d->git.len == 0)
+        {
+            continue;
+        }
+        has_any_git = true;
+
+        const TnccLockEntry *prev = nullptr;
+        for (const TnccLockEntry *lp = existing; lp != nullptr; lp = lp->next)
+        {
+            if (str_eq(lp->name, d->name))
+            {
+                prev = lp;
+                break;
+            }
+        }
+
+        bool is_target =
+            (only_pkg == nullptr || str_eq_cstr(d->name, only_pkg));
+        bool do_update = force_update && is_target;
+
+        Str locked_rev = lock_matches_dep(prev, d) ? prev->rev : STR_EMPTY;
+
+        char git_meta[PATH_MAX] = {};
+        (void)snprintf(
+            git_meta,
+            sizeof(git_meta),
+            "%s/.tinoc/pkgs/" STR_FMT "/.git",
+            root,
+            STR_ARG(d->name)
+        );
+
+        Str resolved_rev = locked_rev;
+        if (do_update || !dir_exists(git_meta) || locked_rev.len == 0)
+        {
+            resolved_rev =
+                git_fetch_dep(arena, root, d, locked_rev, do_update, quiet);
+        }
+
+        if (prev == nullptr || !str_eq(prev->rev, resolved_rev) ||
+            !lock_matches_dep(prev, d))
+        {
+            lock_changed = true;
+        }
+
+        TnccLockEntry *entry = arena_push(arena, TnccLockEntry);
+        *entry               = (TnccLockEntry){
+                          .name   = d->name,
+                          .git    = d->git,
+                          .tag    = d->tag,
+                          .branch = d->branch,
+                          .rev    = resolved_rev,
+        };
+        new_tail = new_tail->next = entry;
+    }
+
+    usize prev_count = 0;
+    for (const TnccLockEntry *lp = existing; lp != nullptr; lp = lp->next)
+    {
+        prev_count++;
+    }
+    usize new_count = 0;
+    for (const TnccLockEntry *lp = new_head.next; lp != nullptr; lp = lp->next)
+    {
+        new_count++;
+    }
+
+    if (prev_count != new_count)
+    {
+        lock_changed = true;
+    }
+
+    if (!has_any_git)
+    {
+        if (file_exists(lock_path))
+        {
+            (void)unlink(lock_path);
+        }
+        return;
+    }
+
+    if (lock_changed || !file_exists(lock_path))
+    {
+        save_lockfile(arena, lock_path, new_head.next);
+    }
+}
+
+static Str infer_git_pkg_name(Arena *arena, const char *git_url)
+{
+    usize len = strlen(git_url);
+    while (len > 0 && git_url[len - 1] == '/')
+    {
+        len--;
+    }
+    if (len >= 4 && memcmp(git_url + len - 4, ".git", 4) == 0)
+    {
+        len -= 4;
+    }
+    usize start = len;
+    while (start > 0 && git_url[start - 1] != '/' && git_url[start - 1] != ':')
+    {
+        start--;
+    }
+    if (start >= len)
+    {
+        return STR_EMPTY;
+    }
+    return arena_push_str(arena, str_from_parts(git_url + start, len - start));
+}
+
 static int run_pkg_command(const BuildPlan *plan)
 {
     if (!plan->has_config || plan->project_config_path == nullptr)
@@ -4125,10 +4704,20 @@ static int run_pkg_command(const BuildPlan *plan)
         diag_emit(&d);
     }
 
-    UiTheme t = ui_theme();
+    UiTheme t     = ui_theme();
+    Arena   arena = arena_create(kb(256));
 
     if (plan->pkg_subcmd == PKG_CMD_LIST)
     {
+        char lock_path[PATH_MAX] = {};
+        (void)snprintf(
+            lock_path,
+            sizeof(lock_path),
+            "%s/tinoc.lock",
+            plan->project_root != nullptr ? plan->project_root : "."
+        );
+        const TnccLockEntry *locked = tncc_load_lockfile(&arena, lock_path);
+
         (void)fprintf(
             stderr,
             "%s%stinoc[PKG]%s%s: %s%s\n",
@@ -4144,6 +4733,7 @@ static int run_pkg_command(const BuildPlan *plan)
             (
                 void
             )fprintf(stderr, "  %s╰─%s (no dependencies)\n", t.dim, t.reset);
+            arena_destroy(&arena);
             return 0;
         }
         for (const TnccDep *d = plan->config_deps; d != nullptr; d = d->next)
@@ -4182,9 +4772,21 @@ static int run_pkg_command(const BuildPlan *plan)
             }
             else if (d->git.len > 0)
             {
+                Str short_rev = STR_EMPTY;
+                for (const TnccLockEntry *lp = locked; lp != nullptr;
+                     lp                      = lp->next)
+                {
+                    if (str_eq(lp->name, d->name) && lp->rev.len >= 7)
+                    {
+                        short_rev = str_from_parts(lp->rev.ptr, 7);
+                        break;
+                    }
+                }
+
                 (void)fprintf(
                     stderr,
-                    "  %s%s%s %s" STR_FMT "%s  %sgit: " STR_FMT "%s\n",
+                    "  %s%s%s %s" STR_FMT "%s  %sgit: " STR_FMT "%s" STR_FMT
+                    "%s\n",
                     t.dim,
                     branch,
                     t.reset,
@@ -4193,38 +4795,84 @@ static int run_pkg_command(const BuildPlan *plan)
                     t.reset,
                     t.dim,
                     STR_ARG(d->git),
+                    short_rev.len > 0 ? " @" : "",
+                    STR_ARG(short_rev),
                     t.reset
                 );
             }
         }
+        arena_destroy(&arena);
         return 0;
     }
 
-    if (plan->pkg_name == nullptr || plan->pkg_name[0] == '\0')
+    if (plan->pkg_subcmd == PKG_CMD_UPDATE || plan->pkg_subcmd == PKG_CMD_SYNC)
     {
+        bool is_update = (plan->pkg_subcmd == PKG_CMD_UPDATE);
+        sync_all_git_deps(
+            &arena,
+            plan->project_root,
+            plan->config_deps,
+            is_update,
+            plan->pkg_name,
+            plan->quiet
+        );
+        if (!plan->quiet)
+        {
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[PKG]%s%s: %s%s\n"
+                "  %s╰─%s %s%sok%s  tinoc.lock up to date\n",
+                t.bold,
+                t.cyan,
+                t.reset,
+                t.bold,
+                is_update ? "updated dependencies" : "synced dependencies",
+                t.reset,
+                t.dim,
+                t.reset,
+                t.bold,
+                t.green,
+                t.reset
+            );
+        }
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    Str target_name = STR_EMPTY;
+    if (plan->pkg_name != nullptr && plan->pkg_name[0] != '\0')
+    {
+        target_name = str_from_cstr(plan->pkg_name);
+    }
+    else if (plan->pkg_subcmd == PKG_CMD_ADD && plan->pkg_git != nullptr)
+    {
+        target_name = infer_git_pkg_name(&arena, plan->pkg_git);
+    }
+
+    if (target_name.len == 0)
+    {
+        arena_destroy(&arena);
         Diag d = {
             .stage = DIAG_BUILD,
             .title = "missing dependency name",
             .help  = plan->pkg_subcmd == PKG_CMD_ADD
                          ? "usage: tinoc pkg add <name> --path <dir> | "
-                           "--workspace"
+                           "--git <url> | --workspace"
                          : "usage: tinoc pkg remove <name>",
         };
         diag_emit(&d);
     }
 
-    Arena arena       = arena_create(kb(128));
-    Str   target_name = str_from_cstr(plan->pkg_name);
-
     if (plan->pkg_subcmd == PKG_CMD_ADD)
     {
-        if (plan->pkg_path == nullptr && !plan->pkg_workspace)
+        if (plan->pkg_path == nullptr && plan->pkg_git == nullptr &&
+            !plan->pkg_workspace)
         {
             arena_destroy(&arena);
             Diag d = {
                 .stage = DIAG_BUILD,
                 .title = "missing dependency source for 'tinoc pkg add'",
-                .help  = "pass '--path <dir>' or '--workspace'",
+                .help  = "pass '--path <dir>', '--git <url>', or '--workspace'",
             };
             diag_emit(&d);
         }
@@ -4233,6 +4881,22 @@ static int run_pkg_command(const BuildPlan *plan)
         TnccDep *tail     = &head;
         bool     replaced = false;
 
+        TnccDep new_spec = {
+            .name   = target_name,
+            .path   = plan->pkg_path != nullptr ? str_from_cstr(plan->pkg_path)
+                                                : STR_EMPTY,
+            .git    = plan->pkg_git != nullptr ? str_from_cstr(plan->pkg_git)
+                                               : STR_EMPTY,
+            .tag    = plan->pkg_tag != nullptr ? str_from_cstr(plan->pkg_tag)
+                                               : STR_EMPTY,
+            .branch = plan->pkg_branch != nullptr
+                          ? str_from_cstr(plan->pkg_branch)
+                          : STR_EMPTY,
+            .rev    = plan->pkg_rev != nullptr ? str_from_cstr(plan->pkg_rev)
+                                               : STR_EMPTY,
+            .workspace = plan->pkg_workspace,
+        };
+
         for (const TnccDep *d = plan->config_deps; d != nullptr; d = d->next)
         {
             TnccDep *copy = arena_push(&arena, TnccDep);
@@ -4240,13 +4904,7 @@ static int run_pkg_command(const BuildPlan *plan)
             copy->next    = nullptr;
             if (str_eq(d->name, target_name))
             {
-                *copy = (TnccDep){
-                    .name      = target_name,
-                    .path      = plan->pkg_path != nullptr
-                                     ? str_from_cstr(plan->pkg_path)
-                                     : STR_EMPTY,
-                    .workspace = plan->pkg_workspace,
-                };
+                *copy    = new_spec;
                 replaced = true;
             }
             tail = tail->next = copy;
@@ -4255,29 +4913,36 @@ static int run_pkg_command(const BuildPlan *plan)
         if (!replaced)
         {
             TnccDep *added = arena_push(&arena, TnccDep);
-            *added         = (TnccDep){
-                        .name      = target_name,
-                        .path      = plan->pkg_path != nullptr
-                                         ? str_from_cstr(plan->pkg_path)
-                                         : STR_EMPTY,
-                        .workspace = plan->pkg_workspace,
-            };
-            tail->next = added;
+            *added         = new_spec;
+            tail->next     = added;
         }
 
         write_updated_deps_tncc(&arena, plan->project_config_path, head.next);
+        if (plan->pkg_git != nullptr)
+        {
+            const char *name_z = arena_push_cstr(&arena, target_name);
+            sync_all_git_deps(
+                &arena,
+                plan->project_root,
+                head.next,
+                true,
+                name_z,
+                plan->quiet
+            );
+        }
+
         if (!plan->quiet)
         {
             (void)fprintf(
                 stderr,
-                "%s%stinoc[PKG]%s%s: %s '%s'%s\n"
+                "%s%stinoc[PKG]%s%s: %s '" STR_FMT "'%s\n"
                 "  %s╰─%s %s%sok%s  updated %s\n",
                 t.bold,
                 t.cyan,
                 t.reset,
                 t.bold,
                 replaced ? "updated" : "added",
-                plan->pkg_name,
+                STR_ARG(target_name),
                 t.reset,
                 t.dim,
                 t.reset,
@@ -4316,8 +4981,8 @@ static int run_pkg_command(const BuildPlan *plan)
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
-            "dependency '%s' not found in tinoc.tncc",
-            plan->pkg_name
+            "dependency '" STR_FMT "' not found in tinoc.tncc",
+            STR_ARG(target_name)
         );
         Diag d = {
             .stage = DIAG_BUILD,
@@ -4328,17 +4993,41 @@ static int run_pkg_command(const BuildPlan *plan)
     }
 
     write_updated_deps_tncc(&arena, plan->project_config_path, head.next);
+    if (plan->project_root != nullptr)
+    {
+        char pkg_dir[PATH_MAX] = {};
+        (void)snprintf(
+            pkg_dir,
+            sizeof(pkg_dir),
+            "%s/.tinoc/pkgs/" STR_FMT,
+            plan->project_root,
+            STR_ARG(target_name)
+        );
+        if (dir_exists(pkg_dir))
+        {
+            (void)remove_tree(pkg_dir);
+        }
+        sync_all_git_deps(
+            &arena,
+            plan->project_root,
+            head.next,
+            false,
+            nullptr,
+            true
+        );
+    }
+
     if (!plan->quiet)
     {
         (void)fprintf(
             stderr,
-            "%s%stinoc[PKG]%s%s: removed '%s'%s\n"
+            "%s%stinoc[PKG]%s%s: removed '" STR_FMT "'%s\n"
             "  %s╰─%s %s%sok%s  updated %s\n",
             t.bold,
             t.cyan,
             t.reset,
             t.bold,
-            plan->pkg_name,
+            STR_ARG(target_name),
             t.reset,
             t.dim,
             t.reset,
@@ -4459,6 +5148,19 @@ int tinoc_cli_main(int argc, char **argv)
         int rc = tinoc_lsp_main(&plan);
         arena_destroy(&cfg_arena);
         return rc;
+    }
+
+    if (plan.has_config && plan.config_deps != nullptr && !plan.offline &&
+        plan.eval_code == nullptr)
+    {
+        sync_all_git_deps(
+            &cfg_arena,
+            plan.project_root,
+            plan.config_deps,
+            false,
+            nullptr,
+            plan.quiet
+        );
     }
 
     if (plan.cmd == CMD_TEST)

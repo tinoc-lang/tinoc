@@ -63,6 +63,18 @@ bool tncc_find_root(const char *start_dir, char *out_root, usize out_cap);
 // Emits structured compiler diagnostics on syntax or schema errors.
 bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out);
 
+typedef struct TnccLockEntry TnccLockEntry;
+
+struct TnccLockEntry
+{
+    TnccLockEntry *next;
+    Str            name;
+    Str            git;
+    Str            tag;
+    Str            branch;
+    Str            rev;
+};
+
 // Finds the nearest `tinoc.tncc` walking upward from `start_dir` and loads it.
 // Returns false if no `tinoc.tncc` exists in any ancestor directory.
 bool tncc_discover_and_load(
@@ -70,3 +82,6 @@ bool tncc_discover_and_load(
     const char  *start_dir,
     TinocConfig *out
 );
+
+// Parses `tinoc.lock` into a linked list of pinned package entries.
+TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path);

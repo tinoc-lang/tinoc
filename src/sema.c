@@ -1,7 +1,7 @@
 #ifndef TINOC_UNITY_BUILD
+#include "sema.h"
 #include "diag.h"
 #include "map.h"
-#include "sema.h"
 #include "str.h"
 #include "type.h"
 #endif
