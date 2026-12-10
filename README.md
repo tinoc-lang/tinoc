@@ -6,16 +6,157 @@
   </picture>
 </p>
 
-# tinoc : v0.2.0-p1
+# tinoc · v0.3.0-p1
 
-A PP(Procedural Programming) language for fast, lightweight and maintainable software.
+Tinoc is a procedural programming language for fast, small, and easy-to-maintain software.
 
-This is the `p1` compiler for **Tinoc** written in C.
+This is the `p1` compiler for Tinoc, written in C with zero external dependencies. It outputs clean C11 code (with optional C23 support), so it works with `clang`, `gcc`, and `tcc`. It also includes `libtcc` for fast JIT runs when you are testing code.
 
-Tinoc targets C for machine codegen.
+## Key Ideas
 
-## Key-Philosophy
+Meaningful. Accurate. Small. Performance.
 
-Meaningful. Accurate. Small. Perfomance.
+- **Explicit code**: Nothing happens behind your back. Mutable borrows use `&mut`, and pointer dereferencing uses `.&`.
+- **Data-driven**: `struct` holds plain data, and standalone `proc` functions work on that data.
+- **Direct C interop**: You can call C functions directly using `extern <header>` blocks.
+- **One binary**: The compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), and package manager (`tinoc pkg`) are all in one tool.
 
-Tinoc is Licensed under [MIT](LICENSE).
+## Install
+
+On Linux, macOS, or Termux:
+
+```sh
+git clone https://github.com/tinoc-lang/tinoc_compiler.git
+cd tinoc_compiler
+./install.sh          # builds and installs to ~/.tinoc
+./install.sh --helix  # optional: sets up Helix (LSP, format, .tncc)
+```
+
+On Windows (PowerShell):
+
+```powershell
+git clone https://github.com/tinoc-lang/tinoc_compiler.git
+cd tinoc_compiler
+.\install.ps1 -Helix
+```
+
+## Quick Start
+
+Create a new project and run it:
+
+```sh
+tinoc new hello_tinoc
+cd hello_tinoc
+tinoc run
+tinoc test
+tinoc build --release
+```
+
+Here is a small example (`src/main.tnc`):
+
+```tinoc
+extern <stdio.h> {
+    proc printf(fmt: c_str, ...): c_int;
+}
+
+struct Vec2 {
+    x: i32;
+    y: i32;
+}
+
+proc vec2_add(a: Vec2, b: Vec2): Vec2 {
+    return Vec2 { .x = a.x + b.x, .y = a.y + b.y };
+}
+
+proc vec2_scale(v: &mut Vec2, factor: i32): void {
+    v.&.x *= factor;
+    v.&.y *= factor;
+}
+
+#test "vec2 math"
+proc test_vec2(): void {
+    mut v: Vec2 = vec2_add(.{ .x = 2, .y = 3 }, .{ .x = 4, .y = 1 });
+    vec2_scale(&mut v, 2);
+    @assert_eq(v.x, 12);
+    @assert_eq(v.y, 8);
+}
+
+proc main(): c_int {
+    mut res: Vec2 = vec2_add(.{ .x = 2, .y = 3 }, .{ .x = 4, .y = 1 });
+    vec2_scale(&mut res, 2);
+    printf("res = (%d, %d)\n", res.x, res.y);
+    return 0;
+}
+```
+
+## Project Config (`tinoc.tncc`)
+
+Tinoc projects use a `tinoc.tncc` file for settings. It looks like JSON, but it allows comments, bare keys, and trailing commas. Any flag you pass on the command line will override what is in this file.
+
+```jsonc
+{
+    package: {
+        name: "hello_tinoc",
+        version: "0.1.0",
+        kind: "bin",              // "bin" | "lib" | "workspace"
+        entry: "src/main.tnc",
+    },
+
+    build: {
+        c_std: "c11",             // "c11" (default) | "c23"
+        out_dir: "tinoc-out",
+        links: [],
+        c_flags: [],
+    },
+
+    fmt: {
+        style: "modern",          // "modern" | "classic"
+        ignore: ["tinoc-out", ".tinoc"],
+    },
+
+    deps: {
+        // math_lib: { path: "../math_lib" },
+        // json: { git: "https://example.com/tinoc-json.git", tag: "v0.1.0" },
+    },
+}
+```
+
+## Packages (`tinoc pkg`)
+
+You can add local, workspace, or Git dependencies. Git packages are pinned to exact commits in `tinoc.lock`, so builds stay repeatable.
+
+```sh
+tinoc pkg add math_lib --path ../math_lib
+tinoc pkg add json --git https://example.com/tinoc-json.git --tag v0.1.0
+tinoc pkg list
+tinoc pkg update
+tinoc pkg sync
+tinoc pkg remove json
+```
+
+## Commands
+
+- `tinoc new <name> [--bin|--lib]` — create a new project folder
+- `tinoc init [--bin|--lib]` — add `tinoc.tncc` to the current folder
+- `tinoc build [--release|--fast]` — compile to a native binary
+- `tinoc run [file] [-- args]` — build (or JIT) and run
+- `tinoc test [--filter <str>]` — run `#test` functions
+- `tinoc check [file]` — check syntax and types without building
+- `tinoc emit [file] [-o out.c]` — output the generated C11 file
+- `tinoc fmt [paths] [--check]` — format `.tnc` files
+- `tinoc pkg <add|remove|update|sync|list>` — manage dependencies
+- `tinoc lsp` — start the language server
+- `tinoc clean [--all]` — delete `tinoc-out/` (and `.tinoc/` with `--all`)
+
+## Running Tests
+
+```sh
+./build.sh
+./test.sh
+sh tests/test_project_pkg.sh
+python3 tests/test_lsp.py --bin ./out/tinoc
+```
+
+## License
+
+Tinoc is licensed under the [MIT License](LICENSE).
