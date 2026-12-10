@@ -3241,29 +3241,38 @@ static int scaffold_project(
     sb_append_fmt(
         &cfg,
         "{\n"
+        "    // Project metadata (CLI flags always override values here)\n"
         "    package: {\n"
         "        name: \"%s\",\n"
         "        version: \"0.1.0\",\n"
-        "        kind: \"%s\",\n"
-        "        entry: \"%s\",\n"
+        "        kind: \"%s\",              // \"bin\" | \"lib\" | "
+        "\"workspace\"\n"
+        "        entry: \"%s\",    // \"src/mod.tnc\" for libraries\n"
         "    },\n"
         "\n"
+        "    // C backend & linker settings\n"
         "    build: {\n"
-        "        c_std: \"c11\",\n"
-        "        out_dir: \"tinoc-out\",\n"
-        "        links: [],\n"
-        "        c_flags: [],\n"
+        "        c_std: \"c11\",             // \"c11\" (default, "
+        "tcc/clang/gcc) | \"c23\"\n"
+        "        out_dir: \"tinoc-out\",     // compiled binaries go here\n"
+        "        links: [],                // native C libs, e.g. [\"m\", "
+        "\"pthread\"]\n"
+        "        c_flags: [],              // extra flags passed to the C "
+        "compiler\n"
         "    },\n"
         "\n"
+        "    // Formatter & LSP defaults (`tinoc fmt`)\n"
         "    fmt: {\n"
-        "        style: \"modern\",\n"
+        "        style: \"modern\",          // \"modern\" | \"classic\"\n"
         "        ignore: [\"tinoc-out\", \".tinoc\"],\n"
         "    },\n"
         "\n"
+        "    // Test discovery directory (`tinoc test`)\n"
         "    test: {\n"
         "        dir: \"tests\",\n"
         "    },\n"
         "\n"
+        "    // Local or git dependencies (Phase 2: `tinoc pkg`)\n"
         "    deps: {},\n"
         "}\n",
         proj_name,
@@ -3277,7 +3286,14 @@ static int scaffold_project(
     (void)snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", dir_path);
     if (force || !file_exists(gi_path))
     {
-        const char *gi = ".tinoc/\ntinoc-out/\n*.o\n";
+        const char *gi =
+            "# Local Tinoc cache, generated C, and fetched packages\n"
+            ".tinoc/\n"
+            "\n"
+            "# Compiled build artifacts\n"
+            "tinoc-out/\n"
+            "\n"
+            "*.o\n";
         write_file_bytes(gi_path, gi, strlen(gi));
     }
 
@@ -3291,28 +3307,124 @@ static int scaffold_project(
     );
     if (force || !file_exists(src_path))
     {
-        const char *src_text = is_lib ? "/// Adds two integers.\n"
-                                        "pub proc add(a: i32, b: i32): i32 {\n"
-                                        "    return a + b;\n"
-                                        "}\n"
-                                        "\n"
-                                        "#test \"add works\"\n"
-                                        "proc test_add(): void {\n"
-                                        "    @assert_eq(add(2, 3), 5);\n"
-                                        "}\n"
-                                      : "proc greet(x: i32): i32 {\n"
-                                        "    return x;\n"
-                                        "}\n"
-                                        "\n"
-                                        "#test \"smoke\"\n"
-                                        "proc test_smoke(): void {\n"
-                                        "    @assert_eq(greet(0), 0);\n"
-                                        "}\n"
-                                        "\n"
-                                        "proc main(): c_int {\n"
-                                        "    return greet(0);\n"
-                                        "}\n";
-        write_file_bytes(src_path, src_text, strlen(src_text));
+        StrBuilder src = sb_init(&arena);
+        if (is_lib)
+        {
+            sb_append_fmt(
+                &src,
+                "/// %s — Tinoc library module\n"
+                "///\n"
+                "/// Quick commands:\n"
+                "///   tinoc check   type-check the library\n"
+                "///   tinoc test    run `#test` procedures\n"
+                "///   tinoc fmt     format project source files\n"
+                "\n"
+                "// `pub` exports types, fields, and procedures to importers.\n"
+                "// Items without `pub` stay private to this module.\n"
+                "pub struct Counter {\n"
+                "    pub value: i32;\n"
+                "    step: i32;\n"
+                "}\n"
+                "\n"
+                "/// Creates a new Counter with a starting value and increment "
+                "step.\n"
+                "pub proc counter_new(start: i32, step: i32): Counter {\n"
+                "    return Counter { .value = start, .step = step };\n"
+                "}\n"
+                "\n"
+                "/// Advances the counter by one step via an explicit mutable "
+                "reference (`.&`).\n"
+                "pub proc counter_next(c: &mut Counter): i32 {\n"
+                "    c.&.value = add_i32(c.&.value, c.&.step);\n"
+                "    return c.&.value;\n"
+                "}\n"
+                "\n"
+                "// Private module helper (no `pub` modifier).\n"
+                "proc add_i32(a: i32, b: i32): i32 {\n"
+                "    return a + b;\n"
+                "}\n"
+                "\n"
+                "#test \"counter increments by step\"\n"
+                "proc test_counter(): void {\n"
+                "    mut c: Counter = counter_new(10, 5);\n"
+                "    @assert_eq(counter_next(&mut c), 15);\n"
+                "    @assert_eq(counter_next(&mut c), 20);\n"
+                "    @assert_eq(c.value, 20);\n"
+                "}\n",
+                proj_name
+            );
+        }
+        else
+        {
+            sb_append_fmt(
+                &src,
+                "/// %s — Tinoc starter project\n"
+                "///\n"
+                "/// Quick commands:\n"
+                "///   tinoc run              build (or JIT) and run\n"
+                "///   tinoc test             run all `#test` procedures\n"
+                "///   tinoc build --release  compile optimized binary to "
+                "tinoc-out/release/\n"
+                "///   tinoc fmt              format project source files\n"
+                "\n"
+                "// Direct C interop: declare C functions inside an `extern "
+                "<header>` block.\n"
+                "extern <stdio.h> {\n"
+                "    proc printf(fmt: c_str, ...): c_int;\n"
+                "}\n"
+                "\n"
+                "// Data-Driven Procedural Programming (DDPP):\n"
+                "// Structs hold pure data; procedures operate on values or "
+                "explicit references.\n"
+                "struct Vec2 {\n"
+                "    x: i32;\n"
+                "    y: i32;\n"
+                "}\n"
+                "\n"
+                "/// Returns the component-wise sum of two vectors (value "
+                "semantics).\n"
+                "proc vec2_add(a: Vec2, b: Vec2): Vec2 {\n"
+                "    return Vec2 { .x = a.x + b.x, .y = a.y + b.y };\n"
+                "}\n"
+                "\n"
+                "/// Scales a vector in place via an explicit mutable "
+                "reference (`&mut` + `.&`).\n"
+                "proc vec2_scale(v: &mut Vec2, factor: i32): void {\n"
+                "    v.&.x *= factor;\n"
+                "    v.&.y *= factor;\n"
+                "}\n"
+                "\n"
+                "// Built-in unit tests: run with `tinoc test`.\n"
+                "#test \"vec2 math\"\n"
+                "proc test_vec2(): void {\n"
+                "    let a: Vec2 = .{ .x = 2, .y = 3 };\n"
+                "    let b: Vec2 = .{ .x = 4, .y = 1 };\n"
+                "    mut sum: Vec2 = vec2_add(a, b);\n"
+                "\n"
+                "    @assert_eq(sum.x, 6);\n"
+                "    @assert_eq(sum.y, 4);\n"
+                "\n"
+                "    vec2_scale(&mut sum, 2);\n"
+                "    @assert_eq(sum.x, 12);\n"
+                "    @assert_eq(sum.y, 8);\n"
+                "}\n"
+                "\n"
+                "proc main(): c_int {\n"
+                "    let a: Vec2 = .{ .x = 2, .y = 3 };\n"
+                "    let b: Vec2 = .{ .x = 4, .y = 1 };\n"
+                "    mut res: Vec2 = vec2_add(a, b);\n"
+                "    vec2_scale(&mut res, 2);\n"
+                "\n"
+                "    printf(\"Hello from %s! res = (%%d, %%d)\\n\", res.x, "
+                "res.y);\n"
+                "    return 0;\n"
+                "}\n",
+                proj_name,
+                proj_name
+            );
+        }
+        Str src_s = sb_as_str(&src);
+        write_file_bytes(src_path, src_s.ptr, src_s.len);
     }
 
     arena_destroy(&arena);
