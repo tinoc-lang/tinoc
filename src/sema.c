@@ -1,5 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
 #include "sema.h"
+#include "cli.h"
 #include "diag.h"
 #include "map.h"
 #include "str.h"
@@ -466,34 +467,59 @@ static GenericParam *type_entry_gen_params(const TypeEntry *entry)
     return nullptr;
 }
 
-static LspIndex *g_lsp_index    = nullptr;
-static u32       g_lsp_scope_lo = 0;
-static u32       g_lsp_scope_hi = 0;
+typedef struct LspLocalDef LspLocalDef;
+
+struct LspLocalDef
+{
+    LspLocalDef *next;
+    Str          name;
+    Span         span;
+    u64          sym_id;
+};
+
+static LspIndex    *g_lsp_index         = nullptr;
+static u32          g_lsp_scope_lo      = 0;
+static u32          g_lsp_scope_hi      = 0;
+static u32          g_lsp_proc_scope_lo = 0;
+static u32          g_lsp_proc_scope_hi = 0;
+static bool         g_lsp_track_locals  = false;
+static LspLocalDef *g_lsp_locals_head   = nullptr;
+static LspLocalDef *g_lsp_locals_tail   = nullptr;
 
 void sema_set_lsp_index(LspIndex *idx)
 {
-    g_lsp_index    = idx;
-    g_lsp_scope_lo = 0;
-    g_lsp_scope_hi = 0;
+    g_lsp_index         = idx;
+    g_lsp_scope_lo      = 0;
+    g_lsp_scope_hi      = 0;
+    g_lsp_proc_scope_lo = 0;
+    g_lsp_proc_scope_hi = 0;
+    g_lsp_track_locals  = false;
+    g_lsp_locals_head   = nullptr;
+    g_lsp_locals_tail   = nullptr;
 }
 
 typedef struct
 {
-    GenEnv   *gen_env;
-    ModInfo  *cur_mod;
-    Proc     *cur_proc;
-    u32       cur_proc_start_line;
-    u32       cur_proc_end_line;
-    LspIndex *lsp_index;
-    u32       lsp_scope_lo;
-    u32       lsp_scope_hi;
-    u32       mono_depth;
-    u32       struct_mono_depth;
-    u32       active_gen_depth;
-    u32       loop_depth;
-    u32       switch_depth;
-    u32       defer_depth;
-    LoopInfo  loop_stack[MAX_LOOP_DEPTH];
+    GenEnv      *gen_env;
+    ModInfo     *cur_mod;
+    Proc        *cur_proc;
+    u32          cur_proc_start_line;
+    u32          cur_proc_end_line;
+    LspIndex    *lsp_index;
+    u32          lsp_scope_lo;
+    u32          lsp_scope_hi;
+    u32          lsp_proc_scope_lo;
+    u32          lsp_proc_scope_hi;
+    bool         lsp_track_locals;
+    LspLocalDef *lsp_locals_head;
+    LspLocalDef *lsp_locals_tail;
+    u32          mono_depth;
+    u32          struct_mono_depth;
+    u32          active_gen_depth;
+    u32          loop_depth;
+    u32          switch_depth;
+    u32          defer_depth;
+    LoopInfo     loop_stack[MAX_LOOP_DEPTH];
 } SemaSavedState;
 
 static void sema_save_state(const SemaCtx *ctx, SemaSavedState *out)
@@ -506,6 +532,11 @@ static void sema_save_state(const SemaCtx *ctx, SemaSavedState *out)
     out->lsp_index           = g_lsp_index;
     out->lsp_scope_lo        = g_lsp_scope_lo;
     out->lsp_scope_hi        = g_lsp_scope_hi;
+    out->lsp_proc_scope_lo   = g_lsp_proc_scope_lo;
+    out->lsp_proc_scope_hi   = g_lsp_proc_scope_hi;
+    out->lsp_track_locals    = g_lsp_track_locals;
+    out->lsp_locals_head     = g_lsp_locals_head;
+    out->lsp_locals_tail     = g_lsp_locals_tail;
     out->mono_depth          = ctx->mono_depth;
     out->struct_mono_depth   = ctx->struct_mono_depth;
     out->active_gen_depth    = ctx->active_gen_depth;
@@ -530,6 +561,11 @@ static void sema_restore_state(SemaCtx *ctx, const SemaSavedState *saved)
     g_lsp_index              = saved->lsp_index;
     g_lsp_scope_lo           = saved->lsp_scope_lo;
     g_lsp_scope_hi           = saved->lsp_scope_hi;
+    g_lsp_proc_scope_lo      = saved->lsp_proc_scope_lo;
+    g_lsp_proc_scope_hi      = saved->lsp_proc_scope_hi;
+    g_lsp_track_locals       = saved->lsp_track_locals;
+    g_lsp_locals_head        = saved->lsp_locals_head;
+    g_lsp_locals_tail        = saved->lsp_locals_tail;
     ctx->mono_depth          = saved->mono_depth;
     ctx->struct_mono_depth   = saved->struct_mono_depth;
     ctx->active_gen_depth    = saved->active_gen_depth;
@@ -624,6 +660,51 @@ u64 lsp_compute_sym_id(Str def_path, u32 def_line, u32 def_col)
     return h != 0 ? h : 1;
 }
 
+u64 lsp_compute_mod_sym_id(Str def_path)
+{
+    if (def_path.len == 0)
+    {
+        return 0;
+    }
+    u64        h        = 14695981039346656037ULL;
+    const char prefix[] = "mod:";
+    for (usize i = 0; i < sizeof(prefix) - 1; i++)
+    {
+        h ^= (u8)prefix[i];
+        h *= 1099511628211ULL;
+    }
+    for (usize i = 0; i < def_path.len; i++)
+    {
+        h ^= (u8)def_path.ptr[i];
+        h *= 1099511628211ULL;
+    }
+    return h != 0 ? h : 1;
+}
+
+static inline LspEntry *lsp_mark_pkg(LspEntry *e, Visibility vis)
+{
+    if (e != nullptr && vis == VIS_PKG)
+    {
+        e->is_pkg = true;
+    }
+    return e;
+}
+
+static void lsp_set_capture_scope(LspEntry *ce, Span cap_span, Span body_span)
+{
+    if (ce == nullptr)
+    {
+        return;
+    }
+    Span    sp  = body_span.len > 0 ? span_join(cap_span, body_span) : cap_span;
+    SpanLoc loc = diag_locate_span(sp);
+    if (loc.ok)
+    {
+        ce->scope_start_line = loc.line;
+        ce->scope_end_line   = loc.end_line;
+    }
+}
+
 static Str lsp_intern(LspIndex *idx, Str s)
 {
     if (s.ptr == nullptr || s.len == 0)
@@ -688,33 +769,44 @@ static LspEntry *lsp_record_typed(
         same_span
                 ? path
                 : (dloc.ok ? lsp_intern_cstr(g_lsp_index, dloc.path) : STR_EMPTY);
-    u32       dline    = dloc.ok ? dloc.line : 0;
-    u32       dcol     = dloc.ok ? dloc.col : 0;
-    bool      is_local = (kind == LSP_SYM_VAR || kind == LSP_SYM_PARAM);
-    LspEntry *e        = arena_push(a, LspEntry);
-    *e                 = (LspEntry){
-                        .next             = nullptr,
-                        .kind             = kind,
-                        .is_def           = is_def,
-                        .is_pub           = is_pub,
-                        .sym_id           = lsp_compute_sym_id(def_path, dline, dcol),
-                        .scope_start_line = is_local ? g_lsp_scope_lo : 0,
-                        .scope_end_line   = is_local ? g_lsp_scope_hi : 0,
-                        .name             = lsp_intern(g_lsp_index, name),
-                        .owner            = lsp_intern(g_lsp_index, owner),
-                        .type_name        = lsp_intern_cstr(g_lsp_index, type_cstr),
-                        .hover            = hover,
-                        .doc              = lsp_dup_str(a, doc),
-                        .path             = path,
-                        .line             = uloc.line,
-                        .col              = uloc.col,
-                        .end_line         = uloc.end_line,
-                        .end_col          = uloc.end_col,
-                        .def_path         = def_path,
-                        .def_line         = dline,
-                        .def_col          = dcol,
-                        .def_end_line     = dloc.ok ? dloc.end_line : 0,
-                        .def_end_col      = dloc.ok ? dloc.end_col : 0,
+    u32 dline = dloc.ok ? dloc.line : 0;
+    u32 dcol  = dloc.ok ? dloc.col : 0;
+    u32 sc_lo = 0;
+    u32 sc_hi = 0;
+    if (kind == LSP_SYM_PARAM)
+    {
+        sc_lo = g_lsp_proc_scope_lo;
+        sc_hi = g_lsp_proc_scope_hi;
+    }
+    else if (kind == LSP_SYM_VAR)
+    {
+        sc_lo = g_lsp_scope_lo;
+        sc_hi = g_lsp_scope_hi;
+    }
+    LspEntry *e = arena_push(a, LspEntry);
+    *e          = (LspEntry){
+                 .next             = nullptr,
+                 .kind             = kind,
+                 .is_def           = is_def,
+                 .is_pub           = is_pub,
+                 .sym_id           = lsp_compute_sym_id(def_path, dline, dcol),
+                 .scope_start_line = sc_lo,
+                 .scope_end_line   = sc_hi,
+                 .name             = lsp_intern(g_lsp_index, name),
+                 .owner            = lsp_intern(g_lsp_index, owner),
+                 .type_name        = lsp_intern_cstr(g_lsp_index, type_cstr),
+                 .hover            = hover,
+                 .doc              = lsp_dup_str(a, doc),
+                 .path             = path,
+                 .line             = uloc.line,
+                 .col              = uloc.col,
+                 .end_line         = uloc.end_line,
+                 .end_col          = uloc.end_col,
+                 .def_path         = def_path,
+                 .def_line         = dline,
+                 .def_col          = dcol,
+                 .def_end_line     = dloc.ok ? dloc.end_line : 0,
+                 .def_end_col      = dloc.ok ? dloc.end_col : 0,
     };
 
     if (g_lsp_index->tail == nullptr)
@@ -729,10 +821,32 @@ static LspEntry *lsp_record_typed(
     }
     g_lsp_index->entry_count++;
     g_lsp_index->finalized = false;
+
+    if (g_lsp_track_locals && kind == LSP_SYM_VAR && is_def && e->sym_id != 0)
+    {
+        LspLocalDef *ld = arena_push(a, LspLocalDef);
+        *ld             = (LspLocalDef){
+                        .next   = nullptr,
+                        .name   = e->name,
+                        .span   = use_span,
+                        .sym_id = e->sym_id,
+        };
+        if (g_lsp_locals_tail == nullptr)
+        {
+            g_lsp_locals_head = ld;
+            g_lsp_locals_tail = ld;
+        }
+        else
+        {
+            g_lsp_locals_tail->next = ld;
+            g_lsp_locals_tail       = ld;
+        }
+    }
+
     return e;
 }
 
-static void lsp_record_full(
+static LspEntry *lsp_record_full(
     LspSymKind kind,
     bool       is_def,
     bool       is_pub,
@@ -744,7 +858,7 @@ static void lsp_record_full(
     Str        doc
 )
 {
-    (void)lsp_record_typed(
+    return lsp_record_typed(
         kind,
         is_def,
         is_pub,
@@ -891,7 +1005,7 @@ lsp_record_module_ref(Str name, Span use_span, Str target_canon_path)
                  .kind     = LSP_SYM_NAMESPACE,
                  .is_def   = false,
                  .is_pub   = false,
-                 .sym_id   = lsp_compute_sym_id(def_path, 0, 0),
+                 .sym_id   = lsp_compute_mod_sym_id(def_path),
                  .name     = lsp_intern(g_lsp_index, name),
                  .hover    = sb_as_str(&hsb),
                  .path     = path,
@@ -950,6 +1064,7 @@ void lsp_index_finalize(LspIndex *idx)
 
     Arena *a           = idx->arena;
     idx->files_by_path = strmap_init(a);
+    idx->syms_by_id    = u64map_init(a);
 
     if (idx->head == nullptr)
     {
@@ -957,7 +1072,7 @@ void lsp_index_finalize(LspIndex *idx)
         return;
     }
 
-    // Pass 1: count entries per file
+    // Pass 1: count entries per file and per sym_id
     for (LspEntry *e = idx->head; e != nullptr; e = e->next)
     {
         LspFileIndex *fi =
@@ -973,9 +1088,21 @@ void lsp_index_finalize(LspIndex *idx)
         {
             fi->has_multiline = true;
         }
+
+        if (e->sym_id != 0)
+        {
+            LspSymBucket *sb =
+                (LspSymBucket *)u64map_get_ptr(&idx->syms_by_id, e->sym_id);
+            if (sb == nullptr)
+            {
+                sb = arena_push(a, LspSymBucket);
+                (void)u64map_put_ptr(&idx->syms_by_id, e->sym_id, sb);
+            }
+            sb->count++;
+        }
     }
 
-    // Pass 2: allocate per-file arrays and reset counts for filling
+    // Pass 2: allocate per-file and per-sym_id arrays and reset counts
     for (usize i = 0; i < idx->files_by_path.cap; i++)
     {
         if (!idx->files_by_path.slots[i].occupied)
@@ -988,12 +1115,30 @@ void lsp_index_finalize(LspIndex *idx)
         fi->count   = 0;
     }
 
-    // Pass 3: populate per-file arrays
+    for (usize i = 0; i < idx->syms_by_id.cap; i++)
+    {
+        if (!idx->syms_by_id.slots[i].occupied)
+        {
+            continue;
+        }
+        LspSymBucket *sb = (LspSymBucket *)(uptr)idx->syms_by_id.slots[i].val;
+        sb->entries      = arena_push_array(a, LspEntry *, sb->count);
+        sb->count        = 0;
+    }
+
+    // Pass 3: populate per-file and per-sym_id arrays
     for (LspEntry *e = idx->head; e != nullptr; e = e->next)
     {
         LspFileIndex *fi =
             (LspFileIndex *)strmap_get_ptr(&idx->files_by_path, e->path);
         fi->entries[fi->count++] = e;
+
+        if (e->sym_id != 0)
+        {
+            LspSymBucket *sb =
+                (LspSymBucket *)u64map_get_ptr(&idx->syms_by_id, e->sym_id);
+            sb->entries[sb->count++] = e;
+        }
     }
 
     // Pass 4: sort each file's entries by (line, col, end_line, end_col)
@@ -1021,6 +1166,31 @@ const LspFileIndex *lsp_index_find_file(const LspIndex *idx, Str path)
         return nullptr;
     }
     return (const LspFileIndex *)strmap_get_ptr(&idx->files_by_path, path);
+}
+
+const LspEntry *const *
+lsp_index_find_by_sym_id(const LspIndex *idx, u64 sym_id, usize *out_count)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0;
+    }
+    if (idx == nullptr || !idx->finalized || sym_id == 0 ||
+        idx->syms_by_id.len == 0)
+    {
+        return nullptr;
+    }
+    const LspSymBucket *sb =
+        (const LspSymBucket *)u64map_get_ptr(&idx->syms_by_id, sym_id);
+    if (sb == nullptr || sb->count == 0)
+    {
+        return nullptr;
+    }
+    if (out_count != nullptr)
+    {
+        *out_count = sb->count;
+    }
+    return (const LspEntry *const *)sb->entries;
 }
 
 const LspEntry *
@@ -3861,17 +4031,20 @@ static Type *resolve_type_expr(
                         entry->kind == TY_DECL_STRUCT ? entry->struct_decl->doc
                         : entry->kind == TY_DECL_ENUM ? entry->enum_decl->doc
                                                       : entry->alias_decl->doc;
-                    (void)lsp_record_typed(
-                        lsp_kind_for_type_entry(entry, inst_ty),
-                        false,
-                        entry->vis != VIS_PRIVATE,
-                        entry->name,
-                        STR_EMPTY,
-                        ty_name(inst_ty),
-                        use_sp,
-                        def_sp,
-                        hover,
-                        doc
+                    (void)lsp_mark_pkg(
+                        lsp_record_typed(
+                            lsp_kind_for_type_entry(entry, inst_ty),
+                            false,
+                            entry->vis != VIS_PRIVATE,
+                            entry->name,
+                            STR_EMPTY,
+                            ty_name(inst_ty),
+                            use_sp,
+                            def_sp,
+                            hover,
+                            doc
+                        ),
+                        entry->vis
                     );
                 }
                 return inst_ty;
@@ -6704,17 +6877,20 @@ static Type *eval_generic_const_call(
         {
             sb_append_fmt(&hsb, " // => %lld", (long long)val);
         }
-        LspEntry *ce = lsp_record_typed(
-            LSP_SYM_GLOBAL,
-            false,
-            decl->vis != VIS_PRIVATE,
-            decl->name,
-            STR_EMPTY,
-            ty_name(init_ty),
-            use_sp,
-            def_sp,
-            sb_as_str(&hsb),
-            decl->doc
+        LspEntry *ce = lsp_mark_pkg(
+            lsp_record_typed(
+                LSP_SYM_GLOBAL,
+                false,
+                decl->vis != VIS_PRIVATE,
+                decl->name,
+                STR_EMPTY,
+                ty_name(init_ty),
+                use_sp,
+                def_sp,
+                sb_as_str(&hsb),
+                decl->doc
+            ),
+            decl->vis
         );
         if (ce != nullptr)
         {
@@ -6996,17 +7172,20 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         sb_append_fmt(&hsb, "(field) %s.", ty_name(st_ty));
                         sb_append_str(&hsb, sf->name);
                         sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
-                        LspEntry *fe = lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            false,
-                            sf->vis != VIS_PRIVATE,
-                            sf->name,
-                            str_from_cstr(ty_name(st_ty)),
-                            ty_name(sf->ty),
-                            span_make(fi->name.ptr, (u32)fi->name.len),
-                            span_make(sf->name.ptr, (u32)sf->name.len),
-                            sb_as_str(&hsb),
-                            STR_EMPTY
+                        LspEntry *fe = lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                false,
+                                sf->vis != VIS_PRIVATE,
+                                sf->name,
+                                str_from_cstr(ty_name(st_ty)),
+                                ty_name(sf->ty),
+                                span_make(fi->name.ptr, (u32)fi->name.len),
+                                span_make(sf->name.ptr, (u32)sf->name.len),
+                                sb_as_str(&hsb),
+                                STR_EMPTY
+                            ),
+                            sf->vis
                         );
                         if (fe != nullptr)
                         {
@@ -7680,24 +7859,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                         exp->type_entry->name.ptr,
                                         (u32)exp->type_entry->name.len
                                     );
-                                    (void)lsp_record_typed(
-                                        LSP_SYM_ENUM,
-                                        false,
-                                        exp->vis != VIS_PRIVATE,
-                                        exp->type_entry->name,
-                                        STR_EMPTY,
-                                        ty_name(et),
-                                        span_make(
-                                            node->lhs->name.ptr,
-                                            (u32)node->lhs->name.len
+                                    (void)lsp_mark_pkg(
+                                        lsp_record_typed(
+                                            LSP_SYM_ENUM,
+                                            false,
+                                            exp->vis != VIS_PRIVATE,
+                                            exp->type_entry->name,
+                                            STR_EMPTY,
+                                            ty_name(et),
+                                            span_make(
+                                                node->lhs->name.ptr,
+                                                (u32)node->lhs->name.len
+                                            ),
+                                            edef,
+                                            lsp_fmt_type_hover(
+                                                g_lsp_index->arena,
+                                                et,
+                                                exp->type_entry
+                                            ),
+                                            STR_EMPTY
                                         ),
-                                        edef,
-                                        lsp_fmt_type_hover(
-                                            g_lsp_index->arena,
-                                            et,
-                                            exp->type_entry
-                                        ),
-                                        STR_EMPTY
+                                        exp->vis
                                     );
                                     StrBuilder hsb =
                                         sb_init(g_lsp_index->arena);
@@ -7708,23 +7890,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                         " = %lld",
                                         (long long)v->val
                                     );
-                                    (void)lsp_record_typed(
-                                        LSP_SYM_ENUM_VARIANT,
-                                        false,
-                                        exp->vis != VIS_PRIVATE,
-                                        v->name,
-                                        exp->type_entry->name,
-                                        ty_name(et),
-                                        span_make(
-                                            node->name.ptr,
-                                            (u32)node->name.len
+                                    (void)lsp_mark_pkg(
+                                        lsp_record_typed(
+                                            LSP_SYM_ENUM_VARIANT,
+                                            false,
+                                            exp->vis != VIS_PRIVATE,
+                                            v->name,
+                                            exp->type_entry->name,
+                                            ty_name(et),
+                                            span_make(
+                                                node->name.ptr,
+                                                (u32)node->name.len
+                                            ),
+                                            span_make(
+                                                v->name.ptr,
+                                                (u32)v->name.len
+                                            ),
+                                            sb_as_str(&hsb),
+                                            STR_EMPTY
                                         ),
-                                        span_make(
-                                            v->name.ptr,
-                                            (u32)v->name.len
-                                        ),
-                                        sb_as_str(&hsb),
-                                        STR_EMPTY
+                                        exp->vis
                                     );
                                 }
                                 node->kind = ND_ENUM_LIT;
@@ -7765,23 +7950,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                             if (g_lsp_index != nullptr)
                             {
-                                lsp_record_typed(
-                                    LSP_SYM_GLOBAL,
-                                    false,
-                                    ge->decl->vis != VIS_PRIVATE,
-                                    ge->sym->name,
-                                    STR_EMPTY,
-                                    ty_name(ge->sym->ty),
-                                    use_sp,
-                                    span_make(
-                                        ge->sym->name.ptr,
-                                        (u32)ge->sym->name.len
+                                lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_GLOBAL,
+                                        false,
+                                        ge->decl->vis != VIS_PRIVATE,
+                                        ge->sym->name,
+                                        STR_EMPTY,
+                                        ty_name(ge->sym->ty),
+                                        use_sp,
+                                        span_make(
+                                            ge->sym->name.ptr,
+                                            (u32)ge->sym->name.len
+                                        ),
+                                        lsp_fmt_sym_hover(
+                                            g_lsp_index->arena,
+                                            ge->sym
+                                        ),
+                                        ge->decl->doc
                                     ),
-                                    lsp_fmt_sym_hover(
-                                        g_lsp_index->arena,
-                                        ge->sym
-                                    ),
-                                    ge->decl->doc
+                                    ge->decl->vis
                                 );
                             }
                             return node->ty;
@@ -7860,21 +8048,24 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             {
                                 Span edef =
                                     span_make(te->name.ptr, (u32)te->name.len);
-                                (void)lsp_record_typed(
-                                    LSP_SYM_ENUM,
-                                    false,
-                                    te->vis != VIS_PRIVATE,
-                                    te->name,
-                                    STR_EMPTY,
-                                    ty_name(et),
-                                    node->lhs->span,
-                                    edef,
-                                    lsp_fmt_type_hover(
-                                        g_lsp_index->arena,
-                                        et,
-                                        te
+                                (void)lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_ENUM,
+                                        false,
+                                        te->vis != VIS_PRIVATE,
+                                        te->name,
+                                        STR_EMPTY,
+                                        ty_name(et),
+                                        node->lhs->span,
+                                        edef,
+                                        lsp_fmt_type_hover(
+                                            g_lsp_index->arena,
+                                            et,
+                                            te
+                                        ),
+                                        STR_EMPTY
                                     ),
-                                    STR_EMPTY
+                                    te->vis
                                 );
                                 StrBuilder hsb = sb_init(g_lsp_index->arena);
                                 sb_append_fmt(&hsb, "%s.", ty_name(et));
@@ -7884,20 +8075,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     " = %lld",
                                     (long long)v->val
                                 );
-                                (void)lsp_record_typed(
-                                    LSP_SYM_ENUM_VARIANT,
-                                    false,
-                                    te->vis != VIS_PRIVATE,
-                                    v->name,
-                                    te->name,
-                                    ty_name(et),
-                                    span_make(
-                                        node->name.ptr,
-                                        (u32)node->name.len
+                                (void)lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_ENUM_VARIANT,
+                                        false,
+                                        te->vis != VIS_PRIVATE,
+                                        v->name,
+                                        te->name,
+                                        ty_name(et),
+                                        span_make(
+                                            node->name.ptr,
+                                            (u32)node->name.len
+                                        ),
+                                        span_make(
+                                            v->name.ptr,
+                                            (u32)v->name.len
+                                        ),
+                                        sb_as_str(&hsb),
+                                        STR_EMPTY
                                     ),
-                                    span_make(v->name.ptr, (u32)v->name.len),
-                                    sb_as_str(&hsb),
-                                    STR_EMPTY
+                                    te->vis
                                 );
                             }
                             node->kind = ND_ENUM_LIT;
@@ -8111,17 +8308,20 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         sb_append_fmt(&hsb, "(field) %s.", ty_name(obj_ty));
                         sb_append_str(&hsb, sf->name);
                         sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
-                        (void)lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            false,
-                            sf->vis != VIS_PRIVATE,
-                            sf->name,
-                            str_from_cstr(ty_name(obj_ty)),
-                            ty_name(sf->ty),
-                            span_make(node->name.ptr, (u32)node->name.len),
-                            span_make(sf->name.ptr, (u32)sf->name.len),
-                            sb_as_str(&hsb),
-                            STR_EMPTY
+                        (void)lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                false,
+                                sf->vis != VIS_PRIVATE,
+                                sf->name,
+                                str_from_cstr(ty_name(obj_ty)),
+                                ty_name(sf->ty),
+                                span_make(node->name.ptr, (u32)node->name.len),
+                                span_make(sf->name.ptr, (u32)sf->name.len),
+                                sb_as_str(&hsb),
+                                STR_EMPTY
+                            ),
+                            sf->vis
                         );
                     }
 
@@ -8329,20 +8529,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                                       (u32)node->lhs->name.len
                                                   )
                                                 : node->lhs->span;
-                        lsp_record_typed(
-                            LSP_SYM_PROC,
-                            false,
-                            callee->vis != VIS_PRIVATE,
-                            callee->name,
-                            STR_EMPTY,
-                            ty_name(inst->ret_ty),
-                            call_name_sp,
-                            span_make(callee->name.ptr, (u32)callee->name.len),
-                            lsp_fmt_generic_proc_hover(
-                                g_lsp_index->arena,
-                                callee
+                        lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_PROC,
+                                false,
+                                callee->vis != VIS_PRIVATE,
+                                callee->name,
+                                STR_EMPTY,
+                                ty_name(inst->ret_ty),
+                                call_name_sp,
+                                span_make(
+                                    callee->name.ptr,
+                                    (u32)callee->name.len
+                                ),
+                                lsp_fmt_generic_proc_hover(
+                                    g_lsp_index->arena,
+                                    callee
+                                ),
+                                callee->doc
                             ),
-                            callee->doc
+                            callee->vis
                         );
                     }
                     return node->ty;
@@ -8387,17 +8593,20 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                                   (u32)node->lhs->name.len
                                               )
                                             : node->lhs->span;
-                    lsp_record_typed(
-                        LSP_SYM_PROC,
-                        false,
-                        callee->vis != VIS_PRIVATE,
-                        callee->name,
-                        STR_EMPTY,
-                        ty_name(callee->ret_ty),
-                        call_name_sp,
-                        span_make(callee->name.ptr, (u32)callee->name.len),
-                        lsp_fmt_proc_hover(g_lsp_index->arena, callee),
-                        callee->doc
+                    lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_PROC,
+                            false,
+                            callee->vis != VIS_PRIVATE,
+                            callee->name,
+                            STR_EMPTY,
+                            ty_name(callee->ret_ty),
+                            call_name_sp,
+                            span_make(callee->name.ptr, (u32)callee->name.len),
+                            lsp_fmt_proc_hover(g_lsp_index->arena, callee),
+                            callee->doc
+                        ),
+                        callee->vis
                     );
                 }
                 return node->ty;
@@ -8657,6 +8866,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         if (ce != nullptr)
                         {
                             ce->is_capture = true;
+                            lsp_set_capture_scope(ce, csp, node->rhs->span);
                         }
                     }
                 }
@@ -9141,9 +9351,24 @@ static void analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block)
     {
         return;
     }
+    u32 prev_scope_lo = g_lsp_scope_lo;
+    u32 prev_scope_hi = g_lsp_scope_hi;
+    if (g_lsp_index != nullptr && block->span.len > 0)
+    {
+        SpanLoc bloc = diag_locate_span(block->span);
+        if (bloc.ok)
+        {
+            g_lsp_scope_lo = bloc.line;
+            g_lsp_scope_hi = bloc.end_line;
+        }
+    }
     Node *volatile s = block->body;
     while (s != nullptr)
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         SemaSavedState saved;
         sema_save_state(ctx, &saved);
         jmp_buf renv;
@@ -9163,6 +9388,8 @@ static void analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block)
         }
         s = s->next;
     }
+    g_lsp_scope_lo = prev_scope_lo;
+    g_lsp_scope_hi = prev_scope_hi;
 }
 
 static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
@@ -9886,6 +10113,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         if (ce != nullptr)
                         {
                             ce->is_capture = true;
+                            lsp_set_capture_scope(ce, csp, node->body->span);
                         }
                     }
                 }
@@ -9970,6 +10198,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         if (ce != nullptr)
                         {
                             ce->is_capture = true;
+                            lsp_set_capture_scope(ce, csp, node->body->span);
                         }
                     }
                 }
@@ -10260,6 +10489,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         if (ce != nullptr)
                         {
                             ce->is_capture = true;
+                            lsp_set_capture_scope(ce, csp, node->body->span);
                         }
                     }
                 }
@@ -10319,17 +10549,23 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         {
             Span nsp =
                 span_make(entry->decl->name.ptr, (u32)entry->decl->name.len);
-            LspEntry *ge = lsp_record_typed(
-                LSP_SYM_GLOBAL,
-                true,
-                entry->decl->vis != VIS_PRIVATE,
-                entry->decl->name,
-                STR_EMPTY,
-                "bool",
-                nsp,
-                nsp,
-                lsp_fmt_generic_const_hover(g_lsp_index->arena, entry->decl),
-                entry->decl->doc
+            LspEntry *ge = lsp_mark_pkg(
+                lsp_record_typed(
+                    LSP_SYM_GLOBAL,
+                    true,
+                    entry->decl->vis != VIS_PRIVATE,
+                    entry->decl->name,
+                    STR_EMPTY,
+                    "bool",
+                    nsp,
+                    nsp,
+                    lsp_fmt_generic_const_hover(
+                        g_lsp_index->arena,
+                        entry->decl
+                    ),
+                    entry->decl->doc
+                ),
+                entry->decl->vis
             );
             if (ge != nullptr)
             {
@@ -10361,17 +10597,20 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         if (g_lsp_index != nullptr)
         {
             Span      nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-            LspEntry *ge  = lsp_record_typed(
-                LSP_SYM_GLOBAL,
-                true,
-                decl->vis != VIS_PRIVATE,
-                entry->sym->name,
-                STR_EMPTY,
-                ty_name(entry->sym->ty),
-                nsp,
-                nsp,
-                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
-                decl->doc
+            LspEntry *ge  = lsp_mark_pkg(
+                lsp_record_typed(
+                    LSP_SYM_GLOBAL,
+                    true,
+                    decl->vis != VIS_PRIVATE,
+                    entry->sym->name,
+                    STR_EMPTY,
+                    ty_name(entry->sym->ty),
+                    nsp,
+                    nsp,
+                    lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+                    decl->doc
+                ),
+                decl->vis
             );
             if (ge != nullptr)
             {
@@ -10478,17 +10717,20 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     if (g_lsp_index != nullptr)
     {
         Span      nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-        LspEntry *ge  = lsp_record_typed(
-            LSP_SYM_GLOBAL,
-            true,
-            decl->vis != VIS_PRIVATE,
-            entry->sym->name,
-            STR_EMPTY,
-            ty_name(entry->sym->ty),
-            nsp,
-            nsp,
-            lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
-            decl->doc
+        LspEntry *ge  = lsp_mark_pkg(
+            lsp_record_typed(
+                LSP_SYM_GLOBAL,
+                true,
+                decl->vis != VIS_PRIVATE,
+                entry->sym->name,
+                STR_EMPTY,
+                ty_name(entry->sym->ty),
+                nsp,
+                nsp,
+                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+                decl->doc
+            ),
+            decl->vis
         );
         if (ge != nullptr)
         {
@@ -10897,18 +11139,65 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     if (g_lsp_index != nullptr)
     {
         Span fsp = span_make(fn->name.ptr, (u32)fn->name.len);
-        lsp_record_typed(
-            LSP_SYM_PROC,
-            true,
-            fn->vis != VIS_PRIVATE,
-            fn->name,
-            STR_EMPTY,
-            ty_name(fn->ret_ty),
-            fsp,
-            fsp,
-            lsp_fmt_proc_hover(g_lsp_index->arena, fn),
-            fn->doc
+        lsp_mark_pkg(
+            lsp_record_typed(
+                LSP_SYM_PROC,
+                true,
+                fn->vis != VIS_PRIVATE,
+                fn->name,
+                STR_EMPTY,
+                ty_name(fn->ret_ty),
+                fsp,
+                fsp,
+                lsp_fmt_proc_hover(g_lsp_index->arena, fn),
+                fn->doc
+            ),
+            fn->vis
         );
+    }
+}
+
+static void lsp_emit_unused_local_hints(
+    Arena             *arena,
+    const LspEntry    *first_entry,
+    const LspLocalDef *locals_head
+)
+{
+    U64Map used = u64map_init(arena);
+    for (const LspEntry *e = first_entry; e != nullptr; e = e->next)
+    {
+        if (!e->is_def && e->sym_id != 0)
+        {
+            (void)u64map_put(&used, e->sym_id, 1);
+        }
+    }
+
+    for (const LspLocalDef *ld = locals_head; ld != nullptr; ld = ld->next)
+    {
+        if (ld->name.len == 0 || ld->name.ptr[0] == '_')
+        {
+            continue;
+        }
+        if (u64map_has(&used, ld->sym_id))
+        {
+            continue;
+        }
+        char msg[256] = {};
+        (void)snprintf(
+            msg,
+            sizeof(msg),
+            "unused variable '" STR_FMT "'",
+            STR_ARG(ld->name)
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .severity    = DIAG_SEV_HINT,
+            .tags        = DIAG_TAG_UNNECESSARY,
+            .code        = "W001",
+            .primary     = ld->span,
+            .primary_msg = msg,
+        };
+        diag_emit_soft(&d);
     }
 }
 
@@ -10925,8 +11214,10 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         Span full_sp = fn->body != nullptr ? span_join(fn->span, fn->body->span)
                                            : fn->span;
         SpanLoc ploc = diag_locate_span(full_sp);
-        g_lsp_scope_lo = ploc.ok ? ploc.line : 0;
-        g_lsp_scope_hi = ploc.ok ? ploc.end_line : 0;
+        g_lsp_proc_scope_lo = ploc.ok ? ploc.line : 0;
+        g_lsp_proc_scope_hi = ploc.ok ? ploc.end_line : 0;
+        g_lsp_scope_lo      = g_lsp_proc_scope_lo;
+        g_lsp_scope_hi      = g_lsp_proc_scope_hi;
     }
 
     Scope scope = scope_create(ctx->arena, &mi->scope);
@@ -10975,9 +11266,37 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         }
     }
 
+    bool         prev_track_locals = g_lsp_track_locals;
+    LspLocalDef *prev_locals_head  = g_lsp_locals_head;
+    LspLocalDef *prev_locals_tail  = g_lsp_locals_tail;
+    bool         track_locals =
+        (g_lsp_index != nullptr && diag_is_collecting() &&
+         !diag_is_suppressed());
+    LspEntry *entries_before = track_locals ? g_lsp_index->tail : nullptr;
+    g_lsp_track_locals       = track_locals;
+    g_lsp_locals_head        = nullptr;
+    g_lsp_locals_tail        = nullptr;
+
     if (fn->body != nullptr)
     {
         analyze_block_stmts(ctx, &scope, fn->body);
+    }
+
+    LspLocalDef *collected_locals = g_lsp_locals_head;
+    g_lsp_track_locals            = prev_track_locals;
+    g_lsp_locals_head             = prev_locals_head;
+    g_lsp_locals_tail             = prev_locals_tail;
+
+    if (track_locals && collected_locals != nullptr && !tinoc_is_cancelled())
+    {
+        const LspEntry *first_proc_entry = entries_before != nullptr
+                                               ? entries_before->next
+                                               : g_lsp_index->head;
+        lsp_emit_unused_local_hints(
+            ctx->arena,
+            first_proc_entry,
+            collected_locals
+        );
     }
 
     bool implicit_ok =
@@ -11273,16 +11592,19 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     {
         bool is_pub = ed->vis != VIS_PRIVATE;
         Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-        lsp_record_full(
-            LSP_SYM_ENUM,
-            true,
-            is_pub,
-            ed->name,
-            STR_EMPTY,
-            esp,
-            esp,
-            lsp_fmt_type_hover(g_lsp_index->arena, ed->ty, nullptr),
-            ed->doc
+        (void)lsp_mark_pkg(
+            lsp_record_full(
+                LSP_SYM_ENUM,
+                true,
+                is_pub,
+                ed->name,
+                STR_EMPTY,
+                esp,
+                esp,
+                lsp_fmt_type_hover(g_lsp_index->arena, ed->ty, nullptr),
+                ed->doc
+            ),
+            ed->vis
         );
         const VariantDecl *vd = ed->variants;
         for (const EnumVariant *v = ed->ty->variants; v != nullptr;
@@ -11293,16 +11615,19 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
             sb_append_str(&hsb, v->name);
             sb_append_fmt(&hsb, " = %lld", (long long)v->val);
             Span vsp = span_make(v->name.ptr, (u32)v->name.len);
-            lsp_record_full(
-                LSP_SYM_ENUM_VARIANT,
-                true,
-                is_pub,
-                v->name,
-                ed->name,
-                vsp,
-                vsp,
-                sb_as_str(&hsb),
-                vd != nullptr ? vd->doc : STR_EMPTY
+            (void)lsp_mark_pkg(
+                lsp_record_full(
+                    LSP_SYM_ENUM_VARIANT,
+                    true,
+                    is_pub,
+                    v->name,
+                    ed->name,
+                    vsp,
+                    vsp,
+                    sb_as_str(&hsb),
+                    vd != nullptr ? vd->doc : STR_EMPTY
+                ),
+                ed->vis
             );
         }
     }
@@ -11348,16 +11673,19 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
     if (g_lsp_index != nullptr)
     {
         Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-        lsp_record_full(
-            sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
-            true,
-            sd->vis != VIS_PRIVATE,
-            sd->name,
-            STR_EMPTY,
-            ssp,
-            ssp,
-            lsp_fmt_type_hover(g_lsp_index->arena, sd->ty, nullptr),
-            sd->doc
+        lsp_mark_pkg(
+            lsp_record_full(
+                sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
+                true,
+                sd->vis != VIS_PRIVATE,
+                sd->name,
+                STR_EMPTY,
+                ssp,
+                ssp,
+                lsp_fmt_type_hover(g_lsp_index->arena, sd->ty, nullptr),
+                sd->doc
+            ),
+            sd->vis
         );
         const FieldDecl *fd = sd->fields;
         for (const StructField *sf = sd->ty->fields; sf != nullptr;
@@ -11368,17 +11696,20 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
             sb_append_str(&hsb, sf->name);
             sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
             Span fsp = span_make(sf->name.ptr, (u32)sf->name.len);
-            lsp_record_typed(
-                LSP_SYM_FIELD,
-                true,
-                sf->vis != VIS_PRIVATE,
-                sf->name,
-                sd->name,
-                ty_name(sf->ty),
-                fsp,
-                fsp,
-                sb_as_str(&hsb),
-                fd != nullptr ? fd->doc : STR_EMPTY
+            lsp_mark_pkg(
+                lsp_record_typed(
+                    LSP_SYM_FIELD,
+                    true,
+                    sf->vis != VIS_PRIVATE,
+                    sf->name,
+                    sd->name,
+                    ty_name(sf->ty),
+                    fsp,
+                    fsp,
+                    sb_as_str(&hsb),
+                    fd != nullptr ? fd->doc : STR_EMPTY
+                ),
+                sf->vis
             );
         }
     }
@@ -11650,23 +11981,28 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             &hsb,
                                             exp->type_entry->name
                                         );
-                                        (void)lsp_record_typed(
-                                            lsp_kind_for_type_entry(
-                                                exp->type_entry,
-                                                exp->type_entry->resolved
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                lsp_kind_for_type_entry(
+                                                    exp->type_entry,
+                                                    exp->type_entry->resolved
+                                                ),
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->type_entry->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->type_entry->name.ptr,
+                                                    (
+                                                        u32
+                                                    )exp->type_entry->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                STR_EMPTY
                                             ),
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->type_entry->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->type_entry->name.ptr,
-                                                (u32)exp->type_entry->name.len
-                                            ),
-                                            sb_as_str(&hsb),
-                                            STR_EMPTY
+                                            exp->vis
                                         );
                                         break;
                                     }
@@ -11676,20 +12012,23 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             sb_init(g_lsp_index->arena);
                                         sb_append_cstr(&hsb, "proc ");
                                         sb_append_str(&hsb, exp->proc->name);
-                                        (void)lsp_record_typed(
-                                            LSP_SYM_PROC,
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->proc->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->proc->name.ptr,
-                                                (u32)exp->proc->name.len
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                LSP_SYM_PROC,
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->proc->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->proc->name.ptr,
+                                                    (u32)exp->proc->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                exp->proc->doc
                                             ),
-                                            sb_as_str(&hsb),
-                                            exp->proc->doc
+                                            exp->vis
                                         );
                                         break;
                                     }
@@ -11707,20 +12046,25 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             &hsb,
                                             exp->global->decl->name
                                         );
-                                        (void)lsp_record_typed(
-                                            LSP_SYM_GLOBAL,
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->global->decl->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->global->decl->name.ptr,
-                                                (u32)exp->global->decl->name.len
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                LSP_SYM_GLOBAL,
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->global->decl->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->global->decl->name.ptr,
+                                                    (
+                                                        u32
+                                                    )exp->global->decl->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                exp->global->decl->doc
                                             ),
-                                            sb_as_str(&hsb),
-                                            exp->global->decl->doc
+                                            exp->vis
                                         );
                                         break;
                                     }
@@ -11781,6 +12125,211 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                 }
         }
     }
+}
+
+static void
+lsp_collect_gen_type_params(Arena *arena, GenEnv *env, const TypeExpr *te)
+{
+    if (te == nullptr)
+    {
+        return;
+    }
+    switch (te->kind)
+    {
+        case TYE_GENERIC_PARAM:
+            if (gen_env_lookup(env, te->name) == nullptr)
+            {
+                GenBind *b = arena_push(arena, GenBind);
+                *b         = (GenBind){
+                            .next     = env->binds,
+                            .name     = te->name,
+                            .is_const = false,
+                            .ty       = &ty_error,
+                };
+                env->binds = b;
+            }
+            return;
+        case TYE_GENERIC_INST:
+            for (const TypeArg *a = te->type_args; a != nullptr; a = a->next)
+            {
+                lsp_collect_gen_type_params(arena, env, a->type_expr);
+            }
+            return;
+        case TYE_PTR:
+        case TYE_MPTR:
+        case TYE_REF:
+        case TYE_ARRAY:
+        case TYE_SLICE:
+            lsp_collect_gen_type_params(arena, env, te->inner);
+            return;
+        case TYE_ERR_UNION:
+            lsp_collect_gen_type_params(arena, env, te->err_type);
+            lsp_collect_gen_type_params(arena, env, te->inner);
+            return;
+        case TYE_FN:
+            for (const Param *p = te->params; p != nullptr; p = p->next)
+            {
+                lsp_collect_gen_type_params(arena, env, p->type_expr);
+            }
+            lsp_collect_gen_type_params(arena, env, te->inner);
+            return;
+        case TYE_NAME:
+            return;
+    }
+}
+
+static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
+{
+    if (g_lsp_index == nullptr || tmpl == nullptr || tmpl->body == nullptr)
+    {
+        return;
+    }
+
+    SemaSavedState saved;
+    sema_save_state(ctx, &saved);
+    GenEnv *saved_env = ctx->gen_env;
+    diag_suppress_begin();
+
+    jmp_buf renv;
+    bool    pushed = diag_recover_push(&renv);
+    if (!pushed || setjmp(renv) == 0)
+    {
+        GenEnv env = {};
+        for (const Param *p = tmpl->params; p != nullptr; p = p->next)
+        {
+            if (p->is_const_param)
+            {
+                if (gen_env_lookup(&env, p->name) == nullptr)
+                {
+                    GenBind *b = arena_push(ctx->arena, GenBind);
+                    *b         = (GenBind){
+                                .next      = env.binds,
+                                .name      = p->name,
+                                .is_const  = true,
+                                .ty        = &ty_i64,
+                                .const_val = 1,
+                    };
+                    env.binds = b;
+                }
+            }
+            else if (p->is_type_param)
+            {
+                if (gen_env_lookup(&env, p->name) == nullptr)
+                {
+                    GenBind *b = arena_push(ctx->arena, GenBind);
+                    *b         = (GenBind){
+                                .next     = env.binds,
+                                .name     = p->name,
+                                .is_const = false,
+                                .ty       = &ty_error,
+                    };
+                    env.binds = b;
+                }
+            }
+            else
+            {
+                lsp_collect_gen_type_params(ctx->arena, &env, p->type_expr);
+            }
+        }
+        lsp_collect_gen_type_params(ctx->arena, &env, tmpl->ret_type_expr);
+
+        ctx->cur_mod = mi;
+        ctx->gen_env = &env;
+
+        Param phead          = {};
+        Param *volatile pcur = &phead;
+        for (const Param *volatile p = tmpl->params; p != nullptr; p = p->next)
+        {
+            if (p->is_type_param || p->is_const_param)
+            {
+                continue;
+            }
+            Param *np = arena_push(ctx->arena, Param);
+            *np       = *p;
+            np->next  = nullptr;
+            np->ty    = &ty_error;
+            if (p->type_expr != nullptr)
+            {
+                SemaSavedState psaved;
+                sema_save_state(ctx, &psaved);
+                jmp_buf prenv;
+                bool    ppushed = diag_recover_push(&prenv);
+                if (!ppushed || setjmp(prenv) == 0)
+                {
+                    np->ty = resolve_type_expr(
+                        ctx,
+                        p->type_expr,
+                        "unknown parameter type",
+                        false
+                    );
+                    if (ppushed)
+                    {
+                        diag_recover_pop();
+                    }
+                }
+                else
+                {
+                    sema_restore_state(ctx, &psaved);
+                    reset_visiting_type_entries(ctx);
+                    np->ty = &ty_error;
+                }
+            }
+            pcur = pcur->next = np;
+        }
+
+        Type *ret_ty = &ty_void;
+        if (tmpl->ret_type_expr != nullptr)
+        {
+            SemaSavedState rsaved;
+            sema_save_state(ctx, &rsaved);
+            jmp_buf rrenv;
+            bool    rpushed = diag_recover_push(&rrenv);
+            if (!rpushed || setjmp(rrenv) == 0)
+            {
+                ret_ty = resolve_type_expr(
+                    ctx,
+                    tmpl->ret_type_expr,
+                    "unknown return type",
+                    true
+                );
+                if (rpushed)
+                {
+                    diag_recover_pop();
+                }
+            }
+            else
+            {
+                sema_restore_state(ctx, &rsaved);
+                reset_visiting_type_entries(ctx);
+                ret_ty = &ty_error;
+            }
+        }
+
+        Proc *inst        = arena_push(ctx->arena, Proc);
+        *inst             = *tmpl;
+        inst->next        = nullptr;
+        inst->is_generic  = false;
+        inst->is_exported = false;
+        inst->params      = phead.next;
+        inst->ret_ty      = ret_ty;
+        inst->body        = clone_node(ctx->arena, tmpl->body);
+
+        analyze_proc(ctx, mi, inst);
+
+        if (pushed)
+        {
+            diag_recover_pop();
+        }
+    }
+    else
+    {
+        sema_restore_state(ctx, &saved);
+        reset_visiting_type_entries(ctx);
+        reset_visiting_globals(ctx);
+    }
+
+    ctx->gen_env = saved_env;
+    diag_suppress_end();
 }
 
 Program sema_analyze_modules(Arena *arena, Module *first_mod)
@@ -11961,6 +12510,10 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     // signatures.
     for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         ctx.cur_mod  = mi;
         Program *prg = &mi->mod->ast;
 
@@ -11974,17 +12527,23 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, td->name);
                     Span asp = span_make(td->name.ptr, (u32)td->name.len);
-                    (void)lsp_record_typed(
-                        LSP_SYM_ALIAS,
-                        true,
-                        td->vis != VIS_PRIVATE,
-                        td->name,
-                        STR_EMPTY,
-                        nullptr,
-                        asp,
-                        asp,
-                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
-                        td->doc
+                    (void)lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_ALIAS,
+                            true,
+                            td->vis != VIS_PRIVATE,
+                            td->name,
+                            STR_EMPTY,
+                            nullptr,
+                            asp,
+                            asp,
+                            lsp_fmt_generic_type_entry_hover(
+                                g_lsp_index->arena,
+                                e
+                            ),
+                            td->doc
+                        ),
+                        td->vis
                     );
                     lsp_record_gen_params(td->gen_params);
                     lsp_record_type_expr_gen_params(td->target);
@@ -12005,17 +12564,20 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 if (g_lsp_index != nullptr)
                 {
                     Span asp = span_make(td->name.ptr, (u32)td->name.len);
-                    lsp_record_typed(
-                        LSP_SYM_ALIAS,
-                        true,
-                        td->vis != VIS_PRIVATE,
-                        td->name,
-                        STR_EMPTY,
-                        ty_name(ty),
-                        asp,
-                        asp,
-                        lsp_fmt_type_hover(g_lsp_index->arena, ty, e),
-                        td->doc
+                    lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_ALIAS,
+                            true,
+                            td->vis != VIS_PRIVATE,
+                            td->name,
+                            STR_EMPTY,
+                            ty_name(ty),
+                            asp,
+                            asp,
+                            lsp_fmt_type_hover(g_lsp_index->arena, ty, e),
+                            td->doc
+                        ),
+                        td->vis
                     );
                 }
                 if (pushed)
@@ -12050,16 +12612,22 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         (TypeEntry *)strmap_get_ptr(&mi->types, ed->name);
                     bool is_pub = ed->vis != VIS_PRIVATE;
                     Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-                    lsp_record_full(
-                        LSP_SYM_ENUM,
-                        true,
-                        is_pub,
-                        ed->name,
-                        STR_EMPTY,
-                        esp,
-                        esp,
-                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
-                        ed->doc
+                    (void)lsp_mark_pkg(
+                        lsp_record_full(
+                            LSP_SYM_ENUM,
+                            true,
+                            is_pub,
+                            ed->name,
+                            STR_EMPTY,
+                            esp,
+                            esp,
+                            lsp_fmt_generic_type_entry_hover(
+                                g_lsp_index->arena,
+                                e
+                            ),
+                            ed->doc
+                        ),
+                        ed->vis
                     );
                     lsp_record_gen_params(ed->gen_params);
                     for (const VariantDecl *vd = ed->variants; vd != nullptr;
@@ -12070,16 +12638,19 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         sb_append_char(&hsb, '.');
                         sb_append_str(&hsb, vd->name);
                         Span vsp = span_make(vd->name.ptr, (u32)vd->name.len);
-                        lsp_record_full(
-                            LSP_SYM_ENUM_VARIANT,
-                            true,
-                            is_pub,
-                            vd->name,
-                            ed->name,
-                            vsp,
-                            vsp,
-                            sb_as_str(&hsb),
-                            vd->doc
+                        (void)lsp_mark_pkg(
+                            lsp_record_full(
+                                LSP_SYM_ENUM_VARIANT,
+                                true,
+                                is_pub,
+                                vd->name,
+                                ed->name,
+                                vsp,
+                                vsp,
+                                sb_as_str(&hsb),
+                                vd->doc
+                            ),
+                            ed->vis
                         );
                     }
                 }
@@ -12114,16 +12685,22 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, sd->name);
                     Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-                    lsp_record_full(
-                        sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
-                        true,
-                        sd->vis != VIS_PRIVATE,
-                        sd->name,
-                        STR_EMPTY,
-                        ssp,
-                        ssp,
-                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
-                        sd->doc
+                    lsp_mark_pkg(
+                        lsp_record_full(
+                            sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
+                            true,
+                            sd->vis != VIS_PRIVATE,
+                            sd->name,
+                            STR_EMPTY,
+                            ssp,
+                            ssp,
+                            lsp_fmt_generic_type_entry_hover(
+                                g_lsp_index->arena,
+                                e
+                            ),
+                            sd->doc
+                        ),
+                        sd->vis
                     );
                     lsp_record_gen_params(sd->gen_params);
                     for (const FieldDecl *fd = sd->fields; fd != nullptr;
@@ -12140,17 +12717,20 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         sb_append_cstr(&hsb, ": ");
                         sb_append_str(&hsb, fty_str);
                         Span fsp = span_make(fd->name.ptr, (u32)fd->name.len);
-                        (void)lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            true,
-                            fd->vis != VIS_PRIVATE,
-                            fd->name,
-                            sd->name,
-                            arena_push_cstr(g_lsp_index->arena, fty_str),
-                            fsp,
-                            fsp,
-                            sb_as_str(&hsb),
-                            fd->doc
+                        (void)lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                true,
+                                fd->vis != VIS_PRIVATE,
+                                fd->name,
+                                sd->name,
+                                arena_push_cstr(g_lsp_index->arena, fty_str),
+                                fsp,
+                                fsp,
+                                sb_as_str(&hsb),
+                                fd->doc
+                            ),
+                            fd->vis
                         );
                         lsp_record_type_expr_gen_params(fd->type_expr);
                     }
@@ -12185,17 +12765,23 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     Span       fsp = span_make(fn->name.ptr, (u32)fn->name.len);
                     StrBuilder rsb = sb_init(g_lsp_index->arena);
                     lsp_sb_append_type_expr(&rsb, fn->ret_type_expr);
-                    (void)lsp_record_typed(
-                        LSP_SYM_PROC,
-                        true,
-                        fn->vis != VIS_PRIVATE,
-                        fn->name,
-                        STR_EMPTY,
-                        arena_push_cstr(g_lsp_index->arena, sb_as_str(&rsb)),
-                        fsp,
-                        fsp,
-                        lsp_fmt_generic_proc_hover(g_lsp_index->arena, fn),
-                        fn->doc
+                    (void)lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_PROC,
+                            true,
+                            fn->vis != VIS_PRIVATE,
+                            fn->name,
+                            STR_EMPTY,
+                            arena_push_cstr(
+                                g_lsp_index->arena,
+                                sb_as_str(&rsb)
+                            ),
+                            fsp,
+                            fsp,
+                            lsp_fmt_generic_proc_hover(g_lsp_index->arena, fn),
+                            fn->doc
+                        ),
+                        fn->vis
                     );
                     for (const Param *p = fn->params; p != nullptr; p = p->next)
                     {
@@ -12334,9 +12920,17 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     // topological sorting.
     for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         for (GlobalEntry *volatile e = mi->global_entries; e != nullptr;
              e                       = e->next)
         {
+            if (tinoc_is_cancelled())
+            {
+                break;
+            }
             SemaSavedState saved;
             sema_save_state(&ctx, &saved);
             jmp_buf renv;
@@ -12378,6 +12972,10 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
 
     for (ModInfo *volatile mi = ctx.mods_head; mi != nullptr; mi = mi->next)
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         if (g_lsp_index != nullptr && mi != ctx.mods_tail)
         {
             if (mi->mod->pkg == PKG_STD || lsp_skip_deps)
@@ -12388,8 +12986,20 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
         for (Proc *volatile fn = mi->mod->ast.procs; fn != nullptr;
              fn                = fn->next)
         {
-            if (fn->is_extern || fn->is_generic)
+            if (tinoc_is_cancelled())
             {
+                break;
+            }
+            if (fn->is_extern)
+            {
+                continue;
+            }
+            if (fn->is_generic)
+            {
+                if (g_lsp_index != nullptr && fn->body != nullptr)
+                {
+                    lsp_index_generic_proc(&ctx, mi, fn);
+                }
                 continue;
             }
             SemaSavedState saved;
@@ -12483,8 +13093,10 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
 
     if (g_lsp_index != nullptr)
     {
-        g_lsp_scope_lo = 0;
-        g_lsp_scope_hi = 0;
+        g_lsp_scope_lo      = 0;
+        g_lsp_scope_hi      = 0;
+        g_lsp_proc_scope_lo = 0;
+        g_lsp_proc_scope_hi = 0;
         lsp_index_finalize(g_lsp_index);
     }
 

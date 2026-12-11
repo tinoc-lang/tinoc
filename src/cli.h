@@ -100,6 +100,14 @@ void tinoc_module_cache_enable(bool enabled);
 void tinoc_module_cache_invalidate(const char *path);
 void tinoc_module_cache_clear(void);
 
+// Fast FNV-1a fingerprint of top-level declarations (skipping proc bodies,
+// comments, and whitespace) for LSP body-only vs interface-change detection.
+NODISCARD u64 tinoc_compute_export_hash(const char *source);
+
+// Cooperative cancellation hook for frontend parsing, loading, and sema.
+void           tinoc_set_cancel_flag(const volatile int *flag);
+NODISCARD bool tinoc_is_cancelled(void);
+
 // Resolves the configured standard library root directory, or nullptr if unset.
 const char *tinoc_resolve_std_path(Arena *arena, const BuildPlan *plan);
 

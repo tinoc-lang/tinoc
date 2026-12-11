@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
 #include <setjmp.h>
@@ -19,6 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <strings.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -682,197 +686,467 @@ constexpr usize LSP_MAX_CONTENT_LEN  = 64ULL * 1024ULL * 1024ULL;
 constexpr usize LSP_MAX_DOC_BYTES    = 64ULL * 1024ULL * 1024ULL;
 constexpr usize LSP_MAX_HEADER_LINE  = 8192;
 constexpr usize LSP_MAX_HEADER_LINES = 32;
-constexpr usize LSP_READER_BUF_CAP   = 16384;
+constexpr usize LSP_WQ_MAX_BYTES     = 64ULL * 1024ULL * 1024ULL;
 constexpr int   LSP_DEBOUNCE_MS      = 40;
+
+static void lsp_set_nonblock(int fd)
+{
+    if (fd < 0)
+    {
+        return;
+    }
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0 && (flags & O_NONBLOCK) == 0)
+    {
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
 
 typedef struct
 {
-    int   fd;
-    usize pos;
+    char *buf;
+    usize head;
     usize len;
-    char  buf[LSP_READER_BUF_CAP];
-} LspReader;
+    usize cap;
+} LspWriteQueue;
 
-static void lsp_reader_init(LspReader *r, int fd)
+static void lsp_wq_clear(LspWriteQueue *q)
 {
-    r->fd  = fd;
-    r->pos = 0;
-    r->len = 0;
+    q->head = 0;
+    q->len  = 0;
 }
 
-static bool lsp_reader_has_buffered(const LspReader *r)
+static void lsp_wq_free(LspWriteQueue *q)
 {
-    return r->pos < r->len;
+    free(q->buf);
+    *q = (LspWriteQueue){};
 }
 
-static bool lsp_reader_fill(LspReader *r)
+static bool lsp_wq_enqueue_raw(LspWriteQueue *q, const void *data, usize n)
 {
-    r->pos = 0;
-    r->len = 0;
-    for (;;)
+    if (n == 0)
     {
-        ssize_t n = read(r->fd, r->buf, sizeof(r->buf));
-        if (n < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0)
-        {
-            return false;
-        }
-        r->len = (usize)n;
         return true;
     }
-}
-
-static bool lsp_reader_read_line(LspReader *r, char *out, usize cap)
-{
-    if (cap == 0)
+    if (q->len > LSP_WQ_MAX_BYTES || n > LSP_WQ_MAX_BYTES - q->len)
     {
         return false;
     }
-    usize olen   = 0;
-    bool  saw_nl = false;
-    for (;;)
+    if (q->head + q->len + n > q->cap)
     {
-        if (r->pos >= r->len && !lsp_reader_fill(r))
+        if (q->head > 0)
         {
-            break;
+            if (q->len > 0)
+            {
+                memmove(q->buf, q->buf + q->head, q->len);
+            }
+            q->head = 0;
         }
-        char ch = r->buf[r->pos++];
-        if (olen + 1 >= cap)
+        if (q->len + n > q->cap)
         {
-            out[olen] = '\0';
-            return false;
-        }
-        out[olen++] = ch;
-        if (ch == '\n')
-        {
-            saw_nl = true;
-            break;
+            usize needed  = q->len + n;
+            usize new_cap = q->cap == 0 ? 16384 : q->cap;
+            while (new_cap < needed)
+            {
+                if (new_cap >= LSP_WQ_MAX_BYTES / 2)
+                {
+                    new_cap = LSP_WQ_MAX_BYTES;
+                    break;
+                }
+                new_cap *= 2;
+            }
+            if (new_cap < needed)
+            {
+                return false;
+            }
+            char *g = (char *)realloc(q->buf, new_cap);
+            if (g == nullptr)
+            {
+                return false;
+            }
+            q->buf = g;
+            q->cap = new_cap;
         }
     }
-    out[olen] = '\0';
-    return saw_nl;
+    memcpy(q->buf + q->head + q->len, data, n);
+    q->len += n;
+    return true;
 }
 
-static bool lsp_reader_read_exact(LspReader *r, char *dst, usize count)
+static usize lsp_wq_frame_bytes(usize payload_len)
 {
-    usize got = 0;
-    while (got < count)
+    char hdr[64] = {};
+    int  hlen =
+        snprintf(hdr, sizeof(hdr), "Content-Length: %zu\r\n\r\n", payload_len);
+    if (hlen <= 0)
     {
-        if (r->pos < r->len)
-        {
-            usize avail = r->len - r->pos;
-            usize take  = (count - got) < avail ? (count - got) : avail;
-            memcpy(dst + got, r->buf + r->pos, take);
-            r->pos += take;
-            got += take;
-            continue;
-        }
-        ssize_t n = read(r->fd, dst + got, count - got);
-        if (n < 0)
-        {
-            if (errno == EINTR)
-            {
-                continue;
-            }
-            return false;
-        }
-        if (n == 0)
-        {
-            return false;
-        }
-        got += (usize)n;
+        return ~(usize)0;
+    }
+    if (payload_len > (~(usize)0) - (usize)hlen)
+    {
+        return ~(usize)0;
+    }
+    return (usize)hlen + payload_len;
+}
+
+static bool lsp_wq_enqueue_frame(LspWriteQueue *q, Str payload)
+{
+    char hdr[64] = {};
+    int  hlen =
+        snprintf(hdr, sizeof(hdr), "Content-Length: %zu\r\n\r\n", payload.len);
+    if (hlen <= 0)
+    {
+        return false;
+    }
+    usize total = (usize)hlen + payload.len;
+    if (q->len > LSP_WQ_MAX_BYTES || total > LSP_WQ_MAX_BYTES - q->len)
+    {
+        return false;
+    }
+    if (!lsp_wq_enqueue_raw(q, hdr, (usize)hlen))
+    {
+        return false;
+    }
+    if (payload.len > 0 && !lsp_wq_enqueue_raw(q, payload.ptr, payload.len))
+    {
+        q->len -= (usize)hlen;
+        return false;
     }
     return true;
 }
 
-static char *lsp_read_message_reader(LspReader *r, usize *out_len)
+static bool lsp_wq_flush(LspWriteQueue *q, int fd)
 {
-    usize content_len               = 0;
-    bool  got_len                   = false;
-    char  line[LSP_MAX_HEADER_LINE] = {};
-
-    for (usize header_lines = 0;; header_lines++)
+    if (fd < 0)
     {
-        if (header_lines >= LSP_MAX_HEADER_LINES)
+        return false;
+    }
+    while (q->len > 0)
+    {
+        ssize_t n = write(fd, q->buf + q->head, q->len);
+        if (n < 0)
         {
-            return nullptr;
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                break;
+            }
+            return false;
         }
-        if (!lsp_reader_read_line(r, line, sizeof(line)))
+        if (n == 0)
         {
-            return nullptr;
+            return false;
         }
-        if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0)
+        q->head += (usize)n;
+        q->len -= (usize)n;
+    }
+    if (q->len == 0)
+    {
+        q->head = 0;
+    }
+    else if (q->head >= 65536 && q->head >= q->cap / 2)
+    {
+        memmove(q->buf, q->buf + q->head, q->len);
+        q->head = 0;
+    }
+    return true;
+}
+
+typedef enum
+{
+    LSP_FR_HDR = 0,
+    LSP_FR_BODY,
+} LspFrameState;
+
+typedef struct
+{
+    int           fd;
+    char         *buf;
+    usize         head;
+    usize         len;
+    usize         cap;
+    LspFrameState state;
+    usize         content_len;
+    bool          got_len;
+    usize         header_lines;
+    bool          eof;
+    bool          error;
+} LspFrameReader;
+
+static void lsp_fr_init(LspFrameReader *r, int fd)
+{
+    *r    = (LspFrameReader){};
+    r->fd = fd;
+}
+
+static void lsp_fr_reset(LspFrameReader *r, int fd)
+{
+    r->fd           = fd;
+    r->head         = 0;
+    r->len          = 0;
+    r->state        = LSP_FR_HDR;
+    r->content_len  = 0;
+    r->got_len      = false;
+    r->header_lines = 0;
+    r->eof          = false;
+    r->error        = false;
+}
+
+static void lsp_fr_free(LspFrameReader *r)
+{
+    free(r->buf);
+    *r    = (LspFrameReader){};
+    r->fd = -1;
+}
+
+static bool lsp_fr_pump(LspFrameReader *r)
+{
+    if (r->fd < 0 || r->eof || r->error)
+    {
+        return false;
+    }
+    constexpr usize MAX_BUF_BYTES = LSP_MAX_CONTENT_LEN + 65536ULL;
+    usize           total_read    = 0;
+    while (total_read < 262144ULL)
+    {
+        if (r->len == 0)
         {
-            break;
+            r->head = 0;
         }
-        if (strncasecmp(line, "Content-Length:", 15) == 0)
+        else if (r->head > 0 &&
+                 (r->head + r->len == r->cap || r->head >= 65536ULL))
         {
-            if (got_len)
+            memmove(r->buf, r->buf + r->head, r->len);
+            r->head = 0;
+        }
+
+        if (r->cap - (r->head + r->len) < 4096ULL)
+        {
+            if (r->head > 0)
             {
-                return nullptr;
-            }
-            const char *p = line + 15;
-            while (*p == ' ' || *p == '\t')
-            {
-                p++;
-            }
-            if (!isdigit((unsigned char)*p))
-            {
-                return nullptr;
-            }
-            errno                     = 0;
-            char              *endptr = nullptr;
-            unsigned long long parsed = strtoull(p, &endptr, 10);
-            if (errno == ERANGE || endptr == p || parsed > LSP_MAX_CONTENT_LEN)
-            {
-                return nullptr;
-            }
-            while (*endptr == ' ' || *endptr == '\t')
-            {
-                endptr++;
-            }
-            if (*endptr == '\r')
-            {
-                if (endptr[1] != '\n' || endptr[2] != '\0')
+                if (r->len > 0)
                 {
-                    return nullptr;
+                    memmove(r->buf, r->buf + r->head, r->len);
                 }
+                r->head = 0;
             }
-            else if (*endptr != '\n' || endptr[1] != '\0')
+            if (r->cap - r->len < 4096ULL)
             {
-                return nullptr;
+                if (r->len >= MAX_BUF_BYTES)
+                {
+                    r->error = true;
+                    return false;
+                }
+                usize new_cap = r->cap == 0 ? 16384ULL : r->cap * 2;
+                if (new_cap < r->len + 4096ULL)
+                {
+                    new_cap = r->len + 4096ULL;
+                }
+                if (new_cap > MAX_BUF_BYTES)
+                {
+                    new_cap = MAX_BUF_BYTES;
+                }
+                char *g = (char *)realloc(r->buf, new_cap);
+                if (g == nullptr)
+                {
+                    r->error = true;
+                    return false;
+                }
+                r->buf = g;
+                r->cap = new_cap;
             }
-            content_len = (usize)parsed;
-            got_len     = true;
         }
-    }
 
-    if (!got_len)
+        usize   avail = r->cap - (r->head + r->len);
+        ssize_t n     = read(r->fd, r->buf + r->head + r->len, avail);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            {
+                return true;
+            }
+            r->error = true;
+            return false;
+        }
+        if (n == 0)
+        {
+            r->eof = true;
+            return false;
+        }
+        r->len += (usize)n;
+        total_read += (usize)n;
+    }
+    return true;
+}
+
+static bool lsp_fr_prepare_frame(LspFrameReader *r, usize *out_len)
+{
+    if (r->error)
+    {
+        return false;
+    }
+    for (;;)
+    {
+        if (r->state == LSP_FR_HDR)
+        {
+            if (r->len == 0)
+            {
+                return false;
+            }
+            const char *base = r->buf + r->head;
+            const char *nl   = (const char *)memchr(base, '\n', r->len);
+            if (nl == nullptr)
+            {
+                if (r->len >= LSP_MAX_HEADER_LINE)
+                {
+                    r->error = true;
+                }
+                return false;
+            }
+            usize line_len = (usize)(nl - base) + 1;
+            if (line_len >= LSP_MAX_HEADER_LINE)
+            {
+                r->error = true;
+                return false;
+            }
+            char line[LSP_MAX_HEADER_LINE];
+            memcpy(line, base, line_len);
+            line[line_len] = '\0';
+
+            r->head += line_len;
+            r->len -= line_len;
+            if (r->len == 0)
+            {
+                r->head = 0;
+            }
+
+            if (strcmp(line, "\r\n") == 0 || strcmp(line, "\n") == 0)
+            {
+                if (!r->got_len)
+                {
+                    r->error = true;
+                    return false;
+                }
+                r->state = LSP_FR_BODY;
+                continue;
+            }
+
+            r->header_lines++;
+            if (r->header_lines > LSP_MAX_HEADER_LINES)
+            {
+                r->error = true;
+                return false;
+            }
+
+            if (strncasecmp(line, "Content-Length:", 15) == 0)
+            {
+                if (r->got_len)
+                {
+                    r->error = true;
+                    return false;
+                }
+                const char *p = line + 15;
+                while (*p == ' ' || *p == '\t')
+                {
+                    p++;
+                }
+                if (!isdigit((unsigned char)*p))
+                {
+                    r->error = true;
+                    return false;
+                }
+                errno                     = 0;
+                char              *endptr = nullptr;
+                unsigned long long parsed = strtoull(p, &endptr, 10);
+                if (errno == ERANGE || endptr == p ||
+                    parsed > LSP_MAX_CONTENT_LEN)
+                {
+                    r->error = true;
+                    return false;
+                }
+                while (*endptr == ' ' || *endptr == '\t')
+                {
+                    endptr++;
+                }
+                if (*endptr == '\r')
+                {
+                    if (endptr[1] != '\n' || endptr[2] != '\0')
+                    {
+                        r->error = true;
+                        return false;
+                    }
+                }
+                else if (*endptr != '\n' || endptr[1] != '\0')
+                {
+                    r->error = true;
+                    return false;
+                }
+                r->content_len = (usize)parsed;
+                r->got_len     = true;
+            }
+            continue;
+        }
+
+        // LSP_FR_BODY
+        if (r->len < r->content_len)
+        {
+            return false;
+        }
+        if (out_len != nullptr)
+        {
+            *out_len = r->content_len;
+        }
+        return true;
+    }
+}
+
+static void lsp_fr_discard_frame(LspFrameReader *r)
+{
+    if (r->state != LSP_FR_BODY || r->len < r->content_len)
+    {
+        return;
+    }
+    r->head += r->content_len;
+    r->len -= r->content_len;
+    if (r->len == 0)
+    {
+        r->head = 0;
+    }
+    r->state        = LSP_FR_HDR;
+    r->content_len  = 0;
+    r->got_len      = false;
+    r->header_lines = 0;
+}
+
+static char *lsp_fr_next_frame(LspFrameReader *r, usize *out_len)
+{
+    usize frame_len = 0;
+    if (!lsp_fr_prepare_frame(r, &frame_len))
     {
         return nullptr;
     }
-
-    char *buf = (char *)malloc(content_len + 1);
-    if (buf == nullptr)
+    char *out = (char *)malloc(frame_len + 1);
+    if (out == nullptr)
     {
+        r->error = true;
         return nullptr;
     }
-
-    if (!lsp_reader_read_exact(r, buf, content_len))
+    if (frame_len > 0)
     {
-        free(buf);
-        return nullptr;
+        memcpy(out, r->buf + r->head, frame_len);
     }
-    buf[content_len] = '\0';
-    *out_len         = content_len;
-    return buf;
+    out[frame_len] = '\0';
+    *out_len       = frame_len;
+
+    lsp_fr_discard_frame(r);
+    return out;
 }
 
 static double lsp_now_sec(void)
@@ -886,12 +1160,43 @@ static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col);
 
 // === URI decoding & open document store ===
 
+enum
+{
+    LSP_CANCEL_RING_CAP = 64,
+};
+
+typedef struct
+{
+    char *ids[LSP_CANCEL_RING_CAP];
+    usize head;
+} CancelledIdSet;
+
+typedef struct
+{
+    char *raw;
+    usize len;
+} LspPendingMsg;
+
+typedef struct
+{
+    LspPendingMsg *items;
+    usize          head;
+    usize          count;
+    usize          cap;
+} LspPendingQueue;
+
 typedef struct
 {
     char    *uri;
     char    *path;
     char    *text;
     usize    text_len;
+    i64      version;
+    bool     has_version;
+    u64      export_hash;
+    bool     has_export_hash;
+    char   **imports;
+    usize    import_count;
     u32     *line_starts; // Lazily built byte offset of each line start
     u32      line_count;
     Arena   *index_arena;
@@ -917,19 +1222,190 @@ typedef struct
 
 typedef struct
 {
-    LspDoc   *docs;
-    usize     count;
-    usize     cap;
-    char     *workspace_root;
-    StrMap    uri_cache; // heap-backed: fs_path -> heap char* uri
-    Arena     ws_arena;
-    WsSymbol *ws_syms;
-    usize     ws_sym_count;
-    usize     ws_sym_cap;
-    bool      ws_indexed;
-    bool      initialized;
-    bool      shutting_down;
+    LspDoc         *docs;
+    usize           count;
+    usize           cap;
+    StrMap          docs_by_uri;  // heap-backed: uri -> (u64)doc_index
+    StrMap          docs_by_path; // heap-backed: fs_path -> (u64)doc_index
+    char           *workspace_root;
+    StrMap          uri_cache; // heap-backed: fs_path -> heap char* uri
+    Arena           ws_arena;
+    WsSymbol       *ws_syms;
+    usize           ws_sym_count;
+    usize           ws_sym_cap;
+    bool            ws_indexed;
+    bool            initialized;
+    bool            shutting_down;
+    CancelledIdSet  cancelled;
+    Str             active_req_id;
+    volatile int    cancel_flag;
+    LspFrameReader *reader;
+    LspPendingQueue pending_msgs;
 } LspState;
+
+static void cancelled_set_add(CancelledIdSet *s, Str id_raw)
+{
+    if (id_raw.len == 0)
+    {
+        return;
+    }
+    for (usize i = 0; i < LSP_CANCEL_RING_CAP; i++)
+    {
+        if (s->ids[i] != nullptr && str_eq_cstr(id_raw, s->ids[i]))
+        {
+            return;
+        }
+    }
+    char *copy = (char *)malloc(id_raw.len + 1);
+    if (copy == nullptr)
+    {
+        return;
+    }
+    memcpy(copy, id_raw.ptr, id_raw.len);
+    copy[id_raw.len] = '\0';
+    free(s->ids[s->head]);
+    s->ids[s->head] = copy;
+    s->head         = (s->head + 1) % LSP_CANCEL_RING_CAP;
+}
+
+static bool cancelled_set_consume(CancelledIdSet *s, Str id_raw)
+{
+    if (id_raw.len == 0)
+    {
+        return false;
+    }
+    for (usize i = 0; i < LSP_CANCEL_RING_CAP; i++)
+    {
+        if (s->ids[i] != nullptr && str_eq_cstr(id_raw, s->ids[i]))
+        {
+            free(s->ids[i]);
+            s->ids[i] = nullptr;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void cancelled_set_free(CancelledIdSet *s)
+{
+    for (usize i = 0; i < LSP_CANCEL_RING_CAP; i++)
+    {
+        free(s->ids[i]);
+        s->ids[i] = nullptr;
+    }
+    s->head = 0;
+}
+
+static void pending_queue_push(LspPendingQueue *q, char *raw, usize len)
+{
+    if (q->count >= q->cap)
+    {
+        usize          ncap = q->cap == 0 ? 16 : q->cap * 2;
+        LspPendingMsg *g =
+            (LspPendingMsg *)malloc(ncap * sizeof(LspPendingMsg));
+        if (g == nullptr)
+        {
+            free(raw);
+            return;
+        }
+        for (usize i = 0; i < q->count; i++)
+        {
+            g[i] = q->items[(q->head + i) % q->cap];
+        }
+        free(q->items);
+        q->items = g;
+        q->head  = 0;
+        q->cap   = ncap;
+    }
+    usize tail         = (q->head + q->count) % q->cap;
+    q->items[tail].raw = raw;
+    q->items[tail].len = len;
+    q->count++;
+}
+
+static bool
+pending_queue_pop(LspPendingQueue *q, char **out_raw, usize *out_len)
+{
+    if (q->count == 0)
+    {
+        return false;
+    }
+    *out_raw = q->items[q->head].raw;
+    *out_len = q->items[q->head].len;
+    q->head  = (q->head + 1) % q->cap;
+    q->count--;
+    return true;
+}
+
+static void pending_queue_free(LspPendingQueue *q)
+{
+    for (usize i = 0; i < q->count; i++)
+    {
+        free(q->items[(q->head + i) % q->cap].raw);
+    }
+    free(q->items);
+    *q = (LspPendingQueue){};
+}
+
+static void lsp_extract_top_level_id_and_method(
+    const char *raw,
+    usize       raw_len,
+    Str        *out_id,
+    Str        *out_method
+);
+
+static void lsp_worker_peek_cancel(LspState *state)
+{
+    if (state == nullptr || state->reader == nullptr)
+    {
+        return;
+    }
+    for (;;)
+    {
+        struct pollfd pfd = { .fd = state->reader->fd, .events = POLLIN };
+        if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0)
+        {
+            (void)lsp_fr_pump(state->reader);
+        }
+        usize mlen = 0;
+        char *msg  = lsp_fr_next_frame(state->reader, &mlen);
+        if (msg == nullptr)
+        {
+            break;
+        }
+        Str method = STR_EMPTY;
+        lsp_extract_top_level_id_and_method(msg, mlen, nullptr, &method);
+        if (str_eq_cstr(method, "$/cancelRequest"))
+        {
+            Arena      ca = arena_create(kb(4));
+            JsonParser jp = { .arena = &ca, .p = msg, .end = msg + mlen };
+            JsonVal   *rt = json_parse_val(&jp);
+            if (rt != nullptr && rt->kind == JSON_OBJ)
+            {
+                const JsonVal *params = json_obj_get(rt, "params");
+                const JsonVal *cid    = json_obj_get(params, "id");
+                if (cid != nullptr && cid->raw.len > 0)
+                {
+                    if (state->active_req_id.len > 0 &&
+                        str_eq(cid->raw, state->active_req_id))
+                    {
+                        state->cancel_flag = 1;
+                    }
+                    else
+                    {
+                        cancelled_set_add(&state->cancelled, cid->raw);
+                    }
+                }
+            }
+            arena_destroy(&ca);
+            free(msg);
+        }
+        else
+        {
+            pending_queue_push(&state->pending_msgs, msg, mlen);
+        }
+    }
+}
 
 static usize lsp_utf8_step(const char *text, usize len, usize i, u32 *out_u16)
 {
@@ -1163,6 +1639,17 @@ static void doc_free_foreign_uris(LspDoc *doc)
     doc->last_foreign_count = 0;
 }
 
+static void doc_free_imports(LspDoc *doc)
+{
+    for (usize i = 0; i < doc->import_count; i++)
+    {
+        free(doc->imports[i]);
+    }
+    free(doc->imports);
+    doc->imports      = nullptr;
+    doc->import_count = 0;
+}
+
 static char *uri_to_fs_path(Str uri)
 {
     const char *p   = uri.ptr;
@@ -1237,15 +1724,16 @@ static char *uri_to_fs_path(Str uri)
 
 static LspDoc *doc_find(LspState *st, Str uri)
 {
-    for (usize i = 0; i < st->count; i++)
+    if (st == nullptr || uri.len == 0)
     {
-        if (strlen(st->docs[i].uri) == uri.len &&
-            (uri.len == 0 || memcmp(st->docs[i].uri, uri.ptr, uri.len) == 0))
-        {
-            return &st->docs[i];
-        }
+        return nullptr;
     }
-    return nullptr;
+    u64 idx = 0;
+    if (!strmap_get(&st->docs_by_uri, uri, &idx) || idx >= st->count)
+    {
+        return nullptr;
+    }
+    return &st->docs[(usize)idx];
 }
 
 static LspDoc *doc_upsert(LspState *st, Str uri, Str text)
@@ -1297,10 +1785,19 @@ static LspDoc *doc_upsert(LspState *st, Str uri, Str text)
         }
         uri_copy[uri.len] = '\0';
 
-        doc       = &st->docs[st->count++];
+        usize idx = st->count++;
+        doc       = &st->docs[idx];
         *doc      = (LspDoc){};
         doc->uri  = uri_copy;
         doc->path = path_copy;
+        (void)strmap_put(
+            &st->docs_by_uri,
+            (Str){ .ptr = doc->uri, .len = uri.len },
+            (u64)idx
+        );
+        Str path_str = str_from_cstr(doc->path);
+        (void)strmap_remove(&st->docs_by_path, path_str);
+        (void)strmap_put(&st->docs_by_path, path_str, (u64)idx);
     }
 
     free(doc->text);
@@ -1398,27 +1895,73 @@ static LspDoc *doc_apply_changes(LspState *st, Str uri, const JsonVal *changes)
 
 static void doc_remove(LspState *st, Str uri)
 {
-    for (usize i = 0; i < st->count; i++)
+    u64 idx_u64 = 0;
+    if (!strmap_get(&st->docs_by_uri, uri, &idx_u64) || idx_u64 >= st->count)
     {
-        if (strlen(st->docs[i].uri) == uri.len &&
-            (uri.len == 0 || memcmp(st->docs[i].uri, uri.ptr, uri.len) == 0))
+        return;
+    }
+    usize i = (usize)idx_u64;
+
+    (void)strmap_remove(&st->docs_by_uri, str_from_cstr(st->docs[i].uri));
+    if (st->docs[i].path != nullptr)
+    {
+        u64 p_idx = 0;
+        Str p_str = str_from_cstr(st->docs[i].path);
+        if (strmap_get(&st->docs_by_path, p_str, &p_idx) && p_idx == (u64)i)
         {
-            free(st->docs[i].uri);
-            free(st->docs[i].path);
-            free(st->docs[i].text);
-            doc_invalidate_lines(&st->docs[i]);
-            doc_free_foreign_uris(&st->docs[i]);
-            diag_list_free(&st->docs[i].last_diags);
-            doc_free_index(&st->docs[i]);
-            st->docs[i] = st->docs[st->count - 1];
-            st->count--;
-            return;
+            (void)strmap_remove(&st->docs_by_path, p_str);
+            for (usize j = 0; j < st->count; j++)
+            {
+                if (j != i && st->docs[j].path != nullptr &&
+                    strcmp(st->docs[j].path, st->docs[i].path) == 0)
+                {
+                    (void)strmap_put(
+                        &st->docs_by_path,
+                        str_from_cstr(st->docs[j].path),
+                        (u64)j
+                    );
+                    break;
+                }
+            }
         }
     }
+
+    free(st->docs[i].uri);
+    free(st->docs[i].path);
+    free(st->docs[i].text);
+    doc_invalidate_lines(&st->docs[i]);
+    doc_free_foreign_uris(&st->docs[i]);
+    doc_free_imports(&st->docs[i]);
+    diag_list_free(&st->docs[i].last_diags);
+    doc_free_index(&st->docs[i]);
+
+    usize last = st->count - 1;
+    if (i != last)
+    {
+        st->docs[i] = st->docs[last];
+        (
+            void
+        )strmap_put(&st->docs_by_uri, str_from_cstr(st->docs[i].uri), (u64)i);
+        if (st->docs[i].path != nullptr)
+        {
+            u64 p_idx = 0;
+            Str p_str = str_from_cstr(st->docs[i].path);
+            if (strmap_get(&st->docs_by_path, p_str, &p_idx) &&
+                p_idx == (u64)last)
+            {
+                (void)strmap_remove(&st->docs_by_path, p_str);
+                (void)strmap_put(&st->docs_by_path, p_str, (u64)i);
+            }
+        }
+    }
+    st->count--;
 }
 
 static void state_destroy(LspState *st, BuildPlan *plan)
 {
+    strmap_free(&st->docs_by_uri);
+    strmap_free(&st->docs_by_path);
+
     for (usize i = 0; i < st->count; i++)
     {
         free(st->docs[i].uri);
@@ -1426,6 +1969,7 @@ static void state_destroy(LspState *st, BuildPlan *plan)
         free(st->docs[i].text);
         doc_invalidate_lines(&st->docs[i]);
         doc_free_foreign_uris(&st->docs[i]);
+        doc_free_imports(&st->docs[i]);
         diag_list_free(&st->docs[i].last_diags);
         doc_free_index(&st->docs[i]);
     }
@@ -1440,6 +1984,9 @@ static void state_destroy(LspState *st, BuildPlan *plan)
     }
     strmap_free(&st->uri_cache);
 
+    cancelled_set_free(&st->cancelled);
+    pending_queue_free(&st->pending_msgs);
+
     free(st->ws_syms);
     arena_destroy(&st->ws_arena);
     if (plan != nullptr && plan->workspace_root == st->workspace_root)
@@ -1453,9 +2000,14 @@ static void state_destroy(LspState *st, BuildPlan *plan)
 
 // === diagnostics & formatting handlers ===
 
+static Str lsp_cached_path_to_uri(LspState *st, Arena *arena, Str path);
+
 static void lsp_publish_diags_list(
+    LspState          *state,
     Arena             *arena,
     Str                uri,
+    bool               has_version,
+    i64                version,
     const DiagCapture *items,
     usize              count,
     const char        *filter_path,
@@ -1469,6 +2021,10 @@ static void lsp_publish_diags_list(
         "publishDiagnostics\",\"params\":{\"uri\":"
     );
     sb_append_json_str(&sb, uri);
+    if (has_version)
+    {
+        sb_append_fmt(&sb, ",\"version\":%lld", (long long)version);
+    }
     sb_append_cstr(&sb, ",\"diagnostics\":[");
 
     bool first = true;
@@ -1495,18 +2051,72 @@ static void lsp_publish_diags_list(
             sb_append_char(&sb, ',');
         }
         first = false;
+        u32 sev =
+            (cap->severity >= DIAG_SEV_ERROR && cap->severity <= DIAG_SEV_HINT)
+                ? (u32)cap->severity
+                : 1U;
         sb_append_fmt(
             &sb,
             "{\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
             "\"end\":{\"line\":%u,\"character\":%u}},"
-            "\"severity\":1,\"source\":\"tinoc\",\"message\":",
+            "\"severity\":%u,\"source\":\"tinoc\"",
             cap->line,
             cap->col,
             cap->end_line,
-            cap->end_col
+            cap->end_col,
+            sev
         );
+        if (cap->code[0] != '\0')
+        {
+            sb_append_cstr(&sb, ",\"code\":");
+            sb_append_json_str(&sb, str_from_cstr(cap->code));
+        }
+        if (cap->tags != 0)
+        {
+            sb_append_cstr(&sb, ",\"tags\":[");
+            bool first_tag = true;
+            if ((cap->tags & (u32)DIAG_TAG_UNNECESSARY) != 0)
+            {
+                sb_append_char(&sb, '1');
+                first_tag = false;
+            }
+            if ((cap->tags & (u32)DIAG_TAG_DEPRECATED) != 0)
+            {
+                if (!first_tag)
+                {
+                    sb_append_char(&sb, ',');
+                }
+                sb_append_char(&sb, '2');
+            }
+            sb_append_char(&sb, ']');
+        }
+        sb_append_cstr(&sb, ",\"message\":");
         Str msg = { .ptr = cap->message, .len = strlen(cap->message) };
         sb_append_json_str(&sb, msg);
+        if (cap->has_secondary && cap->sec_path[0] != '\0')
+        {
+            Str sec_uri = lsp_cached_path_to_uri(
+                state,
+                arena,
+                str_from_cstr(cap->sec_path)
+            );
+            sb_append_cstr(
+                &sb,
+                ",\"relatedInformation\":[{\"location\":{\"uri\":"
+            );
+            sb_append_json_str(&sb, sec_uri);
+            sb_append_fmt(
+                &sb,
+                ",\"range\":{\"start\":{\"line\":%u,\"character\":%u},"
+                "\"end\":{\"line\":%u,\"character\":%u}}},\"message\":",
+                cap->sec_line,
+                cap->sec_col,
+                cap->sec_end_line,
+                cap->sec_end_col
+            );
+            sb_append_json_str(&sb, str_from_cstr(cap->sec_message));
+            sb_append_cstr(&sb, "}]");
+        }
         sb_append_char(&sb, '}');
     }
 
@@ -1517,8 +2127,11 @@ static void lsp_publish_diags_list(
 static void lsp_publish_diag(Arena *arena, Str uri, const DiagCapture *cap)
 {
     lsp_publish_diags_list(
+        nullptr,
         arena,
         uri,
+        false,
+        0,
         cap,
         (cap != nullptr && cap->has_error) ? 1 : 0,
         nullptr,
@@ -1613,15 +2226,127 @@ static const char *lsp_read_overlay(const char *path, void *userdata)
     {
         return nullptr;
     }
-    for (usize i = 0; i < st->count; i++)
+    u64 idx = 0;
+    if (!strmap_get(&st->docs_by_path, str_from_cstr(path), &idx) ||
+        idx >= st->count)
     {
-        if (st->docs[i].path != nullptr && st->docs[i].text != nullptr &&
-            strcmp(st->docs[i].path, path) == 0)
+        return nullptr;
+    }
+    return st->docs[(usize)idx].text;
+}
+
+static bool lsp_any_other_doc_owns_foreign(
+    const LspState *state,
+    const LspDoc   *exclude,
+    Str             uri
+)
+{
+    if (state == nullptr || uri.len == 0)
+    {
+        return false;
+    }
+    for (usize i = 0; i < state->count; i++)
+    {
+        const LspDoc *d = &state->docs[i];
+        if (d == exclude)
         {
-            return st->docs[i].text;
+            continue;
+        }
+        for (usize j = 0; j < d->last_foreign_count; j++)
+        {
+            if (d->last_foreign_uris[j] != nullptr &&
+                str_eq_cstr(uri, d->last_foreign_uris[j]))
+            {
+                return true;
+            }
         }
     }
-    return nullptr;
+    return false;
+}
+
+static void lsp_doc_update_imports(LspDoc *doc, Arena *scratch)
+{
+    doc_free_imports(doc);
+    if (doc == nullptr || !doc->has_index || doc->path == nullptr)
+    {
+        return;
+    }
+    Str    doc_path = str_from_cstr(doc->path);
+    StrMap seen     = strmap_init(scratch);
+    char **list     = nullptr;
+    usize  cnt      = 0;
+    usize  cap      = 0;
+
+    for (const LspImport *imp = doc->index.imports_head; imp != nullptr;
+         imp                  = imp->next)
+    {
+        if (imp->target_path.len == 0 || !str_eq(imp->importer_path, doc_path))
+        {
+            continue;
+        }
+        if (strmap_get_ptr(&seen, imp->target_path) != nullptr)
+        {
+            continue;
+        }
+        strmap_put_ptr(&seen, imp->target_path, (void *)1);
+        if (cnt >= cap)
+        {
+            usize  ncap = cap == 0 ? 8 : cap * 2;
+            char **g    = (char **)realloc(list, ncap * sizeof(char *));
+            if (g == nullptr)
+            {
+                break;
+            }
+            list = g;
+            cap  = ncap;
+        }
+        char *copy = (char *)malloc(imp->target_path.len + 1);
+        if (copy == nullptr)
+        {
+            break;
+        }
+        memcpy(copy, imp->target_path.ptr, imp->target_path.len);
+        copy[imp->target_path.len] = '\0';
+        list[cnt++]                = copy;
+    }
+
+    doc->imports      = list;
+    doc->import_count = cnt;
+}
+
+static void
+lsp_mark_reverse_importers_dirty(LspState *state, const char *changed_path)
+{
+    if (state == nullptr || changed_path == nullptr || changed_path[0] == '\0')
+    {
+        return;
+    }
+    double now = lsp_now_sec();
+    for (usize i = 0; i < state->count; i++)
+    {
+        LspDoc *d = &state->docs[i];
+        if (d->path != nullptr && strcmp(d->path, changed_path) == 0)
+        {
+            continue;
+        }
+        for (usize j = 0; j < d->import_count; j++)
+        {
+            if (d->imports[j] != nullptr &&
+                strcmp(d->imports[j], changed_path) == 0)
+            {
+                if (d->path != nullptr)
+                {
+                    tinoc_module_cache_invalidate(d->path);
+                }
+                if (!d->dirty)
+                {
+                    d->dirty       = true;
+                    d->dirty_since = now;
+                }
+                break;
+            }
+        }
+    }
 }
 
 static bool lsp_run_check_trapped(
@@ -1650,12 +2375,22 @@ static bool lsp_run_check_trapped(
     diag_collect_end();
     tinoc_set_read_overlay(nullptr, nullptr);
     sema_set_lsp_index(nullptr);
+    if (idx != nullptr && !idx->finalized && idx->head != nullptr)
+    {
+        lsp_index_finalize(idx);
+    }
     return ok;
 }
 
 static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
 {
     if (doc == nullptr || doc->text == nullptr)
+    {
+        return;
+    }
+
+    lsp_worker_peek_cancel(state);
+    if (state->cancel_flag != 0)
     {
         return;
     }
@@ -1684,18 +2419,61 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
         &diags
     );
 
+    lsp_worker_peek_cancel(state);
+    if (state->cancel_flag != 0)
+    {
+        diag_list_free(&diags);
+        arena_destroy(idx_arena);
+        free(idx_arena);
+        arena_destroy(&arena);
+        return;
+    }
+
     if (diags.count == 0 || new_idx.head != nullptr)
     {
         doc_free_index(doc);
         doc->index_arena = idx_arena;
         doc->index       = new_idx;
         doc->has_index   = true;
+        lsp_doc_update_imports(doc, &arena);
     }
     else
     {
         // Error recovery: keep previous valid index while user is mid-edit.
         arena_destroy(idx_arena);
         free(idx_arena);
+    }
+
+    u64 new_hash = tinoc_compute_export_hash(doc->text);
+    if (doc->has_index && doc->path != nullptr)
+    {
+        const LspFileIndex *fi =
+            lsp_index_find_file(&doc->index, str_from_cstr(doc->path));
+        if (fi != nullptr)
+        {
+            for (usize i = 0; i < fi->count; i++)
+            {
+                const LspEntry *e = fi->entries[i];
+                if (!e->is_def || (!e->is_pub && !e->is_pkg))
+                {
+                    continue;
+                }
+                if (e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM)
+                {
+                    continue;
+                }
+                new_hash ^= (u64)e->kind * 0x9E3779B97F4A7C15ULL;
+                new_hash ^= str_hash(e->name) * 0xBF58476D1CE4E5B9ULL;
+                new_hash ^= str_hash(e->hover) * 0x94D049BB133111EBULL;
+                new_hash = (new_hash << 13) | (new_hash >> 51);
+            }
+        }
+    }
+    if (!doc->has_export_hash || new_hash != doc->export_hash)
+    {
+        doc->export_hash     = new_hash;
+        doc->has_export_hash = true;
+        lsp_mark_reverse_importers_dirty(state, doc->path);
     }
 
     diag_list_free(&doc->last_diags);
@@ -1724,11 +2502,19 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
             continue;
         }
         strmap_put_ptr(&emitted, fpath, (void *)1);
-        Str target_uri = fs_path_to_uri(&arena, fpath);
+        Str target_uri = lsp_cached_path_to_uri(state, &arena, fpath);
+        // Never overwrite diagnostics of a document that is currently open.
+        if (doc_find(state, target_uri) != nullptr)
+        {
+            continue;
+        }
         strmap_put_ptr(&emitted_uris, target_uri, (void *)1);
         lsp_publish_diags_list(
+            state,
             &arena,
             target_uri,
+            false,
+            0,
             diags.items,
             diags.count,
             c->path,
@@ -1764,7 +2550,9 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
     {
         Str prev_uri = { .ptr = doc->last_foreign_uris[i],
                          .len = strlen(doc->last_foreign_uris[i]) };
-        if (strmap_get_ptr(&emitted_uris, prev_uri) == nullptr)
+        if (strmap_get_ptr(&emitted_uris, prev_uri) == nullptr &&
+            doc_find(state, prev_uri) == nullptr &&
+            !lsp_any_other_doc_owns_foreign(state, doc, prev_uri))
         {
             lsp_publish_diag(&arena, prev_uri, nullptr);
         }
@@ -1774,8 +2562,11 @@ static void lsp_check_and_publish(BuildPlan *plan, LspState *state, LspDoc *doc)
     doc->last_foreign_count = foreign_cnt;
 
     lsp_publish_diags_list(
+        state,
         &arena,
         doc_uri,
+        doc->has_version,
+        doc->version,
         diags.items,
         diags.count,
         doc->path,
@@ -1792,15 +2583,40 @@ static void lsp_flush_doc(BuildPlan *plan, LspState *state, LspDoc *doc)
     }
 }
 
-static void lsp_flush_all_dirty(BuildPlan *plan, LspState *state)
+static void
+lsp_flush_doc_interactive(BuildPlan *plan, LspState *state, LspDoc *doc)
+{
+    if (doc == nullptr || !doc->dirty)
+    {
+        return;
+    }
+    double win_sec = (double)LSP_DEBOUNCE_MS / 1000.0;
+    if (doc->has_index && (lsp_now_sec() - doc->dirty_since) < win_sec)
+    {
+        return;
+    }
+    lsp_check_and_publish(plan, state, doc);
+}
+
+static bool lsp_flush_all_dirty(BuildPlan *plan, LspState *state)
 {
     for (usize i = 0; i < state->count; i++)
     {
+        lsp_worker_peek_cancel(state);
+        if (state->cancel_flag != 0)
+        {
+            return false;
+        }
         if (state->docs[i].dirty)
         {
             lsp_check_and_publish(plan, state, &state->docs[i]);
+            if (state->cancel_flag != 0)
+            {
+                return false;
+            }
         }
     }
+    return true;
 }
 
 static void
@@ -2170,6 +2986,9 @@ static Str lsp_loc_key(Arena *arena, Str path, u32 line, u32 col)
     return sb_as_str(&kb);
 }
 
+static void
+lsp_send_error_code(Arena *arena, Str id_raw, int code, const char *msg);
+
 static void lsp_handle_references(
     Arena        *req_arena,
     LspState     *st,
@@ -2194,17 +3013,29 @@ static void lsp_handle_references(
 
         for (usize di = 0; di < st->count; di++)
         {
+            lsp_worker_peek_cancel(st);
+            if (st->cancel_flag != 0)
+            {
+                arena_destroy(&scratch);
+                lsp_send_error_code(
+                    req_arena,
+                    id_raw,
+                    -32800,
+                    "Request cancelled"
+                );
+                return;
+            }
             const LspDoc *d = &st->docs[di];
             if (!d->has_index)
             {
                 continue;
             }
-            for (const LspEntry *e = d->index.head; e != nullptr; e = e->next)
+            usize                  scount = 0;
+            const LspEntry *const *bucket =
+                lsp_index_find_by_sym_id(&d->index, target->sym_id, &scount);
+            for (usize bi = 0; bi < scount; bi++)
             {
-                if (e->sym_id != target->sym_id)
-                {
-                    continue;
-                }
+                const LspEntry *e = bucket[bi];
                 if (e->is_def && !include_decl)
                 {
                     continue;
@@ -2516,11 +3347,60 @@ static bool lsp_path_within_root(const char *path, const char *root)
     return false;
 }
 
-static bool lsp_mod_has_path_sep(Str s)
+static bool
+lsp_is_visible_from(const LspEntry *e, Str doc_path, const char *workspace_root)
+{
+    if (e == nullptr)
+    {
+        return false;
+    }
+    if (str_eq(e->path, doc_path) || e->is_pub)
+    {
+        return true;
+    }
+    if (!e->is_pkg || e->path.len == 0 || doc_path.len == 0)
+    {
+        return false;
+    }
+    if (e->path.len >= PATH_MAX || doc_path.len >= PATH_MAX)
+    {
+        return false;
+    }
+    char ep[PATH_MAX] = {};
+    char dp[PATH_MAX] = {};
+    memcpy(ep, e->path.ptr, e->path.len);
+    memcpy(dp, doc_path.ptr, doc_path.len);
+    if (workspace_root != nullptr && workspace_root[0] != '\0')
+    {
+        return lsp_path_within_root(ep, workspace_root) &&
+               lsp_path_within_root(dp, workspace_root) &&
+               strstr(ep, "/.tinoc/") == nullptr;
+    }
+    char edir[PATH_MAX] = {};
+    char ddir[PATH_MAX] = {};
+    lsp_doc_dir(ep, edir, sizeof(edir));
+    lsp_doc_dir(dp, ddir, sizeof(ddir));
+    return edir[0] != '\0' && strcmp(edir, ddir) == 0;
+}
+
+static bool lsp_mod_has_unsafe_chars(Str s)
 {
     for (usize i = 0; i < s.len; i++)
     {
-        if (s.ptr[i] == '/' || s.ptr[i] == '\\')
+        char c = s.ptr[i];
+        if (c == '\0' || c == '/' || c == '\\')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool lsp_mod_has_dotdot(Str s)
+{
+    for (usize i = 0; i + 1 < s.len; i++)
+    {
+        if (s.ptr[i] == '.' && s.ptr[i + 1] == '.')
         {
             return true;
         }
@@ -2538,7 +3418,7 @@ static bool lsp_resolve_mod_path_to_file(
     usize            out_cap
 )
 {
-    if (mod_spec.len == 0 || lsp_mod_has_path_sep(mod_spec))
+    if (mod_spec.len == 0 || lsp_mod_has_unsafe_chars(mod_spec))
     {
         return false;
     }
@@ -2550,8 +3430,12 @@ static bool lsp_resolve_mod_path_to_file(
         {
             rel++;
         }
-        Str        rest = str_drop(mod_spec, rel);
-        StrBuilder b    = sb_init(scratch);
+        Str rest = str_drop(mod_spec, rel);
+        if (lsp_mod_has_dotdot(rest))
+        {
+            return false;
+        }
+        StrBuilder b = sb_init(scratch);
         sb_append_cstr(&b, doc_dir);
         for (usize d = 1; d < rel; d++)
         {
@@ -2582,6 +3466,11 @@ static bool lsp_resolve_mod_path_to_file(
         return lsp_path_within_root(out, boundary);
     }
 
+    if (lsp_mod_has_dotdot(mod_spec))
+    {
+        return false;
+    }
+
     if (str_eq_cstr(mod_spec, "std") ||
         str_starts_with(mod_spec, STR_LIT("std.")))
     {
@@ -2596,7 +3485,7 @@ static bool lsp_resolve_mod_path_to_file(
             if (lsp_file_exists_reg(sb_as_cstr(&b)))
             {
                 (void)snprintf(out, out_cap, "%s", sb_as_cstr(&b));
-                return true;
+                return lsp_path_within_root(out, std_path);
             }
             return false;
         }
@@ -2608,12 +3497,16 @@ static bool lsp_resolve_mod_path_to_file(
         {
             sb_append_char(&b, sub.ptr[i] == '.' ? '/' : sub.ptr[i]);
         }
-        return lsp_try_resolve_mod_file_base(
-            scratch,
-            sb_as_str(&b),
-            out,
-            out_cap
-        );
+        if (!lsp_try_resolve_mod_file_base(
+                scratch,
+                sb_as_str(&b),
+                out,
+                out_cap
+            ))
+        {
+            return false;
+        }
+        return lsp_path_within_root(out, std_path);
     }
 
     const char *roots[3] = { doc_dir, nullptr, nullptr };
@@ -2638,19 +3531,23 @@ static bool lsp_resolve_mod_path_to_file(
         }
         if (lsp_try_resolve_mod_file_base(scratch, sb_as_str(&b), out, out_cap))
         {
-            return true;
+            if (lsp_path_within_root(out, roots[r]))
+            {
+                return true;
+            }
         }
     }
     return false;
 }
 
-// Emits `pub` top-level symbols from `target_file` (indexed or fast disk scan).
+// Emits visible (`pub` / `pkg`) top-level symbols from `target_file`.
 static void lsp_emit_module_pub_exports(
     StrBuilder   *sb,
     Arena        *scratch,
     StrMap       *seen,
     bool         *first,
     const LspDoc *doc,
+    const char   *workspace_root,
     const char   *target_file,
     Str           prefix
 )
@@ -2659,6 +3556,9 @@ static void lsp_emit_module_pub_exports(
     const char *canon =
         realpath(target_file, real) != nullptr ? real : target_file;
     Str canon_str = str_from_cstr(canon);
+    Str doc_path  = (doc != nullptr && doc->path != nullptr)
+                        ? str_from_cstr(doc->path)
+                        : STR_EMPTY;
 
     bool emitted_from_idx = false;
     if (doc != nullptr && doc->has_index)
@@ -2670,7 +3570,8 @@ static void lsp_emit_module_pub_exports(
             for (usize i = 0; i < fi->count; i++)
             {
                 const LspEntry *e = fi->entries[i];
-                if (!e->is_def || !e->is_pub)
+                if (!e->is_def ||
+                    !lsp_is_visible_from(e, doc_path, workspace_root))
                 {
                     continue;
                 }
@@ -3150,6 +4051,7 @@ static bool lsp_try_import_completion(
                 &seen,
                 first,
                 doc,
+                plan != nullptr ? plan->workspace_root : nullptr,
                 target_file,
                 sym_prefix
             );
@@ -4018,6 +4920,7 @@ static bool lsp_try_struct_init_completion(
     bool         *first,
     const LspDoc *doc,
     Str           doc_path,
+    const char   *workspace_root,
     u32           line,
     usize         dot_off,
     Str           prefix
@@ -4131,7 +5034,7 @@ static bool lsp_try_struct_init_completion(
             continue;
         }
 
-        if (!str_eq(e->path, doc_path) && !e->is_pub)
+        if (!lsp_is_visible_from(e, doc_path, workspace_root))
         {
             continue;
         }
@@ -4453,6 +5356,7 @@ static void lsp_handle_completion(
                             &first,
                             doc,
                             doc_path,
+                            plan != nullptr ? plan->workspace_root : nullptr,
                             line,
                             dot_off,
                             prefix
@@ -4541,6 +5445,8 @@ static void lsp_handle_completion(
                                 &seen,
                                 &first,
                                 doc,
+                                plan != nullptr ? plan->workspace_root
+                                                : nullptr,
                                 arena_push_cstr(&scratch, mod_target),
                                 prefix
                             );
@@ -4652,8 +5558,13 @@ static void lsp_handle_completion(
                                         continue;
                                     }
 
-                                    if (!str_eq(e->path, doc_path) &&
-                                        !e->is_pub)
+                                    if (!lsp_is_visible_from(
+                                            e,
+                                            doc_path,
+                                            plan != nullptr
+                                                ? plan->workspace_root
+                                                : nullptr
+                                        ))
                                     {
                                         continue;
                                     }
@@ -4845,7 +5756,13 @@ static void lsp_handle_completion(
                             for (usize ti = 0; ti < tfi->count; ti++)
                             {
                                 const LspEntry *e = tfi->entries[ti];
-                                if (!e->is_def || !e->is_pub ||
+                                if (!e->is_def ||
+                                    !lsp_is_visible_from(
+                                        e,
+                                        doc_path,
+                                        plan != nullptr ? plan->workspace_root
+                                                        : nullptr
+                                    ) ||
                                     e->kind == LSP_SYM_VAR ||
                                     e->kind == LSP_SYM_PARAM ||
                                     e->kind == LSP_SYM_FIELD ||
@@ -5408,17 +6325,24 @@ static void lsp_handle_rename(
     RenameLoc *locs      = nullptr;
     for (usize di = 0; di < st->count; di++)
     {
+        lsp_worker_peek_cancel(st);
+        if (st->cancel_flag != 0)
+        {
+            arena_destroy(&scratch);
+            lsp_send_error_code(req_arena, id_raw, -32800, "Request cancelled");
+            return;
+        }
         const LspDoc *d = &st->docs[di];
         if (!d->has_index)
         {
             continue;
         }
-        for (const LspEntry *e = d->index.head; e != nullptr; e = e->next)
+        usize                  scount = 0;
+        const LspEntry *const *bucket =
+            lsp_index_find_by_sym_id(&d->index, target->sym_id, &scount);
+        for (usize bi = 0; bi < scount; bi++)
         {
-            if (e->sym_id != target->sym_id)
-            {
-                continue;
-            }
+            const LspEntry *e = bucket[bi];
             if (e->def_line != target->def_line ||
                 e->def_col != target->def_col ||
                 !str_eq(e->def_path, target->def_path))
@@ -5825,14 +6749,27 @@ static void lsp_handle_workspace_symbol(
 
     for (usize di = 0; di < st->count && emitted < 256; di++)
     {
+        lsp_worker_peek_cancel(st);
+        if (st->cancel_flag != 0)
+        {
+            arena_destroy(&scratch);
+            lsp_send_error_code(req_arena, id_raw, -32800, "Request cancelled");
+            return;
+        }
         const LspDoc *d = &st->docs[di];
-        if (!d->has_index)
+        if (!d->has_index || d->path == nullptr)
         {
             continue;
         }
-        for (const LspEntry *e = d->index.head; e != nullptr && emitted < 256;
-             e                 = e->next)
+        const LspFileIndex *fi =
+            lsp_index_find_file(&d->index, str_from_cstr(d->path));
+        if (fi == nullptr)
         {
+            continue;
+        }
+        for (usize ei = 0; ei < fi->count && emitted < 256; ei++)
+        {
+            const LspEntry *e = fi->entries[ei];
             if (!e->is_def || e->kind == LSP_SYM_VAR ||
                 e->kind == LSP_SYM_PARAM || e->kind == LSP_SYM_TYPE_PARAM)
             {
@@ -7146,6 +8083,11 @@ lsp_send_error_code(Arena *arena, Str id_raw, int code, const char *msg)
     lsp_send(sb_as_str(&sb));
 }
 
+static void lsp_send_cancelled(Arena *arena, Str id_raw)
+{
+    lsp_send_error_code(arena, id_raw, -32800, "Request cancelled");
+}
+
 // Dispatches one parsed JSON-RPC message. Returns true if the worker should
 // exit.
 static bool lsp_dispatch_message(
@@ -7279,12 +8221,18 @@ static bool lsp_dispatch_message(
             arena_destroy(&cfg_a);
         }
 
+        const JsonVal *client_caps = json_obj_get(params, "capabilities");
+        const JsonVal *gen_caps    = json_obj_get(client_caps, "general");
+        const JsonVal *pos_encs = json_obj_get(gen_caps, "positionEncodings");
+        (void)pos_encs;
+
         StrBuilder sb = sb_init(req_arena);
         sb_append_cstr(&sb, "{\"jsonrpc\":\"2.0\",\"id\":");
         sb_append_str(&sb, id_val->raw);
         sb_append_cstr(
             &sb,
             ",\"result\":{\"capabilities\":{"
+            "\"positionEncoding\":\"utf-16\","
             "\"textDocumentSync\":2,"
             "\"documentFormattingProvider\":true,"
             "\"hoverProvider\":true,"
@@ -7350,11 +8298,38 @@ static bool lsp_dispatch_message(
         return false;
     }
 
-    if (str_eq_cstr(method, "initialized") ||
-        str_eq_cstr(method, "$/cancelRequest") ||
-        str_eq_cstr(method, "$/setTrace"))
+    if (str_eq_cstr(method, "$/cancelRequest"))
+    {
+        const JsonVal *cid = json_obj_get(params, "id");
+        if (cid != nullptr && cid->raw.len > 0)
+        {
+            if (state->active_req_id.len > 0 &&
+                str_eq(cid->raw, state->active_req_id))
+            {
+                state->cancel_flag = 1;
+            }
+            else
+            {
+                cancelled_set_add(&state->cancelled, cid->raw);
+            }
+        }
+        return false;
+    }
+
+    if (str_eq_cstr(method, "initialized") || str_eq_cstr(method, "$/setTrace"))
     {
         return false;
+    }
+
+    if (id_val != nullptr && id_val->raw.len > 0)
+    {
+        if (cancelled_set_consume(&state->cancelled, id_val->raw))
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
+        state->active_req_id = id_val->raw;
+        state->cancel_flag   = 0;
     }
 
     // Optional test hooks for verifying crash recovery & auto-restart
@@ -7376,12 +8351,18 @@ static bool lsp_dispatch_message(
         const JsonVal *td   = json_obj_get(params, "textDocument");
         const JsonVal *uri  = json_obj_get(td, "uri");
         const JsonVal *text = json_obj_get(td, "text");
+        const JsonVal *ver  = json_obj_get(td, "version");
         if (uri != nullptr && uri->kind == JSON_STR && text != nullptr &&
             text->kind == JSON_STR)
         {
             LspDoc *doc = doc_upsert(state, uri->sval, text->sval);
             if (doc != nullptr)
             {
+                if (ver != nullptr && ver->kind == JSON_NUM)
+                {
+                    doc->version     = ver->ival;
+                    doc->has_version = true;
+                }
                 tinoc_module_cache_invalidate(doc->path);
                 lsp_check_and_publish(plan, state, doc);
             }
@@ -7391,6 +8372,7 @@ static bool lsp_dispatch_message(
     {
         const JsonVal *td      = json_obj_get(params, "textDocument");
         const JsonVal *uri     = json_obj_get(td, "uri");
+        const JsonVal *ver     = json_obj_get(td, "version");
         const JsonVal *changes = json_obj_get(params, "contentChanges");
         if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
             changes->kind == JSON_ARR && changes->items != nullptr)
@@ -7398,6 +8380,11 @@ static bool lsp_dispatch_message(
             LspDoc *doc = doc_apply_changes(state, uri->sval, changes);
             if (doc != nullptr)
             {
+                if (ver != nullptr && ver->kind == JSON_NUM)
+                {
+                    doc->version     = ver->ival;
+                    doc->has_version = true;
+                }
                 tinoc_module_cache_invalidate(doc->path);
                 doc->dirty       = true;
                 doc->dirty_since = lsp_now_sec();
@@ -7431,9 +8418,14 @@ static bool lsp_dispatch_message(
                 {
                     Str furi = { .ptr = doc->last_foreign_uris[fi],
                                  .len = strlen(doc->last_foreign_uris[fi]) };
-                    lsp_publish_diag(req_arena, furi, nullptr);
+                    if (doc_find(state, furi) == nullptr &&
+                        !lsp_any_other_doc_owns_foreign(state, doc, furi))
+                    {
+                        lsp_publish_diag(req_arena, furi, nullptr);
+                    }
                 }
                 tinoc_module_cache_invalidate(doc->path);
+                lsp_mark_reverse_importers_dirty(state, doc->path);
             }
             doc_remove(state, uri->sval);
             lsp_publish_diag(req_arena, uri->sval, nullptr);
@@ -7454,18 +8446,36 @@ static bool lsp_dispatch_message(
               str_eq_cstr(method, "textDocument/definition")) &&
              id_val != nullptr)
     {
-        const JsonVal *td   = json_obj_get(params, "textDocument");
-        const JsonVal *uri  = json_obj_get(td, "uri");
-        const JsonVal *pos  = json_obj_get(params, "position");
-        const JsonVal *line = json_obj_get(pos, "line");
-        const JsonVal *ch   = json_obj_get(pos, "character");
-        LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
-                                  ? doc_find(state, uri->sval)
-                                  : nullptr;
-        lsp_flush_doc(plan, state, doc);
-        u32 ln  = json_u32_clamped(line, 0);
-        u32 col = json_u32_clamped(ch, 0);
-        if (str_eq_cstr(method, "textDocument/hover"))
+        const JsonVal *td       = json_obj_get(params, "textDocument");
+        const JsonVal *uri      = json_obj_get(td, "uri");
+        const JsonVal *pos      = json_obj_get(params, "position");
+        const JsonVal *line     = json_obj_get(pos, "line");
+        const JsonVal *ch       = json_obj_get(pos, "character");
+        LspDoc        *doc      = (uri != nullptr && uri->kind == JSON_STR)
+                                      ? doc_find(state, uri->sval)
+                                      : nullptr;
+        bool           is_hover = str_eq_cstr(method, "textDocument/hover");
+        u32            ln       = json_u32_clamped(line, 0);
+        u32            col      = json_u32_clamped(ch, 0);
+        if (is_hover)
+        {
+            lsp_flush_doc_interactive(plan, state, doc);
+            if (doc != nullptr && doc->dirty && doc->has_index &&
+                lsp_find_entry(doc, ln, col) == nullptr)
+            {
+                lsp_flush_doc(plan, state, doc);
+            }
+        }
+        else
+        {
+            lsp_flush_doc(plan, state, doc);
+        }
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
+        if (is_hover)
         {
             lsp_handle_hover(req_arena, doc, ln, col, id_val->raw);
         }
@@ -7483,6 +8493,11 @@ static bool lsp_dispatch_message(
                                  ? doc_find(state, uri->sval)
                                  : nullptr;
         lsp_flush_doc(plan, state, doc);
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         lsp_handle_document_symbol(req_arena, doc, id_val->raw);
     }
     else if (str_eq_cstr(method, "textDocument/references") &&
@@ -7498,7 +8513,11 @@ static bool lsp_dispatch_message(
         LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
                                   ? doc_find(state, uri->sval)
                                   : nullptr;
-        lsp_flush_all_dirty(plan, state);
+        if (!lsp_flush_all_dirty(plan, state))
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32  ln  = json_u32_clamped(line, 0);
         u32  col = json_u32_clamped(ch, 0);
         bool include_decl =
@@ -7524,7 +8543,12 @@ static bool lsp_dispatch_message(
         LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
                                   ? doc_find(state, uri->sval)
                                   : nullptr;
-        lsp_flush_doc(plan, state, doc);
+        lsp_flush_doc_interactive(plan, state, doc);
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32 ln  = json_u32_clamped(line, 0);
         u32 col = json_u32_clamped(ch, 0);
         lsp_handle_completion(
@@ -7551,7 +8575,22 @@ static bool lsp_dispatch_message(
         LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
                                   ? doc_find(state, uri->sval)
                                   : nullptr;
-        lsp_flush_doc(plan, state, doc);
+        bool           is_interactive =
+            str_eq_cstr(method, "textDocument/documentHighlight") ||
+            str_eq_cstr(method, "textDocument/signatureHelp");
+        if (is_interactive)
+        {
+            lsp_flush_doc_interactive(plan, state, doc);
+        }
+        else
+        {
+            lsp_flush_doc(plan, state, doc);
+        }
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32 ln  = json_u32_clamped(line, 0);
         u32 col = json_u32_clamped(ch, 0);
         if (str_eq_cstr(method, "textDocument/typeDefinition"))
@@ -7596,7 +8635,11 @@ static bool lsp_dispatch_message(
         LspDoc        *doc  = (uri != nullptr && uri->kind == JSON_STR)
                                   ? doc_find(state, uri->sval)
                                   : nullptr;
-        lsp_flush_all_dirty(plan, state);
+        if (!lsp_flush_all_dirty(plan, state))
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32 ln  = json_u32_clamped(line, 0);
         u32 col = json_u32_clamped(ch, 0);
         Str new_name =
@@ -7615,27 +8658,44 @@ static bool lsp_dispatch_message(
     {
         const JsonVal *q = json_obj_get(params, "query");
         Str query = (q != nullptr && q->kind == JSON_STR) ? q->sval : STR_EMPTY;
-        lsp_flush_all_dirty(plan, state);
+        if (!lsp_flush_all_dirty(plan, state))
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         lsp_handle_workspace_symbol(req_arena, state, query, id_val->raw);
     }
     else if ((str_eq_cstr(method, "textDocument/inlayHint") ||
               str_eq_cstr(method, "textDocument/codeAction")) &&
              id_val != nullptr)
     {
-        const JsonVal *td  = json_obj_get(params, "textDocument");
-        const JsonVal *uri = json_obj_get(td, "uri");
-        const JsonVal *rng = json_obj_get(params, "range");
-        const JsonVal *st  = json_obj_get(rng, "start");
-        const JsonVal *en  = json_obj_get(rng, "end");
-        const JsonVal *sl  = json_obj_get(st, "line");
-        const JsonVal *el  = json_obj_get(en, "line");
-        LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
-                                 ? doc_find(state, uri->sval)
-                                 : nullptr;
-        lsp_flush_doc(plan, state, doc);
+        const JsonVal *td       = json_obj_get(params, "textDocument");
+        const JsonVal *uri      = json_obj_get(td, "uri");
+        const JsonVal *rng      = json_obj_get(params, "range");
+        const JsonVal *st       = json_obj_get(rng, "start");
+        const JsonVal *en       = json_obj_get(rng, "end");
+        const JsonVal *sl       = json_obj_get(st, "line");
+        const JsonVal *el       = json_obj_get(en, "line");
+        LspDoc        *doc      = (uri != nullptr && uri->kind == JSON_STR)
+                                      ? doc_find(state, uri->sval)
+                                      : nullptr;
+        bool           is_inlay = str_eq_cstr(method, "textDocument/inlayHint");
+        if (is_inlay)
+        {
+            lsp_flush_doc_interactive(plan, state, doc);
+        }
+        else
+        {
+            lsp_flush_doc(plan, state, doc);
+        }
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32 start_ln = json_u32_clamped(sl, 0);
         u32 end_ln   = json_u32_clamped(el, UINT32_MAX);
-        if (str_eq_cstr(method, "textDocument/inlayHint"))
+        if (is_inlay)
         {
             lsp_handle_inlay_hint(
                 req_arena,
@@ -7664,7 +8724,12 @@ static bool lsp_dispatch_message(
         LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
                                  ? doc_find(state, uri->sval)
                                  : nullptr;
-        lsp_flush_doc(plan, state, doc);
+        lsp_flush_doc_interactive(plan, state, doc);
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         lsp_handle_semantic_tokens(req_arena, doc, 0, UINT32_MAX, id_val->raw);
     }
     else if (str_eq_cstr(method, "textDocument/semanticTokens/range") &&
@@ -7680,7 +8745,12 @@ static bool lsp_dispatch_message(
         LspDoc        *doc = (uri != nullptr && uri->kind == JSON_STR)
                                  ? doc_find(state, uri->sval)
                                  : nullptr;
-        lsp_flush_doc(plan, state, doc);
+        lsp_flush_doc_interactive(plan, state, doc);
+        if (state->cancel_flag != 0)
+        {
+            lsp_send_cancelled(req_arena, id_val->raw);
+            return false;
+        }
         u32 start_ln = json_u32_clamped(sl, 0);
         u32 end_ln   = json_u32_clamped(el, UINT32_MAX);
         lsp_handle_semantic_tokens(
@@ -7746,43 +8816,58 @@ static int lsp_worker_main(BuildPlan *plan)
 {
     (void)signal(SIGPIPE, SIG_IGN);
     tinoc_module_cache_enable(true);
+    lsp_set_nonblock(STDIN_FILENO);
 
-    LspReader reader = {};
-    lsp_reader_init(&reader, STDIN_FILENO);
-    LspState state     = {};
-    int      exit_code = 0;
+    LspFrameReader reader = {};
+    lsp_fr_init(&reader, STDIN_FILENO);
+    LspState state = {};
+    state.reader   = &reader;
+    int exit_code  = 0;
+
+    tinoc_set_cancel_flag(&state.cancel_flag);
 
     for (;;)
     {
-        if (!lsp_reader_has_buffered(&reader))
+        usize msg_len = 0;
+        char *raw     = nullptr;
+
+        if (!pending_queue_pop(&state.pending_msgs, &raw, &msg_len))
         {
+            raw = lsp_fr_next_frame(&reader, &msg_len);
+        }
+
+        if (raw == nullptr)
+        {
+            if (reader.eof || reader.error)
+            {
+                break;
+            }
             int timeout_ms = lsp_next_debounce_timeout_ms(&state);
             if (timeout_ms == 0)
             {
                 lsp_flush_ready_dirty(plan, &state);
                 continue;
             }
-            if (timeout_ms > 0)
+            struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
+            int           pr  = poll(&pfd, 1, timeout_ms);
+            if (pr == 0)
             {
-                struct pollfd pfd = { .fd = STDIN_FILENO, .events = POLLIN };
-                int           pr  = poll(&pfd, 1, timeout_ms);
-                if (pr == 0)
-                {
-                    lsp_flush_ready_dirty(plan, &state);
-                    continue;
-                }
-                if (pr < 0 && errno == EINTR)
-                {
-                    continue;
-                }
+                lsp_flush_ready_dirty(plan, &state);
+                continue;
             }
-        }
-
-        usize msg_len = 0;
-        char *raw     = lsp_read_message_reader(&reader, &msg_len);
-        if (raw == nullptr)
-        {
-            break;
+            if (pr < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+            if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+            {
+                (void)lsp_fr_pump(&reader);
+            }
+            continue;
         }
 
         usize arena_cap = msg_len <= mb(1) ? (msg_len * 4 + mb(2)) : mb(4);
@@ -7828,6 +8913,8 @@ static int lsp_worker_main(BuildPlan *plan)
 
         bool should_exit =
             lsp_dispatch_message(plan, &state, &req_arena, root, &exit_code);
+        state.active_req_id = STR_EMPTY;
+        state.cancel_flag   = 0;
 
         arena_destroy(&req_arena);
         free(raw);
@@ -7838,6 +8925,8 @@ static int lsp_worker_main(BuildPlan *plan)
         }
     }
 
+    tinoc_set_cancel_flag(nullptr);
+    lsp_fr_free(&reader);
     state_destroy(&state, plan);
     tinoc_module_cache_clear();
     return exit_code;
@@ -7850,6 +8939,14 @@ enum
     LSP_MAX_RESTARTS   = 5,
     LSP_RESTART_WINDOW = 10, // seconds
 };
+
+typedef enum
+{
+    REPLAY_IDLE = 0,
+    REPLAY_WAIT_INIT,
+    REPLAY_DOC_SEND,
+    REPLAY_DOC_SYNC,
+} ReplayPhase;
 
 typedef struct
 {
@@ -7868,6 +8965,10 @@ typedef struct
     LspState      mirror;
     double        restart_times[LSP_MAX_RESTARTS];
     usize         restart_count;
+    LspWriteQueue to_worker_q;
+    LspWriteQueue to_client_q;
+    ReplayPhase   replay_phase;
+    usize         replay_doc_idx;
 } SupervisorState;
 
 static void pending_ids_add(PendingIdList *list, Str id_raw)
@@ -7922,7 +9023,7 @@ static void pending_ids_remove(PendingIdList *list, Str id_raw)
     }
 }
 
-static void pending_ids_fail_all(PendingIdList *list)
+static void pending_ids_fail_all(PendingIdList *list, LspWriteQueue *to_client)
 {
     if (list->count == 0)
     {
@@ -7937,15 +9038,15 @@ static void pending_ids_fail_all(PendingIdList *list)
         sb_append_cstr(&sb, list->ids[i]);
         sb_append_cstr(
             &sb,
-            ",\"error\":{\"code\":-32603,"
-            "\"message\":\"Internal compiler fault (worker restarted)\"}}"
+            ",\"error\":{\"code\":-32603,\"message\":\"LSP worker "
+            "crashed and restarted\"}}"
         );
-        (void)lsp_send_fd(STDOUT_FILENO, sb_as_str(&sb));
+        (void)lsp_wq_enqueue_frame(to_client, sb_as_str(&sb));
         arena_temp_end(tmp);
         free(list->ids[i]);
     }
-    arena_destroy(&a);
     list->count = 0;
+    arena_destroy(&a);
 }
 
 static void pending_ids_free(PendingIdList *list)
@@ -7958,12 +9059,27 @@ static void pending_ids_free(PendingIdList *list)
     *list = (PendingIdList){};
 }
 
-// Zero-allocation scanner for a top-level `"id"` value in a JSON object.
-static bool
-lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
+// Single-pass zero-allocation scanner for top-level `"id"` and `"method"`.
+static void lsp_extract_top_level_id_and_method(
+    const char *raw,
+    usize       raw_len,
+    Str        *out_id,
+    Str        *out_method
+)
 {
-    const char *p   = raw;
-    const char *end = raw + raw_len;
+    if (out_id != nullptr)
+    {
+        *out_id = STR_EMPTY;
+    }
+    if (out_method != nullptr)
+    {
+        *out_method = STR_EMPTY;
+    }
+
+    const char *p        = raw;
+    const char *end      = raw + raw_len;
+    bool        got_id   = (out_id == nullptr);
+    bool        got_meth = (out_method == nullptr);
 
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
     {
@@ -7971,11 +9087,11 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
     }
     if (p >= end || *p != '{')
     {
-        return false;
+        return;
     }
     p++;
 
-    while (p < end)
+    while (p < end && !(got_id && got_meth))
     {
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' ||
                            *p == '\n' || *p == ','))
@@ -7984,11 +9100,11 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
         }
         if (p >= end || *p == '}')
         {
-            return false;
+            return;
         }
         if (*p != '"')
         {
-            return false;
+            return;
         }
         p++;
         const char *kstart = p;
@@ -8003,7 +9119,7 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
         }
         if (p >= end)
         {
-            return false;
+            return;
         }
         Str key = str_from_parts(kstart, (usize)(p - kstart));
         p++; // skip closing '"'
@@ -8014,7 +9130,7 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
         }
         if (p >= end || *p != ':')
         {
-            return false;
+            return;
         }
         p++;
         while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
@@ -8023,7 +9139,7 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
         }
         if (p >= end)
         {
-            return false;
+            return;
         }
 
         const char *vstart = p;
@@ -8041,7 +9157,7 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
             }
             if (p >= end)
             {
-                return false;
+                return;
             }
             p++;
         }
@@ -8083,7 +9199,7 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
             }
             if (depth != 0)
             {
-                return false;
+                return;
             }
         }
         else
@@ -8095,13 +9211,28 @@ lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
             }
         }
 
-        if (str_eq_cstr(key, "id"))
+        if (!got_id && str_eq_cstr(key, "id"))
         {
             *out_id = str_from_parts(vstart, (usize)(p - vstart));
-            return out_id->len > 0;
+            got_id  = true;
+        }
+        else if (!got_meth && str_eq_cstr(key, "method"))
+        {
+            usize vlen = (usize)(p - vstart);
+            if (vlen >= 2 && vstart[0] == '"' && vstart[vlen - 1] == '"')
+            {
+                *out_method = str_from_parts(vstart + 1, vlen - 2);
+            }
+            got_meth = true;
         }
     }
-    return false;
+}
+
+static bool
+lsp_extract_top_level_id(const char *raw, usize raw_len, Str *out_id)
+{
+    lsp_extract_top_level_id_and_method(raw, raw_len, out_id, nullptr);
+    return out_id->len > 0;
 }
 
 static bool supervisor_can_restart(SupervisorState *sup)
@@ -8141,6 +9272,54 @@ static void supervisor_track_client_msg(
     usize            raw_len
 )
 {
+    Str id_raw = STR_EMPTY;
+    Str method = STR_EMPTY;
+    lsp_extract_top_level_id_and_method(raw, raw_len, &id_raw, &method);
+    if (method.len == 0)
+    {
+        return;
+    }
+
+    if (id_raw.len > 0 &&
+        (id_raw.ptr[0] == '"' || id_raw.ptr[0] == '-' ||
+         isdigit((unsigned char)id_raw.ptr[0])) &&
+        !lsp_is_notification_method(method))
+    {
+        pending_ids_add(&sup->pending_ids, id_raw);
+    }
+
+    if (str_eq_cstr(method, "initialize"))
+    {
+        free(sup->init_raw);
+        sup->init_raw = (char *)malloc(raw_len + 1);
+        if (sup->init_raw != nullptr)
+        {
+            memcpy(sup->init_raw, raw, raw_len);
+            sup->init_raw[raw_len] = '\0';
+            sup->init_len          = raw_len;
+        }
+        return;
+    }
+    if (str_eq_cstr(method, "initialized"))
+    {
+        sup->saw_initialized = true;
+        return;
+    }
+    if (str_eq_cstr(method, "exit"))
+    {
+        sup->saw_exit = true;
+        return;
+    }
+
+    bool is_open   = str_eq_cstr(method, "textDocument/didOpen");
+    bool is_change = str_eq_cstr(method, "textDocument/didChange");
+    bool is_save   = str_eq_cstr(method, "textDocument/didSave");
+    bool is_close  = str_eq_cstr(method, "textDocument/didClose");
+    if (!is_open && !is_change && !is_save && !is_close)
+    {
+        return;
+    }
+
     usize cap = raw_len <= mb(1) ? (raw_len * 4 + kb(64)) : mb(4);
     if (cap > mb(4))
     {
@@ -8155,64 +9334,42 @@ static void supervisor_track_client_msg(
         return;
     }
 
-    const JsonVal *mv     = json_obj_get(rt, "method");
     const JsonVal *params = json_obj_get(rt, "params");
-    if (mv == nullptr || mv->kind != JSON_STR)
-    {
-        arena_destroy(&a);
-        return;
-    }
-
-    Str            method = mv->sval;
-    const JsonVal *id_val = json_obj_get(rt, "id");
-    if (id_val != nullptr &&
-        (id_val->kind == JSON_NUM || id_val->kind == JSON_STR) &&
-        id_val->raw.len > 0 && !lsp_is_notification_method(method))
-    {
-        pending_ids_add(&sup->pending_ids, id_val->raw);
-    }
-    if (str_eq_cstr(method, "initialize"))
-    {
-        free(sup->init_raw);
-        sup->init_raw = (char *)malloc(raw_len + 1);
-        if (sup->init_raw != nullptr)
-        {
-            memcpy(sup->init_raw, raw, raw_len);
-            sup->init_raw[raw_len] = '\0';
-            sup->init_len          = raw_len;
-        }
-    }
-    else if (str_eq_cstr(method, "initialized"))
-    {
-        sup->saw_initialized = true;
-    }
-    else if (str_eq_cstr(method, "exit"))
-    {
-        sup->saw_exit = true;
-    }
-    else if (str_eq_cstr(method, "textDocument/didOpen"))
+    if (is_open)
     {
         const JsonVal *td   = json_obj_get(params, "textDocument");
         const JsonVal *uri  = json_obj_get(td, "uri");
         const JsonVal *text = json_obj_get(td, "text");
+        const JsonVal *ver  = json_obj_get(td, "version");
         if (uri != nullptr && uri->kind == JSON_STR && text != nullptr &&
             text->kind == JSON_STR)
         {
-            (void)doc_upsert(&sup->mirror, uri->sval, text->sval);
+            LspDoc *d = doc_upsert(&sup->mirror, uri->sval, text->sval);
+            if (d != nullptr && ver != nullptr && ver->kind == JSON_NUM)
+            {
+                d->version     = ver->ival;
+                d->has_version = true;
+            }
         }
     }
-    else if (str_eq_cstr(method, "textDocument/didChange"))
+    else if (is_change)
     {
         const JsonVal *td      = json_obj_get(params, "textDocument");
         const JsonVal *uri     = json_obj_get(td, "uri");
+        const JsonVal *ver     = json_obj_get(td, "version");
         const JsonVal *changes = json_obj_get(params, "contentChanges");
         if (uri != nullptr && uri->kind == JSON_STR && changes != nullptr &&
             changes->kind == JSON_ARR && changes->items != nullptr)
         {
-            (void)doc_apply_changes(&sup->mirror, uri->sval, changes);
+            LspDoc *d = doc_apply_changes(&sup->mirror, uri->sval, changes);
+            if (d != nullptr && ver != nullptr && ver->kind == JSON_NUM)
+            {
+                d->version     = ver->ival;
+                d->has_version = true;
+            }
         }
     }
-    else if (str_eq_cstr(method, "textDocument/didSave"))
+    else if (is_save)
     {
         const JsonVal *td  = json_obj_get(params, "textDocument");
         const JsonVal *uri = json_obj_get(td, "uri");
@@ -8225,7 +9382,7 @@ static void supervisor_track_client_msg(
             }
         }
     }
-    else if (str_eq_cstr(method, "textDocument/didClose"))
+    else if (is_close)
     {
         const JsonVal *td  = json_obj_get(params, "textDocument");
         const JsonVal *uri = json_obj_get(td, "uri");
@@ -8298,13 +9455,16 @@ static bool supervisor_spawn_worker(
 
     (void)close(to_w[0]);
     (void)close(from_w[1]);
+    lsp_set_nonblock(to_w[1]);
+    lsp_set_nonblock(from_w[0]);
     *out_pid         = pid;
     *out_to_worker   = to_w[1];
     *out_from_worker = from_w[0];
     return true;
 }
 
-static void supervisor_emit_quarantine_diag(const char *uri_cstr)
+static void
+supervisor_emit_quarantine_diag(SupervisorState *sup, const char *uri_cstr)
 {
     Arena      a  = arena_create(kb(4));
     StrBuilder sb = sb_init(&a);
@@ -8322,55 +9482,24 @@ static void supervisor_emit_quarantine_diag(const char *uri_cstr)
         "\"message\":\"Internal compiler crash while analyzing this file "
         "(quarantined until edited)\"}]}}"
     );
-    (void)lsp_send_fd(STDOUT_FILENO, sb_as_str(&sb));
+    (void)lsp_wq_enqueue_frame(&sup->to_client_q, sb_as_str(&sb));
     arena_destroy(&a);
 }
 
-static bool supervisor_replay_session(
-    SupervisorState *sup,
-    int              to_worker,
-    LspReader       *worker_reader
-)
+static void supervisor_replay_advance_doc(SupervisorState *sup)
 {
-    if (sup->init_raw != nullptr && sup->init_len > 0)
-    {
-        Str init_s = { .ptr = sup->init_raw, .len = sup->init_len };
-        if (!lsp_send_fd(to_worker, init_s))
-        {
-            return false;
-        }
-        usize resp_len = 0;
-        char *resp     = lsp_read_message_reader(worker_reader, &resp_len);
-        if (resp == nullptr)
-        {
-            return false;
-        }
-        free(resp);
-    }
-
-    if (sup->saw_initialized)
-    {
-        Str notif = STR_LIT(
-            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
-            "\"params\":{}}"
-        );
-        if (!lsp_send_fd(to_worker, notif))
-        {
-            return false;
-        }
-    }
-
     Str sync_req = STR_LIT(
         "{\"jsonrpc\":\"2.0\",\"id\":\"__tinoc_replay_sync__\","
         "\"method\":\"$/tinoc/sync\",\"params\":{}}"
     );
-    Str sync_id = STR_LIT("\"__tinoc_replay_sync__\"");
+    usize sync_bytes = lsp_wq_frame_bytes(sync_req.len);
 
-    for (usize i = 0; i < sup->mirror.count; i++)
+    while (sup->replay_doc_idx < sup->mirror.count)
     {
-        LspDoc *doc = &sup->mirror.docs[i];
+        LspDoc *doc = &sup->mirror.docs[sup->replay_doc_idx];
         if (doc->uri == nullptr || doc->text == nullptr || doc->quarantined)
         {
+            sup->replay_doc_idx++;
             continue;
         }
 
@@ -8392,9 +9521,10 @@ static bool supervisor_replay_session(
             &sb,
             (Str){ .ptr = doc->uri, .len = strlen(doc->uri) }
         );
-        sb_append_cstr(
+        sb_append_fmt(
             &sb,
-            ",\"languageId\":\"tinoc\",\"version\":1,\"text\":"
+            ",\"languageId\":\"tinoc\",\"version\":%lld,\"text\":",
+            (long long)(doc->has_version ? doc->version : 1)
         );
         sb_append_json_str(
             &sb,
@@ -8402,40 +9532,72 @@ static bool supervisor_replay_session(
         );
         sb_append_cstr(&sb, "}}}");
 
-        bool sent = lsp_send_fd(to_worker, sb_as_str(&sb)) &&
-                    lsp_send_fd(to_worker, sync_req);
-        arena_destroy(&replay_arena);
-
-        if (!sent)
+        Str   open_msg   = sb_as_str(&sb);
+        usize open_bytes = lsp_wq_frame_bytes(open_msg.len);
+        bool  too_large =
+            (open_bytes > LSP_WQ_MAX_BYTES || sync_bytes > LSP_WQ_MAX_BYTES ||
+             open_bytes > LSP_WQ_MAX_BYTES - sync_bytes);
+        if (too_large)
         {
             doc->quarantined = true;
-            supervisor_emit_quarantine_diag(doc->uri);
-            return false;
+            supervisor_emit_quarantine_diag(sup, doc->uri);
+            arena_destroy(&replay_arena);
+            sup->replay_doc_idx++;
+            continue;
         }
 
-        // Forward all diagnostics produced by this didOpen until sync reply
-        for (;;)
+        usize needed = open_bytes + sync_bytes;
+        if (sup->to_worker_q.len > LSP_WQ_MAX_BYTES - needed)
         {
-            usize mlen = 0;
-            char *msg  = lsp_read_message_reader(worker_reader, &mlen);
-            if (msg == nullptr)
-            {
-                doc->quarantined = true;
-                supervisor_emit_quarantine_diag(doc->uri);
-                return false;
-            }
-            Str id_raw = STR_EMPTY;
-            if (lsp_extract_top_level_id(msg, mlen, &id_raw) &&
-                str_eq(id_raw, sync_id))
-            {
-                free(msg);
-                break;
-            }
-            (void)lsp_send_fd(STDOUT_FILENO, (Str){ .ptr = msg, .len = mlen });
-            free(msg);
+            arena_destroy(&replay_arena);
+            sup->replay_phase = REPLAY_DOC_SEND;
+            return;
+        }
+
+        usize saved_len = sup->to_worker_q.len;
+        bool  ok        = lsp_wq_enqueue_frame(&sup->to_worker_q, open_msg) &&
+                  lsp_wq_enqueue_frame(&sup->to_worker_q, sync_req);
+        arena_destroy(&replay_arena);
+        if (!ok)
+        {
+            sup->to_worker_q.len = saved_len;
+            doc->quarantined     = true;
+            supervisor_emit_quarantine_diag(sup, doc->uri);
+            sup->replay_doc_idx++;
+            continue;
+        }
+
+        sup->replay_phase = REPLAY_DOC_SYNC;
+        return;
+    }
+
+    sup->replay_phase = REPLAY_IDLE;
+}
+
+static void supervisor_begin_replay(SupervisorState *sup)
+{
+    lsp_wq_clear(&sup->to_worker_q);
+    sup->replay_doc_idx = 0;
+
+    if (sup->init_raw != nullptr && sup->init_len > 0)
+    {
+        Str init_s = { .ptr = sup->init_raw, .len = sup->init_len };
+        if (lsp_wq_enqueue_frame(&sup->to_worker_q, init_s))
+        {
+            sup->replay_phase = REPLAY_WAIT_INIT;
+            return;
         }
     }
-    return true;
+
+    if (sup->saw_initialized)
+    {
+        Str notif = STR_LIT(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
+            "\"params\":{}}"
+        );
+        (void)lsp_wq_enqueue_frame(&sup->to_worker_q, notif);
+    }
+    supervisor_replay_advance_doc(sup);
 }
 
 static int supervisor_reap_worker(pid_t pid, bool force_stop)
@@ -8491,49 +9653,27 @@ static int supervisor_reap_worker(pid_t pid, bool force_stop)
     return status;
 }
 
-static bool supervisor_restart_worker(
-    BuildPlan       *plan,
-    SupervisorState *sup,
-    pid_t           *worker_pid,
-    int             *to_worker,
-    int             *from_worker,
-    LspReader       *worker_reader
-)
+static void supervisor_drain_stdout(LspWriteQueue *q)
 {
-    for (;;)
+    while (q->len > 0)
     {
-        if (!supervisor_can_restart(sup))
+        if (!lsp_wq_flush(q, STDOUT_FILENO))
         {
-            (void)fprintf(
-                stderr,
-                "[tinoc-lsp] crash loop detected (%d restarts in %ds), "
-                "stopping\n",
-                LSP_MAX_RESTARTS,
-                LSP_RESTART_WINDOW
-            );
-            return false;
+            break;
         }
-
-        if (!supervisor_spawn_worker(plan, worker_pid, to_worker, from_worker))
+        if (q->len == 0)
         {
-            return false;
+            break;
         }
-        lsp_reader_init(worker_reader, *from_worker);
-
-        if (supervisor_replay_session(sup, *to_worker, worker_reader))
+        struct pollfd pfd = { .fd = STDOUT_FILENO, .events = POLLOUT };
+        int           pr  = poll(&pfd, 1, 2000);
+        if (pr <= 0)
         {
-            return true;
-        }
-
-        // Replay failed (poison file quarantined); clean up and retry cleanly
-        (void)close(*to_worker);
-        (void)close(*from_worker);
-        *to_worker   = -1;
-        *from_worker = -1;
-        if (*worker_pid > 0)
-        {
-            (void)supervisor_reap_worker(*worker_pid, true);
-            *worker_pid = -1;
+            if (pr < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            break;
         }
     }
 }
@@ -8542,78 +9682,215 @@ int tinoc_lsp_main(BuildPlan *plan)
 {
     (void)signal(SIGPIPE, SIG_IGN);
 
-    SupervisorState sup         = {};
-    pid_t           worker_pid  = -1;
-    int             to_worker   = -1;
-    int             from_worker = -1;
-    bool            client_eof  = false;
-    int             final_code  = 0;
+    SupervisorState sup                  = {};
+    pid_t           worker_pid           = -1;
+    int             to_worker            = -1;
+    int             from_worker          = -1;
+    bool            client_eof           = false;
+    bool            client_stdout_broken = false;
+    int             final_code           = 0;
 
     if (!supervisor_spawn_worker(plan, &worker_pid, &to_worker, &from_worker))
     {
         return lsp_worker_main(plan);
     }
 
-    LspReader client_reader = {};
-    LspReader worker_reader = {};
-    lsp_reader_init(&client_reader, STDIN_FILENO);
-    lsp_reader_init(&worker_reader, from_worker);
+    lsp_set_nonblock(STDIN_FILENO);
+    lsp_set_nonblock(STDOUT_FILENO);
+
+    LspFrameReader client_reader = {};
+    LspFrameReader worker_reader = {};
+    lsp_fr_init(&client_reader, STDIN_FILENO);
+    lsp_fr_init(&worker_reader, from_worker);
+
+    Str sync_id = STR_LIT("\"__tinoc_replay_sync__\"");
 
     for (;;)
     {
-        bool worker_ready = lsp_reader_has_buffered(&worker_reader);
-        bool client_ready =
-            !client_eof && lsp_reader_has_buffered(&client_reader);
-
-        if (!worker_ready && !client_ready)
+        // Flush any already-queued bytes opportunistically before polling
+        if (to_worker >= 0 && sup.to_worker_q.len > 0)
         {
-            struct pollfd pfds[2] = {
-                { .fd = client_eof ? -1 : STDIN_FILENO, .events = POLLIN },
-                { .fd = from_worker, .events = POLLIN },
-            };
-
-            int pr = poll(pfds, 2, -1);
-            if (pr < 0)
+            (void)lsp_wq_flush(&sup.to_worker_q, to_worker);
+            if (client_eof && sup.to_worker_q.len == 0 &&
+                !lsp_fr_prepare_frame(&client_reader, nullptr))
             {
-                if (errno == EINTR)
-                {
-                    continue;
-                }
+                (void)close(to_worker);
+                to_worker = -1;
+            }
+        }
+        if (!client_stdout_broken && sup.to_client_q.len > 0)
+        {
+            if (!lsp_wq_flush(&sup.to_client_q, STDOUT_FILENO))
+            {
+                client_stdout_broken = true;
+                lsp_wq_clear(&sup.to_client_q);
                 break;
             }
-            worker_ready =
-                (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
-            client_ready = !client_eof && (pfds[0].revents &
-                                           (POLLIN | POLLHUP | POLLERR)) != 0;
         }
 
-        // 1. Forward worker -> editor
-        if (worker_ready)
+        // Drain a bounded batch of buffered worker & client frames fairly
+        bool made_progress = false;
+
+        if (sup.replay_phase == REPLAY_DOC_SEND)
+        {
+            supervisor_replay_advance_doc(&sup);
+            if (sup.replay_phase != REPLAY_DOC_SEND)
+            {
+                made_progress = true;
+            }
+        }
+
+        bool worker_drained        = false;
+        bool worker_waiting_for_wq = false;
+        for (int wi = 0; wi < 16 && sup.to_client_q.len < LSP_WQ_MAX_BYTES / 2;
+             wi++)
         {
             usize wlen = 0;
-            char *wmsg = lsp_read_message_reader(&worker_reader, &wlen);
-            if (wmsg != nullptr)
+            if (!lsp_fr_prepare_frame(&worker_reader, &wlen))
+            {
+                worker_drained = true;
+                break;
+            }
+            if (sup.replay_phase != REPLAY_WAIT_INIT)
+            {
+                usize frame_bytes = lsp_wq_frame_bytes(wlen);
+                if (frame_bytes > LSP_WQ_MAX_BYTES)
+                {
+                    lsp_fr_discard_frame(&worker_reader);
+                    made_progress = true;
+                    continue;
+                }
+                if (sup.to_client_q.len > LSP_WQ_MAX_BYTES - frame_bytes)
+                {
+                    worker_waiting_for_wq = true;
+                    break;
+                }
+            }
+            char *wmsg = lsp_fr_next_frame(&worker_reader, &wlen);
+            if (wmsg == nullptr)
+            {
+                worker_drained = true;
+                break;
+            }
+            made_progress = true;
+            if (sup.replay_phase == REPLAY_WAIT_INIT)
+            {
+                free(wmsg);
+                if (sup.saw_initialized)
+                {
+                    Str notif = STR_LIT(
+                        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
+                        "\"params\":{}}"
+                    );
+                    (void)lsp_wq_enqueue_frame(&sup.to_worker_q, notif);
+                }
+                supervisor_replay_advance_doc(&sup);
+            }
+            else if (sup.replay_phase == REPLAY_DOC_SYNC)
+            {
+                Str id_raw = STR_EMPTY;
+                if (lsp_extract_top_level_id(wmsg, wlen, &id_raw) &&
+                    str_eq(id_raw, sync_id))
+                {
+                    free(wmsg);
+                    sup.replay_doc_idx++;
+                    supervisor_replay_advance_doc(&sup);
+                }
+                else
+                {
+                    if (!client_stdout_broken)
+                    {
+                        (void)lsp_wq_enqueue_frame(
+                            &sup.to_client_q,
+                            (Str){ .ptr = wmsg, .len = wlen }
+                        );
+                    }
+                    free(wmsg);
+                }
+            }
+            else
             {
                 supervisor_track_worker_msg(&sup, wmsg, wlen);
-                (
-                    void
-                )lsp_send_fd(STDOUT_FILENO, (Str){ .ptr = wmsg, .len = wlen });
+                if (!client_stdout_broken)
+                {
+                    (void)lsp_wq_enqueue_frame(
+                        &sup.to_client_q,
+                        (Str){ .ptr = wmsg, .len = wlen }
+                    );
+                }
                 free(wmsg);
+            }
+        }
+
+        bool client_waiting_for_wq = false;
+        for (int ci = 0; ci < 16 && sup.replay_phase == REPLAY_IDLE &&
+                         sup.to_worker_q.len < LSP_WQ_MAX_BYTES / 2;
+             ci++)
+        {
+            usize clen = 0;
+            if (!lsp_fr_prepare_frame(&client_reader, &clen))
+            {
+                break;
+            }
+            usize frame_bytes = lsp_wq_frame_bytes(clen);
+            if (frame_bytes > LSP_WQ_MAX_BYTES)
+            {
+                lsp_fr_discard_frame(&client_reader);
+                made_progress = true;
                 continue;
             }
+            if (sup.to_worker_q.len > LSP_WQ_MAX_BYTES - frame_bytes)
+            {
+                client_waiting_for_wq = true;
+                break;
+            }
+            char *cmsg = lsp_fr_next_frame(&client_reader, &clen);
+            if (cmsg == nullptr)
+            {
+                break;
+            }
+            made_progress = true;
+            if (lsp_wq_enqueue_frame(
+                    &sup.to_worker_q,
+                    (Str){ .ptr = cmsg, .len = clen }
+                ))
+            {
+                supervisor_track_client_msg(&sup, cmsg, clen);
+            }
+            free(cmsg);
+        }
 
-            // Worker closed stdout / crashed
-            (void)close(to_worker);
-            (void)close(from_worker);
-            to_worker   = -1;
-            from_worker = -1;
+        // Check for worker death (only after all buffered complete frames are
+        // drained)
+        if (worker_reader.error || (worker_reader.eof && worker_drained))
+        {
+            if (to_worker >= 0)
+            {
+                (void)close(to_worker);
+                to_worker = -1;
+            }
+            if (from_worker >= 0)
+            {
+                (void)close(from_worker);
+                from_worker = -1;
+            }
 
             int status = supervisor_reap_worker(worker_pid, false);
             worker_pid = -1;
 
-            pending_ids_fail_all(&sup.pending_ids);
+            if (sup.replay_phase == REPLAY_DOC_SYNC &&
+                sup.replay_doc_idx < sup.mirror.count)
+            {
+                LspDoc *bad      = &sup.mirror.docs[sup.replay_doc_idx];
+                bad->quarantined = true;
+                supervisor_emit_quarantine_diag(&sup, bad->uri);
+            }
+            else
+            {
+                pending_ids_fail_all(&sup.pending_ids, &sup.to_client_q);
+            }
 
-            if (sup.saw_exit || client_eof)
+            if (sup.saw_exit || (client_eof && sup.to_worker_q.len == 0))
             {
                 if (WIFEXITED(status))
                 {
@@ -8637,42 +9914,155 @@ int tinoc_lsp_main(BuildPlan *plan)
                 status
             );
 
-            if (!supervisor_restart_worker(
+            if (!supervisor_can_restart(&sup))
+            {
+                (void)fprintf(
+                    stderr,
+                    "[tinoc-lsp] crash loop detected (%d restarts in %ds), "
+                    "stopping\n",
+                    LSP_MAX_RESTARTS,
+                    LSP_RESTART_WINDOW
+                );
+                final_code = 1;
+                break;
+            }
+            if (!supervisor_spawn_worker(
                     plan,
-                    &sup,
                     &worker_pid,
                     &to_worker,
-                    &from_worker,
-                    &worker_reader
+                    &from_worker
                 ))
             {
                 final_code = 1;
                 break;
             }
+            lsp_fr_reset(&worker_reader, from_worker);
+            supervisor_begin_replay(&sup);
             continue;
         }
 
-        // 2. Forward editor -> worker
-        if (client_ready)
+        if ((client_reader.eof || client_reader.error) && !client_eof)
         {
-            usize clen = 0;
-            char *cmsg = lsp_read_message_reader(&client_reader, &clen);
-            if (cmsg == nullptr)
+            client_eof = true;
+            if (sup.to_worker_q.len == 0 && to_worker >= 0 &&
+                !client_waiting_for_wq &&
+                !lsp_fr_prepare_frame(&client_reader, nullptr))
             {
-                client_eof = true;
                 (void)close(to_worker);
                 to_worker = -1;
-                continue;
             }
+        }
 
-            supervisor_track_client_msg(&sup, cmsg, clen);
-            bool ok = lsp_send_fd(to_worker, (Str){ .ptr = cmsg, .len = clen });
-            free(cmsg);
-            if (!ok)
+        // Flush newly enqueued bytes right away
+        if (to_worker >= 0 && sup.to_worker_q.len > 0)
+        {
+            (void)lsp_wq_flush(&sup.to_worker_q, to_worker);
+            if (client_eof && sup.to_worker_q.len == 0 &&
+                !client_waiting_for_wq &&
+                !lsp_fr_prepare_frame(&client_reader, nullptr))
+            {
+                (void)close(to_worker);
+                to_worker = -1;
+            }
+        }
+        if (!client_stdout_broken && sup.to_client_q.len > 0)
+        {
+            if (!lsp_wq_flush(&sup.to_client_q, STDOUT_FILENO))
+            {
+                client_stdout_broken = true;
+                lsp_wq_clear(&sup.to_client_q);
+                break;
+            }
+        }
+
+        if (made_progress)
+        {
+            continue;
+        }
+
+        // Unified 4-fd poll()
+        struct pollfd pfds[4] = {
+            {
+                .fd     = (!client_eof && !client_waiting_for_wq &&
+                       sup.replay_phase == REPLAY_IDLE &&
+                       sup.to_worker_q.len < LSP_WQ_MAX_BYTES / 2)
+                              ? STDIN_FILENO
+                              : -1,
+                .events = POLLIN,
+            },
+            {
+                .fd     = (from_worker >= 0 && !worker_reader.eof &&
+                       !worker_reader.error && !worker_waiting_for_wq &&
+                       sup.to_client_q.len < LSP_WQ_MAX_BYTES / 2)
+                              ? from_worker
+                              : -1,
+                .events = POLLIN,
+            },
+            {
+                .fd = (to_worker >= 0 && sup.to_worker_q.len > 0) ? to_worker
+                                                                  : -1,
+                .events = POLLOUT,
+            },
+            {
+                .fd     = (!client_stdout_broken && sup.to_client_q.len > 0)
+                              ? STDOUT_FILENO
+                              : -1,
+                .events = POLLOUT,
+            },
+        };
+
+        int pr = poll(pfds, 4, -1);
+        if (pr < 0)
+        {
+            if (errno == EINTR)
             {
                 continue;
             }
+            break;
         }
+
+        if (pfds[3].fd >= 0 &&
+            (pfds[3].revents & (POLLOUT | POLLERR | POLLHUP)) != 0)
+        {
+            if (!lsp_wq_flush(&sup.to_client_q, STDOUT_FILENO))
+            {
+                client_stdout_broken = true;
+                lsp_wq_clear(&sup.to_client_q);
+                break;
+            }
+        }
+        if (pfds[2].fd >= 0 &&
+            (pfds[2].revents & (POLLOUT | POLLERR | POLLHUP)) != 0)
+        {
+            if (!lsp_wq_flush(&sup.to_worker_q, to_worker))
+            {
+                // Worker pipe broke; POLLIN/POLLHUP on from_worker will reap it
+                (void)close(to_worker);
+                to_worker = -1;
+            }
+            else if (client_eof && sup.to_worker_q.len == 0 &&
+                     !client_waiting_for_wq &&
+                     !lsp_fr_prepare_frame(&client_reader, nullptr))
+            {
+                (void)close(to_worker);
+                to_worker = -1;
+            }
+        }
+        if (pfds[1].fd >= 0 &&
+            (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        {
+            (void)lsp_fr_pump(&worker_reader);
+        }
+        if (pfds[0].fd >= 0 &&
+            (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0)
+        {
+            (void)lsp_fr_pump(&client_reader);
+        }
+    }
+
+    if (!client_stdout_broken)
+    {
+        supervisor_drain_stdout(&sup.to_client_q);
     }
 
     if (to_worker >= 0)
@@ -8687,6 +10077,10 @@ int tinoc_lsp_main(BuildPlan *plan)
     {
         (void)supervisor_reap_worker(worker_pid, true);
     }
+    lsp_fr_free(&client_reader);
+    lsp_fr_free(&worker_reader);
+    lsp_wq_free(&sup.to_worker_q);
+    lsp_wq_free(&sup.to_client_q);
     free(sup.init_raw);
     pending_ids_free(&sup.pending_ids);
     state_destroy(&sup.mirror, nullptr);

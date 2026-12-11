@@ -34,6 +34,7 @@ struct LspEntry
     LspSymKind kind;
     bool       is_def;
     bool       is_pub;
+    bool       is_pkg;
     bool       is_mut;
     bool       is_const;
     bool       is_capture;       // true for `-> c` in for / catch / errdefer
@@ -97,6 +98,12 @@ typedef struct
 
 typedef struct
 {
+    LspEntry **entries;
+    usize      count;
+} LspSymBucket;
+
+typedef struct
+{
     Arena     *arena;
     StrPool    str_pool;
     LspEntry  *head;
@@ -107,6 +114,7 @@ typedef struct
     LspHint   *hints_head;
     LspHint   *hints_tail;
     StrMap     files_by_path; // path -> LspFileIndex* (built by finalize)
+    U64Map     syms_by_id;    // sym_id -> LspSymBucket* (built by finalize)
     u32  max_dep_body_mods; // 0 = check all; >0 = skip dep bodies when mods > N
     bool finalized;
 } LspIndex;
@@ -117,12 +125,20 @@ void sema_set_lsp_index(LspIndex *idx);
 // Computes a deterministic 64-bit symbol ID from a definition location.
 NODISCARD u64 lsp_compute_sym_id(Str def_path, u32 def_line, u32 def_col);
 
-// Builds per-file sorted lookup arrays for O(log N) LSP queries.
+// Computes a deterministic 64-bit symbol ID for a module reference using a
+// distinct FNV-1a domain prefix so it never collides with (def_path, 0, 0).
+NODISCARD u64 lsp_compute_mod_sym_id(Str def_path);
+
+// Builds per-file sorted lookup arrays and O(1) sym_id index for LSP queries.
 void lsp_index_finalize(LspIndex *idx);
 
 // Returns the sorted per-file index for `path`, or nullptr if not present.
 NODISCARD const LspFileIndex *
 lsp_index_find_file(const LspIndex *idx, Str path);
+
+// Returns all entries matching `sym_id` in O(1), or nullptr if not found.
+NODISCARD const LspEntry *const *
+lsp_index_find_by_sym_id(const LspIndex *idx, u64 sym_id, usize *out_count);
 
 // Finds the tightest LspEntry covering `(line, col)` in `path` in O(log N).
 NODISCARD const LspEntry *

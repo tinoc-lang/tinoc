@@ -35,6 +35,7 @@ static jmp_buf     *diag_trap_env                         = nullptr;
 static DiagCapture *diag_trap_out                         = nullptr;
 static DiagList    *diag_collect_out                      = nullptr;
 static usize        diag_err_count                        = 0;
+static u32          diag_suppress_depth                   = 0;
 static jmp_buf     *diag_recover_stack[MAX_RECOVER_DEPTH] = {};
 static usize        diag_recover_depth                    = 0;
 
@@ -72,11 +73,69 @@ void diag_reset_files(void)
     diag_source        = nullptr;
 }
 
+void diag_unregister_source(const char *source)
+{
+    if (source == nullptr)
+    {
+        return;
+    }
+    if (diag_source == source)
+    {
+        diag_source = nullptr;
+        diag_path   = "<input>";
+    }
+    if (diag_file_count == 0)
+    {
+        return;
+    }
+
+    uptr  target = (uptr)source;
+    usize lo     = 0;
+    usize hi     = diag_file_count;
+    while (lo < hi)
+    {
+        usize mid = lo + (hi - lo) / 2;
+        if ((uptr)diag_files[mid].source < target)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+
+    if (lo >= diag_file_count || diag_files[lo].source != source)
+    {
+        return;
+    }
+
+    free(diag_files[lo].line_starts);
+    if (lo + 1 < diag_file_count)
+    {
+        memmove(
+            &diag_files[lo],
+            &diag_files[lo + 1],
+            (diag_file_count - lo - 1) * sizeof(DiagFile)
+        );
+    }
+    diag_file_count--;
+    if (diag_file_count == 0 || diag_last_file_idx == lo)
+    {
+        diag_last_file_idx = 0;
+    }
+    else if (diag_last_file_idx > lo)
+    {
+        diag_last_file_idx--;
+    }
+}
+
 void diag_trap_begin(jmp_buf *env, DiagCapture *out)
 {
-    diag_recover_depth = 0;
-    diag_trap_env      = env;
-    diag_trap_out      = out;
+    diag_recover_depth  = 0;
+    diag_suppress_depth = 0;
+    diag_trap_env       = env;
+    diag_trap_out       = out;
     if (out != nullptr)
     {
         *out = (DiagCapture){};
@@ -85,15 +144,17 @@ void diag_trap_begin(jmp_buf *env, DiagCapture *out)
 
 void diag_trap_end(void)
 {
-    diag_trap_env      = nullptr;
-    diag_trap_out      = nullptr;
-    diag_recover_depth = 0;
+    diag_trap_env       = nullptr;
+    diag_trap_out       = nullptr;
+    diag_recover_depth  = 0;
+    diag_suppress_depth = 0;
 }
 
 void diag_collect_begin(DiagList *out)
 {
-    diag_recover_depth = 0;
-    diag_collect_out   = out;
+    diag_recover_depth  = 0;
+    diag_suppress_depth = 0;
+    diag_collect_out    = out;
     if (out != nullptr)
     {
         out->count     = 0;
@@ -103,8 +164,9 @@ void diag_collect_begin(DiagList *out)
 
 void diag_collect_end(void)
 {
-    diag_collect_out   = nullptr;
-    diag_recover_depth = 0;
+    diag_collect_out    = nullptr;
+    diag_recover_depth  = 0;
+    diag_suppress_depth = 0;
 }
 
 bool diag_is_collecting(void)
@@ -120,6 +182,24 @@ usize diag_error_count_get(void)
 void diag_error_count_reset(void)
 {
     diag_err_count = 0;
+}
+
+void diag_suppress_begin(void)
+{
+    diag_suppress_depth++;
+}
+
+void diag_suppress_end(void)
+{
+    if (diag_suppress_depth > 0)
+    {
+        diag_suppress_depth--;
+    }
+}
+
+bool diag_is_suppressed(void)
+{
+    return diag_suppress_depth > 0;
 }
 
 bool diag_recover_push(jmp_buf *env)
@@ -1142,7 +1222,14 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
     *cap = (DiagCapture){
         .has_error = true,
         .stage     = diag->stage,
+        .severity  = diag->severity != 0 ? diag->severity : DIAG_SEV_ERROR,
+        .tags      = diag->tags,
     };
+
+    if (diag->code != nullptr && diag->code[0] != '\0')
+    {
+        (void)snprintf(cap->code, sizeof(cap->code), "%s", diag->code);
+    }
 
     const char *title = "compilation failed";
     if (diag->title != nullptr && diag->title[0] != '\0')
@@ -1311,6 +1398,38 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         cap->end_col  = c1;
     }
 
+    if (diag->secondary.len > 0)
+    {
+        SpanLoc sloc = diag_locate_span(diag->secondary);
+        if (sloc.ok)
+        {
+            cap->has_secondary = true;
+            cap->sec_line      = sloc.line;
+            cap->sec_col       = sloc.col;
+            cap->sec_end_line  = sloc.end_line;
+            cap->sec_end_col   = sloc.end_col;
+            if (sloc.path != nullptr)
+            {
+                (void)snprintf(
+                    cap->sec_path,
+                    sizeof(cap->sec_path),
+                    "%s",
+                    sloc.path
+                );
+            }
+            if (diag->secondary_msg != nullptr &&
+                diag->secondary_msg[0] != '\0')
+            {
+                (void)snprintf(
+                    cap->sec_message,
+                    sizeof(cap->sec_message),
+                    "%s",
+                    diag->secondary_msg
+                );
+            }
+        }
+    }
+
     if (diag->fix_text != nullptr && diag->fix_text[0] != '\0')
     {
         cap->has_fix  = true;
@@ -1377,8 +1496,37 @@ static void diag_record_in_list(const Diag *diag)
     diag_collect_out->items[diag_collect_out->count++] = cap;
 }
 
+void diag_emit_soft(const Diag *diag)
+{
+    if (diag == nullptr || diag_collect_out == nullptr ||
+        diag_suppress_depth > 0)
+    {
+        return;
+    }
+    diag_record_in_list(diag);
+}
+
 NORETURN void diag_emit(const Diag *diag)
 {
+    if (diag_suppress_depth > 0)
+    {
+        if (diag_recover_depth > 0)
+        {
+            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
+            longjmp(*renv, 1);
+        }
+        if (diag_trap_env != nullptr)
+        {
+            jmp_buf *env        = diag_trap_env;
+            diag_trap_env       = nullptr;
+            diag_trap_out       = nullptr;
+            diag_recover_depth  = 0;
+            diag_suppress_depth = 0;
+            longjmp(*env, 1);
+        }
+        exit(1);
+    }
+
     diag_err_count++;
 
     if (diag_collect_out != nullptr)

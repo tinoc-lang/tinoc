@@ -1,5 +1,6 @@
 #ifndef TINOC_UNITY_BUILD
 #include "parser.h"
+#include "cli.h"
 #include "diag.h"
 #include "str.h"
 #endif
@@ -914,6 +915,18 @@ static bool is_top_level_start(const Token *tok)
            equal(tok, "import") || equal(tok, "extern") || equal(tok, "#");
 }
 
+static bool is_stmt_or_decl_boundary(const Token *tok)
+{
+    return equal(tok, "return") || equal(tok, "if") || equal(tok, "when") ||
+           equal(tok, "for") || equal(tok, "while") || equal(tok, "switch") ||
+           equal(tok, "match") || equal(tok, "defer") ||
+           equal(tok, "errdefer") || equal(tok, "break") ||
+           equal(tok, "continue") || equal(tok, "proc") || equal(tok, "pub") ||
+           equal(tok, "pkg") || equal(tok, "struct") || equal(tok, "union") ||
+           equal(tok, "enum") || equal(tok, "import") || equal(tok, "const") ||
+           equal(tok, "type") || equal(tok, "global");
+}
+
 static Token *sync_stmt(Token *tok)
 {
     if (tok == nullptr || tok->kind == TK_EOF)
@@ -928,16 +941,49 @@ static Token *sync_stmt(Token *tok)
     {
         return tok->next;
     }
+    int depth = 0;
+    if (equal(tok, "{") || equal(tok, "(") || equal(tok, "["))
+    {
+        depth = 1;
+    }
     tok = tok->next;
     while (tok->kind != TK_EOF)
     {
-        if (equal(tok, ";"))
+        if (equal(tok, "{") || equal(tok, "(") || equal(tok, "["))
         {
-            return tok->next;
+            depth++;
+            tok = tok->next;
+            continue;
+        }
+        if (equal(tok, ")") || equal(tok, "]"))
+        {
+            if (depth > 0)
+            {
+                depth--;
+            }
+            tok = tok->next;
+            continue;
         }
         if (equal(tok, "}"))
         {
-            return tok;
+            if (depth == 0)
+            {
+                return tok;
+            }
+            depth--;
+            tok = tok->next;
+            continue;
+        }
+        if (depth == 0)
+        {
+            if (equal(tok, ";"))
+            {
+                return tok->next;
+            }
+            if (is_stmt_or_decl_boundary(tok))
+            {
+                return tok;
+            }
         }
         tok = tok->next;
     }
@@ -990,8 +1036,23 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 
     while (!equal(tok, "}"))
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         if (tok->kind == TK_EOF)
         {
+            if (diag_is_collecting())
+            {
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .severity    = DIAG_SEV_ERROR,
+                    .primary     = tok_span(tok),
+                    .primary_msg = "expected '}' before end of file",
+                };
+                diag_emit_soft(&d);
+                break;
+            }
             diag_error(
                 DIAG_PARSE,
                 tok_span(tok),
@@ -1023,7 +1084,7 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     Node *node = new_node(arena, ND_BLOCK);
     node->body = head.next;
     node->span = span_join(open_sp, tok_span(tok));
-    *rest      = tok->next;
+    *rest      = equal(tok, "}") ? tok->next : tok;
     parse_depth_leave();
     return node;
 }
@@ -3203,6 +3264,10 @@ Program parse(Arena *arena, Token *tok)
 
     while (tok->kind != TK_EOF)
     {
+        if (tinoc_is_cancelled())
+        {
+            break;
+        }
         Token *volatile item_start = tok;
         jmp_buf renv;
         bool    pushed = diag_recover_push(&renv);

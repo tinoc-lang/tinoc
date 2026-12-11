@@ -15,6 +15,7 @@
 #include "vec.h"
 #endif
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1522,6 +1523,7 @@ static void dir_of_path(const char *path, char *out, usize out_cap)
 // === persistent module lex & canonical-path cache (LSP) ===
 
 constexpr usize MOD_CACHE_MAX_ENTRIES = 4096;
+constexpr usize MOD_CACHE_MAX_BYTES   = 64u * 1024u * 1024u;
 
 typedef struct
 {
@@ -1529,6 +1531,8 @@ typedef struct
     Arena  arena;
     char  *source;
     usize  source_len;
+    usize  mem_bytes;
+    u64    last_used;
     u64    content_hash;
     time_t mtime_sec;
     long   mtime_nsec;
@@ -1539,19 +1543,57 @@ typedef struct
 
 typedef struct
 {
-    bool   enabled;
-    StrMap files;       // heap-backed: canon_path -> CachedModule*
-    StrMap canon_paths; // heap-backed: raw_path -> heap char* canon_path
-    Arena  pending_arena;
-    bool   has_pending;
+    bool        enabled;
+    StrMap      files;       // heap-backed: canon_path -> CachedModule*
+    StrMap      canon_paths; // heap-backed: raw_path -> heap char* canon_path
+    usize       total_bytes;
+    u64         access_tick;
+    u64         pin_epoch;
+    Arena       pending_arena;
+    const char *pending_source;
+    bool        has_pending;
 } ModuleCache;
 
-static ModuleCache g_mod_cache = {};
+static ModuleCache         g_mod_cache   = {};
+static const volatile int *g_cancel_flag = nullptr;
+
+void tinoc_set_cancel_flag(const volatile int *flag)
+{
+    g_cancel_flag = flag;
+}
+
+bool tinoc_is_cancelled(void)
+{
+    return g_cancel_flag != nullptr && *g_cancel_flag != 0;
+}
+
+static usize mod_cache_arena_bytes(const Arena *a)
+{
+    if (a == nullptr)
+    {
+        return 0;
+    }
+    if (!a->owning)
+    {
+        return a->inline_chunk.cap;
+    }
+    usize total = 0;
+    for (const ArenaChunk *c = a->first; c != nullptr; c = c->next)
+    {
+        total += sizeof(ArenaChunk) + c->cap;
+    }
+    return total;
+}
 
 static void mod_cache_discard_pending(void)
 {
     if (g_mod_cache.has_pending)
     {
+        if (g_mod_cache.pending_source != nullptr)
+        {
+            diag_unregister_source(g_mod_cache.pending_source);
+            g_mod_cache.pending_source = nullptr;
+        }
         arena_destroy(&g_mod_cache.pending_arena);
         g_mod_cache.has_pending = false;
     }
@@ -1562,6 +1604,10 @@ static void cached_module_free(CachedModule *cm)
     if (cm == nullptr)
     {
         return;
+    }
+    if (cm->source != nullptr)
+    {
+        diag_unregister_source(cm->source);
     }
     arena_destroy(&cm->arena);
     free(cm->canon_path);
@@ -1601,6 +1647,283 @@ void tinoc_module_cache_clear(void)
         }
     }
     strmap_free(&g_mod_cache.canon_paths);
+    g_mod_cache.total_bytes = 0;
+    g_mod_cache.access_tick = 0;
+    g_mod_cache.pin_epoch   = 0;
+}
+
+static void mod_cache_account_remove(const CachedModule *cm)
+{
+    if (cm == nullptr)
+    {
+        return;
+    }
+    if (g_mod_cache.total_bytes >= cm->mem_bytes)
+    {
+        g_mod_cache.total_bytes -= cm->mem_bytes;
+    }
+    else
+    {
+        g_mod_cache.total_bytes = 0;
+    }
+}
+
+static bool mod_cache_evict_lru_for(usize needed_bytes)
+{
+    while (g_mod_cache.files.len > 0 &&
+           (g_mod_cache.files.len >= MOD_CACHE_MAX_ENTRIES ||
+            g_mod_cache.total_bytes + needed_bytes > MOD_CACHE_MAX_BYTES))
+    {
+        CachedModule *victim     = nullptr;
+        Str           victim_key = STR_EMPTY;
+        for (usize i = 0; i < g_mod_cache.files.cap; i++)
+        {
+            if (!g_mod_cache.files.slots[i].occupied)
+            {
+                continue;
+            }
+            CachedModule *cm =
+                (CachedModule *)(uptr)g_mod_cache.files.slots[i].val;
+            if (cm == nullptr)
+            {
+                continue;
+            }
+            if (g_mod_cache.pin_epoch != 0 &&
+                cm->last_used > g_mod_cache.pin_epoch)
+            {
+                continue;
+            }
+            if (victim == nullptr || cm->last_used < victim->last_used)
+            {
+                victim     = cm;
+                victim_key = g_mod_cache.files.slots[i].key;
+            }
+        }
+        if (victim == nullptr)
+        {
+            break;
+        }
+        (void)strmap_remove(&g_mod_cache.files, victim_key);
+        mod_cache_account_remove(victim);
+        cached_module_free(victim);
+    }
+
+    return g_mod_cache.files.len < MOD_CACHE_MAX_ENTRIES &&
+           g_mod_cache.total_bytes + needed_bytes <= MOD_CACHE_MAX_BYTES;
+}
+
+static const char *export_hash_skip_ws_comments(const char *p)
+{
+    for (;;)
+    {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+               *p == '\v' || *p == '\f')
+        {
+            p++;
+        }
+        if (p[0] == '/' && p[1] == '/')
+        {
+            p += 2;
+            while (*p != '\0' && *p != '\n')
+            {
+                p++;
+            }
+            continue;
+        }
+        if (p[0] == '/' && p[1] == '*')
+        {
+            p += 2;
+            u32 depth = 1;
+            while (*p != '\0' && depth > 0)
+            {
+                if (p[0] == '/' && p[1] == '*')
+                {
+                    depth++;
+                    p += 2;
+                }
+                else if (p[0] == '*' && p[1] == '/')
+                {
+                    depth--;
+                    p += 2;
+                }
+                else
+                {
+                    p++;
+                }
+            }
+            continue;
+        }
+        return p;
+    }
+}
+
+static const char *export_hash_next_tok(const char *p, usize *out_len)
+{
+    p = export_hash_skip_ws_comments(p);
+    if (*p == '\0')
+    {
+        *out_len = 0;
+        return p;
+    }
+
+    const char   *start = p;
+    unsigned char ch    = (unsigned char)*p;
+
+    if (ch == '"' || ch == '\'')
+    {
+        char quote = *p++;
+        while (*p != '\0' && *p != quote)
+        {
+            if (*p == '\\' && p[1] != '\0')
+            {
+                p += 2;
+            }
+            else
+            {
+                p++;
+            }
+        }
+        if (*p == quote)
+        {
+            p++;
+        }
+        *out_len = (usize)(p - start);
+        return start;
+    }
+
+    if (ch == '`')
+    {
+        p++;
+        while (*p != '\0' && *p != '`')
+        {
+            p++;
+        }
+        if (*p == '`')
+        {
+            p++;
+        }
+        *out_len = (usize)(p - start);
+        return start;
+    }
+
+    if (isalpha(ch) || ch == '_' || ch == '$')
+    {
+        p++;
+        while (isalnum((unsigned char)*p) || *p == '_')
+        {
+            p++;
+        }
+        *out_len = (usize)(p - start);
+        return start;
+    }
+
+    if (isdigit(ch))
+    {
+        p++;
+        while (isalnum((unsigned char)*p) || *p == '_' || *p == '.')
+        {
+            p++;
+        }
+        *out_len = (usize)(p - start);
+        return start;
+    }
+
+    // Punctuator
+    p++;
+    *out_len = 1;
+    return start;
+}
+
+static bool export_tok_eq(const char *tok, usize len, const char *lit)
+{
+    usize lit_len = strlen(lit);
+    return len == lit_len && memcmp(tok, lit, len) == 0;
+}
+
+u64 tinoc_compute_export_hash(const char *source)
+{
+    if (source == nullptr)
+    {
+        return 0;
+    }
+
+    u64         h           = fnv1a_init();
+    const char *p           = source;
+    u32         brace_depth = 0;
+    bool        in_proc_sig = false;
+
+    for (;;)
+    {
+        usize       len = 0;
+        const char *tok = export_hash_next_tok(p, &len);
+        if (len == 0)
+        {
+            break;
+        }
+        p = tok + len;
+
+        if (brace_depth == 0)
+        {
+            if (export_tok_eq(tok, len, "proc"))
+            {
+                in_proc_sig = true;
+            }
+            else if (len == 1 && tok[0] == ';')
+            {
+                in_proc_sig = false;
+            }
+            else if (len == 1 && tok[0] == '{')
+            {
+                if (in_proc_sig)
+                {
+                    // Skip procedure body `{ ... }` completely
+                    u32 body_depth = 1;
+                    while (body_depth > 0)
+                    {
+                        usize       blen = 0;
+                        const char *btok = export_hash_next_tok(p, &blen);
+                        if (blen == 0)
+                        {
+                            break;
+                        }
+                        p = btok + blen;
+                        if (blen == 1 && btok[0] == '{')
+                        {
+                            body_depth++;
+                        }
+                        else if (blen == 1 && btok[0] == '}')
+                        {
+                            body_depth--;
+                        }
+                    }
+                    in_proc_sig = false;
+                    // Feed a body-placeholder sentinel so signature boundary is
+                    // preserved without hashing body contents.
+                    const char sentinel = ';';
+                    h                   = fnv1a_update(h, &sentinel, 1);
+                    continue;
+                }
+                brace_depth = 1;
+            }
+        }
+        else
+        {
+            if (len == 1 && tok[0] == '{')
+            {
+                brace_depth++;
+            }
+            else if (len == 1 && tok[0] == '}')
+            {
+                brace_depth--;
+            }
+        }
+
+        h                  = fnv1a_update(h, tok, len);
+        const char tok_sep = '\x1f';
+        h                  = fnv1a_update(h, &tok_sep, 1);
+    }
+
+    return h != 0 ? h : 1;
 }
 
 static void mod_cache_invalidate_canon_paths(const char *path, const char *real)
@@ -1658,6 +1981,7 @@ void tinoc_module_cache_invalidate(const char *path)
     if (cm != nullptr)
     {
         (void)strmap_remove(&g_mod_cache.files, key);
+        mod_cache_account_remove(cm);
         cached_module_free(cm);
     }
 
@@ -1668,6 +1992,7 @@ void tinoc_module_cache_invalidate(const char *path)
         if (cm != nullptr)
         {
             (void)strmap_remove(&g_mod_cache.files, rkey);
+            mod_cache_account_remove(cm);
             cached_module_free(cm);
         }
         free(real);
@@ -2147,7 +2472,7 @@ static Token *load_or_lex_module_tokens(
 
         if (g_mod_cache.files.len >= MOD_CACHE_MAX_ENTRIES)
         {
-            tinoc_module_cache_clear();
+            (void)mod_cache_evict_lru_for(0);
         }
 
         CachedModule *hit =
@@ -2160,8 +2485,9 @@ static Token *load_or_lex_module_tokens(
             if (hit != nullptr && hit->from_overlay &&
                 hit->source_len == ov_len && hit->content_hash == ov_h)
             {
-                *out_src_text = hit->source;
-                *out_lex_ms   = 0.0;
+                hit->last_used = ++g_mod_cache.access_tick;
+                *out_src_text  = hit->source;
+                *out_lex_ms    = 0.0;
                 return hit->tokens;
             }
 
@@ -2172,6 +2498,7 @@ static Token *load_or_lex_module_tokens(
                 g_mod_cache.has_pending   = true;
                 char *cached_src =
                     arena_strdup_mut(&g_mod_cache.pending_arena, ov_text);
+                g_mod_cache.pending_source = cached_src;
                 diag_set_source(saved_path, cached_src);
 
                 usize  errs_before = diag_error_count_get();
@@ -2181,44 +2508,61 @@ static Token *load_or_lex_module_tokens(
 
                 if (diag_error_count_get() == errs_before)
                 {
-                    if (hit != nullptr)
+                    usize entry_bytes =
+                        mod_cache_arena_bytes(&g_mod_cache.pending_arena) +
+                        sizeof(CachedModule) + canon.len + 1;
+                    if (hit != nullptr &&
+                        (g_mod_cache.pin_epoch == 0 ||
+                         hit->last_used <= g_mod_cache.pin_epoch))
                     {
                         (void)strmap_remove(&g_mod_cache.files, canon);
+                        mod_cache_account_remove(hit);
                         cached_module_free(hit);
+                        hit = nullptr;
                     }
-                    CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
-                    char         *ck = (char *)malloc(canon.len + 1);
-                    if (cm != nullptr && ck != nullptr)
+                    if (hit == nullptr && entry_bytes <= MOD_CACHE_MAX_BYTES &&
+                        mod_cache_evict_lru_for(entry_bytes))
                     {
-                        memcpy(ck, canon.ptr, canon.len);
-                        ck[canon.len]           = '\0';
-                        cm->canon_path          = ck;
-                        cm->arena               = g_mod_cache.pending_arena;
-                        cm->source              = cached_src;
-                        cm->source_len          = ov_len;
-                        cm->content_hash        = ov_h;
-                        cm->from_overlay        = true;
-                        cm->tokens              = tok;
-                        g_mod_cache.has_pending = false;
-                        Str ckey = (Str){ .ptr = ck, .len = canon.len };
-                        if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                        CachedModule *cm =
+                            (CachedModule *)calloc(1, sizeof(*cm));
+                        char *ck = (char *)malloc(canon.len + 1);
+                        if (cm != nullptr && ck != nullptr)
                         {
-                            (void)strmap_remove(&g_mod_cache.files, ckey);
-                            cached_module_free(cm);
+                            memcpy(ck, canon.ptr, canon.len);
+                            ck[canon.len]           = '\0';
+                            cm->canon_path          = ck;
+                            cm->arena               = g_mod_cache.pending_arena;
+                            cm->source              = cached_src;
+                            cm->source_len          = ov_len;
+                            cm->mem_bytes           = entry_bytes;
+                            cm->last_used           = ++g_mod_cache.access_tick;
+                            cm->content_hash        = ov_h;
+                            cm->from_overlay        = true;
+                            cm->tokens              = tok;
+                            g_mod_cache.has_pending = false;
+                            g_mod_cache.pending_source = nullptr;
+                            Str ckey = (Str){ .ptr = ck, .len = canon.len };
+                            if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                            {
+                                (void)strmap_remove(&g_mod_cache.files, ckey);
+                                cached_module_free(cm);
+                            }
+                            else
+                            {
+                                g_mod_cache.total_bytes += entry_bytes;
+                                *out_src_text = cached_src;
+                                return tok;
+                            }
                         }
                         else
                         {
-                            *out_src_text = cached_src;
-                            return tok;
+                            free(ck);
+                            free(cm);
                         }
-                    }
-                    else
-                    {
-                        free(ck);
-                        free(cm);
                     }
                 }
 
+                diag_unregister_source(cached_src);
                 mod_cache_discard_pending();
             }
         }
@@ -2241,8 +2585,9 @@ static Token *load_or_lex_module_tokens(
                     hit->mtime_sec == mtime_sec &&
                     hit->mtime_nsec == mtime_nsec)
                 {
-                    *out_src_text = hit->source;
-                    *out_lex_ms   = 0.0;
+                    hit->last_used = ++g_mod_cache.access_tick;
+                    *out_src_text  = hit->source;
+                    *out_lex_ms    = 0.0;
                     return hit->tokens;
                 }
 
@@ -2251,6 +2596,7 @@ static Token *load_or_lex_module_tokens(
                 g_mod_cache.has_pending   = true;
                 char *cached_src =
                     read_file_text(&g_mod_cache.pending_arena, saved_path);
+                g_mod_cache.pending_source = cached_src;
                 diag_set_source(saved_path, cached_src);
 
                 usize  errs_before = diag_error_count_get();
@@ -2260,46 +2606,63 @@ static Token *load_or_lex_module_tokens(
 
                 if (diag_error_count_get() == errs_before)
                 {
-                    if (hit != nullptr)
+                    usize entry_bytes =
+                        mod_cache_arena_bytes(&g_mod_cache.pending_arena) +
+                        sizeof(CachedModule) + canon.len + 1;
+                    if (hit != nullptr &&
+                        (g_mod_cache.pin_epoch == 0 ||
+                         hit->last_used <= g_mod_cache.pin_epoch))
                     {
                         (void)strmap_remove(&g_mod_cache.files, canon);
+                        mod_cache_account_remove(hit);
                         cached_module_free(hit);
+                        hit = nullptr;
                     }
-                    CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
-                    char         *ck = (char *)malloc(canon.len + 1);
-                    if (cm != nullptr && ck != nullptr)
+                    if (hit == nullptr && entry_bytes <= MOD_CACHE_MAX_BYTES &&
+                        mod_cache_evict_lru_for(entry_bytes))
                     {
-                        memcpy(ck, canon.ptr, canon.len);
-                        ck[canon.len]           = '\0';
-                        cm->canon_path          = ck;
-                        cm->arena               = g_mod_cache.pending_arena;
-                        cm->source              = cached_src;
-                        cm->source_len          = (usize)st.st_size;
-                        cm->mtime_sec           = mtime_sec;
-                        cm->mtime_nsec          = mtime_nsec;
-                        cm->file_size           = st.st_size;
-                        cm->from_overlay        = false;
-                        cm->tokens              = tok;
-                        g_mod_cache.has_pending = false;
-                        Str ckey = (Str){ .ptr = ck, .len = canon.len };
-                        if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                        CachedModule *cm =
+                            (CachedModule *)calloc(1, sizeof(*cm));
+                        char *ck = (char *)malloc(canon.len + 1);
+                        if (cm != nullptr && ck != nullptr)
                         {
-                            (void)strmap_remove(&g_mod_cache.files, ckey);
-                            cached_module_free(cm);
+                            memcpy(ck, canon.ptr, canon.len);
+                            ck[canon.len]           = '\0';
+                            cm->canon_path          = ck;
+                            cm->arena               = g_mod_cache.pending_arena;
+                            cm->source              = cached_src;
+                            cm->source_len          = (usize)st.st_size;
+                            cm->mem_bytes           = entry_bytes;
+                            cm->last_used           = ++g_mod_cache.access_tick;
+                            cm->mtime_sec           = mtime_sec;
+                            cm->mtime_nsec          = mtime_nsec;
+                            cm->file_size           = st.st_size;
+                            cm->from_overlay        = false;
+                            cm->tokens              = tok;
+                            g_mod_cache.has_pending = false;
+                            g_mod_cache.pending_source = nullptr;
+                            Str ckey = (Str){ .ptr = ck, .len = canon.len };
+                            if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                            {
+                                (void)strmap_remove(&g_mod_cache.files, ckey);
+                                cached_module_free(cm);
+                            }
+                            else
+                            {
+                                g_mod_cache.total_bytes += entry_bytes;
+                                *out_src_text = cached_src;
+                                return tok;
+                            }
                         }
                         else
                         {
-                            *out_src_text = cached_src;
-                            return tok;
+                            free(ck);
+                            free(cm);
                         }
-                    }
-                    else
-                    {
-                        free(ck);
-                        free(cm);
                     }
                 }
 
+                diag_unregister_source(cached_src);
                 mod_cache_discard_pending();
             }
         }
@@ -2325,6 +2688,11 @@ static Module *load_module_recursive(
     Span          import_span
 )
 {
+    if (tinoc_is_cancelled())
+    {
+        return nullptr;
+    }
+
     Str   canon = canonical_module_key(ldr->arena, path);
     void *st    = strmap_get_ptr(&ldr->state, canon);
     if (st == (void *)2)
@@ -2383,6 +2751,10 @@ static Module *load_module_recursive(
 
     for (ImportDecl *imp = mod->ast.imports; imp != nullptr; imp = imp->next)
     {
+        if (tinoc_is_cancelled())
+        {
+            return nullptr;
+        }
         char        imp_path[PATH_MAX] = {};
         PackageKind imp_pkg            = PKG_USER;
         resolve_import_target(
@@ -2507,6 +2879,13 @@ static Str run_frontend_ext(
         diag_error_count_reset();
     }
 
+    u64 prev_pin_epoch = g_mod_cache.pin_epoch;
+    if (g_mod_cache.enabled)
+    {
+        u64 check_epoch       = ++g_mod_cache.access_tick;
+        g_mod_cache.pin_epoch = check_epoch;
+    }
+
     char project_root[PATH_MAX] = {};
     dir_of_path(diag_file, project_root, sizeof(project_root));
 
@@ -2524,6 +2903,11 @@ static Str run_frontend_ext(
     };
 
     (void)load_module_recursive(&ldr, diag_file, source, PKG_USER, (Span){});
+    if (tinoc_is_cancelled() || ldr.head == nullptr)
+    {
+        g_mod_cache.pin_epoch = prev_pin_epoch;
+        return STR_EMPTY;
+    }
 
     double  t2  = now_ms();
     Program prg = sema_analyze_modules(arena, ldr.head);
@@ -2533,6 +2917,7 @@ static Str run_frontend_ext(
 
     if (!diag_is_collecting() && diag_error_count_get() > 0)
     {
+        g_mod_cache.pin_epoch = prev_pin_epoch;
         exit(1);
     }
 
@@ -2548,13 +2933,15 @@ static Str run_frontend_ext(
 
     if (!do_codegen)
     {
-        times->codegen_ms = 0.0;
+        times->codegen_ms     = 0.0;
+        g_mod_cache.pin_epoch = prev_pin_epoch;
         return STR_EMPTY;
     }
 
-    Str    c_src      = codegen_with_opts(arena, &prg, cg_opts);
-    double t4         = now_ms();
-    times->codegen_ms = t4 - t3;
+    Str    c_src          = codegen_with_opts(arena, &prg, cg_opts);
+    double t4             = now_ms();
+    times->codegen_ms     = t4 - t3;
+    g_mod_cache.pin_epoch = prev_pin_epoch;
     return c_src;
 }
 

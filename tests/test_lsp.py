@@ -835,7 +835,9 @@ def test_smart_completions(bin_path: str):
                 },
             )
             d0 = c.wait_for_diag(uri)
-            assert d0["params"]["diagnostics"] == [], d0
+            assert [
+                d for d in d0["params"]["diagnostics"] if d.get("severity", 1) == 1
+            ] == [], d0
 
             # 1. Grouped import completion inside `import std { \n    me` -> `mem`
             s_grp = src.replace("    io;\n", "    io;\n    me\n")
@@ -880,7 +882,9 @@ def test_smart_completions(bin_path: str):
                     "contentChanges": [{"text": src}],
                 },
             )
-            c.wait_for_diag(uri, predicate=lambda ds: len(ds) == 0)
+            c.wait_for_diag(
+                uri, predicate=lambda ds: all(d.get("severity", 1) != 1 for d in ds)
+            )
             s_st = src.replace(
                 "let o = make_outer();", "let o2 = Outer { .tag = 1, . };"
             )
@@ -1037,7 +1041,9 @@ def test_semantic_tokens_and_signature_help(bin_path: str):
                 },
             )
             d0 = c.wait_for_diag(uri)
-            assert d0["params"]["diagnostics"] == [], d0
+            assert [
+                d for d in d0["params"]["diagnostics"] if d.get("severity", 1) == 1
+            ] == [], d0
 
             # 1. Full semantic tokens
             toks = c.request(
@@ -1870,6 +1876,1098 @@ def test_utf16_crlf_and_foreign_diag_lifecycle(bin_path: str):
             c.close()
 
 
+
+def test_nonblocking_large_burst(bin_path: str):
+    """[P1] >150 KiB didOpen + rapid pipelined requests without draining stdout -> zero deadlock."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "burst.tnc"
+        uri = path_to_uri(f)
+
+        # Generate >150 KiB of valid tinoc source (~185 KiB)
+        n_procs = 2600
+        lines = [
+            f"proc filler_{i}(a: i32): i32 {{ let v: i32 = a + {i}; return v; }}"
+            for i in range(n_procs)
+        ]
+        lines.extend(
+            [
+                "proc main(): c_int {",
+                "    let target: i32 = filler_0(1);",
+                "    return target;",
+                "}",
+            ]
+        )
+        big_src = "\n".join(lines) + "\n"
+        assert len(big_src.encode("utf-8")) > 150 * 1024, len(big_src)
+        f.write_text(big_src)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # Send >150 KiB didOpen + 10 pipelined requests WITHOUT draining stdout first
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": big_src,
+                    }
+                },
+            )
+            req_ids = []
+            target_line = n_procs + 2
+            for k in range(10):
+                rid = c._next_id
+                c._next_id += 1
+                req_ids.append(rid)
+                if k % 2 == 0:
+                    c.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "textDocument/hover",
+                            "params": {
+                                "textDocument": {"uri": uri},
+                                "position": {"line": target_line, "character": 12},
+                            },
+                        }
+                    )
+                else:
+                    c.send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "method": "textDocument/documentSymbol",
+                            "params": {"textDocument": {"uri": uri}},
+                        }
+                    )
+
+            got = {}
+            deadline = time.monotonic() + 20.0
+            while len(got) < len(req_ids) and time.monotonic() < deadline:
+                msg = c._read_exact_msg(timeout=max(0.5, deadline - time.monotonic()))
+                if "id" in msg and msg["id"] in req_ids:
+                    got[msg["id"]] = msg
+                else:
+                    c.notifications.append(msg)
+
+            assert len(got) == len(req_ids), (
+                f"Expected {len(req_ids)} pipelined responses, got {len(got)}"
+            )
+            for idx, rid in enumerate(req_ids):
+                resp = got[rid]
+                assert "error" not in resp, f"Pipelined req {rid} failed: {resp}"
+                if idx % 2 == 0:
+                    assert resp["result"] is not None, resp
+                    assert "let target: i32" in resp["result"]["contents"]["value"], resp
+                else:
+                    assert isinstance(resp["result"], list) and len(resp["result"]) > n_procs, (
+                        len(resp.get("result", []))
+                    )
+            return f"{len(big_src) // 1024} KiB + {len(req_ids)} pipelined"
+        finally:
+            c.close()
+
+
+def test_cancel_request(bin_path: str):
+    """[P1] $/cancelRequest returns -32800 and leaves server healthy."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "cancel.tnc"
+        uri = path_to_uri(f)
+        src = "proc main(): c_int {\n    let val: i32 = 7;\n    return val;\n}\n"
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.wait_for_diag(uri)
+
+            # 1. Pre-cancel request ID before sending the request
+            cancel_id1 = c._next_id
+            c._next_id += 1
+            c.notify("$/cancelRequest", {"id": cancel_id1})
+            c.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": cancel_id1,
+                    "method": "textDocument/hover",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 2, "character": 12},
+                    },
+                }
+            )
+            resp1 = None
+            deadline = time.monotonic() + 5.0
+            while resp1 is None and time.monotonic() < deadline:
+                msg = c._read_exact_msg(timeout=2.0)
+                if msg.get("id") == cancel_id1:
+                    resp1 = msg
+                else:
+                    c.notifications.append(msg)
+            assert resp1 is not None and resp1.get("error", {}).get("code") == -32800, (
+                f"Expected -32800 for cancelled hover, got {resp1}"
+            )
+
+            # 2. Pre-cancel a second request (references)
+            cancel_id2 = c._next_id
+            c._next_id += 1
+            c.notify("$/cancelRequest", {"id": cancel_id2})
+            c.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": cancel_id2,
+                    "method": "textDocument/references",
+                    "params": {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 2, "character": 12},
+                        "context": {"includeDeclaration": True},
+                    },
+                }
+            )
+            resp2 = None
+            deadline = time.monotonic() + 5.0
+            while resp2 is None and time.monotonic() < deadline:
+                msg = c._read_exact_msg(timeout=2.0)
+                if msg.get("id") == cancel_id2:
+                    resp2 = msg
+                else:
+                    c.notifications.append(msg)
+            assert resp2 is not None and resp2.get("error", {}).get("code") == -32800, (
+                f"Expected -32800 for cancelled references, got {resp2}"
+            )
+
+            # 3. Server stays healthy for subsequent requests
+            ok = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 12},
+                },
+            )
+            assert ok.get("result") is not None
+            assert "let val: i32" in ok["result"]["contents"]["value"], ok
+
+            sh = c.request("shutdown", {})
+            assert sh["result"] is None
+            c.notify("exit", {})
+            assert c.proc.wait(timeout=3.0) == 0
+        finally:
+            c.close()
+
+
+def test_position_encoding_negotiation(bin_path: str):
+    """[P1] initialize advertises positionEncoding: utf-16."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for client_caps in (
+            {"general": {"positionEncodings": ["utf-8", "utf-16"]}},
+            {},
+        ):
+            c = LspClient(bin_path)
+            try:
+                init = c.request(
+                    "initialize",
+                    {"rootUri": path_to_uri(root), "capabilities": client_caps},
+                )
+                caps = init["result"]["capabilities"]
+                assert caps.get("positionEncoding") == "utf-16", (
+                    f"Expected positionEncoding='utf-16' for caps={client_caps}, got {caps.get('positionEncoding')!r}"
+                )
+                c.notify("initialized", {})
+                sh = c.request("shutdown", {})
+                assert sh["result"] is None
+                c.notify("exit", {})
+                assert c.proc.wait(timeout=3.0) == 0
+            finally:
+                c.close()
+
+
+def test_rich_diagnostics_and_related_info(bin_path: str):
+    """[P1] Rich diagnostics: W001 severity=4, tags=[1], version, _-prefix suppression, relatedInformation."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "rich_diag.tnc"
+        uri = path_to_uri(f)
+        src_v1 = (
+            "proc main(): c_int {\n"
+            "    let unused_val: i32 = 42;\n"
+            "    let _ignored: i32 = 99;\n"
+            "    let used_val: i32 = 1;\n"
+            "    return used_val;\n"
+            "}\n"
+        )
+        f.write_text(src_v1)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src_v1,
+                    }
+                },
+            )
+            d1 = c.wait_for_diag(uri)
+            assert d1["params"].get("version") == 1, d1
+            diags1 = d1["params"]["diagnostics"]
+            assert [d for d in diags1 if d.get("severity", 1) == 1] == [], diags1
+
+            w001 = [d for d in diags1 if d.get("code") == "W001"]
+            assert len(w001) == 1, f"Expected exactly 1 W001 diagnostic, got {diags1}"
+            assert w001[0]["severity"] == 4, w001[0]
+            assert w001[0].get("tags") == [1], w001[0]
+            assert "unused_val" in w001[0]["message"], w001[0]
+            assert not any("_ignored" in d["message"] for d in diags1), diags1
+            assert not any("'used_val'" in d["message"] for d in diags1), diags1
+
+            # Version 2: duplicate definition -> error with relatedInformation pointing to first decl
+            src_v2 = (
+                "proc main(): c_int {\n"
+                "    let dup: i32 = 1;\n"
+                "    let dup: i32 = 2;\n"
+                "    return dup;\n"
+                "}\n"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": src_v2}],
+                },
+            )
+            d2 = c.wait_for_diag(
+                uri,
+                predicate=lambda ds: any(d.get("severity") == 1 for d in ds),
+                timeout=3.0,
+            )
+            assert d2["params"].get("version") == 2, d2
+            rel_diags = [
+                d
+                for d in d2["params"]["diagnostics"]
+                if d.get("severity") == 1 and d.get("relatedInformation")
+            ]
+            assert rel_diags, f"Expected relatedInformation on duplicate decl: {d2}"
+            rel0 = rel_diags[0]["relatedInformation"][0]
+            assert rel0["location"]["uri"] == uri, rel0
+            rng = rel0["location"]["range"]
+            assert rng["start"]["line"] == 1 and rng["end"]["character"] >= rng["start"]["character"], rel0
+            assert isinstance(rel0.get("message"), str) and len(rel0["message"]) > 0, rel0
+        finally:
+            c.close()
+
+
+def test_foreign_diag_ownership(bin_path: str):
+    """[P1] Foreign-diagnostic ownership: open dep protection & multi-importer refcounting."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # Part A: Open broken dep.tnc + open main.tnc importing it
+        dep_f = root / "dep.tnc"
+        dep_src = "pub proc broken(): i32 { return undef_dep; }\n"
+        dep_f.write_text(dep_src)
+        dep_uri = path_to_uri(dep_f)
+
+        main_f = root / "main.tnc"
+        main_src = "import dep;\nproc main(): c_int { return dep.broken(); }\n"
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        # Part B: Unopened broken c.tnc imported by two open importers a.tnc & b.tnc
+        c_f = root / "c.tnc"
+        c_f.write_text("pub proc fail_c(): i32 { return undef_c; }\n")
+        c_uri = path_to_uri(c_f)
+
+        a_f = root / "a.tnc"
+        a_src = "import c;\nproc main(): c_int { return c.fail_c(); }\n"
+        a_f.write_text(a_src)
+        a_uri = path_to_uri(a_f)
+
+        b_f = root / "b.tnc"
+        b_src = "import c;\nproc main(): c_int { return c.fail_c(); }\n"
+        b_f.write_text(b_src)
+        b_uri = path_to_uri(b_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # Part A: open dep.tnc first, then open main.tnc, then close main.tnc
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": dep_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": dep_src,
+                    }
+                },
+            )
+            d_dep = c.wait_for_diag(dep_uri, predicate=lambda ds: len(ds) > 0)
+            assert any("undef_dep" in d["message"] for d in d_dep["params"]["diagnostics"]), d_dep
+
+            c.notifications.clear()
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            c.wait_for_diag(main_uri)
+            c.drain_notifications(120)
+            # main.tnc must not overwrite open dep.tnc diagnostics
+            dep_overwrites = [
+                n
+                for n in c.notifications
+                if n.get("method") == "textDocument/publishDiagnostics"
+                and n.get("params", {}).get("uri") == dep_uri
+            ]
+            assert not dep_overwrites, f"main.tnc overwrote open dep.tnc diags: {dep_overwrites}"
+
+            # Closing main.tnc must NOT clear open dep.tnc diagnostics
+            c.notifications.clear()
+            c.notify("textDocument/didClose", {"textDocument": {"uri": main_uri}})
+            c.drain_notifications(120)
+            dep_clears = [
+                n
+                for n in c.notifications
+                if n.get("method") == "textDocument/publishDiagnostics"
+                and n.get("params", {}).get("uri") == dep_uri
+                and n.get("params", {}).get("diagnostics") == []
+            ]
+            assert not dep_clears, f"Closing main.tnc cleared open dep.tnc diags: {dep_clears}"
+
+            # Part B: a.tnc and b.tnc both import unopened broken c.tnc
+            c.notifications.clear()
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": a_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": a_src,
+                    }
+                },
+            )
+            dc1 = c.wait_for_diag(c_uri, predicate=lambda ds: len(ds) > 0)
+            assert any("undef_c" in d["message"] for d in dc1["params"]["diagnostics"]), dc1
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": b_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": b_src,
+                    }
+                },
+            )
+            c.wait_for_diag(b_uri)
+            c.drain_notifications(100)
+
+            # Closing a.tnc must NOT clear c.tnc (b.tnc still imports it)
+            c.notifications.clear()
+            c.notify("textDocument/didClose", {"textDocument": {"uri": a_uri}})
+            c.drain_notifications(150)
+            c_premature_clr = [
+                n
+                for n in c.notifications
+                if n.get("method") == "textDocument/publishDiagnostics"
+                and n.get("params", {}).get("uri") == c_uri
+                and n.get("params", {}).get("diagnostics") == []
+            ]
+            assert not c_premature_clr, (
+                f"Closing a.tnc prematurely cleared c.tnc while b.tnc still open: {c_premature_clr}"
+            )
+
+            # Closing b.tnc MUST clear c.tnc to []
+            c.notify("textDocument/didClose", {"textDocument": {"uri": b_uri}})
+            dc_clr = c.wait_for_diag(c_uri, predicate=lambda ds: len(ds) == 0, timeout=3.0)
+            assert dc_clr["params"]["diagnostics"] == []
+        finally:
+            c.close()
+
+
+def test_generic_proc_body_indexing(bin_path: str):
+    """[P2] Uninstantiated generic proc body supports hover, def, refs, semanticTokens with 0 errors."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "uninst_gen.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "pub proc identity(val: $T): $T {\n"
+            "    let copy: $T = val;\n"
+            "    return copy;\n"
+            "}\n"
+            "proc main(): c_int {\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            legend = init["result"]["capabilities"]["semanticTokensProvider"]["legend"][
+                "tokenTypes"
+            ]
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            errs = [d for d in d0["params"]["diagnostics"] if d.get("severity", 1) == 1]
+            assert errs == [], f"Unexpected errors in uninstantiated generic proc: {errs}"
+
+            # 1. Hover on `copy` inside `return copy;` (line 2, col 12)
+            hov_copy = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 12},
+                },
+            )
+            assert hov_copy["result"] is not None, hov_copy
+            assert "copy" in hov_copy["result"]["contents"]["value"], hov_copy
+
+            # 2. Go-to-definition on `copy` -> line 1
+            def_copy = c.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 12},
+                },
+            )
+            assert def_copy["result"] is not None, def_copy
+            assert def_copy["result"]["range"]["start"]["line"] == 1, def_copy
+
+            # 3. References on `copy` -> decl (line 1) + use (line 2)
+            refs_copy = c.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 2, "character": 12},
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            ref_lines = {r["range"]["start"]["line"] for r in refs_copy["result"]}
+            assert {1, 2}.issubset(ref_lines), refs_copy
+
+            # 4. Hover on `val` inside `let copy: $T = val;` (line 1, col 20)
+            hov_val = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 20},
+                },
+            )
+            assert hov_val["result"] is not None, hov_val
+            assert "val" in hov_val["result"]["contents"]["value"], hov_val
+
+            # 5. Semantic tokens include typeParameter + variable + parameter
+            toks = c.request(
+                "textDocument/semanticTokens/full", {"textDocument": {"uri": uri}}
+            )
+            data = toks["result"]["data"]
+            seen = {legend[data[i + 3]] for i in range(0, len(data), 5)}
+            assert {"typeParameter", "variable", "parameter"}.issubset(seen), seen
+        finally:
+            c.close()
+
+
+def test_lexical_block_scope_precision(bin_path: str):
+    """[P2] Shadowed locals in nested and sibling {} blocks are distinguished in hover and rename."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "scopes.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "proc main(): c_int {\n"
+            "    let x: i32 = 1;\n"
+            "    mut acc: i32 = x;\n"
+            "    {\n"
+            "        let x: bool = true;\n"
+            "        if x {\n"
+            "            acc += 1;\n"
+            "        }\n"
+            "    }\n"
+            "    {\n"
+            "        let x: i64 = 100;\n"
+            "        acc += @cast(i32, x);\n"
+            "    }\n"
+            "    return acc + x;\n"
+            "}\n"
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            assert d0["params"]["diagnostics"] == [], d0
+
+            # Hover on outer `x` (line 13, col 17) -> i32
+            h_outer = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": {"line": 13, "character": 17}},
+            )
+            assert "let x: i32" in h_outer["result"]["contents"]["value"], h_outer
+
+            # Hover on first inner `x` (line 5, col 11) -> bool
+            h_inner1 = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": {"line": 5, "character": 11}},
+            )
+            assert "let x: bool" in h_inner1["result"]["contents"]["value"], h_inner1
+
+            # Hover on second inner `x` (line 11, col 26) -> i64
+            h_inner2 = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": {"line": 11, "character": 26}},
+            )
+            assert "let x: i64" in h_inner2["result"]["contents"]["value"], h_inner2
+
+            # Rename first inner `x` -> touches ONLY lines 4 and 5
+            rn1 = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 5, "character": 11},
+                    "newName": "flag",
+                },
+            )
+            rn1_lines = {e["range"]["start"]["line"] for e in rn1["result"]["changes"][uri]}
+            assert rn1_lines == {4, 5}, f"Expected rename on lines {{4, 5}}, got {rn1_lines}"
+
+            # Rename outer `x` -> touches ONLY lines 1, 2, 13
+            rn_out = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 13, "character": 17},
+                    "newName": "outer_x",
+                },
+            )
+            rn_out_lines = {
+                e["range"]["start"]["line"] for e in rn_out["result"]["changes"][uri]
+            }
+            assert rn_out_lines == {1, 2, 13}, (
+                f"Expected outer rename on lines {{1, 2, 13}}, got {rn_out_lines}"
+            )
+        finally:
+            c.close()
+
+
+def test_resilient_parser_and_sema_recovery(bin_path: str):
+    """[P2] Type error in stmt 1 and syntax error in proc 1 still allow hover/def/completion after."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # Part A: Sema type-error recovery within the same proc
+            f_sema = root / "sema_rec.tnc"
+            uri_sema = path_to_uri(f_sema)
+            src_sema = (
+                "struct Pair { first: i32; second: i32; }\n"
+                "proc main(): c_int {\n"
+                '    let bad: i32 = "wrong_type";\n'
+                "    let good: i32 = 42;\n"
+                "    let p: Pair = .{ .first = good, .second = 7 };\n"
+                "    return p.first + bad;\n"
+                "}\n"
+            )
+            f_sema.write_text(src_sema)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri_sema,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src_sema,
+                    }
+                },
+            )
+            ds = c.wait_for_diag(uri_sema, predicate=lambda d: len(d) > 0)
+            assert any(d.get("severity") == 1 for d in ds["params"]["diagnostics"]), ds
+
+            hov_g = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri_sema}, "position": {"line": 4, "character": 31}},
+            )
+            assert hov_g["result"] is not None
+            assert "let good: i32" in hov_g["result"]["contents"]["value"], hov_g
+
+            def_g = c.request(
+                "textDocument/definition",
+                {"textDocument": {"uri": uri_sema}, "position": {"line": 4, "character": 31}},
+            )
+            assert def_g["result"] is not None
+            assert def_g["result"]["range"]["start"]["line"] == 3, def_g
+
+            comp_p = c.request(
+                "textDocument/completion",
+                {"textDocument": {"uri": uri_sema}, "position": {"line": 5, "character": 13}},
+            )
+            plabels = {it["label"] for it in comp_p["result"]["items"]}
+            assert "first" in plabels and "second" in plabels, plabels
+
+            # Part B: Parser syntax-error recovery across procs
+            f_parse = root / "parse_rec.tnc"
+            uri_parse = path_to_uri(f_parse)
+            src_parse = (
+                "proc broken_fn(): i32 {\n"
+                "    let a = ;\n"
+                "    return 0;\n"
+                "}\n"
+                "proc healthy_fn(n: i32): i32 {\n"
+                "    let res: i32 = n + 1;\n"
+                "    return res;\n"
+                "}\n"
+            )
+            f_parse.write_text(src_parse)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri_parse,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src_parse,
+                    }
+                },
+            )
+            dp = c.wait_for_diag(uri_parse, predicate=lambda d: len(d) > 0)
+            assert any(d.get("severity") == 1 for d in dp["params"]["diagnostics"]), dp
+
+            hov_r = c.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri_parse}, "position": {"line": 6, "character": 12}},
+            )
+            assert hov_r["result"] is not None
+            assert "let res: i32" in hov_r["result"]["contents"]["value"], hov_r
+
+            def_r = c.request(
+                "textDocument/definition",
+                {"textDocument": {"uri": uri_parse}, "position": {"line": 6, "character": 12}},
+            )
+            assert def_r["result"] is not None
+            assert def_r["result"]["range"]["start"]["line"] == 5, def_r
+        finally:
+            c.close()
+
+
+def test_reverse_dep_invalidation_and_export_cache(bin_path: str):
+    """[P2] Body-only edit keeps importer clean; interface edit dirties importer; didClose reverts."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        dep_f = root / "dep.tnc"
+        dep_disk = "pub proc calc(x: i32): i32 {\n    return x + 1;\n}\n"
+        dep_f.write_text(dep_disk)
+        dep_uri = path_to_uri(dep_f)
+
+        main_f = root / "main.tnc"
+        main_src = "import dep;\nproc main(): c_int {\n    return dep.calc(5);\n}\n"
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": dep_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": dep_disk,
+                    }
+                },
+            )
+            assert c.wait_for_diag(dep_uri)["params"]["diagnostics"] == []
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            assert c.wait_for_diag(main_uri)["params"]["diagnostics"] == []
+
+            # 1. Body-only edit in dep.tnc -> main.tnc stays clean (no cascading errors)
+            c.notifications.clear()
+            dep_body = "pub proc calc(x: i32): i32 {\n    return x + 2;\n}\n"
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": dep_uri, "version": 2},
+                    "contentChanges": [{"text": dep_body}],
+                },
+            )
+            d_dep2 = c.wait_for_diag(dep_uri, timeout=3.0)
+            assert d_dep2["params"]["diagnostics"] == [], d_dep2
+            c.drain_notifications(120)
+            main_errs = [
+                n
+                for n in c.notifications
+                if n.get("method") == "textDocument/publishDiagnostics"
+                and n.get("params", {}).get("uri") == main_uri
+                and any(d.get("severity", 1) == 1 for d in n["params"]["diagnostics"])
+            ]
+            assert not main_errs, f"Body-only edit triggered errors in main.tnc: {main_errs}"
+
+            # 2. Interface-changing edit in dep.tnc -> main.tnc automatically gets type error
+            dep_iface = "pub proc calc(x: str): i32 {\n    return 0;\n}\n"
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": dep_uri, "version": 3},
+                    "contentChanges": [{"text": dep_iface}],
+                },
+            )
+            d_main_err = c.wait_for_diag(
+                main_uri,
+                predicate=lambda ds: any(d.get("severity", 1) == 1 for d in ds),
+                timeout=3.0,
+            )
+            assert any(d.get("severity", 1) == 1 for d in d_main_err["params"]["diagnostics"]), (
+                d_main_err
+            )
+
+            # 3. Closing dep.tnc reverts main.tnc to on-disk dep.tnc -> errors clear
+            c.notify("textDocument/didClose", {"textDocument": {"uri": dep_uri}})
+            d_main_ok = c.wait_for_diag(
+                main_uri,
+                predicate=lambda ds: all(d.get("severity", 1) != 1 for d in ds),
+                timeout=3.0,
+            )
+            assert [
+                d for d in d_main_ok["params"]["diagnostics"] if d.get("severity", 1) == 1
+            ] == [], d_main_ok
+        finally:
+            c.close()
+
+
+def test_pkg_visibility_completions(bin_path: str):
+    """[P2] Same-package pkg procs/fields appear in completion while private ones do not."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        helper_f = root / "helper.tnc"
+        helper_f.write_text(
+            "pub proc pub_fn(): i32 { return 1; }\n"
+            "pkg proc pkg_fn(): i32 { return 2; }\n"
+            "proc priv_fn(): i32 { return 3; }\n"
+            "pub struct Bag {\n"
+            "    pub pub_f: i32;\n"
+            "    pkg pkg_f: i32;\n"
+            "    priv_f: i32;\n"
+            "}\n"
+            "pub proc make_bag(): Bag {\n"
+            "    return .{ .pub_f = 1, .pkg_f = 2, .priv_f = 3 };\n"
+            "}\n"
+        )
+        main_f = root / "main.tnc"
+        main_src = (
+            "import helper;\n"
+            "proc main(): c_int {\n"
+            "    let b = helper.make_bag();\n"
+            "    let a = helper.pub_fn();\n"
+            "    return a + b.pub_f;\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(main_uri)
+            assert [
+                d for d in d0["params"]["diagnostics"] if d.get("severity", 1) == 1
+            ] == [], d0
+
+            # 1. Module completion `helper.` -> includes pub_fn & pkg_fn, excludes priv_fn
+            comp_mod = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 3, "character": 19},
+                },
+            )
+            mod_labels = {it["label"] for it in comp_mod["result"]["items"]}
+            assert "pub_fn" in mod_labels and "pkg_fn" in mod_labels, mod_labels
+            assert "priv_fn" not in mod_labels, f"Private proc leaked: {mod_labels}"
+
+            # 2. Struct field completion `b.` -> includes pub_f & pkg_f, excludes priv_f
+            comp_st = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 4, "character": 17},
+                },
+            )
+            st_labels = {it["label"] for it in comp_st["result"]["items"]}
+            assert "pub_f" in st_labels and "pkg_f" in st_labels, st_labels
+            assert "priv_f" not in st_labels, f"Private field leaked: {st_labels}"
+        finally:
+            c.close()
+
+
+def test_root_jail_symlink_and_mod_sym_id(bin_path: str):
+    """[P2] Root-jail path traversal/symlink safety + module sym_id vs line-0 symbol."""
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        outside = base / "outside"
+        outside.mkdir()
+        secret_f = outside / "secret.tnc"
+        secret_f.write_text("pub proc outside_secret(): i32 { return 99; }\n")
+
+        root = base / "ws"
+        root.mkdir()
+        (root / "escape_link.tnc").symlink_to(secret_f)
+        (root / "escape_dir").symlink_to(outside)
+
+        util_f = root / "util.tnc"
+        util_src = "pub proc first_fn(): i32 { return 7; }\n"
+        util_f.write_text(util_src)
+        util_uri = path_to_uri(util_f)
+
+        main_f = root / "main.tnc"
+        main_src = (
+            "import util;\n"
+            "proc main(): c_int {\n"
+            "    return util.first_fn();\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        trav_f = root / "trav.tnc"
+        trav_src = (
+            "import .escape_dir.\n"
+            "import ..\n"
+            "import escape_link : \n"
+            "proc main(): c_int { return 0; }\n"
+        )
+        trav_f.write_text(trav_src)
+        trav_uri = path_to_uri(trav_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # 1. Symlink / traversal outside workspace root must not leak or crash
+            ws_sec = c.request("workspace/symbol", {"query": "outside_secret"})
+            sec_names = {s["name"] for s in ws_sec["result"]}
+            assert "outside_secret" not in sec_names, (
+                f"Symlink escaped workspace root in workspace/symbol: {ws_sec}"
+            )
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": trav_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": trav_src,
+                    }
+                },
+            )
+            # 1a. Relative symlink dir `import .escape_dir.`
+            comp_esc = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": trav_uri},
+                    "position": {"line": 0, "character": 19},
+                },
+            )
+            esc_items = (
+                comp_esc.get("result", {}).get("items", [])
+                if isinstance(comp_esc.get("result"), dict)
+                else []
+            )
+            esc_labels = {it["label"] for it in esc_items}
+            assert "secret" not in esc_labels and "outside_secret" not in esc_labels, (
+                f"Relative symlink dir leaked outside files: {esc_labels}"
+            )
+
+            # 1b. Relative parent traversal `import ..` above workspace root
+            comp_up = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": trav_uri},
+                    "position": {"line": 1, "character": 9},
+                },
+            )
+            up_items = (
+                comp_up.get("result", {}).get("items", [])
+                if isinstance(comp_up.get("result"), dict)
+                else []
+            )
+            up_labels = {it["label"] for it in up_items}
+            assert "outside" not in up_labels and "secret" not in up_labels, (
+                f"Parent traversal leaked outside workspace root: {up_labels}"
+            )
+
+            # 1c. Selective import through symlink file `import escape_link : `
+            comp_sel = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": trav_uri},
+                    "position": {"line": 2, "character": 21},
+                },
+            )
+            sel_items = (
+                comp_sel.get("result", {}).get("items", [])
+                if isinstance(comp_sel.get("result"), dict)
+                else []
+            )
+            sel_labels = {it["label"] for it in sel_items}
+            assert "outside_secret" not in sel_labels, (
+                f"Symlink file leaked outside symbol: {sel_labels}"
+            )
+
+            # 2. Module sym_id must not collide with line-0 symbol in util.tnc
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": util_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": util_src,
+                    }
+                },
+            )
+            assert c.wait_for_diag(util_uri)["params"]["diagnostics"] == []
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            assert c.wait_for_diag(main_uri)["params"]["diagnostics"] == []
+
+            # References on module `util` in `util.first_fn()` (line 2, col 12)
+            refs_mod = c.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 2, "character": 12},
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            # Must NOT include `first_fn` definition at util.tnc line 0 col 9
+            for loc in refs_mod["result"]:
+                if loc["uri"] == util_uri:
+                    assert loc["range"]["start"]["character"] != 9, (
+                        f"Module sym_id collided with line-0 symbol first_fn: {refs_mod}"
+                    )
+
+            # References on `first_fn` in `util.first_fn()` (line 2, col 18)
+            refs_fn = c.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 2, "character": 18},
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            # Must include util.tnc line 0 and main.tnc line 2, and NOT `import util;` (main line 0)
+            fn_locs = [(r["uri"], r["range"]["start"]["line"]) for r in refs_fn["result"]]
+            assert (util_uri, 0) in fn_locs and (main_uri, 2) in fn_locs, fn_locs
+            assert (main_uri, 0) not in fn_locs, (
+                f"first_fn refs collided with module import: {fn_locs}"
+            )
+        finally:
+            c.close()
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -1932,6 +3030,50 @@ def main():
         (
             "UTF-16, CRLF & foreign diag clear",
             lambda: test_utf16_crlf_and_foreign_diag_lifecycle(args.bin),
+        ),
+        (
+            "non-blocking >128 KiB burst",
+            lambda: test_nonblocking_large_burst(args.bin),
+        ),
+        (
+            "$/cancelRequest & -32800",
+            lambda: test_cancel_request(args.bin),
+        ),
+        (
+            "positionEncoding negotiation",
+            lambda: test_position_encoding_negotiation(args.bin),
+        ),
+        (
+            "rich diagnostics & relatedInfo",
+            lambda: test_rich_diagnostics_and_related_info(args.bin),
+        ),
+        (
+            "foreign-diagnostic ownership",
+            lambda: test_foreign_diag_ownership(args.bin),
+        ),
+        (
+            "generic proc body indexing",
+            lambda: test_generic_proc_body_indexing(args.bin),
+        ),
+        (
+            "lexical {} block scope precision",
+            lambda: test_lexical_block_scope_precision(args.bin),
+        ),
+        (
+            "resilient parser & sema recovery",
+            lambda: test_resilient_parser_and_sema_recovery(args.bin),
+        ),
+        (
+            "reverse-dep invalidation & cache",
+            lambda: test_reverse_dep_invalidation_and_export_cache(args.bin),
+        ),
+        (
+            "pkg visibility in completions",
+            lambda: test_pkg_visibility_completions(args.bin),
+        ),
+        (
+            "root-jail symlink & mod sym_id",
+            lambda: test_root_jail_symlink_and_mod_sym_id(args.bin),
         ),
     ]
 
