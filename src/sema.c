@@ -204,7 +204,20 @@ typedef struct
     EnumDecl      *mono_enums_tail;
     Proc          *mono_procs_head;
     Proc          *mono_procs_tail;
+    struct LspStructLayoutRec *lsp_layouts_head;
+    struct LspStructLayoutRec *lsp_layouts_tail;
 } SemaCtx;
+
+typedef struct LspStructLayoutRec LspStructLayoutRec;
+
+struct LspStructLayoutRec
+{
+    LspStructLayoutRec *next;
+    const Type         *ty;
+    LspEntry           *struct_entry;
+    LspEntry          **field_entries;
+    usize               field_count;
+};
 
 static const GenBind *gen_env_lookup(const GenEnv *env, Str name)
 {
@@ -1032,6 +1045,453 @@ lsp_record_module_ref(Str name, Span use_span, Str target_canon_path)
     g_lsp_index->finalized = false;
 }
 
+static bool lsp_align_up_u32(u32 value, u32 align, u32 *out)
+{
+    if (align == 0 || (align & (align - 1)) != 0)
+    {
+        return false;
+    }
+    u32 mask = align - 1;
+    if (value > UINT32_MAX - mask)
+    {
+        return false;
+    }
+    *out = (value + mask) & ~mask;
+    return true;
+}
+
+static bool
+lsp_type_layout(const Type *ty, u32 *out_size, u32 *out_align, int depth)
+{
+    if (ty == nullptr || depth > 16)
+    {
+        return false;
+    }
+
+    u32 sz = 0;
+    u32 al = 0;
+
+    switch (ty->kind)
+    {
+        case TY_BOOL:
+        case TY_CHAR:
+        case TY_I8:
+        case TY_U8:
+            sz = 1;
+            al = 1;
+            break;
+
+        case TY_I16:
+        case TY_U16:
+            sz = 2;
+            al = 2;
+            break;
+
+        case TY_I32:
+        case TY_U32:
+        case TY_F32:
+            sz = 4;
+            al = 4;
+            break;
+
+        case TY_I64:
+        case TY_U64:
+        case TY_F64:
+        case TY_ISIZE:
+        case TY_USIZE:
+        case TY_CSTR:
+        case TY_PTR:
+        case TY_MPTR:
+        case TY_REF:
+        case TY_FN:
+            sz = 8;
+            al = 8;
+            break;
+
+        case TY_STR:
+        case TY_SLICE:
+            sz = 16;
+            al = 8;
+            break;
+
+        case TY_ARRAY:
+            {
+                u32 elem_sz = 0;
+                u32 elem_al = 0;
+                if (!lsp_type_layout(ty->base, &elem_sz, &elem_al, depth + 1) ||
+                    elem_al == 0)
+                {
+                    return false;
+                }
+                if (ty->array_len > 0)
+                {
+                    if (ty->array_len > (usize)UINT32_MAX ||
+                        (u64)elem_sz * (u64)ty->array_len > (u64)UINT32_MAX)
+                    {
+                        return false;
+                    }
+                    sz = (u32)((u64)elem_sz * (u64)ty->array_len);
+                }
+                else
+                {
+                    sz = 0;
+                }
+                al = elem_al;
+                break;
+            }
+
+        case TY_ENUM:
+            if (ty->base != nullptr)
+            {
+                return lsp_type_layout(
+                    ty->base,
+                    out_size,
+                    out_align,
+                    depth + 1
+                );
+            }
+            sz = 4;
+            al = 4;
+            break;
+
+        case TY_ERR_UNION:
+            {
+                if (ty->base == nullptr || ty->base->kind == TY_VOID)
+                {
+                    return lsp_type_layout(
+                        ty->err_ty,
+                        out_size,
+                        out_align,
+                        depth + 1
+                    );
+                }
+                u32 s_err = 0;
+                u32 a_err = 0;
+                u32 s_ok  = 0;
+                u32 a_ok  = 0;
+                if (!lsp_type_layout(ty->err_ty, &s_err, &a_err, depth + 1) ||
+                    !lsp_type_layout(ty->base, &s_ok, &a_ok, depth + 1) ||
+                    a_err == 0 || a_ok == 0)
+                {
+                    return false;
+                }
+                u32 u_align = a_err > a_ok ? a_err : a_ok;
+                u32 u_size  = s_err > s_ok ? s_err : s_ok;
+                u32 off     = 0;
+                if (!lsp_align_up_u32(1, u_align, &off) ||
+                    off > UINT32_MAX - u_size)
+                {
+                    return false;
+                }
+                u32 total = 0;
+                if (!lsp_align_up_u32(off + u_size, u_align, &total))
+                {
+                    return false;
+                }
+                sz = total;
+                al = u_align;
+                break;
+            }
+
+        case TY_STRUCT:
+            {
+                if (ty->is_opaque)
+                {
+                    return false;
+                }
+                if (ty->align_override > 0 &&
+                    (ty->align_override > (usize)UINT32_MAX ||
+                     !is_power_of_two(ty->align_override)))
+                {
+                    return false;
+                }
+                u32 max_align = 1;
+                u32 offset    = 0;
+                if (ty->fields == nullptr)
+                {
+                    if (ty->align_override > (usize)max_align)
+                    {
+                        max_align = (u32)ty->align_override;
+                    }
+                    if (!lsp_align_up_u32(1, max_align, &sz))
+                    {
+                        return false;
+                    }
+                    al = max_align;
+                    break;
+                }
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    u32 fs = 0;
+                    u32 fa = 0;
+                    if (!lsp_type_layout(sf->ty, &fs, &fa, depth + 1) ||
+                        fa == 0)
+                    {
+                        return false;
+                    }
+                    if (fa > max_align)
+                    {
+                        max_align = fa;
+                    }
+                    u32 aligned = 0;
+                    if (!lsp_align_up_u32(offset, fa, &aligned) ||
+                        aligned > UINT32_MAX - fs)
+                    {
+                        return false;
+                    }
+                    offset = aligned + fs;
+                }
+                if (ty->align_override > (usize)max_align)
+                {
+                    max_align = (u32)ty->align_override;
+                }
+                if (!lsp_align_up_u32(offset, max_align, &sz))
+                {
+                    return false;
+                }
+                al = max_align;
+                break;
+            }
+
+        case TY_UNION:
+            {
+                if (ty->is_opaque)
+                {
+                    return false;
+                }
+                if (ty->align_override > 0 &&
+                    (ty->align_override > (usize)UINT32_MAX ||
+                     !is_power_of_two(ty->align_override)))
+                {
+                    return false;
+                }
+                u32 max_align = 1;
+                u32 max_size  = ty->fields == nullptr ? 1 : 0;
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    u32 fs = 0;
+                    u32 fa = 0;
+                    if (!lsp_type_layout(sf->ty, &fs, &fa, depth + 1) ||
+                        fa == 0)
+                    {
+                        return false;
+                    }
+                    if (fa > max_align)
+                    {
+                        max_align = fa;
+                    }
+                    if (fs > max_size)
+                    {
+                        max_size = fs;
+                    }
+                }
+                if (max_size == 0)
+                {
+                    max_size = 1;
+                }
+                if (ty->align_override > (usize)max_align)
+                {
+                    max_align = (u32)ty->align_override;
+                }
+                if (!lsp_align_up_u32(max_size, max_align, &sz))
+                {
+                    return false;
+                }
+                al = max_align;
+                break;
+            }
+
+        default:
+            return false;
+    }
+
+    if (out_size != nullptr)
+    {
+        *out_size = sz;
+    }
+    if (out_align != nullptr)
+    {
+        *out_align = al;
+    }
+    return true;
+}
+
+static void lsp_populate_struct_layouts(const SemaCtx *ctx)
+{
+    for (const LspStructLayoutRec *rec = ctx->lsp_layouts_head; rec != nullptr;
+         rec                           = rec->next)
+    {
+        const Type *ty = rec->ty;
+        if (ty == nullptr)
+        {
+            continue;
+        }
+        u32 total_size  = 0;
+        u32 total_align = 0;
+        if (!lsp_type_layout(ty, &total_size, &total_align, 0))
+        {
+            continue;
+        }
+        if (rec->struct_entry != nullptr)
+        {
+            rec->struct_entry->has_layout    = true;
+            rec->struct_entry->layout_size   = total_size;
+            rec->struct_entry->layout_align  = total_align;
+            rec->struct_entry->layout_offset = 0;
+        }
+
+        if (ty->kind == TY_STRUCT)
+        {
+            u32   offset = 0;
+            usize idx    = 0;
+            for (const StructField *sf = ty->fields;
+                 sf != nullptr && idx < rec->field_count;
+                 sf = sf->next, idx++)
+            {
+                u32 fs = 0;
+                u32 fa = 0;
+                if (!lsp_type_layout(sf->ty, &fs, &fa, 1) || fa == 0)
+                {
+                    break;
+                }
+                u32 aligned = 0;
+                if (!lsp_align_up_u32(offset, fa, &aligned) ||
+                    aligned > UINT32_MAX - fs)
+                {
+                    break;
+                }
+                if (rec->field_entries[idx] != nullptr)
+                {
+                    rec->field_entries[idx]->has_layout    = true;
+                    rec->field_entries[idx]->layout_size   = fs;
+                    rec->field_entries[idx]->layout_align  = fa;
+                    rec->field_entries[idx]->layout_offset = aligned;
+                }
+                offset = aligned + fs;
+            }
+        }
+        else if (ty->kind == TY_UNION)
+        {
+            usize idx = 0;
+            for (const StructField *sf = ty->fields;
+                 sf != nullptr && idx < rec->field_count;
+                 sf = sf->next, idx++)
+            {
+                u32 fs = 0;
+                u32 fa = 0;
+                if (!lsp_type_layout(sf->ty, &fs, &fa, 1) || fa == 0)
+                {
+                    continue;
+                }
+                if (rec->field_entries[idx] != nullptr)
+                {
+                    rec->field_entries[idx]->has_layout    = true;
+                    rec->field_entries[idx]->layout_size   = fs;
+                    rec->field_entries[idx]->layout_align  = fa;
+                    rec->field_entries[idx]->layout_offset = 0;
+                }
+            }
+        }
+    }
+}
+
+static Span lsp_find_brace_block_end(Span decl_span)
+{
+    if (decl_span.loc == nullptr || decl_span.len == 0)
+    {
+        return decl_span;
+    }
+    const char *p     = decl_span.loc + decl_span.len;
+    int         depth = 0;
+    while (*p != '\0')
+    {
+        char c = *p;
+        if (c == '/' && p[1] == '/')
+        {
+            p += 2;
+            while (*p != '\0' && *p != '\n')
+            {
+                p++;
+            }
+            continue;
+        }
+        if (c == '/' && p[1] == '*')
+        {
+            p += 2;
+            while (*p != '\0' && !(*p == '*' && p[1] == '/'))
+            {
+                p++;
+            }
+            if (*p != '\0')
+            {
+                p += 2;
+            }
+            continue;
+        }
+        if (c == '"' || c == '\'')
+        {
+            char q = c;
+            p++;
+            while (*p != '\0' && *p != q)
+            {
+                if (*p == '\\' && p[1] != '\0')
+                {
+                    p += 2;
+                    continue;
+                }
+                p++;
+            }
+            if (*p == q)
+            {
+                p++;
+            }
+            continue;
+        }
+        if (c == '{')
+        {
+            depth++;
+        }
+        else if (c == '}')
+        {
+            if (depth > 0)
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    return span_join(decl_span, span_make(p, 1));
+                }
+            }
+            else
+            {
+                break;
+            }
+        }
+        else if (c == ';' && depth == 0)
+        {
+            return span_join(decl_span, span_make(p, 1));
+        }
+        p++;
+    }
+    return decl_span;
+}
+
+static void lsp_set_decl_end(LspEntry *e, Span full_sp)
+{
+    if (e == nullptr || full_sp.loc == nullptr || full_sp.len == 0)
+    {
+        return;
+    }
+    SpanLoc loc = diag_locate_span(full_sp);
+    if (!loc.ok)
+    {
+        return;
+    }
+    e->decl_end_line = loc.end_line;
+    e->decl_end_col  = loc.end_col;
+}
+
 static int lsp_entry_cmp(const void *a, const void *b)
 {
     const LspEntry *ea = *(const LspEntry *const *)a;
@@ -1062,9 +1522,11 @@ void lsp_index_finalize(LspIndex *idx)
         return;
     }
 
-    Arena *a           = idx->arena;
-    idx->files_by_path = strmap_init(a);
-    idx->syms_by_id    = u64map_init(a);
+    Arena *a              = idx->arena;
+    idx->files_by_path    = strmap_init(a);
+    idx->syms_by_id       = u64map_init(a);
+    idx->defs_by_name     = strmap_init(a);
+    idx->members_by_owner = strmap_init(a);
 
     if (idx->head == nullptr)
     {
@@ -1072,7 +1534,7 @@ void lsp_index_finalize(LspIndex *idx)
         return;
     }
 
-    // Pass 1: count entries per file and per sym_id
+    // Pass 1: count entries per file, per sym_id, per def name, and per owner
     for (LspEntry *e = idx->head; e != nullptr; e = e->next)
     {
         LspFileIndex *fi =
@@ -1100,9 +1562,35 @@ void lsp_index_finalize(LspIndex *idx)
             }
             sb->count++;
         }
+
+        if (e->is_def && e->name.len > 0)
+        {
+            LspSymBucket *db =
+                (LspSymBucket *)strmap_get_ptr(&idx->defs_by_name, e->name);
+            if (db == nullptr)
+            {
+                db = arena_push(a, LspSymBucket);
+                (void)strmap_put_ptr(&idx->defs_by_name, e->name, db);
+            }
+            db->count++;
+        }
+
+        if (e->is_def &&
+            (e->kind == LSP_SYM_FIELD || e->kind == LSP_SYM_ENUM_VARIANT) &&
+            e->owner.len > 0)
+        {
+            LspSymBucket *mb = (LspSymBucket *)
+                strmap_get_ptr(&idx->members_by_owner, e->owner);
+            if (mb == nullptr)
+            {
+                mb = arena_push(a, LspSymBucket);
+                (void)strmap_put_ptr(&idx->members_by_owner, e->owner, mb);
+            }
+            mb->count++;
+        }
     }
 
-    // Pass 2: allocate per-file and per-sym_id arrays and reset counts
+    // Pass 2: allocate arrays and reset counts
     for (usize i = 0; i < idx->files_by_path.cap; i++)
     {
         if (!idx->files_by_path.slots[i].occupied)
@@ -1126,7 +1614,30 @@ void lsp_index_finalize(LspIndex *idx)
         sb->count        = 0;
     }
 
-    // Pass 3: populate per-file and per-sym_id arrays
+    for (usize i = 0; i < idx->defs_by_name.cap; i++)
+    {
+        if (!idx->defs_by_name.slots[i].occupied)
+        {
+            continue;
+        }
+        LspSymBucket *db = (LspSymBucket *)(uptr)idx->defs_by_name.slots[i].val;
+        db->entries      = arena_push_array(a, LspEntry *, db->count);
+        db->count        = 0;
+    }
+
+    for (usize i = 0; i < idx->members_by_owner.cap; i++)
+    {
+        if (!idx->members_by_owner.slots[i].occupied)
+        {
+            continue;
+        }
+        LspSymBucket *mb =
+            (LspSymBucket *)(uptr)idx->members_by_owner.slots[i].val;
+        mb->entries = arena_push_array(a, LspEntry *, mb->count);
+        mb->count   = 0;
+    }
+
+    // Pass 3: populate per-file, per-sym_id, defs_by_name, and members_by_owner
     for (LspEntry *e = idx->head; e != nullptr; e = e->next)
     {
         LspFileIndex *fi =
@@ -1138,6 +1649,22 @@ void lsp_index_finalize(LspIndex *idx)
             LspSymBucket *sb =
                 (LspSymBucket *)u64map_get_ptr(&idx->syms_by_id, e->sym_id);
             sb->entries[sb->count++] = e;
+        }
+
+        if (e->is_def && e->name.len > 0)
+        {
+            LspSymBucket *db =
+                (LspSymBucket *)strmap_get_ptr(&idx->defs_by_name, e->name);
+            db->entries[db->count++] = e;
+        }
+
+        if (e->is_def &&
+            (e->kind == LSP_SYM_FIELD || e->kind == LSP_SYM_ENUM_VARIANT) &&
+            e->owner.len > 0)
+        {
+            LspSymBucket *mb = (LspSymBucket *)
+                strmap_get_ptr(&idx->members_by_owner, e->owner);
+            mb->entries[mb->count++] = e;
         }
     }
 
@@ -1182,6 +1709,59 @@ lsp_index_find_by_sym_id(const LspIndex *idx, u64 sym_id, usize *out_count)
     }
     const LspSymBucket *sb =
         (const LspSymBucket *)u64map_get_ptr(&idx->syms_by_id, sym_id);
+    if (sb == nullptr || sb->count == 0)
+    {
+        return nullptr;
+    }
+    if (out_count != nullptr)
+    {
+        *out_count = sb->count;
+    }
+    return (const LspEntry *const *)sb->entries;
+}
+
+const LspEntry *const *
+lsp_index_find_defs_by_name(const LspIndex *idx, Str name, usize *out_count)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0;
+    }
+    if (idx == nullptr || !idx->finalized || name.len == 0 ||
+        idx->defs_by_name.len == 0)
+    {
+        return nullptr;
+    }
+    const LspSymBucket *sb =
+        (const LspSymBucket *)strmap_get_ptr(&idx->defs_by_name, name);
+    if (sb == nullptr || sb->count == 0)
+    {
+        return nullptr;
+    }
+    if (out_count != nullptr)
+    {
+        *out_count = sb->count;
+    }
+    return (const LspEntry *const *)sb->entries;
+}
+
+const LspEntry *const *lsp_index_find_members_by_owner(
+    const LspIndex *idx,
+    Str             owner,
+    usize          *out_count
+)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0;
+    }
+    if (idx == nullptr || !idx->finalized || owner.len == 0 ||
+        idx->members_by_owner.len == 0)
+    {
+        return nullptr;
+    }
+    const LspSymBucket *sb =
+        (const LspSymBucket *)strmap_get_ptr(&idx->members_by_owner, owner);
     if (sb == nullptr || sb->count == 0)
     {
         return nullptr;
@@ -11138,8 +11718,8 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
 
     if (g_lsp_index != nullptr)
     {
-        Span fsp = span_make(fn->name.ptr, (u32)fn->name.len);
-        lsp_mark_pkg(
+        Span      fsp = span_make(fn->name.ptr, (u32)fn->name.len);
+        LspEntry *pe  = lsp_mark_pkg(
             lsp_record_typed(
                 LSP_SYM_PROC,
                 true,
@@ -11154,6 +11734,11 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             ),
             fn->vis
         );
+        Span full_sp = (fn->body != nullptr && fn->body->span.loc != nullptr &&
+                        fn->body->span.len > 0)
+                           ? span_join(fn->span, fn->body->span)
+                           : lsp_find_brace_block_end(fn->span);
+        lsp_set_decl_end(pe, full_sp);
     }
 }
 
@@ -11590,9 +12175,9 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     ed->ty->variants = vhead.next;
     if (g_lsp_index != nullptr)
     {
-        bool is_pub = ed->vis != VIS_PRIVATE;
-        Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-        (void)lsp_mark_pkg(
+        bool      is_pub = ed->vis != VIS_PRIVATE;
+        Span      esp    = span_make(ed->name.ptr, (u32)ed->name.len);
+        LspEntry *ee     = lsp_mark_pkg(
             lsp_record_full(
                 LSP_SYM_ENUM,
                 true,
@@ -11606,6 +12191,7 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
             ),
             ed->vis
         );
+        lsp_set_decl_end(ee, lsp_find_brace_block_end(ed->span));
         const VariantDecl *vd = ed->variants;
         for (const EnumVariant *v = ed->ty->variants; v != nullptr;
              v = v->next, vd = vd != nullptr ? vd->next : nullptr)
@@ -11672,8 +12258,8 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
     sd->ty->fields = fhead.next;
     if (g_lsp_index != nullptr)
     {
-        Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-        lsp_mark_pkg(
+        Span      ssp = span_make(sd->name.ptr, (u32)sd->name.len);
+        LspEntry *se  = lsp_mark_pkg(
             lsp_record_full(
                 sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
                 true,
@@ -11687,16 +12273,30 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
             ),
             sd->vis
         );
+        lsp_set_decl_end(se, lsp_find_brace_block_end(sd->span));
+
+        usize field_count = 0;
+        for (const StructField *sf = sd->ty->fields; sf != nullptr;
+             sf                    = sf->next)
+        {
+            field_count++;
+        }
+        LspEntry **field_entries =
+            field_count > 0
+                ? arena_push_array(ctx->arena, LspEntry *, field_count)
+                : nullptr;
+
+        usize            fi = 0;
         const FieldDecl *fd = sd->fields;
         for (const StructField *sf = sd->ty->fields; sf != nullptr;
-             sf = sf->next, fd = fd != nullptr ? fd->next : nullptr)
+             sf = sf->next, fd = fd != nullptr ? fd->next : nullptr, fi++)
         {
             StrBuilder hsb = sb_init(g_lsp_index->arena);
             sb_append_fmt(&hsb, "(field) %s.", ty_name(sd->ty));
             sb_append_str(&hsb, sf->name);
             sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
-            Span fsp = span_make(sf->name.ptr, (u32)sf->name.len);
-            lsp_mark_pkg(
+            Span      fsp = span_make(sf->name.ptr, (u32)sf->name.len);
+            LspEntry *fe  = lsp_mark_pkg(
                 lsp_record_typed(
                     LSP_SYM_FIELD,
                     true,
@@ -11711,6 +12311,33 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
                 ),
                 sf->vis
             );
+            if (field_entries != nullptr && fi < field_count)
+            {
+                field_entries[fi] = fe;
+            }
+        }
+
+        if (sd->ty != nullptr && !sd->ty->is_opaque)
+        {
+            LspStructLayoutRec *rec =
+                arena_push(ctx->arena, LspStructLayoutRec);
+            *rec = (LspStructLayoutRec){
+                .next          = nullptr,
+                .ty            = sd->ty,
+                .struct_entry  = se,
+                .field_entries = field_entries,
+                .field_count   = field_count,
+            };
+            if (ctx->lsp_layouts_tail == nullptr)
+            {
+                ctx->lsp_layouts_head = rec;
+                ctx->lsp_layouts_tail = rec;
+            }
+            else
+            {
+                ctx->lsp_layouts_tail->next = rec;
+                ctx->lsp_layouts_tail       = rec;
+            }
         }
     }
 }
@@ -12610,9 +13237,9 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 {
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, ed->name);
-                    bool is_pub = ed->vis != VIS_PRIVATE;
-                    Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-                    (void)lsp_mark_pkg(
+                    bool      is_pub = ed->vis != VIS_PRIVATE;
+                    Span      esp = span_make(ed->name.ptr, (u32)ed->name.len);
+                    LspEntry *ee  = lsp_mark_pkg(
                         lsp_record_full(
                             LSP_SYM_ENUM,
                             true,
@@ -12629,6 +13256,7 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         ),
                         ed->vis
                     );
+                    lsp_set_decl_end(ee, lsp_find_brace_block_end(ed->span));
                     lsp_record_gen_params(ed->gen_params);
                     for (const VariantDecl *vd = ed->variants; vd != nullptr;
                          vd                    = vd->next)
@@ -12684,8 +13312,8 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 {
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, sd->name);
-                    Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-                    lsp_mark_pkg(
+                    Span      ssp = span_make(sd->name.ptr, (u32)sd->name.len);
+                    LspEntry *se  = lsp_mark_pkg(
                         lsp_record_full(
                             sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
                             true,
@@ -12702,6 +13330,7 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         ),
                         sd->vis
                     );
+                    lsp_set_decl_end(se, lsp_find_brace_block_end(sd->span));
                     lsp_record_gen_params(sd->gen_params);
                     for (const FieldDecl *fd = sd->fields; fd != nullptr;
                          fd                  = fd->next)
@@ -12765,7 +13394,7 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     Span       fsp = span_make(fn->name.ptr, (u32)fn->name.len);
                     StrBuilder rsb = sb_init(g_lsp_index->arena);
                     lsp_sb_append_type_expr(&rsb, fn->ret_type_expr);
-                    (void)lsp_mark_pkg(
+                    LspEntry *pe = lsp_mark_pkg(
                         lsp_record_typed(
                             LSP_SYM_PROC,
                             true,
@@ -12783,6 +13412,12 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         ),
                         fn->vis
                     );
+                    Span full_sp =
+                        (fn->body != nullptr && fn->body->span.loc != nullptr &&
+                         fn->body->span.len > 0)
+                            ? span_join(fn->span, fn->body->span)
+                            : lsp_find_brace_block_end(fn->span);
+                    lsp_set_decl_end(pe, full_sp);
                     for (const Param *p = fn->params; p != nullptr; p = p->next)
                     {
                         if (p->is_type_param || p->is_const_param)
@@ -12915,6 +13550,11 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     }
     ctx.pending_mono_structs = nullptr;
     ctx.pass0d_done          = true;
+
+    if (g_lsp_index != nullptr)
+    {
+        lsp_populate_struct_layouts(&ctx);
+    }
 
     // Pass 1: resolve all globals across all modules with cycle detection and
     // topological sorting.

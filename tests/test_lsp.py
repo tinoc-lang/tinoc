@@ -1024,7 +1024,7 @@ def test_semantic_tokens_and_signature_help(bin_path: str):
                 "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
             )
             st_cap = init["result"]["capabilities"]["semanticTokensProvider"]
-            assert st_cap["full"] is True and st_cap["range"] is True, st_cap
+            assert st_cap["full"] == {"delta": True} and st_cap["range"] is True, st_cap
             legend_types = st_cap["legend"]["tokenTypes"]
             assert "struct" in legend_types and "enumMember" in legend_types, st_cap
             c.notify("initialized", {})
@@ -2968,6 +2968,1808 @@ def test_root_jail_symlink_and_mod_sym_id(bin_path: str):
         finally:
             c.close()
 
+
+def test_multi_root_workspace_folders(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td)
+        root_a = base / "root_a"
+        root_b = base / "root_b"
+        root_c = base / "root_c"
+        root_a.mkdir()
+        root_b.mkdir()
+        root_c.mkdir()
+
+        (root_a / "alpha.tnc").write_text("pub proc alpha_fn(): i32 { return 1; }\n")
+        (root_b / "beta.tnc").write_text("pub proc beta_fn(): i32 { return 2; }\n")
+        (root_c / "gamma.tnc").write_text("pub proc gamma_fn(): i32 { return 3; }\n")
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [
+                        {"uri": path_to_uri(root_a), "name": "root_a"},
+                        {"uri": path_to_uri(root_b), "name": "root_b"},
+                    ],
+                    "capabilities": {},
+                },
+            )
+            ws_cap = init["result"]["capabilities"].get("workspace", {})
+            assert ws_cap.get("workspaceFolders", {}).get("supported") is True, init
+            c.notify("initialized", {})
+
+            ws1 = c.request("workspace/symbol", {"query": ""})
+            names1 = {s["name"] for s in ws1["result"]}
+            assert "alpha_fn" in names1 and "beta_fn" in names1, names1
+            assert "gamma_fn" not in names1, names1
+
+            # Add root_c and remove root_b
+            c.notify(
+                "workspace/didChangeWorkspaceFolders",
+                {
+                    "event": {
+                        "added": [{"uri": path_to_uri(root_c), "name": "root_c"}],
+                        "removed": [{"uri": path_to_uri(root_b), "name": "root_b"}],
+                    }
+                },
+            )
+
+            ws2 = c.request("workspace/symbol", {"query": ""})
+            names2 = {s["name"] for s in ws2["result"]}
+            assert "alpha_fn" in names2 and "gamma_fn" in names2, names2
+            assert "beta_fn" not in names2, names2
+        finally:
+            c.close()
+
+
+def test_lexer_ws_indexer_and_watched_files(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        tricky = root / "tricky.tnc"
+        tricky.write_text(
+            "// pub proc fake_line_comment(): void {}\n"
+            "/* pub proc fake_block_comment(): void {} */\n"
+            'pub proc real_sym(): i32 {\n'
+            '    let s: str = "pub proc fake_in_string(): void {}";\n'
+            "    return 1;\n"
+            "}\n"
+        )
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+
+            ws0 = c.request("workspace/symbol", {"query": ""})
+            names0 = {s["name"] for s in ws0["result"]}
+            assert "real_sym" in names0, names0
+            assert "fake_line_comment" not in names0, names0
+            assert "fake_block_comment" not in names0, names0
+            assert "fake_in_string" not in names0, names0
+
+            # 1. Created (type=1)
+            watched = root / "watched.tnc"
+            watched.write_text("pub proc watched_v1(): i32 { return 10; }\n")
+            c.notify(
+                "workspace/didChangeWatchedFiles",
+                {"changes": [{"uri": path_to_uri(watched), "type": 1}]},
+            )
+            ws1 = c.request("workspace/symbol", {"query": "watched"})
+            names1 = {s["name"] for s in ws1["result"]}
+            assert "watched_v1" in names1, names1
+
+            # 2. Changed (type=2)
+            watched.write_text("pub proc watched_v2(x: i32): i32 { return x + 20; }\n")
+            c.notify(
+                "workspace/didChangeWatchedFiles",
+                {"changes": [{"uri": path_to_uri(watched), "type": 2}]},
+            )
+            ws2 = c.request("workspace/symbol", {"query": "watched"})
+            names2 = {s["name"] for s in ws2["result"]}
+            assert "watched_v2" in names2 and "watched_v1" not in names2, names2
+
+            # 3. Deleted (type=3)
+            watched.unlink()
+            c.notify(
+                "workspace/didChangeWatchedFiles",
+                {"changes": [{"uri": path_to_uri(watched), "type": 3}]},
+            )
+            ws3 = c.request("workspace/symbol", {"query": "watched"})
+            names3 = {s["name"] for s in ws3["result"]}
+            assert "watched_v2" not in names3 and "watched_v1" not in names3, names3
+        finally:
+            c.close()
+
+
+def test_workspace_wide_references_unopened(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        lib_f = root / "lib.tnc"
+        caller_f = root / "caller.tnc"
+
+        lib_src = "pub proc compute(x: i32): i32 { return x * 2; }\n"
+        caller_src = (
+            "import lib;\n"
+            "proc main(): c_int {\n"
+            "    let a = lib.compute(5);\n"
+            "    let b = lib.compute(a);\n"
+            "    return b;\n"
+            "}\n"
+        )
+        lib_f.write_text(lib_src)
+        caller_f.write_text(caller_src)
+
+        lib_uri = path_to_uri(lib_f)
+        caller_uri = path_to_uri(caller_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+
+            # Open ONLY lib.tnc; leave caller.tnc unopened on disk
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": lib_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": lib_src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(lib_uri)
+            assert d["params"]["diagnostics"] == [], d
+
+            refs = c.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": lib_uri},
+                    "position": {"line": 0, "character": 10},
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            locs = [(r["uri"], r["range"]["start"]["line"]) for r in refs["result"]]
+            assert (lib_uri, 0) in locs, locs
+            assert (caller_uri, 2) in locs and (caller_uri, 3) in locs, locs
+        finally:
+            c.close()
+
+
+def test_workspace_wide_rename_versioned_doc_changes(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        lib_f = root / "lib.tnc"
+        open_f = root / "open_caller.tnc"
+        disk_f = root / "disk_caller.tnc"
+
+        lib_src = "pub proc helper(n: i32): i32 { return n + 1; }\n"
+        open_src = "import lib;\nproc use_open(): i32 { return lib.helper(1); }\n"
+        disk_src = "import lib;\nproc use_disk(): i32 { return lib.helper(2); }\n"
+
+        lib_f.write_text(lib_src)
+        open_f.write_text(open_src)
+        disk_f.write_text(disk_src)
+
+        lib_uri = path_to_uri(lib_f)
+        open_uri = path_to_uri(open_f)
+        disk_uri = path_to_uri(disk_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {
+                        "workspace": {"workspaceEdit": {"documentChanges": True}}
+                    },
+                },
+            )
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": lib_uri,
+                        "languageId": "tinoc",
+                        "version": 3,
+                        "text": lib_src,
+                    }
+                },
+            )
+            c.wait_for_diag(lib_uri)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": open_uri,
+                        "languageId": "tinoc",
+                        "version": 7,
+                        "text": open_src,
+                    }
+                },
+            )
+            c.wait_for_diag(open_uri)
+
+            rn = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": lib_uri},
+                    "position": {"line": 0, "character": 10},
+                    "newName": "assist",
+                },
+            )
+            res = rn["result"]
+            assert "documentChanges" in res and "changes" not in res, rn
+            by_uri = {dc["textDocument"]["uri"]: dc for dc in res["documentChanges"]}
+            assert lib_uri in by_uri and open_uri in by_uri and disk_uri in by_uri, by_uri
+
+            assert by_uri[lib_uri]["textDocument"]["version"] == 3, by_uri[lib_uri]
+            assert by_uri[open_uri]["textDocument"]["version"] == 7, by_uri[open_uri]
+            assert by_uri[disk_uri]["textDocument"]["version"] is None, by_uri[disk_uri]
+
+            for u in (lib_uri, open_uri, disk_uri):
+                edits = by_uri[u]["edits"]
+                assert len(edits) >= 1 and all(e["newText"] == "assist" for e in edits), (
+                    u,
+                    edits,
+                )
+        finally:
+            c.close()
+
+
+def test_rename_collision_detection(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "collide.tnc"
+        src = (
+            "struct Pair {\n"
+            "    first: i32;\n"
+            "    second: i32;\n"
+            "}\n"
+            "proc alpha(): i32 { return 1; }\n"
+            "proc beta(): i32 { return 2; }\n"
+            "proc main(): c_int {\n"
+            "    let x: i32 = 1;\n"
+            "    let y: i32 = 2;\n"
+            "    let p: Pair = .{ .first = x, .second = y };\n"
+            "    return p.first + p.second + alpha() + beta();\n"
+            "}\n"
+        )
+        f.write_text(src)
+        uri = path_to_uri(f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(uri)
+            assert d["params"]["diagnostics"] == [], d
+
+            # 1. Local variable collision: rename `x` (line 7, col 8) -> `y`
+            err_local = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 7, "character": 8},
+                    "newName": "y",
+                },
+            )
+            assert err_local.get("error", {}).get("code") == -32602, err_local
+
+            # 2. Struct field collision: rename `first` (line 1, col 4) -> `second`
+            err_field = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 1, "character": 4},
+                    "newName": "second",
+                },
+            )
+            assert err_field.get("error", {}).get("code") == -32602, err_field
+
+            # 3. Module-level proc collision: rename `alpha` (line 4, col 5) -> `beta`
+            err_proc = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 4, "character": 5},
+                    "newName": "beta",
+                },
+            )
+            assert err_proc.get("error", {}).get("code") == -32602, err_proc
+
+            # 4. Non-colliding rename succeeds: `x` -> `z`
+            ok_rn = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 7, "character": 8},
+                    "newName": "z",
+                },
+            )
+            assert "result" in ok_rn and ok_rn["result"] is not None, ok_rn
+            assert len(ok_rn["result"]["changes"][uri]) >= 2, ok_rn
+        finally:
+            c.close()
+
+
+def test_will_rename_files(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "math").mkdir()
+        vec_f = root / "math" / "vec.tnc"
+        vec2_f = root / "math" / "vec2.tnc"
+        open_f = root / "open_app.tnc"
+        closed_f = root / "closed_app.tnc"
+
+        vec_f.write_text("pub proc dot(): i32 { return 1; }\n")
+        open_src = "import math.vec;\nproc run_open(): i32 { return vec.dot(); }\n"
+        closed_src = "import math.vec;\nproc run_closed(): i32 { return vec.dot(); }\n"
+        open_f.write_text(open_src)
+        closed_f.write_text(closed_src)
+
+        open_uri = path_to_uri(open_f)
+        closed_uri = path_to_uri(closed_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": open_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": open_src,
+                    }
+                },
+            )
+            c.wait_for_diag(open_uri)
+
+            wr = c.request(
+                "workspace/willRenameFiles",
+                {
+                    "files": [
+                        {
+                            "oldUri": path_to_uri(vec_f),
+                            "newUri": path_to_uri(vec2_f),
+                        }
+                    ]
+                },
+            )
+            changes = wr["result"]["changes"]
+            assert open_uri in changes and closed_uri in changes, wr
+            for u in (open_uri, closed_uri):
+                edits = changes[u]
+                assert len(edits) == 1, (u, edits)
+                assert edits[0]["newText"] == "math.vec2", edits[0]
+                assert edits[0]["range"]["start"] == {"line": 0, "character": 7}, edits[0]
+                assert edits[0]["range"]["end"] == {"line": 0, "character": 15}, edits[0]
+        finally:
+            c.close()
+
+
+def test_hierarchical_document_symbol(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "hier.tnc"
+        src = (
+            "struct Rect {\n"
+            "    width: i32;\n"
+            "    height: i32;\n"
+            "}\n"
+            "union Data {\n"
+            "    as_i: i32;\n"
+            "    as_f: f64;\n"
+            "}\n"
+            "enum Status {\n"
+            "    Ok,\n"
+            "    Err,\n"
+            "    Pending\n"
+            "}\n"
+            "proc main(): c_int { return 0; }\n"
+        )
+        f.write_text(src)
+        uri = path_to_uri(f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "rootUri": path_to_uri(root),
+                    "capabilities": {
+                        "textDocument": {
+                            "documentSymbol": {
+                                "hierarchicalDocumentSymbolSupport": True
+                            }
+                        }
+                    },
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(uri)
+            assert d["params"]["diagnostics"] == [], d
+
+            syms = c.request(
+                "textDocument/documentSymbol", {"textDocument": {"uri": uri}}
+            )["result"]
+            by_name = {s["name"]: s for s in syms}
+            assert {"Rect", "Data", "Status", "main"}.issubset(by_name.keys()), by_name
+            # Fields / variants must be nested, not top-level
+            assert "width" not in by_name and "as_i" not in by_name and "Ok" not in by_name, (
+                by_name
+            )
+
+            expected = [
+                ("Rect", {"width", "height"}, 0, 3),
+                ("Data", {"as_i", "as_f"}, 4, 7),
+                ("Status", {"Ok", "Err", "Pending"}, 8, 12),
+            ]
+            for name, exp_children, start_ln, end_ln in expected:
+                s = by_name[name]
+                children = {ch["name"] for ch in s.get("children", [])}
+                assert children == exp_children, (name, s)
+                assert s["range"]["start"]["line"] == start_ln, (name, s["range"])
+                assert s["range"]["end"]["line"] == end_ln, (name, s["range"])
+                sr = s["selectionRange"]
+                assert sr["start"]["line"] == start_ln and sr["end"]["line"] == start_ln, (
+                    name,
+                    sr,
+                )
+                assert sr["end"]["character"] - sr["start"]["character"] == len(name), (
+                    name,
+                    sr,
+                )
+        finally:
+            c.close()
+
+
+def test_abi_layout_hover(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "layout.tnc"
+        src = (
+            "struct Padded {\n"
+            "    a: u8;\n"
+            "    b: u64;\n"
+            "    c: u16;\n"
+            "}\n"
+            "union Mix {\n"
+            "    byte: u8;\n"
+            "    word: u64;\n"
+            "}\n"
+            "proc main(): c_int {\n"
+            "    let p: Padded = .{ .a = 1, .b = 2, .c = 3 };\n"
+            "    let m: Mix = .{ .word = 4 };\n"
+            "    return @cast(c_int, p.a) + @cast(c_int, m.byte);\n"
+            "}\n"
+        )
+        f.write_text(src)
+        uri = path_to_uri(f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(uri)
+            assert d["params"]["diagnostics"] == [], d
+
+            def hover_val(line: int, col: int) -> str:
+                h = c.request(
+                    "textDocument/hover",
+                    {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": line, "character": col},
+                    },
+                )
+                assert h["result"] is not None, (line, col, h)
+                return h["result"]["contents"]["value"]
+
+            # Struct Padded: { a: u8 (0..1), pad 7, b: u64 (8..16), c: u16 (16..18), pad 6 } -> size=24, align=8
+            assert "Layout: size = 24 bytes, align = 8 bytes" in hover_val(0, 7)
+            # Union Mix: max(1, 8) -> size=8, align=8
+            assert "Layout: size = 8 bytes, align = 8 bytes" in hover_val(5, 6)
+            # Fields of Padded
+            assert (
+                "Layout: offset = 0 bytes, size = 1 bytes, align = 1 bytes"
+                in hover_val(1, 4)
+            )
+            assert (
+                "Layout: offset = 8 bytes, size = 8 bytes, align = 8 bytes"
+                in hover_val(2, 4)
+            )
+            assert (
+                "Layout: offset = 16 bytes, size = 2 bytes, align = 2 bytes"
+                in hover_val(3, 4)
+            )
+            # Field of Mix
+            assert (
+                "Layout: offset = 0 bytes, size = 8 bytes, align = 8 bytes"
+                in hover_val(7, 4)
+            )
+        finally:
+            c.close()
+
+
+def test_auto_import_completions_and_resolve(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "util").mkdir()
+        (root / "util" / "math_ops.tnc").write_text(
+            "pub proc super_clamp(v: i32): i32 { return v; }\n"
+        )
+        main_f = root / "main.tnc"
+        main_src = "proc main(): c_int {\n    let x = super_cl\n    return 0;\n}\n"
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        # Case A: client advertises resolveSupport -> completionItem/resolve adds additionalTextEdits
+        c1 = LspClient(bin_path)
+        try:
+            c1.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {
+                        "textDocument": {
+                            "completion": {
+                                "completionItem": {
+                                    "resolveSupport": {
+                                        "properties": ["additionalTextEdits"]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                },
+            )
+            c1.notify("initialized", {})
+            c1.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            c1.wait_for_diag(main_uri)
+
+            comp = c1.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 1, "character": 20},
+                },
+            )
+            items = [it for it in comp["result"]["items"] if it["label"] == "super_clamp"]
+            assert len(items) == 1, comp
+            item = items[0]
+            assert "additionalTextEdits" not in item, item
+            assert item.get("data", {}).get("mod") == "util.math_ops", item
+
+            resolved = c1.request("completionItem/resolve", item)["result"]
+            edits = resolved.get("additionalTextEdits", [])
+            assert len(edits) == 1, resolved
+            assert edits[0]["newText"] == "import util.math_ops : super_clamp;\n", edits
+
+            # Verify the inserted Tinoc import syntax compiles with 0 diagnostics
+            fixed_src = (
+                edits[0]["newText"]
+                + "proc main(): c_int {\n    let x = super_clamp(7);\n    return x;\n}\n"
+            )
+            c1.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": main_uri, "version": 2},
+                    "contentChanges": [{"text": fixed_src}],
+                },
+            )
+            d_ok = c1.wait_for_diag(
+                main_uri, predicate=lambda ds: len(ds) == 0, timeout=2.0
+            )
+            assert d_ok["params"]["diagnostics"] == [], d_ok
+        finally:
+            c1.close()
+
+        # Case B: client does NOT advertise resolveSupport -> inline additionalTextEdits
+        c2 = LspClient(bin_path)
+        try:
+            c2.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c2.notify("initialized", {})
+            c2.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            c2.wait_for_diag(main_uri)
+
+            comp2 = c2.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 1, "character": 20},
+                },
+            )
+            items2 = [
+                it for it in comp2["result"]["items"] if it["label"] == "super_clamp"
+            ]
+            assert len(items2) == 1, comp2
+            edits2 = items2[0].get("additionalTextEdits", [])
+            assert len(edits2) == 1, items2[0]
+            assert edits2[0]["newText"] == "import util.math_ops : super_clamp;\n", edits2
+        finally:
+            c2.close()
+
+
+def test_code_action_w001_and_auto_import(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "helpers").mkdir()
+        (root / "helpers" / "calc.tnc").write_text(
+            "pub proc magic_val(): i32 { return 42; }\n"
+        )
+        app_f = root / "app.tnc"
+        app_src = (
+            "proc main(): c_int {\n"
+            "    let unused_var: i32 = 10;\n"
+            "    return magic_val();\n"
+            "}\n"
+        )
+        app_f.write_text(app_src)
+        app_uri = path_to_uri(app_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": app_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": app_src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(app_uri, predicate=lambda ds: len(ds) > 0)
+            diags = d["params"]["diagnostics"]
+            assert any(diag.get("code") == "W001" for diag in diags), diags
+
+            # 1. W001 `_`-prefix quickfix on line 1
+            ca_w = c.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": app_uri},
+                    "range": {
+                        "start": {"line": 1, "character": 0},
+                        "end": {"line": 1, "character": 30},
+                    },
+                    "context": {"diagnostics": []},
+                },
+            )["result"]
+            w_actions = [
+                a
+                for a in ca_w
+                if a.get("kind") == "quickfix" and "'_'" in a.get("title", "")
+            ]
+            assert len(w_actions) == 1, ca_w
+            w_edits = w_actions[0]["edit"]["changes"][app_uri]
+            assert len(w_edits) == 1 and w_edits[0]["newText"] == "_", w_edits
+            assert w_edits[0]["range"]["start"]["line"] == 1, w_edits
+
+            # 2. Auto-import quickfix on line 2 (`magic_val`)
+            ca_i = c.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": app_uri},
+                    "range": {
+                        "start": {"line": 2, "character": 0},
+                        "end": {"line": 2, "character": 30},
+                    },
+                    "context": {"diagnostics": []},
+                },
+            )["result"]
+            i_actions = [
+                a
+                for a in ca_i
+                if a.get("kind") == "quickfix"
+                and "magic_val" in a.get("title", "")
+                and "helpers.calc" in a.get("title", "")
+            ]
+            assert len(i_actions) == 1, ca_i
+            i_edits = i_actions[0]["edit"]["changes"][app_uri]
+            assert len(i_edits) == 1, i_edits
+            assert i_edits[0]["newText"] == "import helpers.calc : magic_val;\n", i_edits
+        finally:
+            c.close()
+
+
+def test_code_action_organize_imports(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "std").mkdir()
+        (root / "std" / "io.tnc").write_text("pub proc i(): i32 { return 1; }\n")
+        (root / "std" / "mem.tnc").write_text("pub proc m(): i32 { return 2; }\n")
+        (root / "alpha.tnc").write_text("pub proc a(): i32 { return 3; }\n")
+        (root / "zeta.tnc").write_text("pub proc z(): i32 { return 4; }\n")
+
+        main_f = root / "main.tnc"
+        main_src = (
+            "import zeta;\n"
+            "import std.mem;\n"
+            "import alpha;\n"
+            "import std.io;\n"
+            "import zeta;\n"
+            "import std.io;\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    return zeta.z() + alpha.a() + mem.m() + io.i();\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(main_uri)
+            assert d["params"]["diagnostics"] == [], f"Expected clean file, got {d}"
+
+            ca = c.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 9, "character": 1},
+                    },
+                    "context": {"diagnostics": []},
+                },
+            )["result"]
+            org = [a for a in ca if a.get("kind") == "source.organizeImports"]
+            assert len(org) == 1, ca
+            edits = org[0]["edit"]["changes"][main_uri]
+            assert len(edits) == 1, edits
+            expected_block = (
+                "import std.io;\n"
+                "import std.mem;\n"
+                "import alpha;\n"
+                "import zeta;"
+            )
+            assert edits[0]["newText"] == expected_block, edits[0]
+            assert edits[0]["range"]["start"] == {"line": 0, "character": 0}, edits[0]
+            assert edits[0]["range"]["end"]["line"] == 5, edits[0]
+
+            # Applying the organized imports yields no further organizeImports action
+            clean_src = (
+                expected_block
+                + "\n\nproc main(): c_int {\n"
+                "    return zeta.z() + alpha.a() + mem.m() + io.i();\n"
+                "}\n"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": main_uri, "version": 2},
+                    "contentChanges": [{"text": clean_src}],
+                },
+            )
+            ca2 = c.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 7, "character": 1},
+                    },
+                    "context": {"diagnostics": []},
+                },
+            )["result"]
+            assert not any(a.get("kind") == "source.organizeImports" for a in ca2), ca2
+        finally:
+            c.close()
+
+
+def test_minimal_diff_formatting_and_range_formatting(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "fmt_diff.tnc"
+        # Lines 0..2: first_fn (line 1 messy)
+        # Lines 4..6: second_fn (already clean)
+        # Lines 8..10: third_fn (line 9 messy)
+        src = (
+            "proc first_fn(): i32 {\n"
+            "    let a:i32=1+2;\n"
+            "    return a;\n"
+            "}\n"
+            "\n"
+            "proc second_fn(): i32 {\n"
+            "    let b: i32 = 3 + 4;\n"
+            "    return b;\n"
+            "}\n"
+            "\n"
+            "proc third_fn(): i32 {\n"
+            "    let c:i32=5+6;\n"
+            "    return c;\n"
+            "}\n"
+        )
+        f.write_text(src)
+        uri = path_to_uri(f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(uri)
+            assert d["params"]["diagnostics"] == [], d
+
+            # 1. Full formatting emits minimal line hunks (does NOT touch line 0, second_fn 5..8, or line 13)
+            fmt = c.request(
+                "textDocument/formatting",
+                {
+                    "textDocument": {"uri": uri},
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            )["result"]
+            assert len(fmt) >= 2, fmt
+            for ed in fmt:
+                s_ln = ed["range"]["start"]["line"]
+                e_ln = ed["range"]["end"]["line"]
+                assert s_ln != 0, f"Should not touch untouched line 0: {fmt}"
+                # None of the minimal hunks should cover untouched second_fn (lines 5..8)
+                assert not (s_ln <= 6 and e_ln >= 6), (
+                    f"Minimal diff touched clean middle function: {fmt}"
+                )
+
+            # 2. rangeFormatting on first_fn (lines 0..3) only emits edits overlapping 0..3
+            rf1 = c.request(
+                "textDocument/rangeFormatting",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 3, "character": 1},
+                    },
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            )["result"]
+            assert len(rf1) >= 1, rf1
+            for ed in rf1:
+                assert ed["range"]["start"]["line"] <= 3, rf1
+                assert "let a: i32 = 1 + 2;" in ed["newText"], rf1
+
+            # 3. rangeFormatting on clean middle function (lines 5..8) emits no edits
+            rf_mid = c.request(
+                "textDocument/rangeFormatting",
+                {
+                    "textDocument": {"uri": uri},
+                    "range": {
+                        "start": {"line": 5, "character": 0},
+                        "end": {"line": 8, "character": 1},
+                    },
+                    "options": {"tabSize": 4, "insertSpaces": True},
+                },
+            )["result"]
+            assert rf_mid == [], rf_mid
+        finally:
+            c.close()
+
+
+def test_semantic_tokens_full_delta(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "delta.tnc"
+        uri = path_to_uri(f)
+        src1 = (
+            "struct Point { x: i32; y: i32; }\n"
+            "const LIMIT: i32 = 42;\n"
+            "proc add(a: i32, b: i32): i32 {\n"
+            "    return a + b;\n"
+            "}\n"
+            "proc main(): c_int {\n"
+            "    let p = Point { .x = 1, .y = 2 };\n"
+            "    return add(p.x, LIMIT);\n"
+            "}\n"
+        )
+        f.write_text(src1)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            st_cap = init["result"]["capabilities"]["semanticTokensProvider"]
+            assert st_cap["full"] == {"delta": True}, st_cap
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src1,
+                    }
+                },
+            )
+            d0 = c.wait_for_diag(uri)
+            assert [
+                d for d in d0["params"]["diagnostics"] if d.get("severity", 1) == 1
+            ] == [], d0
+
+            # 1. Initial full request returns resultId + data
+            full1 = c.request(
+                "textDocument/semanticTokens/full",
+                {"textDocument": {"uri": uri}},
+            )["result"]
+            rid1 = full1.get("resultId")
+            data1 = full1.get("data")
+            assert isinstance(rid1, str) and len(rid1) > 0, full1
+            assert isinstance(data1, list) and len(data1) > 0 and len(data1) % 5 == 0, full1
+
+            # 2. Delta on unchanged doc returns empty edits and a fresh resultId
+            delta_same = c.request(
+                "textDocument/semanticTokens/full/delta",
+                {"textDocument": {"uri": uri}, "previousResultId": rid1},
+            )["result"]
+            rid2 = delta_same.get("resultId")
+            assert isinstance(rid2, str) and rid2 != rid1, delta_same
+            assert delta_same.get("edits") == [], delta_same
+            assert "data" not in delta_same, delta_same
+
+            # 3. Edit document via didChange and verify minimal diff edit reconstructs exact new tokens
+            src2 = (
+                "struct Point { x: i32; y: i32; }\n"
+                "const LIMIT: i32 = 42;\n"
+                "proc add(a: i32, b: i32): i32 {\n"
+                "    let sum: i32 = a + b;\n"
+                "    return sum;\n"
+                "}\n"
+                "proc main(): c_int {\n"
+                "    let p = Point { .x = 1, .y = 2 };\n"
+                "    return add(p.x, LIMIT);\n"
+                "}\n"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": src2}],
+                },
+            )
+            c.request("$/tinoc/sync", {})
+
+            delta_changed = c.request(
+                "textDocument/semanticTokens/full/delta",
+                {"textDocument": {"uri": uri}, "previousResultId": rid2},
+            )["result"]
+            rid3 = delta_changed.get("resultId")
+            edits = delta_changed.get("edits")
+            assert isinstance(rid3, str) and rid3 != rid2, delta_changed
+            assert isinstance(edits, list) and len(edits) == 1, delta_changed
+            assert "data" not in delta_changed, delta_changed
+
+            # Apply delta edit to data1 and compare against fresh full semantic tokens
+            reconstructed = list(data1)
+            ed = edits[0]
+            assert ed["start"] > 0, f"Expected minimal diff preserving common prefix: {ed}"
+            reconstructed[ed["start"] : ed["start"] + ed["deleteCount"]] = ed.get(
+                "data", []
+            )
+
+            full2 = c.request(
+                "textDocument/semanticTokens/full",
+                {"textDocument": {"uri": uri}},
+            )["result"]
+            assert reconstructed == full2["data"], (
+                f"Delta reconstruction mismatch: len {len(reconstructed)} vs {len(full2['data'])}"
+            )
+
+            # 4. Stale previousResultId falls back to full data payload
+            delta_stale = c.request(
+                "textDocument/semanticTokens/full/delta",
+                {"textDocument": {"uri": uri}, "previousResultId": "999999"},
+            )["result"]
+            assert isinstance(delta_stale.get("resultId"), str), delta_stale
+            assert "edits" not in delta_stale, delta_stale
+            assert delta_stale.get("data") == full2["data"], delta_stale
+        finally:
+            c.close()
+
+
+def test_folding_range(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "a.tnc").write_text("pub const A: i32 = 1;\n")
+        (root / "b.tnc").write_text("pub const B: i32 = 2;\n")
+        (root / "c.tnc").write_text("pub const C: i32 = 3;\n")
+
+        f = root / "folds.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "import a;\n"                  # 0
+            "import b;\n"                  # 1
+            "import c;\n"                  # 2
+            "\n"                           # 3
+            "/* Multi-line\n"              # 4
+            " * block comment\n"           # 5
+            " */\n"                        # 6
+            "// Line comment one\n"        # 7
+            "// Line comment two\n"        # 8
+            "// Line comment three\n"      # 9
+            "struct Pair {\n"              # 10
+            "    first: i32;\n"            # 11
+            "    second: i32;\n"           # 12
+            "}\n"                          # 13
+            "proc main(): c_int {\n"       # 14
+            '    let s1: str = "// fake comment 1";\n'       # 15
+            '    let s2: str = "// fake comment 2";\n'       # 16
+            '    let s3: str = "/* fake block\\n still";\n'  # 17
+            "    if a.A > 0 {\n"           # 18
+            "        return b.B + c.C;\n"  # 19
+            "    }\n"                      # 20
+            "    return 0;\n"              # 21
+            "}\n"                          # 22
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            assert init["result"]["capabilities"].get("foldingRangeProvider") is True, (
+                init["result"]["capabilities"]
+            )
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.request("$/tinoc/sync", {})
+
+            folds = c.request(
+                "textDocument/foldingRange",
+                {"textDocument": {"uri": uri}},
+            )["result"]
+            fold_set = {
+                (fr["startLine"], fr["endLine"], fr.get("kind")) for fr in folds
+            }
+
+            assert (0, 2, "imports") in fold_set, fold_set
+            assert (4, 6, "comment") in fold_set, fold_set
+            assert (7, 9, "comment") in fold_set, fold_set
+            assert (10, 13, "region") in fold_set, fold_set
+            assert (14, 22, "region") in fold_set, fold_set
+            assert (18, 20, "region") in fold_set, fold_set
+
+            # Ensure // and /* inside string literals (lines 15..17) did not produce comment folds
+            for fr in folds:
+                if fr.get("kind") == "comment":
+                    assert not (15 <= fr["startLine"] <= 17 or 15 <= fr["endLine"] <= 17), (
+                        f"String literal produced spurious comment fold: {fr}"
+                    )
+        finally:
+            c.close()
+
+
+def test_selection_range(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "sel.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "proc helper(v: i32): i32 {\n"          # 0
+            "    return v + 1;\n"                   # 1
+            "}\n"                                   # 2
+            "proc main(): c_int {\n"                # 3
+            "    let val: i32 = 10;\n"              # 4
+            "    if val > 0 {\n"                    # 5
+            "        let res = helper(val + 2);\n"  # 6
+            "        return res;\n"                 # 7
+            "    }\n"                               # 8
+            "    return 0;\n"                       # 9
+            "}\n"                                   # 10
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            assert (
+                init["result"]["capabilities"].get("selectionRangeProvider") is True
+            ), init["result"]["capabilities"]
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.request("$/tinoc/sync", {})
+
+            # Position 0: inside `val` inside `helper(val + 2)` on line 6
+            # Position 1: inside `helper` declaration name on line 0
+            pos0 = {"line": 6, "character": 26}
+            pos1 = {"line": 0, "character": 7}
+            res = c.request(
+                "textDocument/selectionRange",
+                {"textDocument": {"uri": uri}, "positions": [pos0, pos1]},
+            )["result"]
+            assert isinstance(res, list) and len(res) == 2, res
+
+            def pos_le(a, b):
+                return (a["line"], a["character"]) <= (b["line"], b["character"])
+
+            def walk_chain(sr):
+                chain = []
+                cur = sr
+                while cur is not None:
+                    chain.append(cur["range"])
+                    cur = cur.get("parent")
+                return chain
+
+            lines = src.split("\n")
+            doc_end = {"line": len(lines) - 1, "character": len(lines[-1])}
+
+            for idx, (pos, sr) in enumerate(zip([pos0, pos1], res)):
+                chain = walk_chain(sr)
+                assert len(chain) >= 3, f"Chain {idx} too short: {chain}"
+                # Innermost range contains the requested position
+                inner = chain[0]
+                assert pos_le(inner["start"], pos) and pos_le(pos, inner["end"]), (
+                    pos,
+                    inner,
+                )
+                # Every parent strictly expands its child
+                for i in range(len(chain) - 1):
+                    ch = chain[i]
+                    pa = chain[i + 1]
+                    assert pos_le(pa["start"], ch["start"]), (ch, pa)
+                    assert pos_le(ch["end"], pa["end"]), (ch, pa)
+                    assert ch != pa, f"Non-strictly expanding chain at {i}: {chain}"
+                # Outermost covers the full document
+                outer = chain[-1]
+                assert outer["start"] == {"line": 0, "character": 0}, outer
+                assert outer["end"] == doc_end, (outer, doc_end)
+
+            # Verify pos0's innermost token is `val` (cols 25..28) and includes enclosing parens
+            chain0 = walk_chain(res[0])
+            assert chain0[0] == {
+                "start": {"line": 6, "character": 25},
+                "end": {"line": 6, "character": 28},
+            }, chain0
+            assert any(
+                r["start"] == {"line": 6, "character": 24}
+                and r["end"] == {"line": 6, "character": 33}
+                for r in chain0
+            ), chain0
+        finally:
+            c.close()
+
+
+def test_location_link_definition_and_type_definition(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "links.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "struct Widget {\n"                     # 0
+            "    id: i32;\n"                        # 1
+            "    count: i32;\n"                     # 2
+            "}\n"                                   # 3
+            "proc make_widget(): Widget {\n"        # 4
+            "    return Widget { .id = 1, .count = 2 };\n"  # 5
+            "}\n"                                   # 6
+            "proc main(): c_int {\n"                # 7
+            "    let w: Widget = make_widget();\n"  # 8
+            "    return w.id;\n"                    # 9
+            "}\n"                                   # 10
+        )
+        f.write_text(src)
+
+        # Client 1: linkSupport = True for both definition and typeDefinition
+        c1 = LspClient(bin_path)
+        try:
+            c1.request(
+                "initialize",
+                {
+                    "rootUri": path_to_uri(root),
+                    "capabilities": {
+                        "textDocument": {
+                            "definition": {"linkSupport": True},
+                            "typeDefinition": {"linkSupport": True},
+                        }
+                    },
+                },
+            )
+            c1.notify("initialized", {})
+            c1.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d = c1.wait_for_diag(uri)
+            assert [
+                x for x in d["params"]["diagnostics"] if x.get("severity", 1) == 1
+            ] == [], d
+
+            # definition on `make_widget` call at line 8, col 22
+            def_res = c1.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 8, "character": 22},
+                },
+            )["result"]
+            assert isinstance(def_res, list) and len(def_res) == 1, def_res
+            dlink = def_res[0]
+            for key in (
+                "originSelectionRange",
+                "targetUri",
+                "targetRange",
+                "targetSelectionRange",
+            ):
+                assert key in dlink, dlink
+            assert "uri" not in dlink, dlink
+            assert dlink["targetUri"] == uri, dlink
+            assert dlink["originSelectionRange"]["start"]["line"] == 8, dlink
+            assert dlink["targetSelectionRange"]["start"]["line"] == 4, dlink
+            assert dlink["targetRange"]["start"]["line"] == 4, dlink
+            assert dlink["targetRange"]["end"]["line"] >= 6, dlink
+
+            # typeDefinition on variable `w` at line 9, col 11
+            tdef_res = c1.request(
+                "textDocument/typeDefinition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 9, "character": 11},
+                },
+            )["result"]
+            assert isinstance(tdef_res, list) and len(tdef_res) == 1, tdef_res
+            tlink = tdef_res[0]
+            for key in (
+                "originSelectionRange",
+                "targetUri",
+                "targetRange",
+                "targetSelectionRange",
+            ):
+                assert key in tlink, tlink
+            assert tlink["targetUri"] == uri, tlink
+            assert tlink["originSelectionRange"]["start"]["line"] == 9, tlink
+            assert tlink["targetSelectionRange"]["start"]["line"] == 0, tlink
+            assert tlink["targetRange"]["start"]["line"] == 0, tlink
+            assert tlink["targetRange"]["end"]["line"] >= 3, tlink
+        finally:
+            c1.close()
+
+        # Client 2: linkSupport = False -> standard Location dict
+        c2 = LspClient(bin_path)
+        try:
+            c2.request(
+                "initialize",
+                {
+                    "rootUri": path_to_uri(root),
+                    "capabilities": {
+                        "textDocument": {
+                            "definition": {"linkSupport": False},
+                            "typeDefinition": {"linkSupport": False},
+                        }
+                    },
+                },
+            )
+            c2.notify("initialized", {})
+            c2.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c2.wait_for_diag(uri)
+
+            def_loc = c2.request(
+                "textDocument/definition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 8, "character": 22},
+                },
+            )["result"]
+            assert isinstance(def_loc, dict), def_loc
+            assert def_loc.get("uri") == uri and "range" in def_loc, def_loc
+            assert "targetUri" not in def_loc, def_loc
+            assert def_loc["range"]["start"]["line"] == 4, def_loc
+
+            tdef_loc = c2.request(
+                "textDocument/typeDefinition",
+                {
+                    "textDocument": {"uri": uri},
+                    "position": {"line": 9, "character": 11},
+                },
+            )["result"]
+            assert isinstance(tdef_loc, dict), tdef_loc
+            assert tdef_loc.get("uri") == uri and "range" in tdef_loc, tdef_loc
+            assert "targetUri" not in tdef_loc, tdef_loc
+            assert tdef_loc["range"]["start"]["line"] == 0, tdef_loc
+        finally:
+            c2.close()
+
+
+def test_work_done_progress(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for i in range(5):
+            (root / f"mod_{i}.tnc").write_text(
+                f"pub proc fn_{i}(): i32 {{ return {i}; }}\n"
+            )
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "rootUri": path_to_uri(root),
+                    "capabilities": {"window": {"workDoneProgress": True}},
+                },
+            )
+            c.notify("initialized", {})
+
+            sym_resp = c.request(
+                "workspace/symbol",
+                {"query": "fn_", "workDoneToken": "ws-idx-tok"},
+            )
+            assert len(sym_resp["result"]) == 5, sym_resp
+            c.drain_notifications(100)
+
+            progs = [
+                n["params"]
+                for n in c.notifications
+                if n.get("method") == "$/progress"
+                and n.get("params", {}).get("token") == "ws-idx-tok"
+            ]
+            assert len(progs) >= 3, f"Expected begin/report/end progress, got {progs}"
+            kinds = [p["value"]["kind"] for p in progs]
+            assert kinds[0] == "begin", progs
+            assert kinds[-1] == "end", progs
+            reports = [p["value"] for p in progs[1:-1] if p["value"]["kind"] == "report"]
+            assert len(reports) >= 1, progs
+            pcts = [r["percentage"] for r in reports]
+            assert all(isinstance(x, int) and 0 <= x <= 100 for x in pcts), reports
+            assert pcts == sorted(pcts) and pcts[-1] == 100, reports
+        finally:
+            c.close()
+
+
+def test_code_lens_for_tests(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "suite.tnc"
+        uri = path_to_uri(f)
+        src = (
+            "proc helper(x: i32): i32 {\n"          # 0
+            "    return x + 1;\n"                   # 1
+            "}\n"                                   # 2
+            "#test\n"                               # 3
+            "proc test_basic() {\n"                 # 4
+            "    let a = helper(1);\n"              # 5
+            "    _ = a;\n"                          # 6
+            "}\n"                                   # 7
+            '#test "custom arithmetic check"\n'     # 8
+            "proc test_arith() {\n"                 # 9
+            "    let b = helper(2);\n"              # 10
+            "    _ = b;\n"                          # 11
+            "}\n"                                   # 12
+            "proc main(): c_int {\n"                # 13
+            "    return 0;\n"                       # 14
+            "}\n"                                   # 15
+        )
+        f.write_text(src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            cl_cap = init["result"]["capabilities"].get("codeLensProvider")
+            assert isinstance(cl_cap, dict), cl_cap
+            c.notify("initialized", {})
+
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.request("$/tinoc/sync", {})
+
+            lenses = c.request(
+                "textDocument/codeLens",
+                {"textDocument": {"uri": uri}},
+            )["result"]
+            assert isinstance(lenses, list) and len(lenses) == 2, lenses
+
+            l0, l1 = lenses[0], lenses[1]
+            assert l0["range"]["start"]["line"] == 3, l0
+            assert l0["command"]["title"] == "▶ Run test", l0
+            assert l0["command"]["command"] == "tinoc.runTest", l0
+            assert l0["command"]["arguments"] == [uri, "test_basic"], l0
+
+            assert l1["range"]["start"]["line"] == 8, l1
+            assert l1["command"]["title"] == "▶ Run test", l1
+            assert l1["command"]["command"] == "tinoc.runTest", l1
+            assert l1["command"]["arguments"] == [uri, "custom arithmetic check"], l1
+        finally:
+            c.close()
+
+
+def test_call_hierarchy_incoming_and_outgoing(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        lib_f = root / "lib.tnc"
+        lib_uri = path_to_uri(lib_f)
+        lib_src = (
+            "pub proc leaf(): i32 {\n"              # 0
+            "    return 7;\n"                       # 1
+            "}\n"                                   # 2
+            "pub proc middle(): i32 {\n"            # 3
+            "    return leaf() + leaf();\n"         # 4
+            "}\n"                                   # 5
+            "pub proc local_caller(): i32 {\n"      # 6
+            "    return middle();\n"                # 7
+            "}\n"                                   # 8
+        )
+        lib_f.write_text(lib_src)
+
+        ext_f = root / "ext_caller.tnc"
+        ext_uri = path_to_uri(ext_f)
+        ext_src = (
+            "import lib;\n"                         # 0
+            "pub proc external_entry(): i32 {\n"    # 1
+            "    return lib.middle();\n"            # 2
+            "}\n"                                   # 3
+        )
+        ext_f.write_text(ext_src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            assert (
+                init["result"]["capabilities"].get("callHierarchyProvider") is True
+            ), init["result"]["capabilities"]
+            c.notify("initialized", {})
+
+            # Open only lib.tnc; leave ext_caller.tnc unopened on disk
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": lib_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": lib_src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(lib_uri)
+            assert [
+                x for x in d["params"]["diagnostics"] if x.get("severity", 1) == 1
+            ] == [], d
+
+            # 1. prepareCallHierarchy on `middle`
+            prep = c.request(
+                "textDocument/prepareCallHierarchy",
+                {
+                    "textDocument": {"uri": lib_uri},
+                    "position": {"line": 3, "character": 11},
+                },
+            )["result"]
+            assert isinstance(prep, list) and len(prep) == 1, prep
+            middle_item = prep[0]
+            assert middle_item["name"] == "middle", middle_item
+            assert middle_item["uri"] == lib_uri, middle_item
+
+            # 2. incomingCalls includes both local_caller and unopened external_entry
+            inc = c.request(
+                "callHierarchy/incomingCalls",
+                {"item": middle_item},
+            )["result"]
+            inc_by_name = {entry["from"]["name"]: entry for entry in inc}
+            assert "local_caller" in inc_by_name, inc
+            assert "external_entry" in inc_by_name, inc
+
+            loc_entry = inc_by_name["local_caller"]
+            assert loc_entry["from"]["uri"] == lib_uri, loc_entry
+            assert len(loc_entry["fromRanges"]) == 1, loc_entry
+            assert loc_entry["fromRanges"][0]["start"]["line"] == 7, loc_entry
+
+            ext_entry = inc_by_name["external_entry"]
+            assert ext_entry["from"]["uri"] == ext_uri, ext_entry
+            assert len(ext_entry["fromRanges"]) == 1, ext_entry
+            assert ext_entry["fromRanges"][0]["start"]["line"] == 2, ext_entry
+
+            # 3. outgoingCalls from `middle` lists `leaf` with both call-site fromRanges
+            out = c.request(
+                "callHierarchy/outgoingCalls",
+                {"item": middle_item},
+            )["result"]
+            out_by_name = {entry["to"]["name"]: entry for entry in out}
+            assert "leaf" in out_by_name, out
+            leaf_entry = out_by_name["leaf"]
+            assert leaf_entry["to"]["uri"] == lib_uri, leaf_entry
+            assert len(leaf_entry["fromRanges"]) == 2, leaf_entry
+            assert all(r["start"]["line"] == 4 for r in leaf_entry["fromRanges"]), (
+                leaf_entry
+            )
+            cols = [r["start"]["character"] for r in leaf_entry["fromRanges"]]
+            assert cols[0] < cols[1], leaf_entry
+        finally:
+            c.close()
+
+
+def test_type_hierarchy_supertypes_and_subtypes(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        types_f = root / "types.tnc"
+        types_uri = path_to_uri(types_f)
+        types_src = (
+            "pub struct Base {\n"                   # 0
+            "    pub id: i32;\n"                    # 1
+            "}\n"                                   # 2
+            "pub struct Meta {\n"                   # 3
+            "    pub tag: i32;\n"                   # 4
+            "}\n"                                   # 5
+            "pub struct Derived {\n"                # 6
+            "    pub base: Base;\n"                 # 7
+            "    pub meta: Meta;\n"                 # 8
+            "}\n"                                   # 9
+            "pub type BaseAlias = Base;\n"          # 10
+        )
+        types_f.write_text(types_src)
+
+        ext_f = root / "ext_types.tnc"
+        ext_uri = path_to_uri(ext_f)
+        ext_src = (
+            "import types;\n"                       # 0
+            "pub struct RemoteContainer {\n"        # 1
+            "    pub inner: types.Base;\n"          # 2
+            "}\n"                                   # 3
+            "pub type RemoteAlias = types.Base;\n"  # 4
+        )
+        ext_f.write_text(ext_src)
+
+        c = LspClient(bin_path)
+        try:
+            init = c.request(
+                "initialize", {"rootUri": path_to_uri(root), "capabilities": {}}
+            )
+            assert (
+                init["result"]["capabilities"].get("typeHierarchyProvider") is True
+            ), init["result"]["capabilities"]
+            c.notify("initialized", {})
+
+            # Open only types.tnc; leave ext_types.tnc unopened on disk
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": types_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": types_src,
+                    }
+                },
+            )
+            d = c.wait_for_diag(types_uri)
+            assert [
+                x for x in d["params"]["diagnostics"] if x.get("severity", 1) == 1
+            ] == [], d
+
+            # 1. Supertypes of struct `Derived` -> Base & Meta
+            prep_derived = c.request(
+                "textDocument/prepareTypeHierarchy",
+                {
+                    "textDocument": {"uri": types_uri},
+                    "position": {"line": 6, "character": 13},
+                },
+            )["result"]
+            assert isinstance(prep_derived, list) and len(prep_derived) == 1, prep_derived
+            assert prep_derived[0]["name"] == "Derived", prep_derived
+
+            sup_derived = c.request(
+                "typeHierarchy/supertypes",
+                {"item": prep_derived[0]},
+            )["result"]
+            sup_names = {it["name"] for it in sup_derived}
+            assert sup_names == {"Base", "Meta"}, sup_derived
+
+            # 2. Supertypes of alias `BaseAlias` -> Base
+            prep_alias = c.request(
+                "textDocument/prepareTypeHierarchy",
+                {
+                    "textDocument": {"uri": types_uri},
+                    "position": {"line": 10, "character": 11},
+                },
+            )["result"]
+            assert isinstance(prep_alias, list) and len(prep_alias) == 1, prep_alias
+            assert prep_alias[0]["name"] == "BaseAlias", prep_alias
+
+            sup_alias = c.request(
+                "typeHierarchy/supertypes",
+                {"item": prep_alias[0]},
+            )["result"]
+            assert [it["name"] for it in sup_alias] == ["Base"], sup_alias
+
+            # 3. Subtypes of `Base` -> Derived, BaseAlias (same file) + RemoteContainer, RemoteAlias (cross-file)
+            prep_base = c.request(
+                "textDocument/prepareTypeHierarchy",
+                {
+                    "textDocument": {"uri": types_uri},
+                    "position": {"line": 0, "character": 12},
+                },
+            )["result"]
+            assert isinstance(prep_base, list) and len(prep_base) == 1, prep_base
+            assert prep_base[0]["name"] == "Base", prep_base
+
+            sub_base = c.request(
+                "typeHierarchy/subtypes",
+                {"item": prep_base[0]},
+            )["result"]
+            sub_by_name = {it["name"]: it for it in sub_base}
+            for expected in ("Derived", "BaseAlias", "RemoteContainer", "RemoteAlias"):
+                assert expected in sub_by_name, sub_base
+            assert sub_by_name["Derived"]["uri"] == types_uri, sub_by_name
+            assert sub_by_name["BaseAlias"]["uri"] == types_uri, sub_by_name
+            assert sub_by_name["RemoteContainer"]["uri"] == ext_uri, sub_by_name
+            assert sub_by_name["RemoteAlias"]["uri"] == ext_uri, sub_by_name
+        finally:
+            c.close()
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -3074,6 +4876,86 @@ def main():
         (
             "root-jail symlink & mod sym_id",
             lambda: test_root_jail_symlink_and_mod_sym_id(args.bin),
+        ),
+        (
+            "multi-root workspaceFolders",
+            lambda: test_multi_root_workspace_folders(args.bin),
+        ),
+        (
+            "lexer ws indexer & watchedFiles",
+            lambda: test_lexer_ws_indexer_and_watched_files(args.bin),
+        ),
+        (
+            "workspace-wide refs (unopened)",
+            lambda: test_workspace_wide_references_unopened(args.bin),
+        ),
+        (
+            "workspace rename versioned edits",
+            lambda: test_workspace_wide_rename_versioned_doc_changes(args.bin),
+        ),
+        (
+            "rename collision detection -32602",
+            lambda: test_rename_collision_detection(args.bin),
+        ),
+        (
+            "workspace/willRenameFiles",
+            lambda: test_will_rename_files(args.bin),
+        ),
+        (
+            "hierarchical documentSymbol",
+            lambda: test_hierarchical_document_symbol(args.bin),
+        ),
+        (
+            "struct/union/field ABI layout hover",
+            lambda: test_abi_layout_hover(args.bin),
+        ),
+        (
+            "auto-import completion & resolve",
+            lambda: test_auto_import_completions_and_resolve(args.bin),
+        ),
+        (
+            "codeAction W001 & auto-import",
+            lambda: test_code_action_w001_and_auto_import(args.bin),
+        ),
+        (
+            "codeAction source.organizeImports",
+            lambda: test_code_action_organize_imports(args.bin),
+        ),
+        (
+            "minimal-diff fmt & rangeFormatting",
+            lambda: test_minimal_diff_formatting_and_range_formatting(args.bin),
+        ),
+        (
+            "semanticTokens/full/delta",
+            lambda: test_semantic_tokens_full_delta(args.bin),
+        ),
+        (
+            "foldingRange imports/comments/blocks",
+            lambda: test_folding_range(args.bin),
+        ),
+        (
+            "selectionRange nested chains",
+            lambda: test_selection_range(args.bin),
+        ),
+        (
+            "LocationLink def & typeDefinition",
+            lambda: test_location_link_definition_and_type_definition(args.bin),
+        ),
+        (
+            "$/progress workDoneProgress",
+            lambda: test_work_done_progress(args.bin),
+        ),
+        (
+            "codeLens for #test procs",
+            lambda: test_code_lens_for_tests(args.bin),
+        ),
+        (
+            "callHierarchy incoming & outgoing",
+            lambda: test_call_hierarchy_incoming_and_outgoing(args.bin),
+        ),
+        (
+            "typeHierarchy super & subtypes",
+            lambda: test_type_hierarchy_supertypes_and_subtypes(args.bin),
         ),
     ]
 

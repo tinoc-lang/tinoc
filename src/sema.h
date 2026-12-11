@@ -39,9 +39,13 @@ struct LspEntry
     bool       is_const;
     bool       is_capture;       // true for `-> c` in for / catch / errdefer
     bool       is_field_init;    // true for `.f = v` inside struct literal
+    bool       has_layout;       // true when ABI layout_size/align are valid
     u64        sym_id;           // Hash of (def_path, def_line, def_col)
     u32        scope_start_line; // Enclosing proc start line (locals/params)
     u32        scope_end_line;   // Enclosing proc end line (locals/params)
+    u32        layout_size;      // ABI size in bytes (structs, unions, fields)
+    u32        layout_align;     // ABI alignment in bytes
+    u32        layout_offset;    // Field byte offset (for LSP_SYM_FIELD)
     Str        name;
     Str        owner;
     Str        type_name; // Canonical Tinoc type string (e.g. "Vec2", "[]u8")
@@ -52,6 +56,8 @@ struct LspEntry
     u32        col;
     u32        end_line;
     u32        end_col;
+    u32        decl_end_line; // Full declaration end line (0 = fall back)
+    u32        decl_end_col;  // Full declaration end col (0 = fall back)
     Str        def_path;
     u32        def_line;
     u32        def_col;
@@ -113,8 +119,10 @@ typedef struct
     LspImport *imports_tail;
     LspHint   *hints_head;
     LspHint   *hints_tail;
-    StrMap     files_by_path; // path -> LspFileIndex* (built by finalize)
-    U64Map     syms_by_id;    // sym_id -> LspSymBucket* (built by finalize)
+    StrMap     files_by_path;    // path -> LspFileIndex* (built by finalize)
+    U64Map     syms_by_id;       // sym_id -> LspSymBucket* (built by finalize)
+    StrMap     defs_by_name;     // name -> LspSymBucket* of is_def entries
+    StrMap     members_by_owner; // owner -> LspSymBucket* of field/variant defs
     u32  max_dep_body_mods; // 0 = check all; >0 = skip dep bodies when mods > N
     bool finalized;
 } LspIndex;
@@ -139,6 +147,18 @@ lsp_index_find_file(const LspIndex *idx, Str path);
 // Returns all entries matching `sym_id` in O(1), or nullptr if not found.
 NODISCARD const LspEntry *const *
 lsp_index_find_by_sym_id(const LspIndex *idx, u64 sym_id, usize *out_count);
+
+// Returns all `is_def` entries matching `name` in O(1), or nullptr if none.
+NODISCARD const LspEntry *const *
+lsp_index_find_defs_by_name(const LspIndex *idx, Str name, usize *out_count);
+
+// Returns all `LSP_SYM_FIELD` and `LSP_SYM_ENUM_VARIANT` `is_def` entries
+// belonging to `owner` in O(1), or nullptr if none.
+NODISCARD const LspEntry *const *lsp_index_find_members_by_owner(
+    const LspIndex *idx,
+    Str             owner,
+    usize          *out_count
+);
 
 // Finds the tightest LspEntry covering `(line, col)` in `path` in O(log N).
 NODISCARD const LspEntry *
