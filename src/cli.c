@@ -17,7 +17,9 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +81,197 @@ static bool dir_exists(const char *path)
     struct stat st = {};
     return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
+
+[[gnu::format(printf, 3, 4)]]
+static bool path_fmt_checked(char *buf, usize cap, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (usize)n >= cap)
+    {
+        if (cap > 0)
+        {
+            buf[0] = '\0';
+        }
+        return false;
+    }
+    return true;
+}
+
+static bool is_valid_dep_name(Str name)
+{
+    if (name.len == 0)
+    {
+        return false;
+    }
+    for (usize i = 0; i < name.len; i++)
+    {
+        char c  = name.ptr[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void require_valid_dep_name(Str name)
+{
+    if (!is_valid_dep_name(name))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "invalid dependency name '" STR_FMT "' (allowed: [A-Za-z0-9_-]+)",
+            STR_ARG(name)
+        );
+    }
+}
+
+static bool is_valid_project_name(const char *name)
+{
+    if (name == nullptr || name[0] == '\0' || strcmp(name, ".") == 0 ||
+        strcmp(name, "..") == 0)
+    {
+        return false;
+    }
+    for (const char *p = name; *p != '\0'; p++)
+    {
+        char c  = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_safe_relative_subpath(Str rel)
+{
+    if (rel.len == 0 || rel.ptr[0] == '/' || rel.ptr[0] == '\\')
+    {
+        return false;
+    }
+    usize i = 0;
+    while (i < rel.len)
+    {
+        usize start = i;
+        while (i < rel.len && rel.ptr[i] != '/' && rel.ptr[i] != '\\')
+        {
+            if (rel.ptr[i] == '\0')
+            {
+                return false;
+            }
+            i++;
+        }
+        usize seg_len = i - start;
+        if (seg_len == 2 && rel.ptr[start] == '.' && rel.ptr[start + 1] == '.')
+        {
+            return false;
+        }
+        if (i < rel.len && rel.ptr[i] == '\\')
+        {
+            return false;
+        }
+        while (i < rel.len && rel.ptr[i] == '/')
+        {
+            i++;
+        }
+    }
+    return true;
+}
+
+static bool is_strict_subdir_of(const char *target, const char *root)
+{
+    if (target == nullptr || root == nullptr)
+    {
+        return false;
+    }
+
+    char *real_root   = realpath(root, nullptr);
+    char *real_target = realpath(target, nullptr);
+    if (real_root == nullptr || real_target == nullptr)
+    {
+        free(real_root);
+        free(real_target);
+        return false;
+    }
+
+    usize rlen = strlen(real_root);
+    bool  ok   = false;
+    if (rlen > 1)
+    {
+        ok = strncmp(real_target, real_root, rlen) == 0 &&
+             real_target[rlen] == '/' && real_target[rlen + 1] != '\0';
+    }
+    free(real_root);
+    free(real_target);
+    return ok;
+}
+
+static void sb_append_escaped_str(StrBuilder *sb, Str s)
+{
+    for (usize i = 0; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        switch (c)
+        {
+            case '"':
+                sb_append_cstr(sb, "\\\"");
+                break;
+            case '\\':
+                sb_append_cstr(sb, "\\\\");
+                break;
+            case '\b':
+                sb_append_cstr(sb, "\\b");
+                break;
+            case '\f':
+                sb_append_cstr(sb, "\\f");
+                break;
+            case '\n':
+                sb_append_cstr(sb, "\\n");
+                break;
+            case '\r':
+                sb_append_cstr(sb, "\\r");
+                break;
+            case '\t':
+                sb_append_cstr(sb, "\\t");
+                break;
+            case '\0':
+                sb_append_cstr(sb, "\\0");
+                break;
+            default:
+                if (c < 0x20U || c == 0x7fU)
+                {
+                    sb_append_fmt(sb, "\\x%02x", (unsigned int)c);
+                }
+                else
+                {
+                    sb_append_char(sb, (char)c);
+                }
+                break;
+        }
+    }
+}
+
+static bool has_ext_protocol_prefix(const char *url)
+{
+    if (url == nullptr)
+    {
+        return false;
+    }
+    return (url[0] == 'e' || url[0] == 'E') &&
+           (url[1] == 'x' || url[1] == 'X') &&
+           (url[2] == 't' || url[2] == 'T') && url[3] == ':' && url[4] == ':';
+}
+
+constexpr usize MAX_READ_FILE_BYTES = (usize)256 * 1024U * 1024U;
+constexpr int   MAX_WALK_DEPTH      = 64;
 
 static bool mkdir_p(const char *path)
 {
@@ -159,7 +352,11 @@ static bool remove_tree(const char *path)
         }
 
         char child[PATH_MAX] = {};
-        (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        if (!path_fmt_checked(child, sizeof(child), "%s/%s", path, ent->d_name))
+        {
+            ok = false;
+            continue;
+        }
         if (!remove_tree(child))
         {
             ok = false;
@@ -190,6 +387,23 @@ static char *read_file_text(Arena *arena, const char *path)
         diag_emit(&d);
     }
 
+    struct stat st = {};
+    if (fstat(fileno(fp), &st) != 0)
+    {
+        (void)fclose(fp);
+        diag_fatal(
+            DIAG_BUILD,
+            "failed to stat file '%s': %s",
+            path,
+            strerror(errno)
+        );
+    }
+    if (S_ISDIR(st.st_mode))
+    {
+        (void)fclose(fp);
+        diag_fatal(DIAG_BUILD, "cannot read '%s': is a directory", path);
+    }
+
     if (fseek(fp, 0, SEEK_END) != 0)
     {
         (void)fclose(fp);
@@ -201,6 +415,16 @@ static char *read_file_text(Arena *arena, const char *path)
     {
         (void)fclose(fp);
         diag_fatal(DIAG_BUILD, "failed to get size of '%s'", path);
+    }
+    if ((usize)file_size > MAX_READ_FILE_BYTES)
+    {
+        (void)fclose(fp);
+        diag_fatal(
+            DIAG_BUILD,
+            "file '%s' exceeds maximum supported size (%zu bytes)",
+            path,
+            MAX_READ_FILE_BYTES
+        );
     }
 
     if (fseek(fp, 0, SEEK_SET) != 0)
@@ -225,14 +449,33 @@ static char *read_file_text(Arena *arena, const char *path)
 
 static void write_file_bytes(const char *path, const char *data, usize len)
 {
+    static u64 tmp_seq = 0;
+
     ensure_parent_dir(path);
-    FILE *fp = fopen(path, "wb");
-    if (fp == nullptr)
+
+    char tmp_path[PATH_MAX] = {};
+    if (!path_fmt_checked(
+            tmp_path,
+            sizeof(tmp_path),
+            "%s.tmp.%ld.%llu",
+            path,
+            (long)getpid(),
+            (unsigned long long)(++tmp_seq)
+        ))
+    {
+        diag_fatal(DIAG_BUILD, "path too long while writing '%s'", path);
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644);
+    if (fd < 0)
     {
         char title_buf[160] = {};
-        (
-            void
-        )snprintf(title_buf, sizeof(title_buf), "cannot write file '%s'", path);
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "cannot write file '%s'",
+            path
+        );
         Diag d = {
             .stage = DIAG_BUILD,
             .title = title_buf,
@@ -241,12 +484,56 @@ static void write_file_bytes(const char *path, const char *data, usize len)
         diag_emit(&d);
     }
 
+    FILE *fp = fdopen(fd, "wb");
+    if (fp == nullptr)
+    {
+        int saved_errno = errno;
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        diag_fatal(
+            DIAG_BUILD,
+            "cannot write file '%s': %s",
+            path,
+            strerror(saved_errno)
+        );
+    }
+
     if (len > 0 && fwrite(data, 1, len, fp) != len)
     {
+        int saved_errno = errno;
         (void)fclose(fp);
-        diag_fatal(DIAG_BUILD, "failed while writing '%s'", path);
+        (void)unlink(tmp_path);
+        diag_fatal(
+            DIAG_BUILD,
+            "failed while writing '%s': %s",
+            path,
+            strerror(saved_errno)
+        );
     }
-    (void)fclose(fp);
+
+    if (ferror(fp) != 0 || fclose(fp) != 0)
+    {
+        int saved_errno = errno;
+        (void)unlink(tmp_path);
+        diag_fatal(
+            DIAG_BUILD,
+            "failed while closing '%s': %s",
+            path,
+            strerror(saved_errno)
+        );
+    }
+
+    if (rename(tmp_path, path) != 0)
+    {
+        int saved_errno = errno;
+        (void)unlink(tmp_path);
+        diag_fatal(
+            DIAG_BUILD,
+            "failed to replace '%s': %s",
+            path,
+            strerror(saved_errno)
+        );
+    }
 }
 
 static char *arena_strdup_mut(Arena *arena, const char *s)
@@ -1060,11 +1347,13 @@ static BuildPlan parse_cli(int argc, char **argv)
 
             if (strcmp(val, "modern") == 0)
             {
-                plan.fmt_style = FMT_MODERN;
+                plan.fmt_style     = FMT_MODERN;
+                plan.fmt_style_set = true;
             }
             else if (strcmp(val, "classic") == 0)
             {
-                plan.fmt_style = FMT_CLASSIC;
+                plan.fmt_style     = FMT_CLASSIC;
+                plan.fmt_style_set = true;
             }
             else
             {
@@ -1317,12 +1606,56 @@ void tinoc_module_cache_clear(void)
     strmap_free(&g_mod_cache.canon_paths);
 }
 
-void tinoc_module_cache_invalidate(const char *path)
+static void
+mod_cache_invalidate_canon_paths(const char *path, const char *real)
 {
-    if (path == nullptr || g_mod_cache.files.len == 0)
+    if (g_mod_cache.canon_paths.len == 0)
     {
         return;
     }
+
+    bool removed_any = true;
+    while (removed_any)
+    {
+        removed_any = false;
+        for (usize i = 0; i < g_mod_cache.canon_paths.cap; i++)
+        {
+            if (!g_mod_cache.canon_paths.slots[i].occupied)
+            {
+                continue;
+            }
+            Str         k = g_mod_cache.canon_paths.slots[i].key;
+            const char *v =
+                (const char *)(uptr)g_mod_cache.canon_paths.slots[i].val;
+            bool match = str_eq_cstr(k, path) ||
+                         (v != nullptr && strcmp(v, path) == 0) ||
+                         (real != nullptr &&
+                          (str_eq_cstr(k, real) ||
+                           (v != nullptr && strcmp(v, real) == 0)));
+            if (match)
+            {
+                void *kptr = (void *)(uptr)k.ptr;
+                void *vptr = (void *)(uptr)v;
+                (void)strmap_remove(&g_mod_cache.canon_paths, k);
+                free(kptr);
+                free(vptr);
+                removed_any = true;
+                break;
+            }
+        }
+    }
+}
+
+void tinoc_module_cache_invalidate(const char *path)
+{
+    if (path == nullptr ||
+        (g_mod_cache.files.len == 0 && g_mod_cache.canon_paths.len == 0))
+    {
+        return;
+    }
+
+    char *real = realpath(path, nullptr);
+    mod_cache_invalidate_canon_paths(path, real);
 
     Str           key = str_from_cstr(path);
     CachedModule *cm  = (CachedModule *)strmap_get_ptr(&g_mod_cache.files, key);
@@ -1330,10 +1663,8 @@ void tinoc_module_cache_invalidate(const char *path)
     {
         (void)strmap_remove(&g_mod_cache.files, key);
         cached_module_free(cm);
-        return;
     }
 
-    char *real = realpath(path, nullptr);
     if (real != nullptr)
     {
         Str rkey = str_from_cstr(real);
@@ -1411,8 +1742,7 @@ static bool try_module_file_candidates(
         (g_read_overlay_fn != nullptr &&
          g_read_overlay_fn(sb_as_cstr(&c1), g_read_overlay_ud) != nullptr))
     {
-        (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
-        return true;
+        return path_fmt_checked(out, out_cap, "%s", sb_as_cstr(&c1));
     }
 
     StrBuilder c2 = sb_init(arena);
@@ -1422,11 +1752,10 @@ static bool try_module_file_candidates(
         (g_read_overlay_fn != nullptr &&
          g_read_overlay_fn(sb_as_cstr(&c2), g_read_overlay_ud) != nullptr))
     {
-        (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c2));
-        return true;
+        return path_fmt_checked(out, out_cap, "%s", sb_as_cstr(&c2));
     }
 
-    (void)snprintf(out, out_cap, "%s", sb_as_cstr(&c1));
+    (void)path_fmt_checked(out, out_cap, "%s", sb_as_cstr(&c1));
     return false;
 }
 
@@ -1438,34 +1767,43 @@ static bool try_dep_root_resolution(
     usize          out_cap
 )
 {
+    if (!is_valid_dep_name(dep->name))
+    {
+        return false;
+    }
+
     if (dep->path.len > 0)
     {
         if (dep->path.ptr[0] == '/')
         {
-            (void)snprintf(out_dir, out_cap, STR_FMT, STR_ARG(dep->path));
-        }
-        else
-        {
-            (void)snprintf(
+            return path_fmt_checked(
                 out_dir,
                 out_cap,
-                "%s/" STR_FMT,
-                config_root != nullptr ? config_root : ".",
+                STR_FMT,
                 STR_ARG(dep->path)
             );
         }
-        return true;
+        return path_fmt_checked(
+            out_dir,
+            out_cap,
+            "%s/" STR_FMT,
+            config_root != nullptr ? config_root : ".",
+            STR_ARG(dep->path)
+        );
     }
 
     if (dep->git.len > 0)
     {
-        (void)snprintf(
-            out_dir,
-            out_cap,
-            "%s/.tinoc/pkgs/" STR_FMT,
-            config_root != nullptr ? config_root : ".",
-            STR_ARG(dep->name)
-        );
+        if (!path_fmt_checked(
+                out_dir,
+                out_cap,
+                "%s/.tinoc/pkgs/" STR_FMT,
+                config_root != nullptr ? config_root : ".",
+                STR_ARG(dep->name)
+            ))
+        {
+            return false;
+        }
         return dir_exists(out_dir);
     }
 
@@ -1483,20 +1821,27 @@ static bool try_dep_root_resolution(
                 Str  m              = ws_cfg.workspace_members.items[i];
                 char mdir[PATH_MAX] = {};
                 char mcfg[PATH_MAX] = {};
-                (void)snprintf(
-                    mdir,
-                    sizeof(mdir),
-                    STR_FMT "/" STR_FMT,
-                    STR_ARG(ws_cfg.root_dir),
-                    STR_ARG(m)
-                );
-                (void)snprintf(mcfg, sizeof(mcfg), "%s/tinoc.tncc", mdir);
+                if (!path_fmt_checked(
+                        mdir,
+                        sizeof(mdir),
+                        STR_FMT "/" STR_FMT,
+                        STR_ARG(ws_cfg.root_dir),
+                        STR_ARG(m)
+                    ) ||
+                    !path_fmt_checked(
+                        mcfg,
+                        sizeof(mcfg),
+                        "%s/tinoc.tncc",
+                        mdir
+                    ))
+                {
+                    continue;
+                }
                 TinocConfig member_cfg = {};
                 if (tncc_load_file(arena, mcfg, &member_cfg) &&
                     str_eq(member_cfg.name, dep->name))
                 {
-                    (void)snprintf(out_dir, out_cap, "%s", mdir);
-                    return true;
+                    return path_fmt_checked(out_dir, out_cap, "%s", mdir);
                 }
             }
         }
@@ -1824,61 +2169,81 @@ static Token *load_or_lex_module_tokens(
                 return hit->tokens;
             }
 
-            g_mod_cache.pending_arena = arena_create(ov_len * 4 + kb(16));
-            g_mod_cache.has_pending   = true;
-            char *cached_src =
-                arena_strdup_mut(&g_mod_cache.pending_arena, ov_text);
-            diag_set_source(saved_path, cached_src);
-
-            usize  errs_before = diag_error_count_get();
-            double t0          = now_ms();
-            Token *tok         = lexme(&g_mod_cache.pending_arena, cached_src);
-            *out_lex_ms        = now_ms() - t0;
-
-            if (diag_error_count_get() == errs_before)
+            if (ov_len <= MAX_READ_FILE_BYTES &&
+                ov_len <= (USIZE_MAX_VAL - kb(16)) / 4)
             {
-                if (hit != nullptr)
-                {
-                    (void)strmap_remove(&g_mod_cache.files, canon);
-                    cached_module_free(hit);
-                }
-                CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
-                char         *ck = (char *)malloc(canon.len + 1);
-                if (cm != nullptr && ck != nullptr)
-                {
-                    memcpy(ck, canon.ptr, canon.len);
-                    ck[canon.len]           = '\0';
-                    cm->canon_path          = ck;
-                    cm->arena               = g_mod_cache.pending_arena;
-                    cm->source              = cached_src;
-                    cm->source_len          = ov_len;
-                    cm->content_hash        = ov_h;
-                    cm->from_overlay        = true;
-                    cm->tokens              = tok;
-                    g_mod_cache.has_pending = false;
-                    (void)strmap_put_ptr(
-                        &g_mod_cache.files,
-                        (Str){ .ptr = ck, .len = canon.len },
-                        cm
-                    );
-                    *out_src_text = cached_src;
-                    return tok;
-                }
-                free(ck);
-                free(cm);
-            }
+                g_mod_cache.pending_arena = arena_create(ov_len * 4 + kb(16));
+                g_mod_cache.has_pending   = true;
+                char *cached_src =
+                    arena_strdup_mut(&g_mod_cache.pending_arena, ov_text);
+                diag_set_source(saved_path, cached_src);
 
-            mod_cache_discard_pending();
+                usize  errs_before = diag_error_count_get();
+                double t0          = now_ms();
+                Token *tok  = lexme(&g_mod_cache.pending_arena, cached_src);
+                *out_lex_ms = now_ms() - t0;
+
+                if (diag_error_count_get() == errs_before)
+                {
+                    if (hit != nullptr)
+                    {
+                        (void)strmap_remove(&g_mod_cache.files, canon);
+                        cached_module_free(hit);
+                    }
+                    CachedModule *cm = (CachedModule *)calloc(1, sizeof(*cm));
+                    char         *ck = (char *)malloc(canon.len + 1);
+                    if (cm != nullptr && ck != nullptr)
+                    {
+                        memcpy(ck, canon.ptr, canon.len);
+                        ck[canon.len]           = '\0';
+                        cm->canon_path          = ck;
+                        cm->arena               = g_mod_cache.pending_arena;
+                        cm->source              = cached_src;
+                        cm->source_len          = ov_len;
+                        cm->content_hash        = ov_h;
+                        cm->from_overlay        = true;
+                        cm->tokens              = tok;
+                        g_mod_cache.has_pending = false;
+                        Str ckey = (Str){ .ptr = ck, .len = canon.len };
+                        if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                        {
+                            (void)strmap_remove(&g_mod_cache.files, ckey);
+                            cached_module_free(cm);
+                        }
+                        else
+                        {
+                            *out_src_text = cached_src;
+                            return tok;
+                        }
+                    }
+                    else
+                    {
+                        free(ck);
+                        free(cm);
+                    }
+                }
+
+                mod_cache_discard_pending();
+            }
         }
         else
         {
             struct stat st = {};
-            if (stat(saved_path, &st) == 0 && S_ISREG(st.st_mode))
+            if (stat(saved_path, &st) == 0 && S_ISREG(st.st_mode) &&
+                st.st_size >= 0 && (u64)st.st_size <= MAX_READ_FILE_BYTES &&
+                (usize)st.st_size <= (USIZE_MAX_VAL - kb(16)) / 4)
             {
+#ifdef __APPLE__
+                time_t mtime_sec  = st.st_mtimespec.tv_sec;
+                long   mtime_nsec = st.st_mtimespec.tv_nsec;
+#else
+                time_t mtime_sec  = st.st_mtim.tv_sec;
+                long   mtime_nsec = st.st_mtim.tv_nsec;
+#endif
                 if (hit != nullptr && !hit->from_overlay &&
                     hit->file_size == st.st_size &&
-                    hit->mtime_sec == st.st_mtim.tv_sec &&
-                    hit->mtime_nsec == st.st_mtim.tv_nsec)
+                    hit->mtime_sec == mtime_sec &&
+                    hit->mtime_nsec == mtime_nsec)
                 {
                     *out_src_text = hit->source;
                     *out_lex_ms   = 0.0;
@@ -1914,22 +2279,29 @@ static Token *load_or_lex_module_tokens(
                         cm->arena               = g_mod_cache.pending_arena;
                         cm->source              = cached_src;
                         cm->source_len          = (usize)st.st_size;
-                        cm->mtime_sec           = st.st_mtim.tv_sec;
-                        cm->mtime_nsec          = st.st_mtim.tv_nsec;
+                        cm->mtime_sec           = mtime_sec;
+                        cm->mtime_nsec          = mtime_nsec;
                         cm->file_size           = st.st_size;
                         cm->from_overlay        = false;
                         cm->tokens              = tok;
                         g_mod_cache.has_pending = false;
-                        (void)strmap_put_ptr(
-                            &g_mod_cache.files,
-                            (Str){ .ptr = ck, .len = canon.len },
-                            cm
-                        );
-                        *out_src_text = cached_src;
-                        return tok;
+                        Str ckey = (Str){ .ptr = ck, .len = canon.len };
+                        if (!strmap_put_ptr(&g_mod_cache.files, ckey, cm))
+                        {
+                            (void)strmap_remove(&g_mod_cache.files, ckey);
+                            cached_module_free(cm);
+                        }
+                        else
+                        {
+                            *out_src_text = cached_src;
+                            return tok;
+                        }
                     }
-                    free(ck);
-                    free(cm);
+                    else
+                    {
+                        free(ck);
+                        free(cm);
+                    }
                 }
 
                 mod_cache_discard_pending();
@@ -2548,12 +2920,26 @@ static const char *build_native_binary(
         out_path = sb_to_cstr(&ob, arena);
     }
 
-    // Content hash: generated C11 + CC + profile + output path + #link libs
+    // Content hash: generated C + CC + c_std + profile + c_flags + out + links
     u64 h = fnv1a_init();
     h     = fnv1a_update(h, c_src.ptr, c_src.len);
     h     = fnv1a_cstr(h, cc);
+    h     = fnv1a_cstr(h, ";");
+    h     = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
+    h     = fnv1a_cstr(h, ";");
     h     = fnv1a_cstr(h, profile_name(plan->profile));
+    h     = fnv1a_cstr(h, ";");
     h     = fnv1a_cstr(h, out_path);
+    h     = fnv1a_cstr(h, ";");
+    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    {
+        h = fnv1a_update(
+            h,
+            plan->config_c_flags.items[i].ptr,
+            plan->config_c_flags.items[i].len
+        );
+        h = fnv1a_cstr(h, ";");
+    }
     if (link_libs != nullptr)
     {
         for (usize i = 0; i < link_libs->len; i++)
@@ -3029,13 +3415,27 @@ format_single_file(const char *path, const BuildPlan *plan, FmtStats *stats)
     arena_destroy(&file_arena);
 }
 
-static void
-format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
+static void format_path_recursive_depth(
+    const char      *path,
+    const BuildPlan *plan,
+    FmtStats        *stats,
+    int              depth
+)
 {
+    if (depth > MAX_WALK_DEPTH)
+    {
+        return;
+    }
+
     struct stat st = {};
-    if (stat(path, &st) != 0)
+    if (lstat(path, &st) != 0)
     {
         diag_fatal(DIAG_BUILD, "cannot access '%s': %s", path, strerror(errno));
+    }
+
+    if (S_ISLNK(st.st_mode))
+    {
+        return;
     }
 
     if (S_ISREG(st.st_mode))
@@ -3069,17 +3469,20 @@ format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
         }
 
         char child[PATH_MAX] = {};
-        (void)snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        if (!path_fmt_checked(child, sizeof(child), "%s/%s", path, ent->d_name))
+        {
+            continue;
+        }
 
         struct stat cst = {};
-        if (stat(child, &cst) != 0)
+        if (lstat(child, &cst) != 0 || S_ISLNK(cst.st_mode))
         {
             continue;
         }
 
         if (S_ISDIR(cst.st_mode))
         {
-            format_path_recursive(child, plan, stats);
+            format_path_recursive_depth(child, plan, stats, depth + 1);
         }
         else if (S_ISREG(cst.st_mode) && has_tnc_ext(ent->d_name))
         {
@@ -3088,6 +3491,12 @@ format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
     }
 
     (void)closedir(dir);
+}
+
+static void
+format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
+{
+    format_path_recursive_depth(path, plan, stats, 0);
 }
 
 static int run_fmt_command(const BuildPlan *plan)
@@ -3158,8 +3567,18 @@ static int run_fmt_command(const BuildPlan *plan)
 
 static bool is_global_tinoc_home(const char *path)
 {
-    if (dir_exists(".tinoc/std") || file_exists(".tinoc/bin/tinoc") ||
-        file_exists(".tinoc/bin/tinoc.exe"))
+    if (path == nullptr || path[0] == '\0')
+    {
+        return false;
+    }
+
+    char probe[PATH_MAX] = {};
+    if ((path_fmt_checked(probe, sizeof(probe), "%s/std", path) &&
+         dir_exists(probe)) ||
+        (path_fmt_checked(probe, sizeof(probe), "%s/bin/tinoc", path) &&
+         file_exists(probe)) ||
+        (path_fmt_checked(probe, sizeof(probe), "%s/bin/tinoc.exe", path) &&
+         file_exists(probe)))
     {
         return true;
     }
@@ -3175,7 +3594,10 @@ static bool is_global_tinoc_home(const char *path)
     }
 
     char home_tinoc[PATH_MAX] = {};
-    (void)snprintf(home_tinoc, sizeof(home_tinoc), "%s/.tinoc", home);
+    if (!path_fmt_checked(home_tinoc, sizeof(home_tinoc), "%s/.tinoc", home))
+    {
+        return false;
+    }
 
     char *real_target = realpath(path, nullptr);
     char *real_home   = realpath(home_tinoc, nullptr);
@@ -3248,9 +3670,8 @@ static int run_single_test_file(
         (*out_suites_run)++;
     }
 
-    const char *cc = resolve_cc(plan);
-
 #ifdef TINOC_HAS_LIBTCC
+    const char *cc = resolve_cc(plan);
     if (is_builtin_cc(cc) && !plan->keep_c)
     {
         char *jit_argv[4] = {};
@@ -3310,12 +3731,12 @@ static int run_single_test_file(
 
     int  exit_code = 0;
     bool ran       = run_process(run_argv, &exit_code);
-    arena_destroy(&arena);
-
     if (!ran)
     {
         diag_fatal(DIAG_BUILD, "failed to execute test runner '%s'", bin_path);
     }
+
+    arena_destroy(&arena);
     return exit_code;
 }
 
@@ -3324,9 +3745,18 @@ static int cmp_cstr_ptr(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-static void
-collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
+static void collect_test_files_recursive_depth(
+    Arena      *arena,
+    const char *dir_path,
+    StrVec     *out,
+    int         depth
+)
 {
+    if (depth > MAX_WALK_DEPTH)
+    {
+        return;
+    }
+
     DIR *dir = opendir(dir_path);
     if (dir == nullptr)
     {
@@ -3346,16 +3776,25 @@ collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
             continue;
         }
         char child[PATH_MAX] = {};
-        (void)snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+        if (!path_fmt_checked(
+                child,
+                sizeof(child),
+                "%s/%s",
+                dir_path,
+                ent->d_name
+            ))
+        {
+            continue;
+        }
 
         struct stat st = {};
-        if (stat(child, &st) != 0)
+        if (lstat(child, &st) != 0 || S_ISLNK(st.st_mode))
         {
             continue;
         }
         if (S_ISDIR(st.st_mode))
         {
-            collect_test_files_recursive(arena, child, out);
+            collect_test_files_recursive_depth(arena, child, out, depth + 1);
         }
         else if (S_ISREG(st.st_mode) && has_tnc_ext(ent->d_name))
         {
@@ -3363,6 +3802,12 @@ collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
         }
     }
     (void)closedir(dir);
+}
+
+static void
+collect_test_files_recursive(Arena *arena, const char *dir_path, StrVec *out)
+{
+    collect_test_files_recursive_depth(arena, dir_path, out, 0);
 }
 
 static int run_test_command(const BuildPlan *plan)
@@ -3496,7 +3941,16 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
     plan->project_config_path = arena_push_cstr(cfg_arena, cfg.config_path);
     plan->project_name        = arena_push_cstr(cfg_arena, cfg.name);
     plan->config_deps         = cfg.deps;
-    plan->project_entry   = join_root_rel(cfg_arena, cfg.root_dir, cfg.entry);
+    plan->project_entry = join_root_rel(cfg_arena, cfg.root_dir, cfg.entry);
+    if (cfg.out_dir.len > 0 && !is_safe_relative_subpath(cfg.out_dir))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "invalid build.out_dir '" STR_FMT
+            "' in tinoc.tncc (must be a relative path without '..')",
+            STR_ARG(cfg.out_dir)
+        );
+    }
     plan->project_out_dir = join_root_rel(cfg_arena, cfg.root_dir, cfg.out_dir);
     plan->project_test_dir =
         join_root_rel(cfg_arena, cfg.root_dir, cfg.test_dir);
@@ -3555,8 +4009,26 @@ static int scaffold_project(
     bool        quiet
 )
 {
+    if (!is_valid_project_name(proj_name))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "invalid project name '%s' (allowed: [A-Za-z0-9_.-]+, excluding '.' "
+            "and '..')",
+            proj_name != nullptr ? proj_name : ""
+        );
+    }
+
     char cfg_path[PATH_MAX] = {};
-    (void)snprintf(cfg_path, sizeof(cfg_path), "%s/tinoc.tncc", dir_path);
+    if (!path_fmt_checked(
+            cfg_path,
+            sizeof(cfg_path),
+            "%s/tinoc.tncc",
+            dir_path
+        ))
+    {
+        diag_fatal(DIAG_BUILD, "project path too long: '%s'", dir_path);
+    }
     if (!force && file_exists(cfg_path))
     {
         Diag d = {
@@ -3572,8 +4044,12 @@ static int scaffold_project(
         diag_fatal(DIAG_BUILD, "failed to create directory '%s'", dir_path);
     }
 
-    Arena      arena = arena_create(kb(64));
-    StrBuilder cfg   = sb_init(&arena);
+    Arena      arena       = arena_create(kb(64));
+    StrBuilder esc_name_sb = sb_init(&arena);
+    sb_append_escaped_str(&esc_name_sb, str_from_cstr(proj_name));
+    const char *esc_proj_name = sb_to_cstr(&esc_name_sb, &arena);
+
+    StrBuilder cfg = sb_init(&arena);
     sb_append_fmt(
         &cfg,
         "{\n"
@@ -3611,7 +4087,7 @@ static int scaffold_project(
         "    // Local or git dependencies (Phase 2: `tinoc pkg`)\n"
         "    deps: {},\n"
         "}\n",
-        proj_name,
+        esc_proj_name,
         is_lib ? "lib" : "bin",
         is_lib ? "src/mod.tnc" : "src/main.tnc"
     );
@@ -3619,7 +4095,11 @@ static int scaffold_project(
     write_file_bytes(cfg_path, cfg_s.ptr, cfg_s.len);
 
     char gi_path[PATH_MAX] = {};
-    (void)snprintf(gi_path, sizeof(gi_path), "%s/.gitignore", dir_path);
+    if (!path_fmt_checked(gi_path, sizeof(gi_path), "%s/.gitignore", dir_path))
+    {
+        arena_destroy(&arena);
+        diag_fatal(DIAG_BUILD, "project path too long: '%s'", dir_path);
+    }
     if (force || !file_exists(gi_path))
     {
         const char *gi =
@@ -3634,13 +4114,17 @@ static int scaffold_project(
     }
 
     char src_path[PATH_MAX] = {};
-    (void)snprintf(
-        src_path,
-        sizeof(src_path),
-        "%s/%s",
-        dir_path,
-        is_lib ? "src/mod.tnc" : "src/main.tnc"
-    );
+    if (!path_fmt_checked(
+            src_path,
+            sizeof(src_path),
+            "%s/%s",
+            dir_path,
+            is_lib ? "src/mod.tnc" : "src/main.tnc"
+        ))
+    {
+        arena_destroy(&arena);
+        diag_fatal(DIAG_BUILD, "project path too long: '%s'", dir_path);
+    }
     if (force || !file_exists(src_path))
     {
         StrBuilder src = sb_init(&arena);
@@ -3751,12 +4235,13 @@ static int scaffold_project(
                 "    mut res: Vec2 = vec2_add(a, b);\n"
                 "    vec2_scale(&mut res, 2);\n"
                 "\n"
-                "    printf(\"Hello from %s! res = (%%d, %%d)\\n\", res.x, "
-                "res.y);\n"
+                "    let app_name: c_str = \"%s\";\n"
+                "    printf(\"Hello from %%s! res = (%%d, %%d)\\n\", "
+                "app_name, res.x, res.y);\n"
                 "    return 0;\n"
                 "}\n",
                 proj_name,
-                proj_name
+                esc_proj_name
             );
         }
         Str src_s = sb_as_str(&src);
@@ -3823,13 +4308,30 @@ static int run_init_or_new_command(const BuildPlan *plan)
             };
             diag_emit(&d);
         }
-        const char *slash = strrchr(plan->input_path, '/');
+        char  dir_buf[PATH_MAX] = {};
+        usize in_len            = strlen(plan->input_path);
+        while (in_len > 1 && plan->input_path[in_len - 1] == '/')
+        {
+            in_len--;
+        }
+        if (in_len >= sizeof(dir_buf))
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "project path too long: '%s'",
+                plan->input_path
+            );
+        }
+        memcpy(dir_buf, plan->input_path, in_len);
+        dir_buf[in_len] = '\0';
+
+        const char *slash = strrchr(dir_buf, '/');
         const char *name =
             plan->init_name != nullptr
                 ? plan->init_name
-                : (slash != nullptr ? slash + 1 : plan->input_path);
+                : (slash != nullptr ? slash + 1 : dir_buf);
         return scaffold_project(
-            plan->input_path,
+            dir_buf,
             name,
             plan->init_lib,
             plan->init_force,
@@ -3882,21 +4384,35 @@ run_process_capture(char *const argv[], char *out, usize out_cap, int *out_code)
     if (pid == 0)
     {
         (void)close(pipefd[0]);
-        (void)dup2(pipefd[1], STDOUT_FILENO);
-        (void)close(pipefd[1]);
+        if (pipefd[1] != STDOUT_FILENO)
+        {
+            (void)dup2(pipefd[1], STDOUT_FILENO);
+            (void)close(pipefd[1]);
+        }
         (void)execvp(argv[0], argv);
         _exit(127);
     }
 
     (void)close(pipefd[1]);
-    usize total = 0;
+    usize total    = 0;
+    bool  read_eof = false;
     if (out != nullptr && out_cap > 0)
     {
         while (total + 1 < out_cap)
         {
             ssize_t n = read(pipefd[0], out + total, out_cap - 1 - total);
-            if (n <= 0)
+            if (n < 0)
             {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                read_eof = true;
+                break;
+            }
+            if (n == 0)
+            {
+                read_eof = true;
                 break;
             }
             total += (usize)n;
@@ -3906,6 +4422,27 @@ run_process_capture(char *const argv[], char *out, usize out_cap, int *out_code)
                              out[total - 1] == ' ' || out[total - 1] == '\t'))
         {
             out[--total] = '\0';
+        }
+    }
+
+    if (!read_eof)
+    {
+        char drain[256] = {};
+        for (;;)
+        {
+            ssize_t n = read(pipefd[0], drain, sizeof(drain));
+            if (n < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+            if (n == 0)
+            {
+                break;
+            }
         }
     }
     (void)close(pipefd[0]);
@@ -4148,16 +4685,16 @@ write_updated_deps_tncc(Arena *arena, const char *cfg_path, const TnccDep *deps)
             }
             else
             {
-                sb_append_fmt(
-                    &body,
-                    "        \"" STR_FMT "\": { ",
-                    STR_ARG(d->name)
-                );
+                sb_append_cstr(&body, "        \"");
+                sb_append_escaped_str(&body, d->name);
+                sb_append_cstr(&body, "\": { ");
             }
             bool first = true;
             if (d->path.len > 0)
             {
-                sb_append_fmt(&body, "path: \"" STR_FMT "\"", STR_ARG(d->path));
+                sb_append_cstr(&body, "path: \"");
+                sb_append_escaped_str(&body, d->path);
+                sb_append_char(&body, '"');
                 first = false;
             }
             if (d->workspace)
@@ -4167,42 +4704,30 @@ write_updated_deps_tncc(Arena *arena, const char *cfg_path, const TnccDep *deps)
             }
             if (d->git.len > 0)
             {
-                sb_append_fmt(
-                    &body,
-                    "%sgit: \"" STR_FMT "\"",
-                    first ? "" : ", ",
-                    STR_ARG(d->git)
-                );
+                sb_append_fmt(&body, "%sgit: \"", first ? "" : ", ");
+                sb_append_escaped_str(&body, d->git);
+                sb_append_char(&body, '"');
                 first = false;
             }
             if (d->tag.len > 0)
             {
-                sb_append_fmt(
-                    &body,
-                    "%stag: \"" STR_FMT "\"",
-                    first ? "" : ", ",
-                    STR_ARG(d->tag)
-                );
+                sb_append_fmt(&body, "%stag: \"", first ? "" : ", ");
+                sb_append_escaped_str(&body, d->tag);
+                sb_append_char(&body, '"');
                 first = false;
             }
             if (d->branch.len > 0)
             {
-                sb_append_fmt(
-                    &body,
-                    "%sbranch: \"" STR_FMT "\"",
-                    first ? "" : ", ",
-                    STR_ARG(d->branch)
-                );
+                sb_append_fmt(&body, "%sbranch: \"", first ? "" : ", ");
+                sb_append_escaped_str(&body, d->branch);
+                sb_append_char(&body, '"');
                 first = false;
             }
             if (d->rev.len > 0)
             {
-                sb_append_fmt(
-                    &body,
-                    "%srev: \"" STR_FMT "\"",
-                    first ? "" : ", ",
-                    STR_ARG(d->rev)
-                );
+                sb_append_fmt(&body, "%srev: \"", first ? "" : ", ");
+                sb_append_escaped_str(&body, d->rev);
+                sb_append_char(&body, '"');
             }
             sb_append_cstr(&body, " },\n");
         }
@@ -4313,38 +4838,28 @@ save_lockfile(Arena *arena, const char *lock_path, const TnccLockEntry *pkgs)
         }
         else
         {
-            sb_append_fmt(
-                &sb,
-                "        \"" STR_FMT "\": {\n",
-                STR_ARG(p->name)
-            );
+            sb_append_cstr(&sb, "        \"");
+            sb_append_escaped_str(&sb, p->name);
+            sb_append_cstr(&sb, "\": {\n");
         }
-        sb_append_fmt(
-            &sb,
-            "            git: \"" STR_FMT "\",\n",
-            STR_ARG(p->git)
-        );
+        sb_append_cstr(&sb, "            git: \"");
+        sb_append_escaped_str(&sb, p->git);
+        sb_append_cstr(&sb, "\",\n");
         if (p->tag.len > 0)
         {
-            sb_append_fmt(
-                &sb,
-                "            tag: \"" STR_FMT "\",\n",
-                STR_ARG(p->tag)
-            );
+            sb_append_cstr(&sb, "            tag: \"");
+            sb_append_escaped_str(&sb, p->tag);
+            sb_append_cstr(&sb, "\",\n");
         }
         if (p->branch.len > 0)
         {
-            sb_append_fmt(
-                &sb,
-                "            branch: \"" STR_FMT "\",\n",
-                STR_ARG(p->branch)
-            );
+            sb_append_cstr(&sb, "            branch: \"");
+            sb_append_escaped_str(&sb, p->branch);
+            sb_append_cstr(&sb, "\",\n");
         }
-        sb_append_fmt(
-            &sb,
-            "            rev: \"" STR_FMT "\",\n",
-            STR_ARG(p->rev)
-        );
+        sb_append_cstr(&sb, "            rev: \"");
+        sb_append_escaped_str(&sb, p->rev);
+        sb_append_cstr(&sb, "\",\n");
         sb_append_cstr(&sb, "        },\n");
     }
 
@@ -4379,26 +4894,56 @@ static Str git_fetch_dep(
     bool           quiet
 )
 {
+    require_valid_dep_name(dep->name);
+
     const char *root = config_root != nullptr ? config_root : ".";
 
     char pkgs_dir[PATH_MAX] = {};
-    (void)snprintf(pkgs_dir, sizeof(pkgs_dir), "%s/.tinoc/pkgs", root);
+    if (!path_fmt_checked(pkgs_dir, sizeof(pkgs_dir), "%s/.tinoc/pkgs", root))
+    {
+        diag_fatal(DIAG_BUILD, "packages directory path too long");
+    }
     (void)mkdir_p(pkgs_dir);
 
     char pkg_dir[PATH_MAX] = {};
-    (void)snprintf(
-        pkg_dir,
-        sizeof(pkg_dir),
-        "%s/" STR_FMT,
-        pkgs_dir,
-        STR_ARG(dep->name)
-    );
+    if (!path_fmt_checked(
+            pkg_dir,
+            sizeof(pkg_dir),
+            "%s/" STR_FMT,
+            pkgs_dir,
+            STR_ARG(dep->name)
+        ))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "package path too long for dependency '" STR_FMT "'",
+            STR_ARG(dep->name)
+        );
+    }
 
     char git_meta[PATH_MAX] = {};
-    (void)snprintf(git_meta, sizeof(git_meta), "%s/.git", pkg_dir);
+    if (!path_fmt_checked(git_meta, sizeof(git_meta), "%s/.git", pkg_dir))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "git metadata path too long for dependency '" STR_FMT "'",
+            STR_ARG(dep->name)
+        );
+    }
 
     const char *git_url = arena_push_cstr(arena, dep->git);
-    bool        cloned  = false;
+    if (git_url[0] == '\0' || git_url[0] == '-' ||
+        has_ext_protocol_prefix(git_url))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "unsafe git URL '%s' for dependency '" STR_FMT "'",
+            git_url,
+            STR_ARG(dep->name)
+        );
+    }
+
+    bool cloned = false;
 
     if (!dir_exists(git_meta))
     {
@@ -4426,8 +4971,11 @@ static Str git_fetch_dep(
 
         char *clone_argv[] = {
             arena_strdup_mut(arena, "git"),
+            arena_strdup_mut(arena, "-c"),
+            arena_strdup_mut(arena, "protocol.ext.allow=never"),
             arena_strdup_mut(arena, "clone"),
             arena_strdup_mut(arena, "--quiet"),
+            arena_strdup_mut(arena, "--"),
             arena_strdup_mut(arena, git_url),
             arena_strdup_mut(arena, pkg_dir),
             nullptr,
@@ -4458,6 +5006,8 @@ static Str git_fetch_dep(
     {
         char *fetch_argv[] = {
             arena_strdup_mut(arena, "git"),
+            arena_strdup_mut(arena, "-c"),
+            arena_strdup_mut(arena, "protocol.ext.allow=never"),
             arena_strdup_mut(arena, "-C"),
             arena_strdup_mut(arena, pkg_dir),
             arena_strdup_mut(arena, "fetch"),
@@ -4493,6 +5043,15 @@ static Str git_fetch_dep(
     }
     else if (dep->branch.len > 0)
     {
+        if (dep->branch.ptr[0] == '-')
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "invalid git branch '" STR_FMT "' for dependency '" STR_FMT "'",
+                STR_ARG(dep->branch),
+                STR_ARG(dep->name)
+            );
+        }
         StrBuilder br = sb_init(arena);
         sb_append_fmt(&br, "origin/" STR_FMT, STR_ARG(dep->branch));
         target_ref = sb_to_cstr(&br, arena);
@@ -4504,6 +5063,15 @@ static Str git_fetch_dep(
 
     if (target_ref != nullptr)
     {
+        if (target_ref[0] == '-')
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "invalid git ref '%s' for dependency '" STR_FMT "'",
+                target_ref,
+                STR_ARG(dep->name)
+            );
+        }
         char *co_argv[] = {
             arena_strdup_mut(arena, "git"),
             arena_strdup_mut(arena, "-C"),
@@ -4571,9 +5139,17 @@ static void sync_all_git_deps(
     bool           quiet
 )
 {
-    const char *root = config_root != nullptr ? config_root : ".";
+    if (only_pkg != nullptr && only_pkg[0] != '\0')
+    {
+        require_valid_dep_name(str_from_cstr(only_pkg));
+    }
+
+    const char *root                = config_root != nullptr ? config_root : ".";
     char        lock_path[PATH_MAX] = {};
-    (void)snprintf(lock_path, sizeof(lock_path), "%s/tinoc.lock", root);
+    if (!path_fmt_checked(lock_path, sizeof(lock_path), "%s/tinoc.lock", root))
+    {
+        diag_fatal(DIAG_BUILD, "lockfile path too long");
+    }
 
     TnccLockEntry *existing     = tncc_load_lockfile(arena, lock_path);
     TnccLockEntry  new_head     = {};
@@ -4587,6 +5163,7 @@ static void sync_all_git_deps(
         {
             continue;
         }
+        require_valid_dep_name(d->name);
         has_any_git = true;
 
         const TnccLockEntry *prev = nullptr;
@@ -4606,13 +5183,20 @@ static void sync_all_git_deps(
         Str locked_rev = lock_matches_dep(prev, d) ? prev->rev : STR_EMPTY;
 
         char git_meta[PATH_MAX] = {};
-        (void)snprintf(
-            git_meta,
-            sizeof(git_meta),
-            "%s/.tinoc/pkgs/" STR_FMT "/.git",
-            root,
-            STR_ARG(d->name)
-        );
+        if (!path_fmt_checked(
+                git_meta,
+                sizeof(git_meta),
+                "%s/.tinoc/pkgs/" STR_FMT "/.git",
+                root,
+                STR_ARG(d->name)
+            ))
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "package path too long for dependency '" STR_FMT "'",
+                STR_ARG(d->name)
+            );
+        }
 
         Str resolved_rev = locked_rev;
         if (do_update || !dir_exists(git_meta) || locked_rev.len == 0)
@@ -4710,12 +5294,16 @@ static int run_pkg_command(const BuildPlan *plan)
     if (plan->pkg_subcmd == PKG_CMD_LIST)
     {
         char lock_path[PATH_MAX] = {};
-        (void)snprintf(
-            lock_path,
-            sizeof(lock_path),
-            "%s/tinoc.lock",
-            plan->project_root != nullptr ? plan->project_root : "."
-        );
+        if (!path_fmt_checked(
+                lock_path,
+                sizeof(lock_path),
+                "%s/tinoc.lock",
+                plan->project_root != nullptr ? plan->project_root : "."
+            ))
+        {
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "lockfile path too long");
+        }
         const TnccLockEntry *locked = tncc_load_lockfile(&arena, lock_path);
 
         (void)fprintf(
@@ -4808,6 +5396,25 @@ static int run_pkg_command(const BuildPlan *plan)
     if (plan->pkg_subcmd == PKG_CMD_UPDATE || plan->pkg_subcmd == PKG_CMD_SYNC)
     {
         bool is_update = (plan->pkg_subcmd == PKG_CMD_UPDATE);
+        if (plan->offline)
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "cannot run 'tinoc pkg %s' while '--offline' is set",
+                is_update ? "update" : "sync"
+            );
+        }
+        if (plan->pkg_name != nullptr && plan->pkg_name[0] != '\0' &&
+            !is_valid_dep_name(str_from_cstr(plan->pkg_name)))
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "invalid dependency name '%s' (allowed: [A-Za-z0-9_-]+)",
+                plan->pkg_name
+            );
+        }
         sync_all_git_deps(
             &arena,
             plan->project_root,
@@ -4861,6 +5468,23 @@ static int run_pkg_command(const BuildPlan *plan)
                          : "usage: tinoc pkg remove <name>",
         };
         diag_emit(&d);
+    }
+
+    if (!is_valid_dep_name(target_name))
+    {
+        char bad_name[128] = {};
+        (void)snprintf(
+            bad_name,
+            sizeof(bad_name),
+            STR_FMT,
+            STR_ARG(target_name)
+        );
+        arena_destroy(&arena);
+        diag_fatal(
+            DIAG_BUILD,
+            "invalid dependency name '%s' (allowed: [A-Za-z0-9_-]+)",
+            bad_name
+        );
     }
 
     if (plan->pkg_subcmd == PKG_CMD_ADD)
@@ -4918,7 +5542,7 @@ static int run_pkg_command(const BuildPlan *plan)
         }
 
         write_updated_deps_tncc(&arena, plan->project_config_path, head.next);
-        if (plan->pkg_git != nullptr)
+        if (plan->pkg_git != nullptr && !plan->offline)
         {
             const char *name_z = arena_push_cstr(&arena, target_name);
             sync_all_git_deps(
@@ -4996,25 +5620,32 @@ static int run_pkg_command(const BuildPlan *plan)
     if (plan->project_root != nullptr)
     {
         char pkg_dir[PATH_MAX] = {};
-        (void)snprintf(
-            pkg_dir,
-            sizeof(pkg_dir),
-            "%s/.tinoc/pkgs/" STR_FMT,
-            plan->project_root,
-            STR_ARG(target_name)
-        );
+        if (!path_fmt_checked(
+                pkg_dir,
+                sizeof(pkg_dir),
+                "%s/.tinoc/pkgs/" STR_FMT,
+                plan->project_root,
+                STR_ARG(target_name)
+            ))
+        {
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "package path too long");
+        }
         if (dir_exists(pkg_dir))
         {
             (void)remove_tree(pkg_dir);
         }
-        sync_all_git_deps(
-            &arena,
-            plan->project_root,
-            head.next,
-            false,
-            nullptr,
-            true
-        );
+        if (!plan->offline)
+        {
+            sync_all_git_deps(
+                &arena,
+                plan->project_root,
+                head.next,
+                false,
+                nullptr,
+                true
+            );
+        }
     }
 
     if (!plan->quiet)
@@ -5069,32 +5700,109 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_CLEAN)
     {
-        double      t0          = now_ms();
-        bool        is_home_dir = is_global_tinoc_home(".tinoc");
+        double t0 = now_ms();
+
+        char        tinoc_dir_buf[PATH_MAX] = {};
+        const char *tinoc_dir               = ".tinoc";
+        if (plan.has_config && plan.project_root != nullptr)
+        {
+            if (!path_fmt_checked(
+                    tinoc_dir_buf,
+                    sizeof(tinoc_dir_buf),
+                    "%s/.tinoc",
+                    plan.project_root
+                ))
+            {
+                arena_destroy(&cfg_arena);
+                diag_fatal(DIAG_BUILD, "cache directory path too long");
+            }
+            tinoc_dir = tinoc_dir_buf;
+        }
+
+        char tinoc_gen[PATH_MAX]   = {};
+        char tinoc_cache[PATH_MAX] = {};
+        if (!path_fmt_checked(
+                tinoc_gen,
+                sizeof(tinoc_gen),
+                "%s/gen",
+                tinoc_dir
+            ) ||
+            !path_fmt_checked(
+                tinoc_cache,
+                sizeof(tinoc_cache),
+                "%s/cache",
+                tinoc_dir
+            ))
+        {
+            arena_destroy(&cfg_arena);
+            diag_fatal(DIAG_BUILD, "cache directory path too long");
+        }
+
+        bool        is_home_dir = is_global_tinoc_home(tinoc_dir);
         bool        ok          = true;
         const char *label       = ".tinoc/";
 
         if (plan.has_config && plan.project_out_dir != nullptr)
         {
-            ok    = remove_tree(plan.project_out_dir);
+            struct stat out_st = {};
+            if (lstat(plan.project_out_dir, &out_st) == 0)
+            {
+                if (S_ISLNK(out_st.st_mode) ||
+                    !is_strict_subdir_of(plan.project_out_dir, plan.project_root))
+                {
+                    const char *bad_out = plan.project_out_dir;
+                    const char *root    = plan.project_root;
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "refusing to clean '%s': not a subdirectory of project "
+                        "root '%s'",
+                        bad_out,
+                        root
+                    );
+                }
+                ok = remove_tree(plan.project_out_dir);
+            }
+            else if (errno != ENOENT)
+            {
+                ok = false;
+            }
             label = plan.project_out_dir;
             if (plan.test_all)
             {
-                ok    = ok && (is_home_dir ? (remove_tree(".tinoc/gen") &&
-                                           remove_tree(".tinoc/cache"))
-                                           : remove_tree(".tinoc"));
+                struct stat td_st = {};
+                if (lstat(tinoc_dir, &td_st) == 0)
+                {
+                    if (S_ISLNK(td_st.st_mode) ||
+                        !is_strict_subdir_of(tinoc_dir, plan.project_root))
+                    {
+                        diag_fatal(
+                            DIAG_BUILD,
+                            "refusing to clean '%s': not a subdirectory of "
+                            "project root '%s'",
+                            tinoc_dir,
+                            plan.project_root
+                        );
+                    }
+                    ok = ok && (is_home_dir ? (remove_tree(tinoc_gen) &&
+                                               remove_tree(tinoc_cache))
+                                            : remove_tree(tinoc_dir));
+                }
+                else if (errno != ENOENT)
+                {
+                    ok = false;
+                }
                 label = "tinoc-out/ + .tinoc/";
             }
         }
         else if (is_home_dir)
         {
             // Preserve toolchain install (~/.tinoc/bin and ~/.tinoc/std)
-            ok    = remove_tree(".tinoc/gen") && remove_tree(".tinoc/cache");
+            ok    = remove_tree(tinoc_gen) && remove_tree(tinoc_cache);
             label = ".tinoc/{gen,cache}";
         }
         else
         {
-            ok = remove_tree(".tinoc");
+            ok = remove_tree(tinoc_dir);
         }
 
         double  ms = now_ms() - t0;
@@ -5294,13 +6002,12 @@ int tinoc_cli_main(int argc, char **argv)
 
     int  exit_code = 0;
     bool ran       = run_process(run_argv, &exit_code);
-    arena_destroy(&arena);
-    arena_destroy(&cfg_arena);
-
     if (!ran)
     {
         diag_fatal(DIAG_BUILD, "failed to execute '%s'", bin_path);
     }
 
+    arena_destroy(&arena);
+    arena_destroy(&cfg_arena);
     return exit_code;
 }

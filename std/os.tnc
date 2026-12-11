@@ -47,6 +47,12 @@ extern <unistd.h> {
 }
 
 #link "c"
+extern <errno.h> {
+    mut errno: c_int;
+    const EINTR: c_int;
+}
+
+#link "c"
 extern <sys/wait.h> {
     proc waitpid(pid: c_int, status: *mut c_int, options: c_int): c_int;
 }
@@ -175,9 +181,15 @@ pub proc run_process(argv: [*]c_str): OsErr!i32 {
     }
 
     mut status: c_int = 0;
-    let w: c_int = waitpid(pid, &raw mut status, 0);
-    if w < 0 {
-        return .WaitFailed;
+    loop {
+        let w: c_int = waitpid(pid, &raw mut status, 0);
+        if w < 0 {
+            if errno == EINTR {
+                continue;
+            }
+            return .WaitFailed;
+        }
+        break;
     }
 
     let sig: i32 = status & 127;
@@ -254,5 +266,11 @@ pub proc sleep_ms(ms: u64): void {
         .tv_sec = @cast(c_long, ms / 1000),
         .tv_nsec = @cast(c_long, (ms % 1000) * 1000000),
     };
-    nanosleep(&raw req, nullptr);
+    mut rem: timespec = .{};
+    while nanosleep(&raw req, &raw mut rem) != 0 {
+        if errno != EINTR {
+            break;
+        }
+        req = rem;
+    }
 }

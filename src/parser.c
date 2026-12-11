@@ -4,7 +4,35 @@
 #include "str.h"
 #endif
 
+enum
+{
+    MAX_PARSE_DEPTH = 512,
+};
+
 static bool g_no_struct_lit = false;
+static u32  g_parse_depth   = 0;
+
+static void parse_depth_enter(const Token *tok)
+{
+    if (g_parse_depth >= MAX_PARSE_DEPTH)
+    {
+        diag_error(
+            DIAG_PARSE,
+            tok_span(tok),
+            "maximum nesting depth (%u) exceeded",
+            (unsigned int)MAX_PARSE_DEPTH
+        );
+    }
+    g_parse_depth++;
+}
+
+static void parse_depth_leave(void)
+{
+    if (g_parse_depth > 0)
+    {
+        g_parse_depth--;
+    }
+}
 
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok);
 static Node *stmt(Arena *arena, Token **rest, Token *tok);
@@ -350,6 +378,7 @@ static Node *parse_where_clauses(Arena *arena, Token **rest, Token *tok)
 
 static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
 {
+    parse_depth_enter(tok);
     TypeExpr *lhs = parse_type_atom(arena, &tok, tok);
     if (equal(tok, "!"))
     {
@@ -361,9 +390,11 @@ static TypeExpr *parse_type_expr(Arena *arena, Token **rest, Token *tok)
         te->inner    = ok;
         te->span     = span_join(lhs->span, ok->span);
         *rest        = tok;
+        parse_depth_leave();
         return te;
     }
     *rest = tok;
+    parse_depth_leave();
     return lhs;
 }
 
@@ -950,11 +981,12 @@ static Token *sync_top_level(Token *tok)
 // compound_stmt = "{" stmt* "}"
 static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 {
+    parse_depth_enter(tok);
     Span open_sp = tok_span(tok);
     tok          = expect_punct(tok, "{");
 
-    Node  head = {};
-    Node *cur  = &head;
+    Node           head = {};
+    Node *volatile cur  = &head;
 
     while (!equal(tok, "}"))
     {
@@ -966,9 +998,11 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
                 "expected '}' before end of file"
             );
         }
-        Token *volatile saved_tok = tok;
-        jmp_buf renv;
-        bool    pushed = diag_recover_push(&renv);
+        Token *volatile saved_tok           = tok;
+        bool volatile   saved_no_struct_lit = g_no_struct_lit;
+        u32 volatile    saved_depth         = g_parse_depth;
+        jmp_buf         renv;
+        bool            pushed = diag_recover_push(&renv);
         if (!pushed || setjmp(renv) == 0)
         {
             Node *s = stmt(arena, &tok, tok);
@@ -980,7 +1014,9 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
         }
         else
         {
-            tok = sync_stmt(saved_tok);
+            g_no_struct_lit = saved_no_struct_lit;
+            g_parse_depth   = saved_depth;
+            tok             = sync_stmt(saved_tok);
         }
     }
 
@@ -988,6 +1024,7 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     node->body = head.next;
     node->span = span_join(open_sp, tok_span(tok));
     *rest      = tok->next;
+    parse_depth_leave();
     return node;
 }
 
@@ -1285,7 +1322,7 @@ static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
 //      | ("let" | "mut" | "const") ident (":" ident)? "=" expr ";"
 //      | expr assign_op expr ";"
 //      | expr ";"
-static Node *stmt(Arena *arena, Token **rest, Token *tok)
+static Node *stmt_inner(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "{"))
     {
@@ -1466,6 +1503,14 @@ static Node *stmt(Arena *arena, Token **rest, Token *tok)
     return node;
 }
 
+static Node *stmt(Arena *arena, Token **rest, Token *tok)
+{
+    parse_depth_enter(tok);
+    Node *node = stmt_inner(arena, rest, tok);
+    parse_depth_leave();
+    return node;
+}
+
 // expr = log_or
 static Node *catch_expr(Arena *arena, Token **rest, Token *tok)
 {
@@ -1509,7 +1554,10 @@ static Node *catch_expr(Arena *arena, Token **rest, Token *tok)
 
 static Node *expr(Arena *arena, Token **rest, Token *tok)
 {
-    return catch_expr(arena, rest, tok);
+    parse_depth_enter(tok);
+    Node *node = catch_expr(arena, rest, tok);
+    parse_depth_leave();
+    return node;
 }
 
 // log_or = log_and ("or" log_and)*
@@ -1824,7 +1872,7 @@ static Node *mul(Arena *arena, Token **rest, Token *tok)
 // unary = ("+" | "-" | "!" | "~") unary
 //       | "&" "raw"? "mut"? unary
 //       | postfix
-static Node *unary(Arena *arena, Token **rest, Token *tok)
+static Node *unary_inner(Arena *arena, Token **rest, Token *tok)
 {
     if (equal(tok, "try"))
     {
@@ -1899,6 +1947,14 @@ static Node *unary(Arena *arena, Token **rest, Token *tok)
     }
 
     return postfix(arena, rest, tok);
+}
+
+static Node *unary(Arena *arena, Token **rest, Token *tok)
+{
+    parse_depth_enter(tok);
+    Node *node = unary_inner(arena, rest, tok);
+    parse_depth_leave();
+    return node;
 }
 
 // postfix = primary (".*" | ".&" | "." ident | "(" (expr ("," expr)*)? ")")*
@@ -2730,6 +2786,14 @@ static StructDecl *struct_decl_ext(
 
     if (!is_union && equal(tok, ";"))
     {
+        if (gen_params != nullptr)
+        {
+            diag_error(
+                DIAG_PARSE,
+                gen_params->span,
+                "opaque struct declarations cannot have generic parameters"
+            );
+        }
         tok                  = tok->next;
         StructDecl *sd       = arena_push_array(arena, StructDecl, 1);
         sd->tags             = tags;
@@ -3111,30 +3175,31 @@ static Token *parse_import_stmt(
 Program parse(Arena *arena, Token *tok)
 {
     g_no_struct_lit = false;
+    g_parse_depth   = 0;
 
-    ExternHeader  ehhead = {};
-    ExternHeader *ehcur  = &ehhead;
+    ExternHeader           ehhead = {};
+    ExternHeader *volatile ehcur  = &ehhead;
 
-    ExternImport  eihead = {};
-    ExternImport *eicur  = &eihead;
+    ExternImport           eihead = {};
+    ExternImport *volatile eicur  = &eihead;
 
-    ImportDecl  ihead = {};
-    ImportDecl *icur  = &ihead;
+    ImportDecl           ihead = {};
+    ImportDecl *volatile icur  = &ihead;
 
-    TypeAliasDecl  ahead = {};
-    TypeAliasDecl *acur  = &ahead;
+    TypeAliasDecl           ahead = {};
+    TypeAliasDecl *volatile acur  = &ahead;
 
-    EnumDecl  ehead = {};
-    EnumDecl *ecur  = &ehead;
+    EnumDecl           ehead = {};
+    EnumDecl *volatile ecur  = &ehead;
 
-    StructDecl  shead = {};
-    StructDecl *scur  = &shead;
+    StructDecl           shead = {};
+    StructDecl *volatile scur  = &shead;
 
-    Node  ghead = {};
-    Node *gcur  = &ghead;
+    Node           ghead = {};
+    Node *volatile gcur  = &ghead;
 
-    Proc  phead = {};
-    Proc *pcur  = &phead;
+    Proc           phead = {};
+    Proc *volatile pcur  = &phead;
 
     while (tok->kind != TK_EOF)
     {
@@ -3144,6 +3209,7 @@ Program parse(Arena *arena, Token *tok)
         if (pushed && setjmp(renv) != 0)
         {
             g_no_struct_lit = false;
+            g_parse_depth   = 0;
             tok             = sync_top_level(item_start);
             continue;
         }
@@ -3447,7 +3513,9 @@ Program parse(Arena *arena, Token *tok)
                     "tags cannot be applied to 'import' declarations"
                 );
             }
-            tok = parse_import_stmt(arena, tok, vis, &icur);
+            ImportDecl *icur_tmp = icur;
+            tok                  = parse_import_stmt(arena, tok, vis, &icur_tmp);
+            icur                 = icur_tmp;
             if (pushed)
             {
                 diag_recover_pop();

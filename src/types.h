@@ -120,6 +120,10 @@ NODISCARD static inline bool is_power_of_two(usize x)
 
 NODISCARD static inline usize align_up(usize value, usize align)
 {
+    if (align == 0)
+    {
+        return value;
+    }
     return (value + (align - 1)) & ~(align - 1);
 }
 
@@ -141,9 +145,9 @@ NODISCARD static inline void *align_ptr_up(void *ptr, usize align)
 #define SWAP(a, b) \
     do \
     { \
-        typeof(a) _tmp = (a); \
-        (a)            = (b); \
-        (b)            = _tmp; \
+        typeof(a) tinoc_swap_tmp_ = (a); \
+        (a)                       = (b); \
+        (b)                       = tinoc_swap_tmp_; \
     } while (0)
 
 #define CONTAINER_OF(ptr, Type, member) \

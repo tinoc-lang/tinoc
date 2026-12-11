@@ -1,6 +1,9 @@
 #!/usr/bin/env sh
 set -eu
 
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+cd "$SCRIPT_DIR"
+
 MODE="full"
 STD_DIR="${TINOC_STD:-std}"
 STAGE0="./out/tinoc"
@@ -36,10 +39,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-if [ ! -x "$STAGE0" ]; then
-    echo "[bootstrap] building Stage 0 (C23)..."
-    ./build.sh
-fi
+echo "[bootstrap] building Stage 0 (C23)..."
+./build.sh
 
 echo "[bootstrap] Stage 0 -> Stage 1 ($STAGE1) [-std=$STD_DIR]..."
 "$STAGE0" build src_tnc/main.tnc "-std=$STD_DIR" -o "$STAGE1"

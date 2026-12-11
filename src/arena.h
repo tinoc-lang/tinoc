@@ -216,10 +216,10 @@ static inline void arena_reset(Arena *arena)
     if (arena->owning)
     {
         arena->cur = arena->first;
-        if (arena->cur != nullptr)
+        for (ArenaChunk *c = arena->first; c != nullptr; c = c->next)
         {
-            arena->cur->offset      = 0;
-            arena->cur->prev_offset = 0;
+            c->offset      = 0;
+            c->prev_offset = 0;
         }
     }
     else
@@ -263,10 +263,7 @@ arena_alloc_aligned_uninit(Arena *arena, usize size, usize align)
 
     if (size == 0)
     {
-        ArenaChunk *c = arena_active_chunk(arena);
-        return (c != nullptr && c->buf != nullptr)
-                   ? (void *)(c->buf + c->offset)
-                   : nullptr;
+        return nullptr;
     }
 
     ArenaChunk *c = arena_active_chunk(arena);
@@ -435,9 +432,19 @@ NODISCARD static inline Str arena_push_str(Arena *arena, Str s)
 
 NODISCARD static inline char *arena_push_cstr(Arena *arena, Str s)
 {
+    if (s.ptr == nullptr)
+    {
+        s.len = 0;
+    }
+    if (s.len == USIZE_MAX_VAL)
+    {
+        (void)fprintf(stderr, "Arena error: cstr length overflow\n");
+        abort();
+    }
+
     char *dst =
         (char *)arena_alloc_aligned_uninit(arena, s.len + 1, alignof(char));
-    if (s.len > 0 && s.ptr != nullptr)
+    if (s.len > 0)
     {
         memcpy(dst, s.ptr, s.len);
     }
@@ -515,14 +522,19 @@ static inline void arena_temp_end(ArenaTemp temp)
             temp.arena->cur         = temp.chunk;
             temp.chunk->offset      = temp.offset;
             temp.chunk->prev_offset = temp.prev_offset;
+            for (ArenaChunk *c = temp.chunk->next; c != nullptr; c = c->next)
+            {
+                c->offset      = 0;
+                c->prev_offset = 0;
+            }
         }
         else
         {
             temp.arena->cur = temp.arena->first;
-            if (temp.arena->cur != nullptr)
+            for (ArenaChunk *c = temp.arena->first; c != nullptr; c = c->next)
             {
-                temp.arena->cur->offset      = 0;
-                temp.arena->cur->prev_offset = 0;
+                c->offset      = 0;
+                c->prev_offset = 0;
             }
         }
     }

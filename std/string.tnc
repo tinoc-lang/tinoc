@@ -17,6 +17,12 @@ extern <stdlib.h> {
     proc c_strtod(nptr: c_str, endptr: *mut void): f64;
 }
 
+#link "c"
+extern <errno.h> {
+    mut errno: c_int;
+    const ERANGE: c_int;
+}
+
 // FNV-1a 64-bit hash constants.
 pub const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 pub const FNV_PRIME: u64 = 0x100000001b3;
@@ -413,6 +419,9 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     if s.len == 0 {
         return .Empty;
     }
+    if is_ascii_space(s[0]) {
+        return .InvalidDigit;
+    }
     if s.len >= 128 {
         return .Overflow;
     }
@@ -421,6 +430,7 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     buf[s.len] = '\0';
 
     mut end_ptr: *mut void = nullptr;
+    errno = 0;
     let val: f64 = c_strtod(@cast(c_str, buf.ptr), @cast(*mut void, &raw mut end_ptr));
     if end_ptr == nullptr {
         return .InvalidDigit;
@@ -429,6 +439,9 @@ pub proc parse_f64(s: str): ParseErr!f64 {
 
     if consumed != s.len {
         return .InvalidDigit;
+    }
+    if errno == ERANGE {
+        return .Overflow;
     }
     return val;
 }
@@ -477,11 +490,20 @@ pub proc sb_reserve(sb: &mut StrBuilder, min_cap: usize): void {
         return;
     }
 
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
     mut new_cap: usize = 64;
     if sb.&.cap != 0 {
-        new_cap = sb.&.cap * 2;
+        if sb.&.cap > max_usize / 2 {
+            new_cap = min_cap;
+        } else {
+            new_cap = sb.&.cap * 2;
+        }
     }
     while new_cap < min_cap {
+        if new_cap > max_usize / 2 {
+            new_cap = min_cap;
+            break;
+        }
         new_cap *= 2;
     }
 
@@ -508,6 +530,8 @@ pub proc sb_reserve(sb: &mut StrBuilder, min_cap: usize): void {
 }
 
 pub proc sb_push_byte(sb: &mut StrBuilder, b: u8): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(sb.&.len <= max_usize - 2);
     sb_reserve(sb, sb.&.len + 2);
     sb.&.items[sb.&.len] = b;
     sb.&.len += 1;
@@ -522,6 +546,8 @@ pub proc sb_push_str(sb: &mut StrBuilder, s: str): void {
     if s.len == 0 {
         return;
     }
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(s.len < max_usize and sb.&.len <= max_usize - s.len - 1);
     sb_reserve(sb, sb.&.len + s.len + 1);
     let dst: *mut void = @cast(*mut void, @cast(usize, sb.&.items) + sb.&.len);
     mem.copy(dst, @cast(*void, s.ptr), s.len);
@@ -548,6 +574,8 @@ pub proc sb_push_fmt(sb: &mut StrBuilder, fmt: c_str, ...): void {
     }
 
     let add_len: usize = @cast(usize, needed);
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(add_len < max_usize and sb.&.len <= max_usize - add_len - 1);
     sb_reserve(sb, sb.&.len + add_len + 1);
     let dst: [*]mut char = @cast([*]mut char, @cast(usize, sb.&.items) + sb.&.len);
     vsnprintf(dst, add_len + 1, fmt, ap);
@@ -564,6 +592,8 @@ pub proc sb_push_repeat(sb: &mut StrBuilder, b: u8, count: usize): void {
     if count == 0 {
         return;
     }
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(count < max_usize and sb.&.len <= max_usize - count - 1);
     sb_reserve(sb, sb.&.len + count + 1);
     let dst: *mut void = @cast(*mut void, @cast(usize, sb.&.items) + sb.&.len);
     mem.set(dst, b, count);

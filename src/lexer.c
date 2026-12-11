@@ -5,6 +5,8 @@
 #endif
 
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -236,7 +238,11 @@ static double read_float_literal(const char **rest, const char *start)
     }
     if (prev_under)
     {
-        error_at(p - 1, "trailing '_' before decimal point");
+        error_at(
+            p - 1,
+            *p == '.' ? "trailing '_' before decimal point"
+                      : "trailing '_' in float literal"
+        );
     }
 
     // Fractional part
@@ -332,10 +338,15 @@ static double read_float_literal(const char **rest, const char *start)
     }
 
     char  *end = nullptr;
+    errno      = 0;
     double val = strtod(buf, &end);
     if (end != buf + len)
     {
         error_at(start, "invalid floating-point literal");
+    }
+    if (errno == ERANGE)
+    {
+        error_at(start, "floating-point literal out of range");
     }
 
     *rest = p;
@@ -466,6 +477,11 @@ static int read_punct_len(const char *p)
 static Token *
 new_token(Arena *arena, TokenKind kind, const char *start, const char *end)
 {
+    if (end < start || (usize)(end - start) > (usize)INT_MAX)
+    {
+        error_at(start, "token exceeds maximum supported length");
+    }
+
     Token *tok = arena_push_array(arena, Token, 1);
     tok->kind  = kind;
     tok->loc   = start;
@@ -692,7 +708,11 @@ Token *lexme(Arena *arena, const char *p)
             continue;
         }
 
-        error_at(p, "invalid token: '%c'", *p);
+        if (isprint((unsigned char)*p))
+        {
+            error_at(p, "invalid token: '%c'", *p);
+        }
+        error_at(p, "invalid token: 0x%02x", (unsigned int)(unsigned char)*p);
     }
 
     cur->next = new_token(arena, TK_EOF, p, p);

@@ -42,6 +42,7 @@ pub struct Arena {
     pub cap: usize;
     pub offset: usize;
     pub prev_offset: usize;
+    pub owns_buf: bool;
 }
 
 // A saved position inside an Arena for temporary scratch allocations.
@@ -86,10 +87,21 @@ pub proc is_power_of_two(x: usize): bool {
 }
 
 pub proc align_up(value: usize, align: usize): usize {
-    return (value + (align - 1)) & ~(align - 1);
+    if align == 0 {
+        return value;
+    }
+    let mask: usize = align - 1;
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    if value > max_usize - mask {
+        return 0;
+    }
+    return (value + mask) & ~mask;
 }
 
 pub proc align_down(value: usize, align: usize): usize {
+    if align == 0 {
+        return value;
+    }
     return value & ~(align - 1);
 }
 
@@ -191,6 +203,7 @@ pub proc arena_try_create(cap: usize): MemErr!Arena {
         .cap = cap,
         .offset = 0,
         .prev_offset = 0,
+        .owns_buf = true,
     };
 }
 
@@ -206,12 +219,13 @@ pub proc arena_init(backing: []mut u8): Arena {
         .cap = backing.len,
         .offset = 0,
         .prev_offset = 0,
+        .owns_buf = false,
     };
 }
 
 // Frees the backing buffer of a heap-backed Arena and clears its fields.
 pub proc arena_destroy(a: &mut Arena): void {
-    if a.&.buf != nullptr {
+    if a.&.owns_buf and a.&.buf != nullptr {
         free(@cast(*mut void, a.&.buf));
     }
     a.& = .{};
@@ -390,6 +404,10 @@ pub proc arena_push_str(a: &mut Arena, s: str): str {
 }
 
 pub proc arena_push_cstr(a: &mut Arena, s: str): c_str {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    if s.len == max_usize {
+        mem_panic("std.mem: arena_push_cstr length overflow\n");
+    }
     let buf: []mut u8 = arena_alloc_bytes_uninit(a, s.len + 1);
     if s.len > 0 {
         copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);

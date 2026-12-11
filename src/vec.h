@@ -55,6 +55,17 @@ NODISCARD static inline void *vec_grow_impl(
         );
     }
 
+    if (elem_align > alignof(max_align_t))
+    {
+        (void)fprintf(
+            stderr,
+            "Vec error: over-aligned heap element (%zu > %zu)\n",
+            elem_align,
+            alignof(max_align_t)
+        );
+        abort();
+    }
+
     if (new_bytes == 0)
     {
         free(old_ptr);
@@ -159,7 +170,8 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_push(v_ptr, arena, val) \
     do \
     { \
-        typeof(v_ptr) vec_push_v_ = (v_ptr); \
+        typeof(v_ptr)                      vec_push_v_   = (v_ptr); \
+        typeof_unqual(*vec_push_v_->items) vec_push_val_ = (val); \
         if (vec_push_v_->len >= vec_push_v_->cap) \
         { \
             if (vec_push_v_->cap > USIZE_MAX_VAL / 2) \
@@ -180,20 +192,46 @@ NODISCARD static inline void *vec_grow_impl(
             ); \
             vec_push_v_->cap = vec_push_cap_; \
         } \
-        vec_push_v_->items[vec_push_v_->len++] = (val); \
+        vec_push_v_->items[vec_push_v_->len++] = vec_push_val_; \
     } while (0)
 
 #define vec_extend(v_ptr, arena, src_ptr, count) \
     do \
     { \
         typeof(v_ptr) vec_ext_v_   = (v_ptr); \
+        const void   *vec_ext_src_ = (src_ptr); \
         usize         vec_ext_cnt_ = (usize)(count); \
         if (vec_ext_cnt_ > 0) \
         { \
+            if (vec_ext_cnt_ > USIZE_MAX_VAL - vec_ext_v_->len) \
+            { \
+                (void)fprintf(stderr, "Vec error: capacity overflow\n"); \
+                abort(); \
+            } \
+            bool  vec_ext_self_ = false; \
+            usize vec_ext_off_  = 0; \
+            if (vec_ext_v_->items != nullptr && vec_ext_v_->cap > 0) \
+            { \
+                uptr vec_ext_p_  = (uptr)vec_ext_src_; \
+                uptr vec_ext_lo_ = (uptr)vec_ext_v_->items; \
+                uptr vec_ext_hi_ = \
+                    vec_ext_lo_ + \
+                    vec_ext_v_->cap * sizeof(*vec_ext_v_->items); \
+                if (vec_ext_p_ >= vec_ext_lo_ && vec_ext_p_ < vec_ext_hi_) \
+                { \
+                    vec_ext_self_ = true; \
+                    vec_ext_off_  = (usize)(vec_ext_p_ - vec_ext_lo_); \
+                } \
+            } \
             vec_reserve(vec_ext_v_, (arena), vec_ext_v_->len + vec_ext_cnt_); \
-            memcpy( \
+            if (vec_ext_self_) \
+            { \
+                vec_ext_src_ = \
+                    (const byte *)vec_ext_v_->items + vec_ext_off_; \
+            } \
+            memmove( \
                 vec_ext_v_->items + vec_ext_v_->len, \
-                (src_ptr), \
+                vec_ext_src_, \
                 vec_ext_cnt_ * sizeof(*vec_ext_v_->items) \
             ); \
             vec_ext_v_->len += vec_ext_cnt_; \

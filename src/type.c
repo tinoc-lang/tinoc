@@ -29,9 +29,31 @@ Type ty_va_list = { .kind = TY_VA_LIST };
 Type ty_c_raw   = { .kind = TY_C_RAW };
 Type ty_error   = { .kind = TY_ERROR };
 
-usize ty_size(const Type *ty)
+enum
 {
-    if (ty == nullptr)
+    TY_MAX_DEPTH = 128,
+};
+
+static bool checked_align_up(usize value, usize align, usize *out)
+{
+    if (align == 0 || !is_power_of_two(align))
+    {
+        return false;
+    }
+    usize mask = align - 1;
+    if (value > USIZE_MAX_VAL - mask)
+    {
+        return false;
+    }
+    *out = (value + mask) & ~mask;
+    return true;
+}
+
+static usize ty_align_impl(const Type *ty, u32 depth);
+
+static usize ty_size_impl(const Type *ty, u32 depth)
+{
+    if (ty == nullptr || depth >= TY_MAX_DEPTH)
     {
         return 0;
     }
@@ -67,26 +89,51 @@ usize ty_size(const Type *ty)
         case TY_FN:
             return sizeof(void *);
         case TY_ENUM:
-            return ty_size(ty->base);
+            return ty_size_impl(ty->base, depth + 1);
         case TY_ERR_UNION:
             {
                 if (ty->base == nullptr || ty->base->kind == TY_VOID)
                 {
-                    return ty_size(ty->err_ty);
+                    return ty_size_impl(ty->err_ty, depth + 1);
                 }
-                usize a_err   = ty_align(ty->err_ty);
-                usize a_ok    = ty_align(ty->base);
+                usize a_err = ty_align_impl(ty->err_ty, depth + 1);
+                usize a_ok  = ty_align_impl(ty->base, depth + 1);
+                if (a_err == 0 || a_ok == 0)
+                {
+                    return 0;
+                }
                 usize u_align = a_err > a_ok ? a_err : a_ok;
-                usize s_err   = ty_size(ty->err_ty);
-                usize s_ok    = ty_size(ty->base);
-                usize u_size  = s_err > s_ok ? s_err : s_ok;
-                usize off     = (1 + u_align - 1) & ~(u_align - 1);
-                usize total   = off + u_size;
-                return (total + u_align - 1) & ~(u_align - 1);
+                usize s_err   = ty_size_impl(ty->err_ty, depth + 1);
+                usize s_ok    = ty_size_impl(ty->base, depth + 1);
+                if (s_err == 0 || s_ok == 0)
+                {
+                    return 0;
+                }
+                usize u_size = s_err > s_ok ? s_err : s_ok;
+                usize off    = 0;
+                if (!checked_align_up(1, u_align, &off) ||
+                    off > USIZE_MAX_VAL - u_size)
+                {
+                    return 0;
+                }
+                usize total = off + u_size;
+                usize res   = 0;
+                return checked_align_up(total, u_align, &res) ? res : 0;
             }
 
         case TY_ARRAY:
-            return ty_size(ty->base) * ty->array_len;
+            {
+                usize elem_sz = ty_size_impl(ty->base, depth + 1);
+                if (elem_sz == 0 || ty->array_len == 0)
+                {
+                    return 0;
+                }
+                if (elem_sz > USIZE_MAX_VAL / ty->array_len)
+                {
+                    return 0;
+                }
+                return elem_sz * ty->array_len;
+            }
         case TY_STR:
         case TY_SLICE:
             return sizeof(void *) + sizeof(usize);
@@ -98,32 +145,44 @@ usize ty_size(const Type *ty)
                 {
                     return 0;
                 }
-                usize struct_align = ty_align(ty);
+                usize struct_align = ty_align_impl(ty, depth + 1);
                 if (struct_align == 0)
                 {
                     return 0;
                 }
                 if (ty->fields == nullptr)
                 {
-                    return align_up(1, struct_align);
+                    usize res = 0;
+                    return checked_align_up(1, struct_align, &res) ? res : 0;
                 }
                 usize offset = 0;
                 for (const StructField *sf = ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    usize fa = ty_align(sf->ty);
-                    usize fs = ty_size(sf->ty);
+                    usize fa = ty_align_impl(sf->ty, depth + 1);
+                    usize fs = ty_size_impl(sf->ty, depth + 1);
                     if (fa == 0 || fs == 0)
                     {
                         return 0;
                     }
-                    offset = align_up(offset, fa) + fs;
+                    usize aligned = 0;
+                    if (!checked_align_up(offset, fa, &aligned) ||
+                        aligned > USIZE_MAX_VAL - fs)
+                    {
+                        return 0;
+                    }
+                    offset = aligned + fs;
                 }
-                return align_up(offset, struct_align);
+                usize res = 0;
+                return checked_align_up(offset, struct_align, &res) ? res : 0;
             }
         case TY_UNION:
             {
-                usize ualign = ty_align(ty);
+                if (ty->is_opaque)
+                {
+                    return 0;
+                }
+                usize ualign = ty_align_impl(ty, depth + 1);
                 if (ualign == 0)
                 {
                     return 0;
@@ -132,7 +191,7 @@ usize ty_size(const Type *ty)
                 for (const StructField *sf = ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    usize fs = ty_size(sf->ty);
+                    usize fs = ty_size_impl(sf->ty, depth + 1);
                     if (fs == 0)
                     {
                         return 0;
@@ -142,16 +201,17 @@ usize ty_size(const Type *ty)
                         max_sz = fs;
                     }
                 }
-                return align_up(max_sz, ualign);
+                usize res = 0;
+                return checked_align_up(max_sz, ualign, &res) ? res : 0;
             }
         default:
             return 0;
     }
 }
 
-usize ty_align(const Type *ty)
+static usize ty_align_impl(const Type *ty, u32 depth)
 {
-    if (ty == nullptr)
+    if (ty == nullptr || depth >= TY_MAX_DEPTH)
     {
         return 0;
     }
@@ -193,20 +253,24 @@ usize ty_align(const Type *ty)
         case TY_VA_LIST:
             return alignof(va_list);
         case TY_ENUM:
-            return ty_align(ty->base);
+            return ty_align_impl(ty->base, depth + 1);
         case TY_ERR_UNION:
             {
                 if (ty->base == nullptr || ty->base->kind == TY_VOID)
                 {
-                    return ty_align(ty->err_ty);
+                    return ty_align_impl(ty->err_ty, depth + 1);
                 }
-                usize a_err = ty_align(ty->err_ty);
-                usize a_ok  = ty_align(ty->base);
+                usize a_err = ty_align_impl(ty->err_ty, depth + 1);
+                usize a_ok  = ty_align_impl(ty->base, depth + 1);
+                if (a_err == 0 || a_ok == 0)
+                {
+                    return 0;
+                }
                 return a_err > a_ok ? a_err : a_ok;
             }
 
         case TY_ARRAY:
-            return ty_align(ty->base);
+            return ty_align_impl(ty->base, depth + 1);
         case TY_STRUCT:
         case TY_UNION:
             {
@@ -218,7 +282,7 @@ usize ty_align(const Type *ty)
                 for (const StructField *sf = ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    usize fa = ty_align(sf->ty);
+                    usize fa = ty_align_impl(sf->ty, depth + 1);
                     if (fa == 0)
                     {
                         return 0;
@@ -237,6 +301,16 @@ usize ty_align(const Type *ty)
         default:
             return 0;
     }
+}
+
+usize ty_size(const Type *ty)
+{
+    return ty_size_impl(ty, 0);
+}
+
+usize ty_align(const Type *ty)
+{
+    return ty_align_impl(ty, 0);
 }
 
 Type *ty_from_kind(TypeKind kind)
@@ -525,6 +599,7 @@ Type *ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id)
     ty->err_ty  = err_ty;
     ty->base    = ok_ty;
     ty->type_id = type_id;
+    ty->has_ref = (ok_ty != nullptr && (ok_ty->kind == TY_REF || ok_ty->has_ref));
     ty->name    = sb_to_cstr(&nb, arena);
     ty->c_name  = sb_to_cstr(&cb, arena);
     return ty;
@@ -737,7 +812,12 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
         case TY_STRUCT:
         case TY_UNION:
         case TY_ENUM:
-            sb_append_cstr(sb, ty->c_name != nullptr ? ty->c_name : ty->name);
+            sb_append_cstr(
+                sb,
+                ty->c_name != nullptr
+                    ? ty->c_name
+                    : (ty->name != nullptr ? ty->name : "anon")
+            );
             return;
         default:
             sb_append_cstr(sb, "err");

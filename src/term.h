@@ -3,7 +3,11 @@
 #include "types.h"
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 // === minimal ansi sequences ===
 
@@ -29,7 +33,11 @@ NODISCARD static inline bool term_has_color(int fd)
         return false;
     }
 
+#ifdef _WIN32
+    return _isatty(fd) != 0;
+#else
     return isatty(fd) != 0;
+#endif
 }
 
 NODISCARD static inline const char *term_code(bool enabled, const char *code)

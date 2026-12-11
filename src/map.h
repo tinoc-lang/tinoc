@@ -66,6 +66,17 @@ NODISCARD static inline StrMap strmap_init(Arena *arena)
 
 static inline void strmap_grow_to(StrMap *map, usize new_cap)
 {
+    if (!is_power_of_two(new_cap) || new_cap <= map->len)
+    {
+        (void)fprintf(
+            stderr,
+            "StrMap error: invalid capacity %zu (len %zu)\n",
+            new_cap,
+            map->len
+        );
+        abort();
+    }
+
     StrMapEntry *new_slots = nullptr;
     if (map->arena != nullptr)
     {
@@ -355,6 +366,17 @@ NODISCARD static inline U64Map u64map_init(Arena *arena)
 
 static inline void u64map_grow_to(U64Map *map, usize new_cap)
 {
+    if (!is_power_of_two(new_cap) || new_cap <= map->len)
+    {
+        (void)fprintf(
+            stderr,
+            "U64Map error: invalid capacity %zu (len %zu)\n",
+            new_cap,
+            map->len
+        );
+        abort();
+    }
+
     U64MapEntry *new_slots = nullptr;
     if (map->arena != nullptr)
     {

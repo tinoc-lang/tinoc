@@ -87,6 +87,29 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
+# Validate TINOC_HOME before any destructive operations
+if [ -z "$TINOC_HOME" ]; then
+    die "install prefix cannot be empty"
+fi
+NL='
+'
+CR=$(printf '\r')
+case "$TINOC_HOME" in
+    *"$NL"* | *"$CR"*)
+        die "install prefix cannot contain newline characters"
+        ;;
+esac
+while [ "$TINOC_HOME" != "/" ] && [ "${TINOC_HOME%/}" != "$TINOC_HOME" ]; do
+    TINOC_HOME="${TINOC_HOME%/}"
+done
+case "$TINOC_HOME" in
+    "" | "/" | "." | ".." | "/bin" | "/sbin" | "/usr" | "/usr/local" | \
+    "/lib" | "/lib64" | "/etc" | "/var" | "/tmp" | "/opt" | "/home" | \
+    "/root" | "/dev" | "/proc" | "/sys" | "/boot" | "/run" | "$HOME")
+        die "refusing to use unsafe install prefix '$TINOC_HOME'"
+        ;;
+esac
+
 BIN_DIR="$TINOC_HOME/bin"
 STD_DIR="$TINOC_HOME/std"
 SYNTAX_DIR="$TINOC_HOME/syntax"
@@ -94,27 +117,48 @@ BIN_DEST="$BIN_DIR/tinoc"
 
 # === shell config helpers ===
 
+sh_single_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+make_tmp_file() {
+    base="$1"
+    if command -v mktemp > /dev/null 2>&1; then
+        mktemp "${base}.tmp.XXXXXX"
+    else
+        rand=$(od -An -N4 -tx1 /dev/urandom 2> /dev/null | tr -d ' \n' || printf '%s' "$$")
+        tmp_path="${base}.tmp.$$.${rand}"
+        (umask 077 && : > "$tmp_path")
+        printf '%s\n' "$tmp_path"
+    fi
+}
+
 strip_rc_block() {
     rc_file="$1"
     [ -f "$rc_file" ] || return 0
     grep -q "# >>> tinoc >>>" "$rc_file" 2> /dev/null || return 0
-    tmp_rc="${rc_file}.tinoc.tmp.$$"
-    awk '
+    tmp_rc=$(make_tmp_file "${rc_file}.tinoc")
+    if ! awk '
         /^# >>> tinoc >>>$/ { skip = 1; next }
         /^# <<< tinoc <<<$/ { skip = 0; next }
         !skip { print }
-    ' "$rc_file" > "$tmp_rc"
+    ' "$rc_file" > "$tmp_rc"; then
+        rm -f "$tmp_rc"
+        return 1
+    fi
     mv -f "$tmp_rc" "$rc_file"
 }
 
 write_rc_block() {
     rc_file="$1"
     strip_rc_block "$rc_file"
+    q_bin_dir=$(sh_single_quote "$BIN_DIR")
+    q_std_dir=$(sh_single_quote "$STD_DIR")
     {
         printf '\n# >>> tinoc >>>\n'
-        printf 'export PATH="%s:$PATH"\n' "$BIN_DIR"
+        printf 'export PATH=%s:"$PATH"\n' "$q_bin_dir"
         if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ]; then
-            printf 'export TINOC_STD="%s"\n' "$STD_DIR"
+            printf 'export TINOC_STD=%s\n' "$q_std_dir"
         fi
         printf '# <<< tinoc <<<\n'
     } >> "$rc_file"
@@ -165,12 +209,15 @@ strip_helix_block() {
     tag="$2"
     [ -f "$hx_file" ] || return 0
     grep -q "# >>> ${tag} >>>" "$hx_file" 2> /dev/null || return 0
-    tmp_hx="${hx_file}.tinoc.tmp.$$"
-    awk -v s="# >>> ${tag} >>>" -v e="# <<< ${tag} <<<" '
+    tmp_hx=$(make_tmp_file "${hx_file}.tinoc")
+    if ! awk -v s="# >>> ${tag} >>>" -v e="# <<< ${tag} <<<" '
         $0 == s { skip = 1; next }
         $0 == e { skip = 0; next }
         !skip { print }
-    ' "$hx_file" > "$tmp_hx"
+    ' "$hx_file" > "$tmp_hx"; then
+        rm -f "$tmp_hx"
+        return 1
+    fi
     mv -f "$tmp_hx" "$hx_file"
 }
 
@@ -297,7 +344,7 @@ fi
 # === install binary, std & syntax (atomic binary swap) ===
 
 mkdir -p "$BIN_DIR"
-BIN_TMP="$BIN_DEST.tmp.$$"
+BIN_TMP=$(make_tmp_file "$BIN_DEST")
 cp "./out/tinoc" "$BIN_TMP"
 chmod 755 "$BIN_TMP"
 mv -f "$BIN_TMP" "$BIN_DEST"

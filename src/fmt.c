@@ -4,6 +4,7 @@
 #include "lexer.h"
 #include "parser.h"
 #include "str.h"
+#include "vec.h"
 #endif
 
 #include <ctype.h>
@@ -21,21 +22,23 @@ typedef enum
 
 typedef struct
 {
-    StrBuilder sb;
-    FmtStyle   style;
-    u32        indent;
-    bool       at_line_start;
-    bool       pending_space;
-    bool       just_opened_block;
-    bool       in_sys_header;
-    bool       in_import_stmt;
-    bool       in_extern_import;
-    bool       in_enum_decl;
-    bool       in_for_header;
-    u32        paren_depth;
-    u32        bracket_depth;
-    u32        brace_depth;
-    BraceKind  brace_stack[128];
+    Arena         *arena;
+    StrBuilder     sb;
+    FmtStyle       style;
+    u32            indent;
+    bool           at_line_start;
+    bool           pending_space;
+    bool           just_opened_block;
+    bool           in_sys_header;
+    bool           in_import_stmt;
+    bool           in_extern_import;
+    bool           in_enum_decl;
+    bool           in_for_header;
+    bool           last_closed_bracket_is_index;
+    u32            paren_depth;
+    u32            bracket_depth;
+    Vec(BraceKind) brace_stack;
+    Vec(bool)      bracket_is_index;
 } Fmt;
 
 static bool tok_is(const Token *t, const char *s)
@@ -79,8 +82,7 @@ static bool has_same_line_comment(const char *start, const char *end)
 
 static BraceKind current_brace_kind(const Fmt *f)
 {
-    return f->brace_depth > 0 ? f->brace_stack[f->brace_depth - 1]
-                              : BRACE_BLOCK;
+    return f->brace_stack.len > 0 ? vec_last(f->brace_stack) : BRACE_BLOCK;
 }
 
 static bool is_primitive_type_tok(const Token *t)
@@ -416,6 +418,9 @@ static bool brace_pair_has_newline(const Token *lbrace)
 static bool for_is_three_clause(const Token *for_tok)
 {
     int          paren = 0;
+    int          brace = 0;
+    const Token *prev  = for_tok;
+    const Token *prev2 = nullptr;
     const Token *cur   = for_tok->next;
     while (cur != nullptr && cur->kind != TK_EOF)
     {
@@ -430,15 +435,29 @@ static bool for_is_three_clause(const Token *for_tok)
                 paren--;
             }
         }
-        else if (paren == 0 && equal(cur, "{"))
+        else if (equal(cur, "{"))
         {
-            return false;
+            if (paren == 0 && brace == 0 &&
+                !is_struct_lit_lbrace(prev, prev2, cur))
+            {
+                return false;
+            }
+            brace++;
         }
-        else if (paren == 0 && equal(cur, ";"))
+        else if (equal(cur, "}"))
+        {
+            if (brace > 0)
+            {
+                brace--;
+            }
+        }
+        else if (paren == 0 && brace == 0 && equal(cur, ";"))
         {
             return true;
         }
-        cur = cur->next;
+        prev2 = prev;
+        prev  = cur;
+        cur   = cur->next;
     }
     return false;
 }
@@ -555,13 +574,15 @@ static bool need_space_between(
         return true;
     }
 
-    // After `]`: `[]u8`, `[16]u8`, `[]mut u8`, `[*]u8` have no space before
-    // element type
+    // After `]`: `[]u8`, `[16]u8`, `[]mut u8`, `[*]u8`, `[]*T`, `[]&T` have no
+    // space before element type, while indexing `arr[i] * 2` / `arr[i] & mask`
+    // keeps spaces around binary operators.
     if (equal(prev, "]"))
     {
-        if (tok->kind == TK_IDENT || is_primitive_type_tok(tok) ||
-            equal(tok, "mut") || equal(tok, "*") || equal(tok, "&") ||
-            equal(tok, "[") || equal(tok, "$"))
+        if (!f->last_closed_bracket_is_index &&
+            (tok->kind == TK_IDENT || is_primitive_type_tok(tok) ||
+             equal(tok, "mut") || equal(tok, "*") || equal(tok, "&") ||
+             equal(tok, "[") || equal(tok, "$")))
         {
             return false;
         }
@@ -579,8 +600,15 @@ static bool need_space_between(
     // `[*]u8`, `catch -> e -1`)
     if ((equal(prev, "*") || equal(prev, "&") || equal(prev, "-") ||
          equal(prev, "+")) &&
-        (is_unary_prev(prev2) || prev2_is_cap))
+        (is_unary_prev(prev2) || prev2_is_cap ||
+         ((equal(prev, "*") || equal(prev, "&")) && tok_is(prev2, "]") &&
+          !f->last_closed_bracket_is_index)))
     {
+        if ((equal(prev, "+") && equal(tok, "+")) ||
+            (equal(prev, "&") && equal(tok, "&")))
+        {
+            return true;
+        }
         return false;
     }
 
@@ -591,6 +619,11 @@ static bool need_space_between(
              equal(tok, "+")) &&
             is_unary_prev(prev))
         {
+            if ((equal(prev, "+") && equal(tok, "+")) ||
+                (equal(prev, "&") && equal(tok, "&")))
+            {
+                return true;
+            }
             if (equal(prev, "*") || equal(prev, "&") || equal(prev, "["))
             {
                 return false;
@@ -637,6 +670,7 @@ Str tinoc_format_source(
 
     // 2. Format token stream while preserving comments & blank lines
     Fmt f = {
+        .arena         = arena,
         .sb            = sb_init(arena),
         .style         = style,
         .indent        = 0,
@@ -665,10 +699,15 @@ Str tinoc_format_source(
 
             if (bk == BRACE_STRUCT_LIT_INLINE)
             {
-                if (f.brace_depth > 0)
-                {
-                    f.brace_depth--;
-                }
+                (void)fmt_emit_gap(
+                    &f,
+                    gap_start,
+                    gap_end,
+                    prev == nullptr,
+                    true,
+                    0
+                );
+                vec_pop(&f.brace_stack);
                 if (need_space_between(&f, prev, prev2, prev3, tok))
                 {
                     f.pending_space = true;
@@ -682,10 +721,7 @@ Str tinoc_format_source(
                 void
             )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, true, 0);
 
-            if (f.brace_depth > 0)
-            {
-                f.brace_depth--;
-            }
+            vec_pop(&f.brace_stack);
             if (f.indent > 0)
             {
                 f.indent--;
@@ -793,15 +829,15 @@ Str tinoc_format_source(
                                                  : BRACE_STRUCT_LIT_INLINE;
             }
 
-            f.in_for_header    = false;
+            if (bk == BRACE_BLOCK)
+            {
+                f.in_for_header = false;
+            }
             f.in_import_stmt   = false;
             f.in_extern_import = false;
             f.in_enum_decl     = false;
 
-            if (f.brace_depth < 128)
-            {
-                f.brace_stack[f.brace_depth++] = bk;
-            }
+            vec_push(&f.brace_stack, f.arena, bk);
 
             if (bk == BRACE_STRUCT_LIT_INLINE)
             {
@@ -854,10 +890,7 @@ Str tinoc_format_source(
                 !has_comment_between(tok->loc + 1, nxt->loc))
             {
                 fmt_emit_raw(&f, "}", 1);
-                if (f.brace_depth > 0)
-                {
-                    f.brace_depth--;
-                }
+                vec_pop(&f.brace_stack);
                 tok = nxt;
                 if (!tok_is(tok->next, ",") && !tok_is(tok->next, ";") &&
                     !(tok_is(tok->next, "else") &&
@@ -929,9 +962,21 @@ Str tinoc_format_source(
         {
             f.paren_depth--;
         }
-        else if (equal(tok, "]") && f.bracket_depth > 0)
+        else if (equal(tok, "]"))
         {
-            f.bracket_depth--;
+            if (f.bracket_depth > 0)
+            {
+                f.bracket_depth--;
+            }
+            if (f.bracket_is_index.len > 0)
+            {
+                f.last_closed_bracket_is_index = vec_last(f.bracket_is_index);
+                vec_pop(&f.bracket_is_index);
+            }
+            else
+            {
+                f.last_closed_bracket_is_index = false;
+            }
         }
 
         // Compute spacing before emitting token
@@ -962,6 +1007,22 @@ Str tinoc_format_source(
         else if (equal(tok, "["))
         {
             f.bracket_depth++;
+            bool prev_is_cap = prev2 != nullptr && equal(prev2, "->") &&
+                               prev != nullptr && prev->kind == TK_IDENT;
+            bool is_idx = false;
+            if (!prev_is_cap && prev != nullptr)
+            {
+                if (prev->kind == TK_IDENT || equal(prev, ")") ||
+                    equal(prev, ".*") || equal(prev, ".&"))
+                {
+                    is_idx = true;
+                }
+                else if (equal(prev, "]"))
+                {
+                    is_idx = f.last_closed_bracket_is_index;
+                }
+            }
+            vec_push(&f.bracket_is_index, f.arena, is_idx);
         }
         else if (equal(tok, ">") && f.in_sys_header)
         {

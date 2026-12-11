@@ -44,10 +44,13 @@ pub proc strmap_init(a: *mut mem.Arena): StrMap {
 }
 
 proc strmap_grow(m: &mut StrMap): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
     mut new_cap: usize = MAP_INITIAL_CAP;
     if m.&.cap != 0 {
+        @assert(m.&.cap <= max_usize / (2 * @size_of(StrMapEntry)));
         new_cap = m.&.cap * 2;
     }
+    @assert(new_cap <= max_usize / @size_of(StrMapEntry));
 
     let bytes: usize = new_cap * @size_of(StrMapEntry);
     mut new_slots: [*]mut StrMapEntry = nullptr;
@@ -83,7 +86,7 @@ proc strmap_grow(m: &mut StrMap): void {
 
 // Inserts or updates `key`. Returns true if newly inserted, false if updated.
 pub proc strmap_put(m: &mut StrMap, key: str, val: u64): bool {
-    if (m.&.len + 1) * 4 > m.&.cap * 3 {
+    if m.&.len >= (m.&.cap / 4) * 3 {
         strmap_grow(m);
     }
 
@@ -246,10 +249,13 @@ pub proc u64map_init(a: *mut mem.Arena): U64Map {
 }
 
 proc u64map_grow(m: &mut U64Map): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
     mut new_cap: usize = MAP_INITIAL_CAP;
     if m.&.cap != 0 {
+        @assert(m.&.cap <= max_usize / (2 * @size_of(U64MapEntry)));
         new_cap = m.&.cap * 2;
     }
+    @assert(new_cap <= max_usize / @size_of(U64MapEntry));
 
     let bytes: usize = new_cap * @size_of(U64MapEntry);
     mut new_slots: [*]mut U64MapEntry = nullptr;
@@ -284,7 +290,7 @@ proc u64map_grow(m: &mut U64Map): void {
 }
 
 pub proc u64map_put(m: &mut U64Map, key: u64, val: u64): bool {
-    if (m.&.len + 1) * 4 > m.&.cap * 3 {
+    if m.&.len >= (m.&.cap / 4) * 3 {
         u64map_grow(m);
     }
 
@@ -399,6 +405,7 @@ pub proc strpool_intern(pool: &mut StrPool, s: str): str {
     if s.len == 0 {
         return "";
     }
+    @assert(pool.&.arena != nullptr);
 
     let existing: *StrMapEntry = strmap_get_entry(&pool.&.map, s);
     if existing != nullptr {

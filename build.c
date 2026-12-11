@@ -14,11 +14,13 @@
 
 // === constants & types ===
 
-constexpr size_t MAX_CMD_ARGS  = 128;
-constexpr size_t MAX_SRC_FILES = 256;
-constexpr size_t MAX_PATH_LEN  = 512;
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
-static const char *const CC         = "clang";
+constexpr size_t MAX_CMD_ARGS  = 1024;
+constexpr size_t MAX_SRC_FILES = 256;
+constexpr size_t MAX_PATH_LEN  = PATH_MAX;
 static const char *const BUILD_DIR  = "out";
 static const char *const OUT_BIN    = "out/tinoc";
 static const char *const TEST_BIN   = "out/test_core";
@@ -112,6 +114,80 @@ static bool file_exists(const char *path)
     return stat(path, &st) == 0;
 }
 
+static bool cmd_in_path(const char *name)
+{
+    if (name == nullptr || name[0] == '\0')
+    {
+        return false;
+    }
+    if (strchr(name, '/') != nullptr)
+    {
+        return access(name, X_OK) == 0;
+    }
+    const char *path_env = getenv("PATH");
+    if (path_env == nullptr || path_env[0] == '\0')
+    {
+        return false;
+    }
+
+    const char *p = path_env;
+    while (*p != '\0')
+    {
+        const char *colon = strchr(p, ':');
+        size_t      dlen  = colon != nullptr ? (size_t)(colon - p) : strlen(p);
+        char        cand[MAX_PATH_LEN] = {};
+        int         n                  = 0;
+        if (dlen == 0)
+        {
+            n = snprintf(cand, sizeof(cand), "./%s", name);
+        }
+        else
+        {
+            n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, name);
+        }
+        if (n > 0 && (size_t)n < sizeof(cand) && access(cand, X_OK) == 0)
+        {
+            return true;
+        }
+        if (colon == nullptr)
+        {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
+static const char *resolve_cc(void)
+{
+    static const char *cached = nullptr;
+    if (cached != nullptr)
+    {
+        return cached;
+    }
+
+    const char *env_cc = getenv("CC");
+    if (env_cc != nullptr && env_cc[0] != '\0')
+    {
+        cached = env_cc;
+        return cached;
+    }
+
+    if (cmd_in_path("clang"))
+    {
+        cached = "clang";
+    }
+    else if (cmd_in_path("gcc"))
+    {
+        cached = "gcc";
+    }
+    else
+    {
+        cached = "clang";
+    }
+    return cached;
+}
+
 static bool is_newer_than(const char *src_path, const char *dst_path)
 {
     struct stat src_st = {};
@@ -127,7 +203,23 @@ static bool is_newer_than(const char *src_path, const char *dst_path)
         return true;
     }
 
-    return src_st.st_mtime > dst_st.st_mtime;
+#ifdef __APPLE__
+    time_t src_sec  = src_st.st_mtimespec.tv_sec;
+    long   src_nsec = src_st.st_mtimespec.tv_nsec;
+    time_t dst_sec  = dst_st.st_mtimespec.tv_sec;
+    long   dst_nsec = dst_st.st_mtimespec.tv_nsec;
+#else
+    time_t src_sec  = src_st.st_mtim.tv_sec;
+    long   src_nsec = src_st.st_mtim.tv_nsec;
+    time_t dst_sec  = dst_st.st_mtim.tv_sec;
+    long   dst_nsec = dst_st.st_mtim.tv_nsec;
+#endif
+
+    if (src_sec != dst_sec)
+    {
+        return src_sec > dst_sec;
+    }
+    return src_nsec > dst_nsec;
 }
 
 static void ensure_dir(const char *path)
@@ -270,19 +362,25 @@ static LibTccInfo detect_libtcc(void)
         char hdr[MAX_PATH_LEN]    = {};
         char stat_a[MAX_PATH_LEN] = {};
         char shar_s[MAX_PATH_LEN] = {};
-        (void)snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
-        (void)snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
-        (void)snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+        int  n_hdr = snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
+        int  n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
+        int  n_shr = snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
 
-        if (file_exists(hdr) && (file_exists(stat_a) || file_exists(shar_s)))
+        if (n_hdr > 0 && (size_t)n_hdr < sizeof(hdr) &&
+            n_sta > 0 && (size_t)n_sta < sizeof(stat_a) &&
+            n_shr > 0 && (size_t)n_shr < sizeof(shar_s) &&
+            file_exists(hdr) && (file_exists(stat_a) || file_exists(shar_s)))
         {
             info.enabled = true;
             if (file_exists(stat_a))
             {
+                int n_lib =
+                    snprintf(info.lib_arg, sizeof(info.lib_arg), "%s", stat_a);
+                if (n_lib < 0 || (size_t)n_lib >= sizeof(info.lib_arg))
+                {
+                    die("libtcc path too long: '%s'", stat_a);
+                }
                 info.is_path_arg = true;
-                (
-                    void
-                )snprintf(info.lib_arg, sizeof(info.lib_arg), "%s", stat_a);
             }
             else
             {
@@ -429,9 +527,12 @@ static bool cmd_run(const Cmd *cmd)
     }
 
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0)
+    while (waitpid(pid, &status, 0) < 0)
     {
-        die("waitpid failed: %s", strerror(errno));
+        if (errno != EINTR)
+        {
+            die("waitpid failed: %s", strerror(errno));
+        }
     }
 
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
@@ -497,6 +598,50 @@ static void collect_files(const char *dir_path, const char *ext, FileList *out)
 
 // === compile_commands.json ===
 
+static void write_json_escaped(FILE *fp, const char *s)
+{
+    (void)fputc('"', fp);
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++)
+    {
+        unsigned char c = *p;
+        switch (c)
+        {
+            case '"':
+                (void)fputs("\\\"", fp);
+                break;
+            case '\\':
+                (void)fputs("\\\\", fp);
+                break;
+            case '\b':
+                (void)fputs("\\b", fp);
+                break;
+            case '\f':
+                (void)fputs("\\f", fp);
+                break;
+            case '\n':
+                (void)fputs("\\n", fp);
+                break;
+            case '\r':
+                (void)fputs("\\r", fp);
+                break;
+            case '\t':
+                (void)fputs("\\t", fp);
+                break;
+            default:
+                if (c < 0x20U)
+                {
+                    (void)fprintf(fp, "\\u00%02x", (unsigned int)c);
+                }
+                else
+                {
+                    (void)fputc((int)c, fp);
+                }
+                break;
+        }
+    }
+    (void)fputc('"', fp);
+}
+
 static void write_compdb_entry(
     FILE       *fp,
     const char *cwd,
@@ -520,7 +665,7 @@ static void write_compdb_entry(
     }
 
     Cmd cmd = {};
-    cmd_push(&cmd, CC);
+    cmd_push(&cmd, resolve_cc());
     cmd_push_common_flags(&cmd);
     if (strncmp(file, "src/", 4) == 0)
     {
@@ -531,13 +676,19 @@ static void write_compdb_entry(
     cmd_push(&cmd, file);
 
     (void)fprintf(fp, "  {\n");
-    (void)fprintf(fp, "    \"directory\": \"%s\",\n", cwd);
-    (void)fprintf(fp, "    \"file\": \"%s\",\n", file);
-    (void)fprintf(fp, "    \"arguments\": [");
+    (void)fprintf(fp, "    \"directory\": ");
+    write_json_escaped(fp, cwd);
+    (void)fprintf(fp, ",\n    \"file\": ");
+    write_json_escaped(fp, file);
+    (void)fprintf(fp, ",\n    \"arguments\": [");
 
     for (size_t i = 0; i < cmd.count; i++)
     {
-        (void)fprintf(fp, "%s\"%s\"", i == 0 ? "" : ", ", cmd.items[i]);
+        if (i > 0)
+        {
+            (void)fputs(", ", fp);
+        }
+        write_json_escaped(fp, cmd.items[i]);
     }
 
     (void)fprintf(fp, "]\n");
@@ -586,7 +737,10 @@ static void generate_compdb(BuildMode mode)
     write_compdb_entry(fp, cwd, "build.c", MODE_FAST, &first);
 
     (void)fprintf(fp, "\n]\n");
-    (void)fclose(fp);
+    if (ferror(fp) != 0 || fclose(fp) != 0)
+    {
+        die("failed to write '%s': %s", COMPDB_OUT, strerror(errno));
+    }
 }
 
 // === whole-build cache ===
@@ -622,7 +776,7 @@ static bool any_source_newer(const char *dir_path, const char *target_path)
         }
 
         struct stat st = {};
-        if (stat(child_path, &st) != 0)
+        if (lstat(child_path, &st) != 0 || S_ISLNK(st.st_mode))
         {
             continue;
         }
@@ -680,7 +834,10 @@ static void write_last_mode(BuildMode mode)
     }
 
     (void)fprintf(fp, "%s\n", mode_name(mode));
-    (void)fclose(fp);
+    if (ferror(fp) != 0 || fclose(fp) != 0)
+    {
+        die("failed to write '%s': %s", MODE_FILE, strerror(errno));
+    }
 }
 
 static bool is_build_up_to_date(BuildMode mode)
@@ -727,9 +884,21 @@ static void rebuild_self(char **argv)
         clr(c, "\033[0m")
     );
 
-    const char *tmp_bin = "build.tmp";
-    Cmd         cmd     = {};
-    cmd_push(&cmd, CC);
+    char tmp_bin[MAX_PATH_LEN] = {};
+    int  tmp_n                 = snprintf(
+        tmp_bin,
+        sizeof(tmp_bin),
+        "%s.tmp.%ld",
+        bin_path,
+        (long)getpid()
+    );
+    if (tmp_n < 0 || (size_t)tmp_n >= sizeof(tmp_bin))
+    {
+        die("temporary binary path too long for '%s'", bin_path);
+    }
+
+    Cmd cmd = {};
+    cmd_push(&cmd, resolve_cc());
     cmd_push_common_flags(&cmd);
     cmd_push(&cmd, "-O1");
     cmd_push(&cmd, "build.c");
@@ -785,7 +954,7 @@ static bool build_unity(BuildMode mode, bool force)
     LibTccInfo tcc = detect_libtcc();
 
     Cmd cmd = {};
-    cmd_push(&cmd, CC);
+    cmd_push(&cmd, resolve_cc());
     cmd_push_common_flags(&cmd);
     cmd_push_tcc_compile_flags(&cmd, &tcc);
     cmd_push_mode_flags(&cmd, mode);
@@ -890,7 +1059,7 @@ static int cmd_check(int argc, char **argv)
         LibTccInfo tcc = detect_libtcc();
 
         Cmd cmd = {};
-        cmd_push(&cmd, CC);
+        cmd_push(&cmd, resolve_cc());
         cmd_push_common_flags(&cmd);
         cmd_push_tcc_compile_flags(&cmd, &tcc);
         cmd_push(&cmd, "-fsyntax-only");
@@ -921,7 +1090,7 @@ static int cmd_test(int argc, char **argv)
     generate_compdb(MODE_DEBUG);
 
     Cmd build_cmd = {};
-    cmd_push(&build_cmd, CC);
+    cmd_push(&build_cmd, resolve_cc());
     cmd_push_common_flags(&build_cmd);
     cmd_push_mode_flags(&build_cmd, MODE_DEBUG);
     cmd_push(&build_cmd, TEST_FILE);

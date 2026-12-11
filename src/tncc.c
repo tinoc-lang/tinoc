@@ -16,6 +16,8 @@
 #define PATH_MAX 4096
 #endif
 
+constexpr usize TNCC_MAX_FILE_SIZE = 16ULL * 1024ULL * 1024ULL;
+
 typedef enum
 {
     TNCC_V_NULL = 0,
@@ -170,6 +172,16 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
             };
             diag_emit(&d);
         }
+        if ((unsigned char)ch < 0x20)
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .title       = "invalid control character in string literal in tinoc.tncc",
+                .primary     = span_make(tp->p - 1, 1),
+                .primary_msg = "raw control characters and NUL bytes are not allowed in strings",
+            };
+            diag_emit(&d);
+        }
         if (ch != '\\')
         {
             sb_append_char(&sb, ch);
@@ -179,7 +191,8 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
         {
             break;
         }
-        char esc = *tp->p++;
+        const char *esc_start = tp->p - 1;
+        char        esc       = *tp->p++;
         switch (esc)
         {
             case '"':
@@ -206,12 +219,100 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
             case 't':
                 sb_append_char(&sb, '\t');
                 break;
-            case '0':
-                sb_append_char(&sb, '\0');
-                break;
+            case 'u':
+                {
+                    if (tp->end - tp->p < 4)
+                    {
+                        Diag d = {
+                            .stage   = DIAG_PARSE,
+                            .title   = "incomplete unicode escape in tinoc.tncc",
+                            .primary = span_make(
+                                esc_start,
+                                (u32)(tp->end - esc_start)
+                            ),
+                            .primary_msg = "expected 4 hex digits after '\\u'",
+                        };
+                        diag_emit(&d);
+                    }
+                    u32 cp = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        char h = tp->p[i];
+                        u32  d = 0;
+                        if (h >= '0' && h <= '9')
+                        {
+                            d = (u32)(h - '0');
+                        }
+                        else if (h >= 'a' && h <= 'f')
+                        {
+                            d = (u32)(h - 'a' + 10);
+                        }
+                        else if (h >= 'A' && h <= 'F')
+                        {
+                            d = (u32)(h - 'A' + 10);
+                        }
+                        else
+                        {
+                            Diag err = {
+                                .stage       = DIAG_PARSE,
+                                .title       = "invalid unicode escape in tinoc.tncc",
+                                .primary     = span_make(esc_start, 6),
+                                .primary_msg = "expected hexadecimal digit in '\\uXXXX'",
+                            };
+                            diag_emit(&err);
+                        }
+                        cp = (cp << 4) | d;
+                    }
+                    tp->p += 4;
+                    if (cp == 0)
+                    {
+                        Diag err = {
+                            .stage       = DIAG_PARSE,
+                            .title       = "embedded NUL escape in tinoc.tncc",
+                            .primary     = span_make(esc_start, 6),
+                            .primary_msg = "NUL byte '\\u0000' is not allowed in strings",
+                        };
+                        diag_emit(&err);
+                    }
+                    if (cp >= 0xD800 && cp <= 0xDFFF)
+                    {
+                        Diag err = {
+                            .stage       = DIAG_PARSE,
+                            .title       = "invalid unicode surrogate in tinoc.tncc",
+                            .primary     = span_make(esc_start, 6),
+                            .primary_msg = "unpaired UTF-16 surrogate code point is not allowed",
+                        };
+                        diag_emit(&err);
+                    }
+                    if (cp <= 0x7F)
+                    {
+                        sb_append_char(&sb, (char)cp);
+                    }
+                    else if (cp <= 0x7FF)
+                    {
+                        sb_append_char(&sb, (char)(0xC0 | (cp >> 6)));
+                        sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                    }
+                    else
+                    {
+                        sb_append_char(&sb, (char)(0xE0 | (cp >> 12)));
+                        sb_append_char(&sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                        sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                    }
+                    break;
+                }
             default:
-                sb_append_char(&sb, esc);
-                break;
+                {
+                    Diag d = {
+                        .stage       = DIAG_PARSE,
+                        .title       = "invalid escape sequence in tinoc.tncc",
+                        .primary     = span_make(esc_start, 2),
+                        .primary_msg = esc == '0'
+                                           ? "embedded NUL escape '\\0' is not allowed in strings"
+                                           : "unknown escape sequence",
+                    };
+                    diag_emit(&d);
+                }
         }
     }
 
@@ -296,11 +397,13 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         }
     }
 
-    char  clean[128] = {};
-    usize clen       = 0;
-    bool  is_float   = false;
+    char  clean[128]    = {};
+    usize clen          = 0;
+    bool  is_float      = false;
+    bool  has_exp       = false;
+    bool  exp_has_digit = false;
 
-    if (neg && clen + 1 < sizeof(clean))
+    if (neg)
     {
         clean[clen++] = '-';
     }
@@ -333,37 +436,70 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
 
         if (digit_ok)
         {
-            if (clen + 1 < sizeof(clean))
+            if (clen + 1 >= sizeof(clean))
             {
-                clean[clen++] = c;
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .title       = "number literal too long in tinoc.tncc",
+                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
+                    .primary_msg = "exceeds maximum literal length",
+                };
+                diag_emit(&d);
+            }
+            clean[clen++] = c;
+            if (has_exp)
+            {
+                exp_has_digit = true;
             }
             tp->p++;
             continue;
         }
-        if (base == 10 && c == '.' && !is_float)
+        if (base == 10 && c == '.' && !is_float && !has_exp)
         {
             is_float = true;
-            if (clen + 1 < sizeof(clean))
+            if (clen + 1 >= sizeof(clean))
             {
-                clean[clen++] = c;
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .title       = "number literal too long in tinoc.tncc",
+                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
+                    .primary_msg = "exceeds maximum literal length",
+                };
+                diag_emit(&d);
             }
+            clean[clen++] = c;
             tp->p++;
             continue;
         }
-        if (base == 10 && (c == 'e' || c == 'E'))
+        if (base == 10 && !has_exp && (c == 'e' || c == 'E'))
         {
             is_float = true;
-            if (clen + 1 < sizeof(clean))
+            has_exp  = true;
+            if (clen + 1 >= sizeof(clean))
             {
-                clean[clen++] = c;
+                Diag d = {
+                    .stage       = DIAG_PARSE,
+                    .title       = "number literal too long in tinoc.tncc",
+                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
+                    .primary_msg = "exceeds maximum literal length",
+                };
+                diag_emit(&d);
             }
+            clean[clen++] = c;
             tp->p++;
             if (tp->p < tp->end && (*tp->p == '+' || *tp->p == '-'))
             {
-                if (clen + 1 < sizeof(clean))
+                if (clen + 1 >= sizeof(clean))
                 {
-                    clean[clen++] = *tp->p;
+                    Diag d = {
+                        .stage       = DIAG_PARSE,
+                        .title       = "number literal too long in tinoc.tncc",
+                        .primary     = span_make(start, (u32)(tp->p - start + 1)),
+                        .primary_msg = "exceeds maximum literal length",
+                    };
+                    diag_emit(&d);
                 }
+                clean[clen++] = *tp->p;
                 tp->p++;
             }
             continue;
@@ -385,17 +521,42 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         diag_emit(&d);
     }
 
-    TnccVal *v = arena_push(tp->arena, TnccVal);
-    *v         = (TnccVal){ .span = sp };
+    if (has_exp && !exp_has_digit)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "invalid number literal in tinoc.tncc",
+            .primary     = sp,
+            .primary_msg = "expected at least one digit in exponent",
+        };
+        diag_emit(&d);
+    }
+
+    TnccVal *v    = arena_push(tp->arena, TnccVal);
+    *v            = (TnccVal){ .span = sp };
+    errno         = 0;
+    char *endptr  = nullptr;
     if (is_float)
     {
         v->kind = TNCC_V_FLOAT;
-        v->fval = strtod(clean, nullptr);
+        v->fval = strtod(clean, &endptr);
     }
     else
     {
         v->kind = TNCC_V_INT;
-        v->ival = (i64)strtoll(clean, nullptr, base);
+        v->ival = (i64)strtoll(clean, &endptr, base);
+    }
+    if (errno == ERANGE || endptr != clean + clen)
+    {
+        Diag d = {
+            .stage       = DIAG_PARSE,
+            .title       = "invalid number literal in tinoc.tncc",
+            .primary     = sp,
+            .primary_msg = errno == ERANGE
+                               ? "number literal out of range"
+                               : "malformed number literal",
+        };
+        diag_emit(&d);
     }
     return v;
 }
@@ -1064,7 +1225,11 @@ bool tncc_find_root(const char *start_dir, char *out_root, usize out_cap)
         int  n = snprintf(cand, sizeof(cand), "%s/tinoc.tncc", cur);
         if (n > 0 && (usize)n < sizeof(cand) && tncc_file_exists(cand))
         {
-            (void)snprintf(out_root, out_cap, "%s", cur);
+            int rn = snprintf(out_root, out_cap, "%s", cur);
+            if (rn < 0 || (usize)rn >= out_cap)
+            {
+                return false;
+            }
             return true;
         }
 
@@ -1090,24 +1255,15 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
     {
         return false;
     }
-    if (fseek(fp, 0, SEEK_END) != 0)
-    {
-        (void)fclose(fp);
-        return false;
-    }
-    long fsz = ftell(fp);
-    if (fsz < 0)
-    {
-        (void)fclose(fp);
-        return false;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0)
+    struct stat st = {};
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (usize)st.st_size > TNCC_MAX_FILE_SIZE)
     {
         (void)fclose(fp);
         return false;
     }
 
-    usize sz  = (usize)fsz;
+    usize sz  = (usize)st.st_size;
     char *buf = arena_push_array(arena, char, sz + 1);
     usize rd  = fread(buf, 1, sz, fp);
     (void)fclose(fp);
@@ -1271,24 +1427,15 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     {
         return nullptr;
     }
-    if (fseek(fp, 0, SEEK_END) != 0)
-    {
-        (void)fclose(fp);
-        return nullptr;
-    }
-    long fsz = ftell(fp);
-    if (fsz < 0)
-    {
-        (void)fclose(fp);
-        return nullptr;
-    }
-    if (fseek(fp, 0, SEEK_SET) != 0)
+    struct stat st = {};
+    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        (usize)st.st_size > TNCC_MAX_FILE_SIZE)
     {
         (void)fclose(fp);
         return nullptr;
     }
 
-    usize sz  = (usize)fsz;
+    usize sz  = (usize)st.st_size;
     char *buf = arena_push_array(arena, char, sz + 1);
     usize rd  = fread(buf, 1, sz, fp);
     (void)fclose(fp);

@@ -15,6 +15,8 @@ extern <stdio.h> {
 
     proc fopen(path: c_str, mode: c_str): *mut FILE;
     proc fclose(stream: *mut FILE): c_int;
+    proc fflush(stream: *mut FILE): c_int;
+    proc ferror(stream: *mut FILE): c_int;
     proc fseek(stream: *mut FILE, offset: c_long, whence: c_int): c_int;
     proc ftell(stream: *mut FILE): c_long;
     proc fread(ptr: *mut void, size: usize, nmemb: usize, stream: *mut FILE): usize;
@@ -30,9 +32,17 @@ extern <unistd.h> {
 }
 
 #link "c"
+extern <errno.h> {
+    mut errno: c_int;
+    const ENOENT: c_int;
+}
+
+#link "c"
 extern <sys/stat.h> {
     #c_struct
     struct stat {
+        st_dev: c_ulong;
+        st_ino: c_ulong;
         st_mode: c_uint;
         st_size: c_long;
     }
@@ -226,6 +236,9 @@ pub proc read_file_limit(a: &mut mem.Arena, path: c_str, max_bytes: usize): FsEr
 
 // Reads an entire file into `a` as a NUL-terminated `str`.
 pub proc read_file(a: &mut mem.Arena, path: c_str): FsErr!str {
+    if @size_of(usize) <= 4 {
+        return read_file_limit(a, path, mem.gb(1));
+    }
     return read_file_limit(a, path, mem.gb(4));
 }
 
@@ -235,17 +248,29 @@ pub proc write_bytes(path: c_str, data: []u8): FsErr!void {
         return .InvalidPath;
     }
 
-    let f: *mut FILE = fopen(path, "wb");
+    mut f: *mut FILE = fopen(path, "wb");
     if f == nullptr {
         return .OpenFailed;
     }
-    defer fclose(f);
+    defer {
+        if f != nullptr {
+            fclose(f);
+        }
+    }
 
     if data.len > 0 {
         let wrote: usize = fwrite(@cast(*void, data.ptr), 1, data.len, f);
         if wrote != data.len {
             return .WriteFailed;
         }
+    }
+    if fflush(f) != 0 {
+        return .WriteFailed;
+    }
+    let close_res: c_int = fclose(f);
+    f = nullptr;
+    if close_res != 0 {
+        return .WriteFailed;
     }
 }
 
@@ -260,17 +285,29 @@ pub proc append_file(path: c_str, data: str): FsErr!void {
         return .InvalidPath;
     }
 
-    let f: *mut FILE = fopen(path, "ab");
+    mut f: *mut FILE = fopen(path, "ab");
     if f == nullptr {
         return .OpenFailed;
     }
-    defer fclose(f);
+    defer {
+        if f != nullptr {
+            fclose(f);
+        }
+    }
 
     if data.len > 0 {
         let wrote: usize = fwrite(@cast(*void, data.ptr), 1, data.len, f);
         if wrote != data.len {
             return .WriteFailed;
         }
+    }
+    if fflush(f) != 0 {
+        return .WriteFailed;
+    }
+    let close_res: c_int = fclose(f);
+    f = nullptr;
+    if close_res != 0 {
+        return .WriteFailed;
     }
 }
 
@@ -283,6 +320,14 @@ pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
         return .IsDirectory;
     }
 
+    mut src_st: stat = .{};
+    mut dst_st: stat = .{};
+    if c_stat(src, &raw mut src_st) == 0 and c_stat(dst, &raw mut dst_st) == 0 {
+        if src_st.st_dev == dst_st.st_dev and src_st.st_ino == dst_st.st_ino {
+            return;
+        }
+    }
+
     let in_f: *mut FILE = fopen(src, "rb");
     if in_f == nullptr {
         if !exists(src) {
@@ -292,22 +337,37 @@ pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
     }
     defer fclose(in_f);
 
-    let out_f: *mut FILE = fopen(dst, "wb");
+    mut out_f: *mut FILE = fopen(dst, "wb");
     if out_f == nullptr {
         return .OpenFailed;
     }
-    defer fclose(out_f);
+    defer {
+        if out_f != nullptr {
+            fclose(out_f);
+        }
+    }
 
     mut buf: [4096]u8 = [];
     loop {
         let n: usize = fread(@cast(*mut void, buf.ptr), 1, buf.len, in_f);
         if n == 0 {
+            if ferror(in_f) != 0 {
+                return .ReadFailed;
+            }
             break;
         }
         let wrote: usize = fwrite(@cast(*void, buf.ptr), 1, n, out_f);
         if wrote != n {
             return .WriteFailed;
         }
+    }
+    if fflush(out_f) != 0 {
+        return .WriteFailed;
+    }
+    let close_res: c_int = fclose(out_f);
+    out_f = nullptr;
+    if close_res != 0 {
+        return .WriteFailed;
     }
 }
 
@@ -431,8 +491,12 @@ pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
         return .InvalidPath;
     }
     mut st: stat = .{};
+    errno = 0;
     if c_lstat(path, &raw mut st) != 0 {
-        return;
+        if errno == ENOENT {
+            return;
+        }
+        return .RemoveFailed;
     }
     if (st.st_mode & 0xF000) != 0x4000 {
         if remove(path) != 0 {
@@ -462,28 +526,41 @@ pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
 
 // === Path helpers ===
 
+proc strip_trailing_slashes(path: str): str {
+    mut end: usize = path.len;
+    while end > 1 and path[end - 1] == 47 {
+        end -= 1;
+    }
+    return path[0..end];
+}
+
 pub proc path_is_abs(path: str): bool {
     return path.len > 0 and path[0] == 47; // '/'
 }
 
 pub proc path_dir(path: str): str {
-    let slash: isize = string.find_last_byte(path, 47); // '/'
+    let trimmed: str = strip_trailing_slashes(path);
+    let slash: isize = string.find_last_byte(trimmed, 47); // '/'
     if slash < 0 {
         return ".";
     }
     if slash == 0 {
         return "/";
     }
-    return path[0..@cast(usize, slash)];
+    return strip_trailing_slashes(trimmed[0..@cast(usize, slash)]);
 }
 
 pub proc path_base(path: str): str {
-    let slash: isize = string.find_last_byte(path, 47); // '/'
+    let trimmed: str = strip_trailing_slashes(path);
+    if trimmed == "/" {
+        return "/";
+    }
+    let slash: isize = string.find_last_byte(trimmed, 47); // '/'
     if slash < 0 {
-        return path;
+        return trimmed;
     }
     let start: usize = @cast(usize, slash) + 1;
-    return path[start..path.len];
+    return trimmed[start..trimmed.len];
 }
 
 pub proc path_ext(path: str): str {

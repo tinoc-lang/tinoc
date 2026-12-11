@@ -14,6 +14,12 @@ extern <unistd.h> {
 }
 
 #link "c"
+extern <errno.h> {
+    mut errno: c_int;
+    const EINTR: c_int;
+}
+
+#link "c"
 extern <stdio.h> {
     struct FILE;
     mut stdout: *mut FILE;
@@ -27,6 +33,9 @@ extern <stdio.h> {
 pub const STDIN_FD: c_int = 0;
 pub const STDOUT_FD: c_int = 1;
 pub const STDERR_FD: c_int = 2;
+
+// Safety cap for `read_line` to prevent unbounded growth on streams without '\n'.
+pub const READ_LINE_MAX_BYTES: usize = 67108864;
 
 // Error set for fallible I/O operations.
 pub enum IoErr : error {
@@ -46,7 +55,13 @@ proc write_all_raw(fd: c_int, ptr: *void, len: usize): usize {
     while total < len {
         let chunk_addr: usize = @cast(usize, ptr) + total;
         let n: isize = write(fd, @cast(*void, chunk_addr), len - total);
-        if n <= 0 {
+        if n < 0 {
+            if errno == EINTR {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
             break;
         }
         total += @cast(usize, n);
@@ -155,11 +170,16 @@ pub proc read_fd(fd: c_int, buf: []mut u8): IoErr!usize {
     if buf.len == 0 {
         return 0;
     }
-    let n: isize = read(fd, @cast(*mut void, buf.ptr), buf.len);
-    if n < 0 {
-        return .ReadFailed;
+    loop {
+        let n: isize = read(fd, @cast(*mut void, buf.ptr), buf.len);
+        if n < 0 {
+            if errno == EINTR {
+                continue;
+            }
+            return .ReadFailed;
+        }
+        return @cast(usize, n);
     }
-    return @cast(usize, n);
 }
 
 // Reads from `fd` until EOF into `a`, capped at `max_bytes`.
@@ -174,13 +194,16 @@ pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mu
     loop {
         let n: isize = read(fd, @cast(*mut void, chunk.ptr), chunk.len);
         if n < 0 {
+            if errno == EINTR {
+                continue;
+            }
             return .ReadFailed;
         }
         if n == 0 {
             break;
         }
         let got: usize = @cast(usize, n);
-        if sb.len + got > max_bytes {
+        if got > max_bytes or sb.len > max_bytes - got {
             return .TooLarge;
         }
         string.sb_push_str(&mut sb, @cast(str, chunk[0..got]));
@@ -211,6 +234,9 @@ pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
     loop {
         let n: isize = read(fd, @cast(*mut void, b.ptr), 1);
         if n < 0 {
+            if errno == EINTR {
+                continue;
+            }
             return .ReadFailed;
         }
         if n == 0 {
@@ -220,6 +246,9 @@ pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
         if b[0] == 10 {
             // '\n'
             break;
+        }
+        if sb.len >= READ_LINE_MAX_BYTES {
+            return .TooLarge;
         }
         string.sb_push_byte(&mut sb, b[0]);
     }

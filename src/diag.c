@@ -171,12 +171,18 @@ static void diag_file_ensure_lines(DiagFile *df)
         {
             if (count >= cap)
             {
+                if (cap == UINT32_MAX)
+                {
+                    free(starts);
+                    return;
+                }
                 u32  new_cap = cap <= UINT32_MAX / 2 ? cap * 2 : UINT32_MAX;
                 u32 *grown =
                     (u32 *)realloc(starts, (usize)new_cap * sizeof(u32));
                 if (grown == nullptr)
                 {
-                    break;
+                    free(starts);
+                    return;
                 }
                 starts = grown;
                 cap    = new_cap;
@@ -710,10 +716,12 @@ static void span_vis_range(
 )
 {
     const char *s = sp.loc < line_start ? line_start : sp.loc;
-    const char *e = sp.loc + sp.len;
-    if (e > line_end)
+    const char *e = line_end;
+    if (sp.loc < line_end)
     {
-        e = line_end;
+        usize rem     = (usize)(line_end - sp.loc);
+        usize clamped = (usize)sp.len < rem ? (usize)sp.len : rem;
+        e             = sp.loc + clamped;
     }
 
     u32 c0 = byte_to_vis_col(line_start, line_end, s);
@@ -728,16 +736,22 @@ static void print_expanded_line(const char *line_start, const char *line_end)
     u32 col = 0;
     for (const char *p = line_start; p < line_end; p++)
     {
-        if (*p == '\t')
+        unsigned char c = (unsigned char)*p;
+        if (c == '\t')
         {
             u32 pad = 4 - (col % 4);
             print_spaces(pad);
             col += pad;
         }
+        else if (c < 0x20U || c == 0x7FU)
+        {
+            (void)fputc('?', stderr);
+            col += 1;
+        }
         else
         {
             (void)fputc(*p, stderr);
-            if (((unsigned char)*p & 0xC0) != 0x80)
+            if ((c & 0xC0U) != 0x80U)
             {
                 col += 1;
             }
@@ -1207,6 +1221,24 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
             }
         }
     }
+    if (diag->note != nullptr && diag->note[0] != '\0' &&
+        pos + 16 < sizeof(cap->message))
+    {
+        n = snprintf(
+            cap->message + pos,
+            sizeof(cap->message) - pos,
+            "\nnote: %s",
+            diag->note
+        );
+        if (n > 0)
+        {
+            pos += (usize)n;
+            if (pos >= sizeof(cap->message))
+            {
+                pos = sizeof(cap->message) - 1;
+            }
+        }
+    }
     if (diag->help != nullptr && diag->help[0] != '\0' &&
         pos + 16 < sizeof(cap->message))
     {
@@ -1622,16 +1654,18 @@ NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
 
 u32 diag_edit_distance(Str a, Str b, u32 max_dist)
 {
-    constexpr usize MAX_WORD = 64;
-    if (a.len == 0 || b.len == 0 || a.len > MAX_WORD || b.len > MAX_WORD)
+    constexpr usize MAX_WORD  = 64;
+    u32             fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
+    if (a.ptr == nullptr || b.ptr == nullptr || a.len == 0 || b.len == 0 ||
+        a.len > MAX_WORD || b.len > MAX_WORD)
     {
-        return max_dist + 1;
+        return fail_dist;
     }
 
     usize diff = a.len > b.len ? a.len - b.len : b.len - a.len;
     if (diff > (usize)max_dist)
     {
-        return max_dist + 1;
+        return fail_dist;
     }
 
     u32 prev[MAX_WORD + 1] = {};
@@ -1669,7 +1703,7 @@ u32 diag_edit_distance(Str a, Str b, u32 max_dist)
 
         if (row_min > max_dist)
         {
-            return max_dist + 1;
+            return fail_dist;
         }
         memcpy(prev, curr, (b.len + 1) * sizeof(u32));
     }
@@ -1684,17 +1718,26 @@ const char *diag_find_closest_cstr(
     u32                max_dist
 )
 {
-    if (needle.len == 0 || needle.ptr == nullptr)
+    if (needle.len == 0 || needle.ptr == nullptr || candidates == nullptr ||
+        count == 0)
     {
         return nullptr;
     }
 
-    u32         eff_max   = needle.len <= 2 ? 1U : max_dist;
+    u32 eff_max = needle.len <= 2 ? 1U : max_dist;
+    if (eff_max == UINT32_MAX)
+    {
+        eff_max = UINT32_MAX - 1U;
+    }
     const char *best      = nullptr;
-    u32         best_dist = eff_max + 1;
+    u32         best_dist = eff_max + 1U;
 
     for (usize i = 0; i < count; i++)
     {
+        if (candidates[i] == nullptr)
+        {
+            continue;
+        }
         Str cand = { .ptr = candidates[i], .len = strlen(candidates[i]) };
         u32 d    = diag_edit_distance(needle, cand, eff_max);
         if (d < best_dist)

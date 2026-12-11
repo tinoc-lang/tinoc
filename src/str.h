@@ -3,6 +3,7 @@
 #include "arena.h"
 #include "types.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,8 +15,22 @@ constexpr usize SB_INITIAL_CAP       = 64;
 constexpr u64   STR_FNV_OFFSET_BASIS = 14695981039346656037ULL;
 constexpr u64   STR_FNV_PRIME        = 1099511628211ULL;
 
+NODISCARD static inline int str_arg_len(Str s)
+{
+    if (s.ptr == nullptr || s.len == 0)
+    {
+        return 0;
+    }
+    return s.len > (usize)INT_MAX ? INT_MAX : (int)s.len;
+}
+
+NODISCARD static inline const char *str_arg_ptr(Str s)
+{
+    return s.ptr != nullptr ? s.ptr : "";
+}
+
 #define STR_FMT    "%.*s"
-#define STR_ARG(s) (int)(s).len, (s).ptr
+#define STR_ARG(s) str_arg_len(s), str_arg_ptr(s)
 
 // === str construction & slicing ===
 
@@ -293,6 +308,12 @@ static inline void sb_free(StrBuilder *sb)
 
 static inline void sb_append_char(StrBuilder *sb, char ch)
 {
+    if (sb->len > USIZE_MAX_VAL - 2)
+    {
+        (void)fprintf(stderr, "StrBuilder error: length overflow\n");
+        abort();
+    }
+
     sb_reserve(sb, sb->len + 2);
     sb->items[sb->len++] = ch;
     sb->items[sb->len]   = '\0';
@@ -304,9 +325,32 @@ static inline void sb_append_bytes(StrBuilder *sb, const char *ptr, usize len)
     {
         return;
     }
+    if (len > USIZE_MAX_VAL - 1 || sb->len > USIZE_MAX_VAL - 1 - len)
+    {
+        (void)fprintf(stderr, "StrBuilder error: length overflow\n");
+        abort();
+    }
+
+    bool  self_ref = false;
+    usize self_off = 0;
+    if (sb->items != nullptr && sb->cap > 0)
+    {
+        uptr p_addr = (uptr)ptr;
+        uptr buf_lo = (uptr)sb->items;
+        uptr buf_hi = buf_lo + sb->cap;
+        if (p_addr >= buf_lo && p_addr < buf_hi)
+        {
+            self_ref = true;
+            self_off = (usize)(p_addr - buf_lo);
+        }
+    }
 
     sb_reserve(sb, sb->len + len + 1);
-    memcpy(sb->items + sb->len, ptr, len);
+    if (self_ref)
+    {
+        ptr = sb->items + self_off;
+    }
+    memmove(sb->items + sb->len, ptr, len);
     sb->len += len;
     sb->items[sb->len] = '\0';
 }
@@ -343,6 +387,13 @@ static inline void sb_append_fmt(StrBuilder *sb, const char *fmt, ...)
     }
 
     usize add_len = (usize)needed;
+    if (add_len > USIZE_MAX_VAL - 1 || sb->len > USIZE_MAX_VAL - 1 - add_len)
+    {
+        va_end(args);
+        (void)fprintf(stderr, "StrBuilder error: length overflow\n");
+        abort();
+    }
+
     sb_reserve(sb, sb->len + add_len + 1);
     (void)vsnprintf(sb->items + sb->len, add_len + 1, fmt, args);
     sb->len += add_len;
@@ -353,10 +404,21 @@ static inline void sb_append_fmt(StrBuilder *sb, const char *fmt, ...)
 
 static inline void sb_append_indent(StrBuilder *sb, u32 level)
 {
+    if ((usize)level > USIZE_MAX_VAL / 4)
+    {
+        (void)fprintf(stderr, "StrBuilder error: length overflow\n");
+        abort();
+    }
+
     usize spaces = (usize)level * 4;
     if (spaces == 0)
     {
         return;
+    }
+    if (spaces > USIZE_MAX_VAL - 1 || sb->len > USIZE_MAX_VAL - 1 - spaces)
+    {
+        (void)fprintf(stderr, "StrBuilder error: length overflow\n");
+        abort();
     }
 
     sb_reserve(sb, sb->len + spaces + 1);
@@ -396,6 +458,11 @@ static inline void sb_append_escaped_cstr(StrBuilder *sb, Str s)
             case '\t':
                 {
                     sb_append_cstr(sb, "\\t");
+                    break;
+                }
+            case '?':
+                {
+                    sb_append_cstr(sb, "\\?");
                     break;
                 }
             default:
