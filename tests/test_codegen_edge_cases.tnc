@@ -1,0 +1,344 @@
+// Comprehensive codegen edge cases & regression tests
+
+enum CErr : error {
+    Boom,
+    _Generic,
+    jmp_buf,
+    setjmp,
+    asm,
+    TNC_UNUSED,
+}
+
+// Complex C type emission orderings
+struct ComplexHolder {
+    p: *[4]i32;
+    r: CErr!i32;
+    cb: proc([]u8): usize;
+}
+
+proc slice_len_cb(buf: []u8): usize {
+    return buf.len;
+}
+
+proc sum_rows(rows: [][4]i32): i32 {
+    mut total: i32 = 0;
+    for 0..rows.len -> r {
+        for 0..4 -> c {
+            total += rows[r][c];
+        }
+    }
+    return total;
+}
+
+// Short-circuit helpers
+proc bump_ok(counter: &mut i32, val: bool): CErr!bool {
+    counter.& += 1;
+    return val;
+}
+
+proc bump_fail(counter: &mut i32): CErr!bool {
+    counter.& += 1;
+    return .Boom;
+}
+
+proc test_short_circuit_try(): CErr!void {
+    mut count: i32 = 0;
+
+    // `false and (try ...)` must NOT evaluate RHS
+    let r1: bool = false and (try bump_ok(&mut count, true));
+    @assert(!r1);
+    @assert_eq(count, 0);
+
+    let r2: bool = false and (try bump_fail(&mut count));
+    @assert(!r2);
+    @assert_eq(count, 0);
+
+    // `true or (try ...)` must NOT evaluate RHS
+    let r3: bool = true or (try bump_ok(&mut count, false));
+    @assert(r3);
+    @assert_eq(count, 0);
+
+    let r4: bool = true or (try bump_fail(&mut count));
+    @assert(r4);
+    @assert_eq(count, 0);
+
+    // Non-short-circuiting cases MUST evaluate RHS exactly once
+    let r5: bool = true and (try bump_ok(&mut count, true));
+    @assert(r5);
+    @assert_eq(count, 1);
+
+    let r6: bool = false or (try bump_ok(&mut count, true));
+    @assert(r6);
+    @assert_eq(count, 2);
+
+    // Short-circuit with `catch`
+    let r7: bool = false and (bump_fail(&mut count) catch true);
+    @assert(!r7);
+    @assert_eq(count, 2);
+
+    let r8: bool = true or (bump_fail(&mut count) catch false);
+    @assert(r8);
+    @assert_eq(count, 2);
+
+    let r9: bool = true and (bump_fail(&mut count) catch true);
+    @assert(r9);
+    @assert_eq(count, 3);
+
+    let r10: bool = false or (bump_fail(&mut count) catch false);
+    @assert(!r10);
+    @assert_eq(count, 4);
+}
+
+// 3-clause for loop helpers with try/catch
+proc ok_i32(v: i32): CErr!i32 {
+    return v;
+}
+
+proc ok_lt(a: i32, b: i32): CErr!bool {
+    return a < b;
+}
+
+proc ok_step(i: i32, steps: &mut i32): CErr!i32 {
+    steps.& += 1;
+    return i + 1;
+}
+
+proc fail_i32(): CErr!i32 {
+    return .Boom;
+}
+
+proc test_for3_try_catch(): CErr!i32 {
+    mut sum: i32 = 0;
+    mut steps: i32 = 0;
+    for mut i: i32 = try ok_i32(0); try ok_lt(i, 6); i = try ok_step(i, &mut steps) {
+        if i == 2 or i == 4 {
+            continue;
+        }
+        sum += i;
+    }
+    // 0 + 1 + 3 + 5 = 9, step executed 6 times (including continues)
+    @assert_eq(sum, 9);
+    @assert_eq(steps, 6);
+
+    mut sum2: i32 = 0;
+    for mut j: i32 = fail_i32() catch 1; (ok_lt(j, 4) catch false); j = (fail_i32() catch (j + 1)) {
+        sum2 += j;
+    }
+    // 1 + 2 + 3 = 6
+    @assert_eq(sum2, 6);
+    return sum + sum2;
+}
+
+// Single-statement switch arms with defer / errdefer
+proc switch_defer_arm(x: i32, log: &mut i32): void {
+    switch x {
+        1 => defer log.& += 10;
+        2 => defer log.& += 100;
+        else => defer log.& += 1000;
+    }
+    // Defer from the chosen arm must have already executed at arm end!
+    log.& += 1;
+}
+
+proc switch_errdefer_arm(x: i32, fail: bool, log: &mut i32): CErr!void {
+    switch x {
+        1 => errdefer log.& += 10;
+        2 => errdefer log.& += 100;
+        else => {}
+    }
+    if fail {
+        return .Boom;
+    }
+}
+
+// Side-effect preservation on `expr.len` for fixed-size arrays
+proc make_arr_side_effect(counter: &mut i32): [4]i32 {
+    counter.& += 1;
+    return [10, 20, 30, 40];
+}
+
+// C reserved identifiers as proc/var names
+proc _Generic(jmp_buf: i32): i32 {
+    let setjmp: i32 = jmp_buf + 1;
+    let asm: i32 = setjmp + 2;
+    let TNC_UNUSED: i32 = asm + 3;
+    return TNC_UNUSED;
+}
+
+// va_list parameter on a non-variadic proc
+proc consume_va_list(ap: &mut va_list): i32 {
+    let a: i32 = @va_arg(i32, ap);
+    let b: i32 = @va_arg(i32, ap);
+    return a + b;
+}
+
+proc call_va_helper(tag: i32, ...): i32 {
+    mut ap: va_list = .{};
+    @va_start(&mut ap);
+    defer @va_end(&mut ap);
+    return tag + consume_va_list(&mut ap);
+}
+
+// Constant folding checks
+const TRUNC_U8: u8 = @cast(u8, 300);
+const U64_BIG: u64 = 18446744073709551615;
+const U64_DIV: u64 = U64_BIG / @cast(u64, 3);
+const U64_MOD: u64 = U64_BIG % @cast(u64, 10);
+const U64_LT: bool = U64_BIG < @cast(u64, 1);
+const U64_GT: bool = U64_BIG > @cast(u64, 1);
+const U64_MIN_C: u64 = @min(U64_BIG, @cast(u64, 5));
+const U64_MAX_C: u64 = @max(U64_BIG, @cast(u64, 5));
+const U64_CLAMP_C: u64 = @clamp(U64_BIG, @cast(u64, 10), @cast(u64, 20));
+
+// Negative generic const folding
+const NEG($N: i32): i32 = -$N;
+const NEG_FIVE: i32 = NEG(5);
+const NEG_NEG_SEVEN: i32 = NEG(-7);
+
+// Nested defer containing its own while/for loop inside an outer loop
+proc test_nested_defer_loops(): i32 {
+    mut trace: i32 = 0;
+    mut outer: i32 = 0;
+    while outer < 5 {
+        defer {
+            mut k: i32 = 0;
+            while k < 3 {
+                trace += 1;
+                k += 1;
+            }
+            for 0..2 -> _ {
+                trace += 10;
+            }
+        }
+        outer += 1;
+        if outer == 2 {
+            break;
+        }
+    }
+    // outer runs twice (outer=1, outer=2 then break); each defer adds 3 + 20 = 23 -> 46
+    @assert_eq(outer, 2);
+    return trace;
+}
+
+proc main(): c_int {
+    // 1. Short-circuit and/or with try/catch
+    test_short_circuit_try() catch {
+        return 1;
+    };
+
+    // 2. 3-clause for loops with try/catch
+    let for_res = test_for3_try_catch() catch {
+        return 2;
+    };
+    @assert_eq(for_res, 15);
+
+    // 3. @abs on I32_MIN / I64_MIN and normal values (no signed overflow UB)
+    let i32_min: i32 = -2147483647 - 1;
+    let i64_min: i64 = -9223372036854775807 - 1;
+    @assert_eq(@abs(-42), 42);
+    @assert_eq(@abs(42), 42);
+    @assert_eq(@abs(0), 0);
+    @assert_eq(@abs(i32_min), i32_min);
+    @assert_eq(@abs(i64_min), i64_min);
+    @assert(@abs(-3.5) == 3.5);
+
+    // 4. Single-statement switch arms with defer / errdefer
+    mut log1: i32 = 0;
+    switch_defer_arm(1, &mut log1);
+    @assert_eq(log1, 11);
+
+    mut log2: i32 = 0;
+    switch_defer_arm(2, &mut log2);
+    @assert_eq(log2, 101);
+
+    mut log3: i32 = 0;
+    switch_defer_arm(99, &mut log3);
+    @assert_eq(log3, 1001);
+
+    // errdefer in single-statement switch arm does NOT leak to enclosing scope
+    mut elog: i32 = 0;
+    switch_errdefer_arm(1, true, &mut elog) catch {};
+    @assert_eq(elog, 0);
+
+    // 5. Complex C type emission orderings
+    let row0: [4]i32 = [1, 2, 3, 4];
+    let grid: [2][4]i32 = [[1, 2, 3, 4], [5, 6, 7, 8]];
+    let grid_slice: [][4]i32 = grid[..];
+    @assert_eq(sum_rows(grid_slice), 36);
+
+    let holder = ComplexHolder {
+        .p = &raw row0,
+        .r = ok_i32(99),
+        .cb = slice_len_cb,
+    };
+    let sample_bytes: [3]u8 = [1, 2, 3];
+    @assert_eq(holder.cb(sample_bytes[..]), 3);
+    @assert_eq(holder.p.*[3], 4);
+    let rval = holder.r catch 0;
+    @assert_eq(rval, 99);
+
+    // 6. Empty slice slicing
+    let empty: []u8 = [];
+    let s0 = empty[0..0];
+    let s1 = empty[0..];
+    let s2 = empty[..];
+    let s3 = empty[5..10];
+    @assert_eq(s0.len, 0);
+    @assert_eq(s1.len, 0);
+    @assert_eq(s2.len, 0);
+    @assert_eq(s3.len, 0);
+
+    // 7. expr.len on fixed-size arrays preserving side effects
+    mut arr_calls: i32 = 0;
+    let alen = make_arr_side_effect(&mut arr_calls).len;
+    @assert_eq(alen, 4);
+    @assert_eq(arr_calls, 1);
+
+    // 8. High-bit char literals
+    let c80: char = '\x80';
+    let cff: char = '\xff';
+    @assert_eq(@cast(u8, c80), 128);
+    @assert_eq(@cast(u8, cff), 255);
+    @assert(cff == '\xff');
+
+    // 9. C11 trigraph-like strings preserving exact bytes/length
+    let tri: str = "??/ ??= ??!";
+    @assert_eq(tri.len, 11);
+    @assert_eq(tri[0], '?');
+    @assert_eq(tri[1], '?');
+    @assert_eq(tri[2], '/');
+    @assert_eq(tri[6], '=');
+    @assert_eq(tri[10], '!');
+
+    // 10. C reserved identifiers as variable/proc/error-enum names with @error_name
+    @assert_eq(_Generic(10), 16);
+    @assert_eq(@error_name(CErr._Generic), "_Generic");
+    @assert_eq(@error_name(CErr.jmp_buf), "jmp_buf");
+    @assert_eq(@error_name(CErr.setjmp), "setjmp");
+    @assert_eq(@error_name(CErr.asm), "asm");
+    @assert_eq(@error_name(CErr.TNC_UNUSED), "TNC_UNUSED");
+
+    // 11. INT64_MIN literal arithmetic & va_list parameter on non-variadic proc
+    let min64_plus: i64 = (-9223372036854775807 - 1) + 1;
+    @assert_eq(min64_plus, -9223372036854775807);
+    @assert_eq(call_va_helper(100, 20, 22), 142);
+
+    // 12. Constant folding
+    @assert_eq(TRUNC_U8, 44);
+    @assert_eq(U64_DIV, @cast(u64, 6148914691236517205));
+    @assert_eq(U64_MOD, @cast(u64, 5));
+    @assert(!U64_LT);
+    @assert(U64_GT);
+    @assert_eq(U64_MIN_C, @cast(u64, 5));
+    @assert_eq(U64_MAX_C, U64_BIG);
+    @assert_eq(U64_CLAMP_C, @cast(u64, 20));
+
+    // 13. Nested defer with loops inside outer loop
+    @assert_eq(test_nested_defer_loops(), 46);
+
+    // 14. Negative generic const folding
+    @assert_eq(NEG_FIVE, -5);
+    @assert_eq(NEG_NEG_SEVEN, 7);
+
+    return 0;
+}

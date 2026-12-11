@@ -1,0 +1,104 @@
+// Additional audit regression tests covering generics, error handling, const eval, slices, and control flow
+
+enum AuditErr : error {
+    Invalid,
+    OutOfRange,
+    Overflow,
+}
+
+struct Wrapper($T) {
+    val: $T;
+    tag: u8;
+}
+
+proc wrap_value(v: $T, tag: u8): Wrapper($T) {
+    return Wrapper($T) { .val = v, .tag = tag };
+}
+
+proc add_pair(a: $T, b: $T): $T where @is_int($T) {
+    return a + b;
+}
+
+const SCALE($N: i32): i32 = $N * 3 - 1;
+const SCALED_NEG: i32 = SCALE(-4);
+const SCALED_POS: i32 = SCALE(10);
+
+proc check_range(v: i32): AuditErr!i32 {
+    if v < 0 {
+        return .Invalid;
+    }
+    if v > 100 {
+        return .OutOfRange;
+    }
+    return v;
+}
+
+proc errdefer_order(fail: bool, log: &mut i32): AuditErr!void {
+    errdefer log.& = log.& * 10 + 1;
+    defer log.& = log.& * 10 + 2;
+    errdefer log.& = log.& * 10 + 3;
+    if fail {
+        return .Overflow;
+    }
+}
+
+proc main(): c_int {
+    // 1. Generic structs, procs, and where constraints
+    let wi = wrap_value(@cast(i32, 42), 1);
+    let ws = wrap_value("tinoc", 2);
+    @assert_eq(wi.val, 42);
+    @assert_eq(wi.tag, 1);
+    @assert_eq(ws.val, "tinoc");
+    @assert_eq(ws.tag, 2);
+    @assert_eq(add_pair(@cast(i32, 15), @cast(i32, 27)), 42);
+    @assert_eq(add_pair(@cast(u64, 100), @cast(u64, 200)), 300);
+
+    // 2. Generic const with negative argument
+    @assert_eq(SCALED_NEG, -13);
+    @assert_eq(SCALED_POS, 29);
+
+    // 3. Error union propagation & errdefer vs defer LIFO order
+    mut ok_log: i32 = 0;
+    errdefer_order(false, &mut ok_log) catch {
+        return 1;
+    };
+    // Only defer runs -> 2
+    @assert_eq(ok_log, 2);
+
+    mut fail_log: i32 = 0;
+    errdefer_order(true, &mut fail_log) catch -> e {
+        @assert_eq(@error_name(e), "Overflow");
+    };
+    // LIFO: errdefer(3) -> defer(2) -> errdefer(1) => 321
+    @assert_eq(fail_log, 321);
+
+    // 4. Error union catch with fallback value
+    let v1 = check_range(-5) catch 11;
+    let v2 = check_range(500) catch 22;
+    let v3 = check_range(50) catch 33;
+    @assert_eq(v1, 11);
+    @assert_eq(v2, 22);
+    @assert_eq(v3, 50);
+
+    // 5. Bitwise and shift edge cases
+    let u8_val: u8 = 0x80;
+    let u8_shr: u8 = u8_val >> 7;
+    @assert_eq(u8_shr, 1);
+
+    let i32_val: i32 = 1;
+    let i32_shl: i32 = i32_val << 30;
+    @assert_eq(i32_shl, 1073741824);
+
+    // 6. Multidimensional array slicing & zero-init
+    let mat: [3][2]i32 = [[1, 2], [3, 4], [5, 6]];
+    let sub_mat = mat[1..3];
+    @assert_eq(sub_mat.len, 2);
+    @assert_eq(sub_mat[0][0], 3);
+    @assert_eq(sub_mat[1][1], 6);
+
+    let zeros: [2][2]u16 = [];
+    @assert_eq(zeros[0][0], 0);
+    @assert_eq(zeros[1][1], 0);
+
+    return 0;
+}

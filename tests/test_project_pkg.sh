@@ -343,6 +343,225 @@ if command -v git > /dev/null 2>&1; then
     assert_not_contains "$WORK_DIR/git_app/tinoc.tncc" "git_remote" "tinoc.tncc cleaned of removed dep"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 7. Security hardening: path traversal, dep name, git arg injection, format-string
+# ---------------------------------------------------------------------------
+
+# 7a. build.out_dir path traversal rejection in `tinoc clean` (external dirs preserved)
+mkdir -p "$WORK_DIR/outside_rel" "$WORK_DIR/outside_abs" "$WORK_DIR/clean_trav/src"
+printf 'keep_rel\n' > "$WORK_DIR/outside_rel/keep.txt"
+printf 'keep_abs\n' > "$WORK_DIR/outside_abs/keep.txt"
+printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/clean_trav/src/main.tnc"
+
+printf '{ package: { name: "clean_trav" }, build: { out_dir: "../outside_rel" } }\n' \
+    > "$WORK_DIR/clean_trav/tinoc.tncc"
+if (
+    cd "$WORK_DIR/clean_trav"
+    "$BIN" clean > "$WORK_DIR/clean_trav_rel.log" 2>&1
+); then
+    fail "clean should reject relative traversal build.out_dir"
+else
+    assert_contains "$WORK_DIR/clean_trav_rel.log" "invalid build.out_dir" "clean rejects ../outside out_dir"
+fi
+assert_file_exists "$WORK_DIR/outside_rel/keep.txt" "clean did not delete ../outside directory"
+
+printf '{ package: { name: "clean_trav" }, build: { out_dir: "%s/outside_abs" } }\n' "$WORK_DIR" \
+    > "$WORK_DIR/clean_trav/tinoc.tncc"
+if (
+    cd "$WORK_DIR/clean_trav"
+    "$BIN" clean > "$WORK_DIR/clean_trav_abs.log" 2>&1
+); then
+    fail "clean should reject absolute build.out_dir"
+else
+    assert_contains "$WORK_DIR/clean_trav_abs.log" "invalid build.out_dir" "clean rejects absolute out_dir"
+fi
+assert_file_exists "$WORK_DIR/outside_abs/keep.txt" "clean did not delete absolute outside directory"
+
+# 7b. Malicious dependency name rejection in `tinoc pkg add` / `tinoc pkg remove`
+"$BIN" new "$WORK_DIR/sec_pkg" > /dev/null 2>&1
+for bad_dep in "../evil" "a/b"; do
+    if (
+        cd "$WORK_DIR/sec_pkg"
+        "$BIN" pkg add "$bad_dep" --path ../pkg_local/vec_lib > "$WORK_DIR/bad_dep_add.log" 2>&1
+    ); then
+        fail "pkg add should reject malicious dep name '$bad_dep'"
+    else
+        pass
+    fi
+    if (
+        cd "$WORK_DIR/sec_pkg"
+        "$BIN" pkg remove "$bad_dep" > "$WORK_DIR/bad_dep_rm.log" 2>&1
+    ); then
+        fail "pkg remove should reject malicious dep name '$bad_dep'"
+    else
+        pass
+    fi
+done
+
+# 7c. Git argument injection rejection in `tinoc pkg add --git`
+PWN_FILE="$WORK_DIR/git_pwn_sentinel"
+rm -f "$PWN_FILE"
+if (
+    cd "$WORK_DIR/sec_pkg"
+    "$BIN" pkg add evil_opt --git "--upload-pack=touch $PWN_FILE" > "$WORK_DIR/git_inj1.log" 2>&1
+); then
+    fail "pkg add --git should reject leading-dash --upload-pack injection"
+else
+    pass
+fi
+assert_file_missing "$PWN_FILE" "git --upload-pack injection did not execute"
+
+if (
+    cd "$WORK_DIR/sec_pkg"
+    "$BIN" pkg add evil_ext --git "ext::sh -c touch% $PWN_FILE" > "$WORK_DIR/git_inj2.log" 2>&1
+); then
+    fail "pkg add --git should reject ext:: protocol injection"
+else
+    pass
+fi
+assert_file_missing "$PWN_FILE" "git ext:: injection did not execute"
+
+# 7d. `tinoc test` on filename containing `%s%n` (format-string safety)
+mkdir -p "$WORK_DIR/fmt_str_test"
+printf '%s\n' \
+    '#test' \
+    'proc t_fmt_safe(): void {' \
+    '    let x: i32 = 1 + 1;' \
+    '    let _ = x;' \
+    '}' > "$WORK_DIR/fmt_str_test/evil_%s%n.tnc"
+(
+    cd "$WORK_DIR/fmt_str_test"
+    "$BIN" test "$WORK_DIR/fmt_str_test/evil_%s%n.tnc" > "$WORK_DIR/fmt_str_test.log" 2>&1
+)
+assert_contains "$WORK_DIR/fmt_str_test.log" "1/1 passed" "tinoc test handles %s%n filename safely"
+
+# ---------------------------------------------------------------------------
+# 8. CLI & .tncc edge cases: trailing slash, fmt override, offline, sub-clean, escapes
+# ---------------------------------------------------------------------------
+
+# 8a. `tinoc new trailing_app/` strips trailing slash for project name
+"$BIN" new "$WORK_DIR/trailing_app/" > "$WORK_DIR/new_trailing.log" 2>&1
+assert_file_exists "$WORK_DIR/trailing_app/tinoc.tncc" "new with trailing slash creates tinoc.tncc"
+assert_contains "$WORK_DIR/trailing_app/tinoc.tncc" 'name: "trailing_app"' "new trailing slash yields valid name"
+
+# 8b. `tinoc fmt --style classic` overrides tinoc.tncc `fmt.style: "modern"`
+"$BIN" new "$WORK_DIR/fmt_override" > /dev/null 2>&1
+printf '%s\n' \
+    '{' \
+    '    package: { name: "fmt_override", kind: "bin", entry: "src/main.tnc" },' \
+    '    fmt: { style: "modern" },' \
+    '}' > "$WORK_DIR/fmt_override/tinoc.tncc"
+printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/fmt_override/src/main.tnc"
+(
+    cd "$WORK_DIR/fmt_override"
+    "$BIN" fmt --style classic src/main.tnc > "$WORK_DIR/fmt_override.log" 2>&1
+)
+assert_contains "$WORK_DIR/fmt_override/src/main.tnc" "proc main(): c_int" "fmt --style classic keeps signature"
+if grep -Fq "proc main(): c_int {" "$WORK_DIR/fmt_override/src/main.tnc"; then
+    fail "fmt --style classic should override modern brace style in tinoc.tncc" "$WORK_DIR/fmt_override/src/main.tnc"
+else
+    pass
+fi
+
+# 8c. `tinoc pkg sync --offline` and `tinoc pkg update --offline` reject network fetch
+if (
+    cd "$WORK_DIR/sec_pkg"
+    "$BIN" pkg sync --offline > "$WORK_DIR/pkg_sync_off.log" 2>&1
+); then
+    fail "pkg sync --offline should fail"
+else
+    assert_contains "$WORK_DIR/pkg_sync_off.log" "--offline" "pkg sync --offline reports offline rejection"
+fi
+
+if (
+    cd "$WORK_DIR/sec_pkg"
+    "$BIN" pkg update --offline > "$WORK_DIR/pkg_upd_off.log" 2>&1
+); then
+    fail "pkg update --offline should fail"
+else
+    assert_contains "$WORK_DIR/pkg_upd_off.log" "--offline" "pkg update --offline reports offline rejection"
+fi
+
+# 8d. `tinoc clean --all` run from subdirectory (`src/`) cleans `<project_root>/.tinoc`
+"$BIN" new "$WORK_DIR/sub_clean" > /dev/null 2>&1
+(
+    cd "$WORK_DIR/sub_clean"
+    "$BIN" build > "$WORK_DIR/sub_clean_build.log" 2>&1
+)
+assert_dir_exists "$WORK_DIR/sub_clean/.tinoc" "build creates .tinoc before sub-clean"
+(
+    cd "$WORK_DIR/sub_clean/src"
+    "$BIN" clean --all > "$WORK_DIR/sub_clean.log" 2>&1
+)
+assert_file_missing "$WORK_DIR/sub_clean/.tinoc" "clean --all from src/ removes project_root/.tinoc"
+assert_file_missing "$WORK_DIR/sub_clean/tinoc-out" "clean --all from src/ removes project_root/tinoc-out"
+
+# 8e. `tinoc.tncc` malformed config rejection & valid \u0041 escape decoding
+mkdir -p "$WORK_DIR/tncc_edge/src"
+printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/tncc_edge/src/main.tnc"
+
+# Malformed float `1e`
+printf '{ package: { name: "x" }, build: { opt: 1e } }\n' > "$WORK_DIR/tncc_edge/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_edge"
+    "$BIN" check > "$WORK_DIR/tncc_1e.log" 2>&1
+); then
+    fail "tinoc.tncc should reject malformed float 1e"
+else
+    pass
+fi
+
+# Malformed float `1e2e3`
+printf '{ package: { name: "x" }, build: { opt: 1e2e3 } }\n' > "$WORK_DIR/tncc_edge/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_edge"
+    "$BIN" check > "$WORK_DIR/tncc_1e2e3.log" 2>&1
+); then
+    fail "tinoc.tncc should reject malformed float 1e2e3"
+else
+    pass
+fi
+
+# Embedded `\0` escape
+printf '{ package: { name: "bad\\0name" } }\n' > "$WORK_DIR/tncc_edge/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_edge"
+    "$BIN" check > "$WORK_DIR/tncc_nul.log" 2>&1
+); then
+    fail "tinoc.tncc should reject embedded \\0 escape"
+else
+    assert_contains "$WORK_DIR/tncc_nul.log" "NUL" "tinoc.tncc reports embedded NUL escape"
+fi
+
+# Unknown escape `\z`
+printf '{ package: { name: "bad\\zname" } }\n' > "$WORK_DIR/tncc_edge/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_edge"
+    "$BIN" check > "$WORK_DIR/tncc_unk.log" 2>&1
+); then
+    fail "tinoc.tncc should reject unknown escape \\z"
+else
+    assert_contains "$WORK_DIR/tncc_unk.log" "unknown escape" "tinoc.tncc reports unknown escape"
+fi
+
+# Valid `\u0041` escape decodes to "A"
+printf '{ package: { name: "\\u0041pp", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/tncc_edge/tinoc.tncc"
+(
+    cd "$WORK_DIR/tncc_edge"
+    "$BIN" build > "$WORK_DIR/tncc_u0041.log" 2>&1
+)
+assert_file_exists "$WORK_DIR/tncc_edge/tinoc-out/debug/App" "tinoc.tncc decodes \\u0041 to 'A'"
+
+# Directory passed where file expected
+mkdir -p "$WORK_DIR/dir_as_file"
+if "$BIN" check "$WORK_DIR/dir_as_file" > "$WORK_DIR/dir_as_file.log" 2>&1; then
+    fail "check should reject directory passed where file expected"
+else
+    assert_contains "$WORK_DIR/dir_as_file.log" "is a directory" "reports directory passed where file expected"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

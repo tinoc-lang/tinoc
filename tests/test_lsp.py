@@ -58,6 +58,14 @@ class LspClient:
         self.proc.stdin.write(frame)
         self.proc.stdin.flush()
 
+    def send_raw(self, raw_bytes: bytes):
+        self.proc.stdin.write(raw_bytes)
+        self.proc.stdin.flush()
+
+    def send_framed_bytes(self, body: bytes):
+        frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+        self.send_raw(frame)
+
     def notify(self, method: str, params: dict):
         self.send({"jsonrpc": "2.0", "method": method, "params": params})
 
@@ -1404,6 +1412,464 @@ def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
             c.close()
 
 
+def test_doc_store_realloc_and_swap_remove(bin_path: str):
+    """[LSP-01] Open 22 docs (forcing realloc past cap=16), close middle docs, query remaining."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            docs = []
+            for i in range(22):
+                f = root / f"doc_{i}.tnc"
+                uri = path_to_uri(f)
+                text = (
+                    f"struct Item{i} {{\n"
+                    f"    val{i}: i32;\n"
+                    f"}}\n"
+                    f"proc main(): c_int {{\n"
+                    f"    let it{i}: Item{i} = .{{ .val{i} = {i} }};\n"
+                    f"    return it{i}.val{i};\n"
+                    f"}}\n"
+                )
+                f.write_text(text)
+                docs.append((i, f, uri, text))
+                c.notify(
+                    "textDocument/didOpen",
+                    {
+                        "textDocument": {
+                            "uri": uri,
+                            "languageId": "tinoc",
+                            "version": 1,
+                            "text": text,
+                        }
+                    },
+                )
+                d = c.wait_for_diag(uri)
+                assert d["params"]["diagnostics"] == [], f"doc_{i} diags: {d}"
+
+            # Close several middle documents to trigger doc_remove swap-remove
+            closed_indices = {2, 5, 10, 15, 17}
+            for idx in sorted(closed_indices):
+                c.notify("textDocument/didClose", {"textDocument": {"uri": docs[idx][2]}})
+
+            # Verify hover, definition, and completion on remaining docs (including swapped tail docs)
+            for idx in (0, 1, 11, 16, 18, 19, 20, 21):
+                _, _, uri, _ = docs[idx]
+                hov = c.request(
+                    "textDocument/hover",
+                    {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 4, "character": 9},
+                    },
+                )
+                assert hov["result"] is not None, f"doc_{idx} hover None: {hov}"
+                assert f"let it{idx}: Item{idx}" in hov["result"]["contents"]["value"], hov
+
+                type_col = len(f"    let it{idx}: ") + 1
+                defn = c.request(
+                    "textDocument/definition",
+                    {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 4, "character": type_col},
+                    },
+                )
+                assert defn["result"] is not None, f"doc_{idx} def None: {defn}"
+                assert defn["result"]["range"]["start"]["line"] == 0, defn
+
+                dot_col = len(f"    return it{idx}.")
+                comp = c.request(
+                    "textDocument/completion",
+                    {
+                        "textDocument": {"uri": uri},
+                        "position": {"line": 5, "character": dot_col},
+                    },
+                )
+                labels = {it["label"] for it in comp["result"]["items"]}
+                assert f"val{idx}" in labels, f"doc_{idx} completion missing val{idx}: {labels}"
+        finally:
+            c.close()
+
+
+def test_reinit_and_root_path(bin_path: str):
+    """[LSP-02] Initialize with rootPath and re-initialize safely without UAF/double-free."""
+    with tempfile.TemporaryDirectory() as td:
+        root1 = Path(td) / "ws1"
+        root2 = Path(td) / "ws2"
+        root1.mkdir()
+        root2.mkdir()
+        (root1 / "alpha.tnc").write_text("pub proc alpha_root_sym(): i32 { return 7; }\n")
+        f2 = root2 / "beta.tnc"
+        f2_src = "pub proc beta_root_sym(): i32 { let b: i32 = 9; return b; }\n"
+        f2.write_text(f2_src)
+
+        c = LspClient(bin_path)
+        try:
+            init1 = c.request(
+                "initialize",
+                {"processId": os.getpid(), "rootPath": str(root1), "capabilities": {}},
+            )
+            assert "capabilities" in init1["result"], init1
+            c.notify("initialized", {})
+
+            ws1 = c.request("workspace/symbol", {"query": "alpha_root_sym"})
+            names1 = {s["name"] for s in ws1["result"]}
+            assert "alpha_root_sym" in names1, ws1
+
+            # Re-initialize with a different rootPath
+            init2 = c.request(
+                "initialize",
+                {"processId": os.getpid(), "rootPath": str(root2), "capabilities": {}},
+            )
+            assert "capabilities" in init2["result"] or "error" in init2, init2
+
+            uri2 = path_to_uri(f2)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri2,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": f2_src,
+                    }
+                },
+            )
+            d2 = c.wait_for_diag(uri2)
+            assert d2["params"]["diagnostics"] == [], d2
+
+            sh = c.request("shutdown", {})
+            assert sh["result"] is None
+            c.notify("exit", {})
+            rc = c.proc.wait(timeout=3.0)
+            assert rc == 0, f"Expected clean exit 0 after re-init, got {rc}"
+        finally:
+            c.close()
+
+
+def test_jsonrpc_framing_and_parser_hardening(bin_path: str):
+    """[LSP-06..17] Malformed JSON, non-object JSON, bad numbers/control chars, bad framing."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        c = LspClient(bin_path)
+        try:
+            # 1. Malformed JSON -> -32700 Parse error
+            c.send_framed_bytes(b"{bad json")
+            r_bad = c._read_exact_msg(timeout=3.0)
+            assert r_bad.get("error", {}).get("code") == -32700, f"Expected -32700, got {r_bad}"
+
+            # 2. Non-object JSON ([1,2]) -> -32600 Invalid Request
+            c.send_framed_bytes(b"[1,2]")
+            r_arr = c._read_exact_msg(timeout=3.0)
+            assert r_arr.get("error", {}).get("code") == -32600, f"Expected -32600, got {r_arr}"
+
+            # 3. Invalid JSON numbers & unescaped control char -> rejected cleanly (-32700)
+            bad_payloads = [
+                b'{"jsonrpc":"2.0","id":101,"method":"x","params":{"a":-}}',
+                b'{"jsonrpc":"2.0","id":102,"method":"x","params":{"a":1.}}',
+                b'{"jsonrpc":"2.0","id":103,"method":"x","params":{"a":01}}',
+                b'{"jsonrpc":"2.0","id":104,"method":"x","params":{"a":1e}}',
+                b'{"jsonrpc":"2.0","id":105,"method":"x\x01y"}',
+            ]
+            for payload in bad_payloads:
+                c.send_framed_bytes(payload)
+                resp = c._read_exact_msg(timeout=3.0)
+                assert resp.get("error", {}).get("code") == -32700, (
+                    f"Expected -32700 for {payload!r}, got {resp}"
+                )
+
+            # Server remains alive and functional after malformed inputs
+            init = c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            assert "capabilities" in init["result"], init
+            c.notify("initialized", {})
+            sh = c.request("shutdown", {})
+            assert sh["result"] is None
+            c.notify("exit", {})
+            rc = c.proc.wait(timeout=3.0)
+            assert rc == 0, f"Expected clean exit 0, got {rc}"
+        finally:
+            c.close()
+
+        # 4. Duplicate Content-Length on dedicated fresh process -> rejected cleanly
+        c_dup = LspClient(bin_path)
+        try:
+            c_dup.send_raw(b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+            c_dup.proc.stdin.close()
+            rc_dup = c_dup.proc.wait(timeout=3.0)
+            err_dup = c_dup.stderr_text()
+            assert rc_dup >= 0, f"Duplicate Content-Length crashed server (rc={rc_dup}): {err_dup}"
+            assert "Sanitizer" not in err_dup, err_dup
+        finally:
+            c_dup.close()
+
+        # 5. Trailing garbage in Content-Length on dedicated fresh process -> rejected cleanly
+        c_tr = LspClient(bin_path)
+        try:
+            c_tr.send_raw(b"Content-Length: 2 trailing_junk\r\n\r\n{}")
+            c_tr.proc.stdin.close()
+            rc_tr = c_tr.proc.wait(timeout=3.0)
+            err_tr = c_tr.stderr_text()
+            assert rc_tr >= 0, f"Trailing garbage crashed server (rc={rc_tr}): {err_tr}"
+            assert "Sanitizer" not in err_tr, err_tr
+        finally:
+            c_tr.close()
+
+
+def test_uri_and_import_path_traversal(bin_path: str):
+    """[LSP-18..19] file://localhost/ resolution, %00 URI rejection, import ../../../../etc/ traversal."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "local_ok.tnc"
+        src = "proc main(): c_int {\n    let local_v: i32 = 42;\n    return local_v;\n}\n"
+        f.write_text(src)
+
+        trav_f = root / "trav.tnc"
+        trav_src = "import ../../../../etc/\nproc main(): c_int { return 0; }\n"
+        trav_f.write_text(trav_src)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # 1. file://localhost/... URI resolves properly
+            localhost_uri = "file://localhost" + quote(str(f.resolve()), safe="/:")
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": localhost_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            d_loc = c.wait_for_diag(localhost_uri)
+            assert d_loc["params"]["diagnostics"] == [], d_loc
+            hov = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": localhost_uri},
+                    "position": {"line": 2, "character": 12},
+                },
+            )
+            assert hov["result"] is not None
+            assert "let local_v: i32" in hov["result"]["contents"]["value"], hov
+
+            # 2. %00 in URI rejected safely without crashing
+            nul_uri = "file://" + quote(str((root / "bad").resolve()), safe="/:") + "%00.tnc"
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": nul_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": "proc main(): c_int { return 0; }\n",
+                    }
+                },
+            )
+            nul_hov = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": nul_uri},
+                    "position": {"line": 0, "character": 5},
+                },
+            )
+            assert nul_hov.get("result") is None or "error" in nul_hov, nul_hov
+
+            # 3. Import completion on `import ../../../../etc/` leaks no system directory entries
+            trav_uri = path_to_uri(trav_f)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": trav_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": trav_src,
+                    }
+                },
+            )
+            comp = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": trav_uri},
+                    "position": {"line": 0, "character": 23},
+                },
+            )
+            items = comp.get("result", {}).get("items", []) if isinstance(comp.get("result"), dict) else []
+            labels = {it["label"] for it in items}
+            leaked = labels & {"passwd", "hosts", "group", "shadow", "fstab", "hostname", "os-release"}
+            assert not leaked, f"Import completion leaked system /etc entries: {leaked}"
+        finally:
+            c.close()
+
+
+def test_utf16_crlf_and_foreign_diag_lifecycle(bin_path: str):
+    """[LSP-20..25] UTF-16 offsets, CRLF incremental edit, didClose foreign diag clear, open-doc shadow."""
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Multi-byte UTF-8 + emoji file for UTF-16 workspace/symbol column check
+        utf16_f = root / "utf16.tnc"
+        utf16_src = "/* café 🚀 */ pub proc greet(): i32 { return 1; }\n"
+        utf16_f.write_text(utf16_src, encoding="utf-8")
+
+        # 2. CRLF file for incremental didChange
+        crlf_f = root / "crlf.tnc"
+        crlf_src = "proc main(): c_int {\r\n    let x: i32 = 1;\r\n    return x;\r\n}\r\n"
+        crlf_f.write_bytes(crlf_src.encode("utf-8"))
+
+        # 3. Foreign diag files for didClose clearing
+        bad_dep = root / "bad_dep.tnc"
+        bad_dep.write_text("pub proc broken(): i32 { return missing_ident; }\n")
+        caller = root / "caller.tnc"
+        caller_src = "import bad_dep;\nproc main(): c_int { return bad_dep.broken(); }\n"
+        caller.write_text(caller_src)
+
+        # 4. Stale disk symbol shadowing
+        shadow_f = root / "shadow.tnc"
+        shadow_disk = "pub proc old_disk_sym(): i32 { return 1; }\n"
+        shadow_live = "pub proc new_live_sym(): i32 { return 2; }\n"
+        shadow_f.write_text(shadow_disk)
+
+        c = LspClient(bin_path)
+        try:
+            c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
+            c.notify("initialized", {})
+
+            # Check 1: UTF-16 workspace/symbol column offset for `greet`
+            prefix = "/* café 🚀 */ pub proc "
+            expected_col = len(prefix.encode("utf-16-le")) // 2  # 23 (not 26 UTF-8 bytes)
+            ws_greet = c.request("workspace/symbol", {"query": "greet"})
+            greet_syms = [s for s in ws_greet["result"] if s["name"] == "greet"]
+            assert greet_syms, f"Missing greet in workspace/symbol: {ws_greet}"
+            start_col = greet_syms[0]["location"]["range"]["start"]["character"]
+            end_col = greet_syms[0]["location"]["range"]["end"]["character"]
+            assert start_col == expected_col and end_col == expected_col + len("greet"), (
+                f"Expected UTF-16 range {expected_col}..{expected_col + 5}, got {start_col}..{end_col}"
+            )
+
+            # Check 2: Incremental didChange at end of CRLF line does not split \r\n
+            crlf_uri = path_to_uri(crlf_f)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": crlf_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": crlf_src,
+                    }
+                },
+            )
+            d_crlf0 = c.wait_for_diag(crlf_uri)
+            assert d_crlf0["params"]["diagnostics"] == [], d_crlf0
+
+            # Insert at end of line 1 (`    let x: i32 = 1;` has length 19, followed by \r\n)
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": crlf_uri, "version": 2},
+                    "contentChanges": [
+                        {
+                            "range": {
+                                "start": {"line": 1, "character": 19},
+                                "end": {"line": 1, "character": 19},
+                            },
+                            "text": " // ok",
+                        }
+                    ],
+                },
+            )
+            # Also try inserting at col 26 (clamped at line end before \r\n, must not split \r\n)
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": crlf_uri, "version": 3},
+                    "contentChanges": [
+                        {
+                            "range": {
+                                "start": {"line": 1, "character": 26},
+                                "end": {"line": 1, "character": 26},
+                            },
+                            "text": "!",
+                        }
+                    ],
+                },
+            )
+            hov_crlf = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": crlf_uri},
+                    "position": {"line": 2, "character": 11},
+                },
+            )
+            assert hov_crlf["result"] is not None
+            assert "let x: i32" in hov_crlf["result"]["contents"]["value"], hov_crlf
+            d_crlf1 = c.wait_for_diag(crlf_uri, predicate=lambda ds: len(ds) == 0, timeout=2.0)
+            assert d_crlf1["params"]["diagnostics"] == []
+
+            # Check 3: didClose clears published foreign diagnostics
+            caller_uri = path_to_uri(caller)
+            bad_dep_uri = path_to_uri(bad_dep)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": caller_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": caller_src,
+                    }
+                },
+            )
+            d_for = c.wait_for_diag(bad_dep_uri, predicate=lambda ds: len(ds) > 0)
+            assert any("missing_ident" in d["message"] for d in d_for["params"]["diagnostics"]), d_for
+
+            c.notify("textDocument/didClose", {"textDocument": {"uri": caller_uri}})
+            d_for_clr = c.wait_for_diag(bad_dep_uri, predicate=lambda ds: len(ds) == 0)
+            assert d_for_clr["params"]["diagnostics"] == []
+
+            # Check 4: Open document edits shadow stale disk workspace/symbol entries
+            shadow_uri = path_to_uri(shadow_f)
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": shadow_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": shadow_disk,
+                    }
+                },
+            )
+            c.wait_for_diag(shadow_uri)
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": shadow_uri, "version": 2},
+                    "contentChanges": [{"text": shadow_live}],
+                },
+            )
+            # Trigger flush on shadow_uri
+            c.wait_for_diag(shadow_uri, predicate=lambda ds: len(ds) == 0, timeout=2.0)
+
+            ws_old = c.request("workspace/symbol", {"query": "old_disk_sym"})
+            old_names = {s["name"] for s in ws_old["result"]}
+            assert "old_disk_sym" not in old_names, f"Stale disk symbol leaked: {ws_old}"
+
+            ws_new = c.request("workspace/symbol", {"query": "new_live_sym"})
+            new_names = {s["name"] for s in ws_new["result"]}
+            assert "new_live_sym" in new_names, f"Missing live edited symbol: {ws_new}"
+        finally:
+            c.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -1446,6 +1912,26 @@ def main():
         (
             f"scale ({args.scale_files} files)",
             lambda: test_scale_benchmark(args.bin, args.scale_files, args.scale_lines),
+        ),
+        (
+            "doc store realloc & swap-remove",
+            lambda: test_doc_store_realloc_and_swap_remove(args.bin),
+        ),
+        (
+            "re-initialize & rootPath safety",
+            lambda: test_reinit_and_root_path(args.bin),
+        ),
+        (
+            "JSON-RPC framing & parser hardening",
+            lambda: test_jsonrpc_framing_and_parser_hardening(args.bin),
+        ),
+        (
+            "URI & import path traversal",
+            lambda: test_uri_and_import_path_traversal(args.bin),
+        ),
+        (
+            "UTF-16, CRLF & foreign diag clear",
+            lambda: test_utf16_crlf_and_foreign_diag_lifecycle(args.bin),
         ),
     ]
 

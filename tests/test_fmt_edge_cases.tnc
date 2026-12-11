@@ -1,0 +1,62 @@
+// Formatter edge cases: inline struct comments, unary spacing, indexing vs pointer/ref slices, 3-clause for
+
+struct Point {
+    x: i32;
+    y: i32;
+}
+
+proc sum_ptr_slice(ps: []*i32): i32 {
+    mut acc: i32 = 0;
+    for 0..ps.len -> i {
+        acc += ps[i].*;
+    }
+    return acc;
+}
+
+proc sum_ref_slice(rs: []&i32): i32 {
+    mut acc: i32 = 0;
+    for 0..rs.len -> i {
+        acc += rs[i].&;
+    }
+    return acc;
+}
+
+proc main(): c_int {
+    // Inline struct literal with block comment
+    let p = Point { .x = 1 /* note */, .y = 2 };
+    @assert_eq(p.x + p.y, 3);
+
+    // Unary `+ +x` must stay separated and NOT fuse into `++x`
+    let x: i32 = 7;
+    let doubled_plus: i32 = + +x;
+    @assert_eq(doubled_plus, 7);
+
+    // Indexing binary ops `arr[i] * 2` and `arr[i] & mask` vs `[]*i32` and `[]&i32`
+    let arr: [3]i32 = [3, 6, 15];
+    let mask: i32 = 7;
+    mut prod_sum: i32 = 0;
+    mut mask_sum: i32 = 0;
+    for 0..3 -> i {
+        prod_sum += arr[i] * 2;
+        mask_sum += arr[i] & mask;
+    }
+    @assert_eq(prod_sum, 48);
+    @assert_eq(mask_sum, 16);
+
+    let a: i32 = 10;
+    let b: i32 = 20;
+    let ptrs: [2]*i32 = [&raw a, &raw b];
+    let refs: [2]&i32 = [&a, &b];
+    @assert_eq(sum_ptr_slice(ptrs[..]), 30);
+    @assert_eq(sum_ref_slice(refs[..]), 30);
+
+    // 3-clause `for` with struct literal in init, cond, and step
+    mut total: i32 = 0;
+    for mut cur: Point = Point { .x = 0, .y = 1 }; cur.x < Point { .x = 4, .y = 0 }.x; cur = .{ .x = cur.x + 1, .y = cur.y * 2 } {
+        total += cur.x + cur.y;
+    }
+    // (0+1) + (1+2) + (2+4) + (3+8) = 1 + 3 + 6 + 11 = 21
+    @assert_eq(total, 21);
+
+    return 0;
+}

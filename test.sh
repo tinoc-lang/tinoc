@@ -66,7 +66,7 @@ run_pass_test() {
 
     if ! "$CC" -std=c23 -Wall -Wextra -Werror \
         -Wno-unused-variable -Wno-unused-const-variable -Wno-unused-but-set-variable -Wno-pointer-sign \
-        "$c_out" -o "$bin_out" 2> "$TMP_DIR/${name}.cc.err"; then
+        "$c_out" -lm -o "$bin_out" 2> "$TMP_DIR/${name}.cc.err"; then
         printf "  %s✗%s %-34s %s(C23 backend error)%s\n" "$C_RED" "$C_RESET" "$src" "$C_DIM" "$C_RESET"
         cat "$TMP_DIR/${name}.cc.err" >&2
         failed=$((failed + 1))
@@ -179,7 +179,7 @@ run_c11_pedantic_test() {
 
     if ! "$CC" -std=c11 -pedantic -Wall -Wextra -Werror \
         -Wno-unused-variable -Wno-unused-const-variable -Wno-unused-but-set-variable -Wno-pointer-sign \
-        "$c_out" -o "$bin_out" 2> "$TMP_DIR/${name}_c11.cc.err"; then
+        "$c_out" -lm -o "$bin_out" 2> "$TMP_DIR/${name}_c11.cc.err"; then
         printf "  %s✗%s %-34s %s(C11 pedantic error)%s\n" "$C_RED" "$C_RESET" "c11:$src" "$C_DIM" "$C_RESET"
         cat "$TMP_DIR/${name}_c11.cc.err" >&2
         failed=$((failed + 1))
@@ -536,6 +536,319 @@ run_fmt_test "generics" "syntax/generics.tnc" "modern"
 run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "modern"
 run_fmt_test "generics" "syntax/generics.tnc" "classic"
 run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "classic"
+
+
+# === Expanded Audit, Codegen, Stdlib, Formatter & Edge-Case Suite ===
+printf "\n%stinoc%s %s▸%s audit, codegen, stdlib & formatter edge-case suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+# New comprehensive .tnc test files: pass (C23), C11 pedantic, build (debug + release), JIT, check, fmt (modern + classic)
+run_pass_test "tests/test_codegen_edge_cases.tnc" 0
+run_pass_test "tests/test_std_edge_cases.tnc" 0 -std=std
+run_pass_test "tests/test_fmt_edge_cases.tnc" 0
+run_pass_test "tests/test_audit_fixes2.tnc" 0
+
+run_c11_pedantic_test "tests/test_codegen_edge_cases.tnc"
+run_c11_pedantic_test "tests/test_std_edge_cases.tnc" -std=std
+run_c11_pedantic_test "tests/test_fmt_edge_cases.tnc"
+run_c11_pedantic_test "tests/test_audit_fixes2.tnc"
+run_c11_pedantic_test "tests/test_audit_fixes1.tnc"
+run_c11_pedantic_test "tests/test_compound_assign.tnc"
+run_c11_pedantic_test "tests/test_selfhost_prep.tnc"
+run_c11_pedantic_test "tests/test_modules.tnc"
+run_c11_pedantic_test "tests/mod_basic/main.tnc"
+run_c11_pedantic_test "tests/mod_grouped_reexport/main.tnc"
+
+run_build_test "tests/test_codegen_edge_cases.tnc" 0
+run_build_test "tests/test_codegen_edge_cases.tnc" 0 --release
+run_build_test "tests/test_std_edge_cases.tnc" 0 -std=std
+run_build_test "tests/test_std_edge_cases.tnc" 0 --release -std=std
+run_build_test "tests/test_fmt_edge_cases.tnc" 0
+run_build_test "tests/test_fmt_edge_cases.tnc" 0 --release
+run_build_test "tests/test_audit_fixes2.tnc" 0
+run_build_test "tests/test_audit_fixes2.tnc" 0 --release
+run_build_test "tests/test_audit_fixes1.tnc" 0
+run_build_test "tests/test_generics_3b.tnc" 0
+run_build_test "tests/test_generics_3b.tnc" 0 --release
+
+run_cli_expect "jit:codegen_edge_cases" 0 "" run -q tests/test_codegen_edge_cases.tnc
+run_cli_expect "jit:std_edge_cases" 0 "" run -q -std=std tests/test_std_edge_cases.tnc
+run_cli_expect "jit:fmt_edge_cases" 0 "" run -q tests/test_fmt_edge_cases.tnc
+run_cli_expect "jit:audit_fixes2" 0 "" run -q tests/test_audit_fixes2.tnc
+run_cli_expect "jit:audit_fixes1" 0 "" run -q tests/test_audit_fixes1.tnc
+run_cli_expect "check:codegen_edge_cases" 0 "ok" check tests/test_codegen_edge_cases.tnc
+run_cli_expect "check:std_edge_cases" 0 "ok" check -std=std tests/test_std_edge_cases.tnc
+run_cli_expect "check:fmt_edge_cases" 0 "ok" check tests/test_fmt_edge_cases.tnc
+run_cli_expect "check:audit_fixes2" 0 "ok" check tests/test_audit_fixes2.tnc
+
+# Additional formatter idempotency checks
+run_fmt_test "codegen_edge_modern" "tests/test_codegen_edge_cases.tnc" "modern"
+run_fmt_test "codegen_edge_classic" "tests/test_codegen_edge_cases.tnc" "classic"
+run_fmt_test "std_edge_modern" "tests/test_std_edge_cases.tnc" "modern"
+run_fmt_test "std_edge_classic" "tests/test_std_edge_cases.tnc" "classic"
+run_fmt_test "fmt_edge_modern" "tests/test_fmt_edge_cases.tnc" "modern"
+run_fmt_test "fmt_edge_classic" "tests/test_fmt_edge_cases.tnc" "classic"
+run_fmt_test "audit_fixes2_modern" "tests/test_audit_fixes2.tnc" "modern"
+run_fmt_test "audit_fixes2_classic" "tests/test_audit_fixes2.tnc" "classic"
+run_fmt_test "audit_fixes1_modern" "tests/test_audit_fixes1.tnc" "modern"
+run_fmt_test "audit_fixes1_classic" "tests/test_audit_fixes1.tnc" "classic"
+run_fmt_test "ctrl_flow_modern" "tests/test_control_flow.tnc" "modern"
+run_fmt_test "ptr_refs_modern" "tests/test_pointers_refs.tnc" "modern"
+run_fmt_test "structs_enums_modern" "tests/test_structs_enums.tnc" "modern"
+run_fmt_test "arrays_slices_modern" "tests/test_arrays_slices.tnc" "modern"
+run_fmt_test "preludes_modern" "tests/test_preludes.tnc" "modern"
+run_fmt_test "std_math_modern" "std/math.tnc" "modern"
+run_fmt_test "std_term_modern" "std/term.tnc" "modern"
+
+# Formatter preservation & non-fusion verification tests
+run_fmt_expect() {
+    name="$1"
+    input="$2"
+    must_have="$3"
+    must_not_have="$4"
+    out_file="$TMP_DIR/fmtexp_${name}.tnc"
+
+    if ! printf '%s\n' "$input" | "$TINOC" fmt --style=modern --stdin > "$out_file" 2> "$TMP_DIR/fmtexp_${name}.err"; then
+        printf "  %s✗%s %-34s %s(fmt error)%s\n" "$C_RED" "$C_RESET" "fmtexp:$name" "$C_DIM" "$C_RESET"
+        cat "$TMP_DIR/fmtexp_${name}.err" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    if [ -n "$must_have" ] && ! grep -Fq -- "$must_have" "$out_file"; then
+        printf "  %s✗%s %-34s %smissing '%s'%s\n" "$C_RED" "$C_RESET" "fmtexp:$name" "$C_DIM" "$must_have" "$C_RESET"
+        cat "$out_file" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    if [ -n "$must_not_have" ] && grep -Fq -- "$must_not_have" "$out_file"; then
+        printf "  %s✗%s %-34s %sunexpected '%s'%s\n" "$C_RED" "$C_RESET" "fmtexp:$name" "$C_DIM" "$must_not_have" "$C_RESET"
+        cat "$out_file" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    printf "  %s✓%s %-34s %spreserved%s\n" "$C_GREEN" "$C_RESET" "fmtexp:$name" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+}
+
+run_fmt_expect "struct_inline_comment" "struct Point { x: i32; } proc main(): c_int { let p = Point{ .x = 1 /* keep */ }; return 0; }" "/* keep */" ""
+run_fmt_expect "unary_plus_no_fuse" "proc main(): c_int { let x: i32 = 1; let a = + +x; return a; }" "+ +x" "++x"
+run_fmt_expect "unary_amp_no_fuse" "proc main(): c_int { let x: i32 = 1; let r = & &x; return 0; }" "& &x" "&&x"
+run_fmt_expect "for3_struct_lit_preserve" "struct Point { x: i32; } proc main(): c_int { for mut p: Point = Point{ .x = 0 }; p.x < 3; p = .{ .x = p.x + 1 } {} return 0; }" "Point { .x = 0 }" ""
+run_fmt_expect "index_mul_spacing" "proc main(): c_int { let arr: [2]i32 = [1, 2]; let m = arr[0] * 2; return m; }" "arr[0] * 2" "arr[0]*2"
+run_fmt_expect "index_bitand_spacing" "proc main(): c_int { let arr: [2]i32 = [1, 2]; let n = arr[0] & 1; return n; }" "arr[0] & 1" "arr[0]&1"
+run_fmt_expect "slice_ptr_type_tight" "proc f(s: []*i32): void {} proc main(): c_int { return 0; }" "[]*i32" "[] *i32"
+run_fmt_expect "slice_ref_type_tight" "proc f(s: []&i32): void {} proc main(): c_int { return 0; }" "[]&i32" "[] &i32"
+
+# Lexer & Parser negative / crash-resistance tests
+run_fail_test "float_overflow_1e400" "proc main(): c_int { let f: f64 = 1e400; return 0; }"
+run_fail_test "float_overflow_neg_1e400" "proc main(): c_int { let f: f64 = -1e400; return 0; }"
+run_fail_test "float_trailing_uscore_exp" "proc main(): c_int { let f: f64 = 1_e5; return 0; }"
+run_fail_test "float_trailing_uscore_frac" "proc main(): c_int { let f: f64 = 1.5_; return 0; }"
+run_fail_test "float_leading_uscore_frac" "proc main(): c_int { let f: f64 = 1._5; return 0; }"
+run_fail_test "float_uscore_after_exp" "proc main(): c_int { let f: f64 = 1e_5; return 0; }"
+run_fail_test "float_missing_exp_digits" "proc main(): c_int { let f: f64 = 1e+; return 0; }"
+run_fail_test "float_double_dot" "proc main(): c_int { let f: f64 = 1.2.3; return 0; }"
+run_fail_test "int_hex_empty" "proc main(): c_int { let x = 0x; return 0; }"
+run_fail_test "int_bin_bad_digit" "proc main(): c_int { let x = 0b102; return 0; }"
+run_fail_test "int_oct_bad_digit" "proc main(): c_int { let x = 0o78; return 0; }"
+run_fail_test "int_huge_overflow" "proc main(): c_int { let x: u64 = 99999999999999999999999999; return 0; }"
+run_fail_test "char_empty_lit" "proc main(): c_int { let c: char = ''; return 0; }"
+run_fail_test "char_multi_lit" "proc main(): c_int { let c: char = 'ab'; return 0; }"
+run_fail_test "char_bad_hex_escape" "proc main(): c_int { let c: char = '\xZZ'; return 0; }"
+run_fail_test "unclosed_string" "proc main(): c_int { let s = \"hello; return 0; }"
+run_fail_test "unclosed_block_comment" "proc main(): c_int { /* oops return 0; }"
+run_fail_test "opaque_generic_struct" "struct Foo(\$T); proc main(): c_int { return 0; }"
+run_fail_test "if_cond_recovery_struct" "struct P { x: i32; } proc main(): c_int { if 1 + { } let p = P { .x = 1 }; return p.x; }"
+
+# Deep expression nesting (600 levels) and deep block nesting (600 levels) rejected cleanly without crash
+deep_open=""
+deep_close=""
+deep_bopen=""
+deep_bclose=""
+di=0
+while [ "$di" -lt 600 ]; do
+    deep_open="${deep_open}("
+    deep_close="${deep_close})"
+    deep_bopen="${deep_bopen}{"
+    deep_bclose="${deep_bclose}}"
+    di=$((di + 1))
+done
+run_fail_test "deep_expr_nesting_600" "proc main(): c_int { let x: i32 = ${deep_open}1${deep_close}; return x; }"
+run_fail_test "deep_block_nesting_600" "proc main(): c_int ${deep_bopen} return 0; ${deep_bclose}"
+
+# Cycle & recursion soundness tests
+run_fail_test "mono_struct_cycle" "struct Loop(\$T) { x: Loop(\$T); } proc main(): c_int { let l: Loop(i32) = .{}; return 0; }"
+run_fail_test "err_union_struct_cycle" "enum E : error { A } struct S { r: E!S; } proc main(): c_int { return 0; }"
+run_fail_test "generic_alias_cycle" "type Loop(\$T) = Loop(\$T); proc main(): c_int { let x: Loop(i32) = 0; return 0; }"
+run_fail_test "generic_alias_mutual_cycle" "type A(\$T) = B(\$T); type B(\$T) = A(\$T); proc main(): c_int { let x: A(i32) = 0; return 0; }"
+run_fail_test "expanding_generic_struct" "struct Inf(\$T) { p: *Inf(*\$T); } proc main(): c_int { let x: Inf(i32) = .{}; return 0; }"
+run_fail_test "generic_const_recursion" "const F(\$N: i32): i32 = F(\$N - 1); const X: i32 = F(5); proc main(): c_int { return X; }"
+run_fail_test "mutual_struct_value_cycle" "struct A { b: B; } struct B { a: A; } proc main(): c_int { return 0; }"
+
+# Non-null &T zero-init soundness tests
+run_fail_test "nonnull_ref_in_arr_zero" "proc main(): c_int { let a: [2]&i32 = []; return 0; }"
+run_fail_test "nonnull_ref_in_2d_arr_zero" "proc main(): c_int { let a: [2][2]&i32 = []; return 0; }"
+run_fail_test "nonnull_ref_in_struct_arr_zero" "struct S { r: [2]&i32; } proc main(): c_int { let s: S = .{}; return 0; }"
+run_fail_test "nonnull_ref_in_err_union_zero" "enum E : error { Fail } struct S { r: E!&i32; } proc main(): c_int { let s: S = .{}; return 0; }"
+run_fail_test "nonnull_ref_nested_struct_zero" "struct Inner { r: &i32; } struct Outer { i: Inner; } proc main(): c_int { let o: Outer = .{}; return 0; }"
+run_fail_test "nonnull_mut_ref_in_struct_zero" "struct S { r: &mut i32; } proc main(): c_int { let s: S = .{}; return 0; }"
+run_fail_test "nonnull_ref_direct_zero" "proc main(): c_int { let r: &i32 = .{}; return 0; }"
+
+# Generic proc as fn value & misc generic negative tests
+run_fail_test "generic_proc_as_fn_val" "proc id(x: \$T): \$T { return x; } proc main(): c_int { let f = id; return 0; }"
+run_fail_test "non_bool_if_cond" "proc main(): c_int { if \"hi\" { return 1; } return 0; }"
+run_fail_test "non_bool_while_cond" "proc main(): c_int { while \"hi\" { break; } return 0; }"
+run_fail_test "generic_where_non_bool" "proc f(x: \$T): void where 123 {} proc main(): c_int { f(1); return 0; }"
+run_fail_test "generic_compile_err_non_str" "proc f(x: \$T): void { @compile_error(123); } proc main(): c_int { f(1); return 0; }"
+
+# Auto-incremented enum overflow tests
+run_fail_test "enum_auto_ovf_u8" "enum E : u8 { A = 255, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_auto_ovf_i8" "enum E : i8 { A = 127, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_auto_ovf_u16" "enum E : u16 { A = 65535, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_auto_ovf_i16" "enum E : i16 { A = 32767, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_auto_ovf_i32" "enum E : i32 { A = 2147483647, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_auto_ovf_u32" "enum E : u32 { A = 4294967295, B } proc main(): c_int { return 0; }"
+run_fail_test "enum_explicit_ovf_i8_min" "enum E : i8 { A = -129 } proc main(): c_int { return 0; }"
+run_fail_test "enum_explicit_ovf_i8_max" "enum E : i8 { A = 128 } proc main(): c_int { return 0; }"
+run_fail_test "non_int_array_index" "proc main(): c_int { let a: [2]i32 = [1, 2]; return a[\"0\"]; }"
+
+# Signed / unsigned mixing across all binary, comparison, prelude & compound ops
+run_fail_test "mix_sign_add" "proc main(): c_int { let a: i32 = 1; let b: u32 = 2; let c = a + b; return 0; }"
+run_fail_test "mix_sign_sub" "proc main(): c_int { let a: i32 = 5; let b: u32 = 2; let c = a - b; return 0; }"
+run_fail_test "mix_sign_mul" "proc main(): c_int { let a: i32 = 3; let b: u32 = 4; let c = a * b; return 0; }"
+run_fail_test "mix_sign_div" "proc main(): c_int { let a: i32 = 8; let b: u32 = 2; let c = a / b; return 0; }"
+run_fail_test "mix_sign_mod" "proc main(): c_int { let a: i32 = 9; let b: u32 = 4; let c = a % b; return 0; }"
+run_fail_test "mix_sign_bitand" "proc main(): c_int { let a: i32 = 3; let b: u32 = 1; let c = a & b; return 0; }"
+run_fail_test "mix_sign_bitxor" "proc main(): c_int { let a: i32 = 3; let b: u32 = 1; let c = a ^ b; return 0; }"
+run_fail_test "mix_sign_bitor" "proc main(): c_int { let a: i32 = 3; let b: u32 = 1; let c = a | b; return 0; }"
+run_fail_test "mix_sign_le" "proc main(): c_int { let a: i32 = -1; let b: u32 = 1; if a <= b { return 1; } return 0; }"
+run_fail_test "mix_sign_gt" "proc main(): c_int { let a: i32 = 5; let b: u32 = 1; if a > b { return 1; } return 0; }"
+run_fail_test "mix_sign_ge" "proc main(): c_int { let a: i32 = 5; let b: u32 = 1; if a >= b { return 1; } return 0; }"
+run_fail_test "mix_sign_ne" "proc main(): c_int { let a: i32 = 1; let b: u32 = 2; if a != b { return 1; } return 0; }"
+run_fail_test "mix_sign_max" "proc main(): c_int { let a: i32 = -1; let b: u32 = 5; let m = @max(a, b); return 0; }"
+run_fail_test "mix_sign_clamp" "proc main(): c_int { let a: i32 = 1; let b: u32 = 5; let m = @clamp(a, 0, b); return 0; }"
+run_fail_test "mix_sign_add_assign" "proc main(): c_int { mut a: i32 = 1; let b: u32 = 2; a += b; return 0; }"
+run_fail_test "mix_sign_sub_assign" "proc main(): c_int { mut a: i32 = 5; let b: u32 = 2; a -= b; return 0; }"
+run_fail_test "mix_sign_mul_assign" "proc main(): c_int { mut a: i32 = 2; let b: u32 = 3; a *= b; return 0; }"
+run_fail_test "mix_sign_bitand_assign" "proc main(): c_int { mut a: i32 = 3; let b: u32 = 1; a &= b; return 0; }"
+
+# Shift width & const eval soundness tests
+run_fail_test "const_shl_i32_32" "const X: i32 = 1 << 32; proc main(): c_int { return X; }"
+run_fail_test "const_shr_i32_32" "const X: i32 = 1 >> 32; proc main(): c_int { return X; }"
+run_fail_test "const_shl_i32_64" "const X: i32 = 1 << 64; proc main(): c_int { return X; }"
+run_fail_test "const_shl_u8_8" "const X: u8 = @cast(u8, 1) << 8; proc main(): c_int { return 0; }"
+run_fail_test "const_shl_u16_16" "const X: u16 = @cast(u16, 1) << 16; proc main(): c_int { return 0; }"
+run_fail_test "const_shl_u64_64" "const X: u64 = @cast(u64, 1) << 64; proc main(): c_int { return 0; }"
+run_fail_test "const_shl_neg" "const X: i32 = 1 << -1; proc main(): c_int { return X; }"
+run_fail_test "const_shr_neg" "const X: i32 = 1 >> -1; proc main(): c_int { return X; }"
+run_fail_test "const_mod_zero" "const X: i32 = 10 % 0; proc main(): c_int { return X; }"
+run_fail_test "const_runtime_init" "proc main(): c_int { mut x: i32 = 1; const Y: i32 = x; return Y; }"
+run_fail_test "const_reassign" "const X: i32 = 5; proc main(): c_int { X = 6; return X; }"
+
+# Error handling, defer, control flow, and type checking negative tests
+run_fail_test "try_on_non_eu" "enum E : error { A } proc f(): E!i32 { let x = try 5; return x; } proc main(): c_int { return 0; }"
+run_fail_test "catch_on_non_eu" "proc main(): c_int { let x = 5 catch 0; return x; }"
+run_fail_test "try_mismatched_err_enum" "enum E1 : error { A } enum E2 : error { B } proc f(): E1!i32 { return 1; } proc g(): E2!i32 { return try f(); } proc main(): c_int { return 0; }"
+run_fail_test "errdefer_return" "enum E : error { A } proc f(): E!void { errdefer { return; } } proc main(): c_int { return 0; }"
+run_fail_test "errdefer_break" "enum E : error { A } proc f(): E!void { loop { errdefer { break; } break; } } proc main(): c_int { return 0; }"
+run_fail_test "errdefer_continue" "enum E : error { A } proc f(): E!void { loop { errdefer { continue; } break; } } proc main(): c_int { return 0; }"
+run_fail_test "break_outside_loop" "proc main(): c_int { break; return 0; }"
+run_fail_test "continue_outside_loop" "proc main(): c_int { continue; return 0; }"
+run_fail_test "missing_return_nonvoid" "proc f(b: bool): i32 { if b { return 1; } } proc main(): c_int { return f(true); }"
+run_fail_test "return_val_from_void" "proc f(): void { return 1; } proc main(): c_int { f(); return 0; }"
+run_fail_test "dup_struct_field" "struct S { x: i32; x: i32; } proc main(): c_int { return 0; }"
+run_fail_test "dup_proc_param" "proc f(a: i32, a: i32): i32 { return a; } proc main(): c_int { return f(1, 2); }"
+run_fail_test "dup_local_same_scope" "proc main(): c_int { let x: i32 = 1; let x: i32 = 2; return x; }"
+run_fail_test "call_non_callable" "proc main(): c_int { let x: i32 = 1; x(); return 0; }"
+run_fail_test "call_too_few_args" "proc f(a: i32, b: i32): i32 { return a + b; } proc main(): c_int { return f(1); }"
+run_fail_test "call_too_many_args" "proc f(a: i32): i32 { return a; } proc main(): c_int { return f(1, 2); }"
+run_fail_test "unknown_field_read" "struct S { x: i32; } proc main(): c_int { let s = S { .x = 1 }; return s.y; }"
+run_fail_test "unknown_enum_variant" "enum E { A } proc main(): c_int { let e: E = .Nope; return 0; }"
+run_fail_test "switch_dup_else" "proc main(): c_int { switch 1 { else => return 0; else => return 1; } }"
+run_fail_test "switch_float_scrutinee" "proc main(): c_int { switch 1.5 { else => return 0; } }"
+run_fail_test "switch_struct_scrutinee" "struct S { x: i32; } proc main(): c_int { let s = S { .x = 1 }; switch s { else => return 0; } }"
+run_fail_test "let_no_init" "proc main(): c_int { let x: i32; return 0; }"
+run_fail_test "const_no_init" "const X: i32; proc main(): c_int { return 0; }"
+run_fail_test "immut_ref_field_write" "struct S { x: i32; } proc f(s: &S): void { s.x = 2; } proc main(): c_int { return 0; }"
+run_fail_test "cast_struct_to_int" "struct S { x: i32; } proc main(): c_int { let s = S { .x = 1 }; let n = @cast(i32, s); return n; }"
+run_fail_test "align_of_void_err" "proc main(): c_int { let n = @align_of(void); return 0; }"
+run_fail_test "align_zero_err" "#align 0 struct S { x: i32; } proc main(): c_int { return 0; }"
+run_fail_test "align_neg_err" "#align -4 struct S { x: i32; } proc main(): c_int { return 0; }"
+run_fail_test "packed_on_proc" "#packed proc f(): void {} proc main(): c_int { return 0; }"
+run_fail_test "index_single_ptr" "proc f(p: *i32): i32 { return p[0]; } proc main(): c_int { return 0; }"
+run_fail_test "slice_non_indexable" "proc main(): c_int { let x: i32 = 5; let s = x[0..1]; return 0; }"
+run_fail_test "neg_to_unsigned_init" "proc main(): c_int { let u: u32 = -1; return 0; }"
+
+# Security: #include / extern header path injection rejected
+run_diag_test "extern_hdr_quote_nl_inject" "extern \"stdio.h\\\"\n#define BAD 1\" { proc foo(): void; } proc main(): c_int { return 0; }" "invalid character in extern header path"
+run_diag_test "extern_hdr_newline_inject" "extern \"a.h\nb.h\" { proc foo(): void; } proc main(): c_int { return 0; }" "invalid character in extern header path"
+run_fail_test "extern_hdr_angle_inject" "extern \"a.h>\n#include <bad.h>\" { proc foo(): void; } proc main(): c_int { return 0; }"
+run_fail_test "extern_hdr_cr_inject" "extern \"a.hb.h\" { proc foo(): void; } proc main(): c_int { return 0; }"
+
+# Module visibility, qualified generic & shadowed qualified global immutability tests
+mkdir -p "$TMP_DIR/mod_audit"
+
+# 1) Qualified generic type without args rejected
+cat > "$TMP_DIR/mod_audit/genmod.tnc" << 'TNC_EOF'
+pub struct Box($T) {
+    val: $T;
+}
+TNC_EOF
+cat > "$TMP_DIR/mod_audit/bad_qual_gen.tnc" << 'TNC_EOF'
+import genmod;
+proc main(): c_int {
+    let b: genmod.Box = .{};
+    return 0;
+}
+TNC_EOF
+run_fail_file_test "qual_generic_no_args" "$TMP_DIR/mod_audit/bad_qual_gen.tnc"
+
+# 2) `pub import` re-exporting `pkg` symbol blocked
+cat > "$TMP_DIR/mod_audit/inner_pkg.tnc" << 'TNC_EOF'
+pkg proc secret_helper(): i32 {
+    return 42;
+}
+pub proc public_helper(): i32 {
+    return 7;
+}
+TNC_EOF
+cat > "$TMP_DIR/mod_audit/reexport_pkg.tnc" << 'TNC_EOF'
+pub import inner_pkg.{ secret_helper };
+TNC_EOF
+cat > "$TMP_DIR/mod_audit/use_reexport_pkg.tnc" << 'TNC_EOF'
+import reexport_pkg;
+proc main(): c_int {
+    return reexport_pkg.secret_helper();
+}
+TNC_EOF
+run_fail_file_test "pub_import_pkg_blocked" "$TMP_DIR/mod_audit/use_reexport_pkg.tnc"
+
+# 3) Shadowed qualified global immutability preserved
+cat > "$TMP_DIR/mod_audit/globmod.tnc" << 'TNC_EOF'
+pub let IMMUT_VAL: i32 = 10;
+TNC_EOF
+cat > "$TMP_DIR/mod_audit/bad_shadow_glob.tnc" << 'TNC_EOF'
+import globmod;
+proc main(): c_int {
+    mut IMMUT_VAL: i32 = 1;
+    IMMUT_VAL = 2;
+    globmod.IMMUT_VAL = 99;
+    return IMMUT_VAL;
+}
+TNC_EOF
+run_fail_file_test "shadowed_qual_global_immut" "$TMP_DIR/mod_audit/bad_shadow_glob.tnc"
+
+# 4) `#test` suite filename with `%s%n` compiles & runs safely (format-string safety)
+cat > "$TMP_DIR/suite_%s%n.tnc" << 'TNC_EOF'
+#test "fmt_str_safe"
+proc test_fmt_str_safe(): void {
+    @assert_eq(21 + 21, 42);
+}
+TNC_EOF
+run_cli_expect "test:pct_s_pct_n_filename" 0 "1/1 passed" test "$TMP_DIR/suite_%s%n.tnc"
 
 total=$((passed + failed))
 printf "%s\n" "$RULE"
