@@ -93,7 +93,7 @@ proc main(): c_int {
     @assert_eq(fs.path_base("/foo/bar/"), "bar");
     @assert_eq(fs.path_dir("/"), "/");
 
-    let tmp_path: c_str = "/tmp/tinoc_std_edge_case_test.txt";
+    let tmp_path: c_str = "tinoc_std_edge_case_test.txt";
     let payload: [11]u8 = [
         @cast(u8, 'h'),
         @cast(u8, 'e'),

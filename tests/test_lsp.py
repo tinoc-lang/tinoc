@@ -1347,7 +1347,7 @@ def test_scale_benchmark(bin_path: str, num_files: int, lines_per_file: int):
         main_f.write_text(main_src)
         main_uri = path_to_uri(main_f)
 
-        c = LspClient(bin_path)
+        c = LspClient(bin_path, extra_args=[f"-std={root / 'std'}"])
         try:
             c.request("initialize", {"rootUri": path_to_uri(root), "capabilities": {}})
             c.notify("initialized", {})
@@ -3792,7 +3792,7 @@ def test_code_action_organize_imports(bin_path: str):
         main_f.write_text(main_src)
         main_uri = path_to_uri(main_f)
 
-        c = LspClient(bin_path)
+        c = LspClient(bin_path, extra_args=[f"-std={root / 'std'}"])
         try:
             c.request(
                 "initialize",
