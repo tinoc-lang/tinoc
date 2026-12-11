@@ -140,6 +140,41 @@ static void fmt_emit_raw(Fmt *f, const char *ptr, usize len)
     f->just_opened_block = false;
 }
 
+// Emits a single-line comment, normalizing `///` and `//!` doc comments:
+// - Empty doc line (`///` or `//!`) emits bare prefix with no trailing space.
+// - Non-empty doc line without a space after `///`/`//!` inserts a single
+// space.
+// - Extra indentation after the first space is preserved for Markdown blocks.
+// - Banner comments (`////`, `//!!`) and regular `//` comments are emitted
+// verbatim.
+static void fmt_emit_line_comment(Fmt *f, const char *p, const char *trim)
+{
+    usize len    = (usize)(trim - p);
+    bool  is_doc = len >= 3 && p[0] == '/' && p[1] == '/' &&
+                  ((p[2] == '/' && !(len >= 4 && p[3] == '/')) ||
+                   (p[2] == '!' && !(len >= 4 && p[3] == '!')));
+    if (is_doc)
+    {
+        const char *body = p + 3;
+        if (body == trim)
+        {
+            fmt_emit_raw(f, p, 3);
+        }
+        else if (*body == ' ')
+        {
+            fmt_emit_raw(f, p, len);
+        }
+        else
+        {
+            fmt_emit_raw(f, p, 3);
+            fmt_emit_raw(f, " ", 1);
+            fmt_emit_raw(f, body, (usize)(trim - body));
+        }
+        return;
+    }
+    fmt_emit_raw(f, p, len);
+}
+
 // Emits comments and preserves at most 1 intentional blank line in [start,
 // end). Returns true if at least one newline was present in the gap.
 static bool fmt_emit_gap(
@@ -256,7 +291,7 @@ static bool fmt_emit_gap(
                 }
             }
             fmt_ensure_indent(f, wrap_extra);
-            fmt_emit_raw(f, p, (usize)(trim - p));
+            fmt_emit_line_comment(f, p, trim);
             fmt_newline(f);
             p           = (c_end < end && *c_end == '\n') ? c_end + 1 : c_end;
             saw_newline = true;
@@ -470,7 +505,7 @@ static bool need_space_between(
     const Token *tok
 )
 {
-    if (prev == nullptr || f->at_line_start)
+    if (prev == nullptr || f->at_line_start || prev->kind == TK_MOD_DOC)
     {
         return false;
     }
@@ -687,6 +722,27 @@ Str tinoc_format_source(
         const char *gap_start =
             prev != nullptr ? (prev->loc + prev->len) : source;
         const char *gap_end = tok->loc;
+
+        if (tok->kind == TK_MOD_DOC)
+        {
+            (
+                void
+            )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, false, 0);
+            if (!f.at_line_start)
+            {
+                fmt_newline(&f);
+            }
+            fmt_ensure_indent(&f, 0);
+            const char *trim = tok->loc + tok->len;
+            while (trim > tok->loc &&
+                   (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
+            {
+                trim--;
+            }
+            fmt_emit_line_comment(&f, tok->loc, trim);
+            fmt_newline(&f);
+            continue;
+        }
 
         bool is_rbrace = equal(tok, "}");
         bool is_lbrace = equal(tok, "{");

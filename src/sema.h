@@ -75,6 +75,7 @@ struct LspImport
     Str        orig_name; // Original symbol name (IMP_SELECTIVE)
     Str        importer_path;
     Str        target_path;
+    Str        doc; // Target module's `//!` doc comment (IMP_NAMESPACE)
 };
 
 typedef enum

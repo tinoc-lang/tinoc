@@ -945,7 +945,8 @@ static void lsp_record_import_ext(
     Str        alias,
     Str        orig_name,
     Str        importer_path,
-    Str        target_path
+    Str        target_path,
+    Str        doc
 )
 {
     if (g_lsp_index == nullptr || g_lsp_index->arena == nullptr)
@@ -962,6 +963,7 @@ static void lsp_record_import_ext(
                   .orig_name     = lsp_intern(g_lsp_index, orig_name),
                   .importer_path = lsp_intern(g_lsp_index, importer_path),
                   .target_path   = lsp_intern(g_lsp_index, target_path),
+                  .doc           = lsp_dup_str(a, doc),
     };
 
     if (g_lsp_index->imports_tail == nullptr)
@@ -976,19 +978,21 @@ static void lsp_record_import_ext(
     }
 }
 
-static void lsp_record_import(Str alias, Str importer_path, Str target_path)
+static void
+lsp_record_import(Str alias, Str importer_path, Str target_path, Str doc)
 {
     lsp_record_import_ext(
         IMP_NAMESPACE,
         alias,
         STR_EMPTY,
         importer_path,
-        target_path
+        target_path,
+        doc
     );
 }
 
 static void
-lsp_record_module_ref(Str name, Span use_span, Str target_canon_path)
+lsp_record_module_ref(Str name, Span use_span, Str target_canon_path, Str doc)
 {
     if (g_lsp_index == nullptr || g_lsp_index->arena == nullptr)
     {
@@ -1021,6 +1025,7 @@ lsp_record_module_ref(Str name, Span use_span, Str target_canon_path)
                  .sym_id   = lsp_compute_mod_sym_id(def_path),
                  .name     = lsp_intern(g_lsp_index, name),
                  .hover    = sb_as_str(&hsb),
+                 .doc      = lsp_dup_str(a, doc),
                  .path     = path,
                  .line     = uloc.line,
                  .col      = uloc.col,
@@ -2553,7 +2558,12 @@ resolve_namespace_expr(const SemaCtx *ctx, Scope *scope, const Node *expr)
             (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, expr->name);
         if (ns != nullptr && g_lsp_index != nullptr)
         {
-            lsp_record_module_ref(expr->name, expr->span, ns->mod->canon_path);
+            lsp_record_module_ref(
+                expr->name,
+                expr->span,
+                ns->mod->canon_path,
+                ns->mod->ast.doc
+            );
         }
         return ns;
     }
@@ -2579,7 +2589,8 @@ resolve_namespace_expr(const SemaCtx *ctx, Scope *scope, const Node *expr)
             lsp_record_module_ref(
                 expr->name,
                 span_make(expr->name.ptr, (u32)expr->name.len),
-                exp->ns_mod->mod->canon_path
+                exp->ns_mod->mod->canon_path,
+                exp->ns_mod->mod->ast.doc
             );
         }
         return exp->ns_mod;
@@ -12546,12 +12557,14 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                         lsp_record_import(
                             imp->alias,
                             mi->mod->canon_path,
-                            target->mod->canon_path
+                            target->mod->canon_path,
+                            target->mod->ast.doc
                         );
                         lsp_record_module_ref(
                             imp->alias,
                             imp->span,
-                            target->mod->canon_path
+                            target->mod->canon_path,
+                            target->mod->ast.doc
                         );
                     }
 
@@ -12593,7 +12606,8 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                 it->alias,
                                 it->name,
                                 mi->mod->canon_path,
-                                target->mod->canon_path
+                                target->mod->canon_path,
+                                STR_EMPTY
                             );
                             Span use_sp =
                                 span_make(it->name.ptr, (u32)it->name.len);
@@ -12627,7 +12641,16 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                                     )exp->type_entry->name.len
                                                 ),
                                                 sb_as_str(&hsb),
-                                                STR_EMPTY
+                                                exp->type_entry->kind ==
+                                                        TY_DECL_STRUCT
+                                                    ? exp->type_entry
+                                                          ->struct_decl->doc
+                                                : exp->type_entry->kind ==
+                                                        TY_DECL_ENUM
+                                                    ? exp->type_entry->enum_decl
+                                                          ->doc
+                                                    : exp->type_entry
+                                                          ->alias_decl->doc
                                             ),
                                             exp->vis
                                         );
@@ -12699,7 +12722,8 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                     lsp_record_module_ref(
                                         it->name,
                                         use_sp,
-                                        exp->ns_mod->mod->canon_path
+                                        exp->ns_mod->mod->canon_path,
+                                        exp->ns_mod->mod->ast.doc
                                     );
                                     break;
                             }
@@ -12717,12 +12741,14 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                             STR_EMPTY,
                             STR_EMPTY,
                             mi->mod->canon_path,
-                            target->mod->canon_path
+                            target->mod->canon_path,
+                            target->mod->ast.doc
                         );
                         lsp_record_module_ref(
                             imp->path,
                             imp->span,
-                            target->mod->canon_path
+                            target->mod->canon_path,
+                            target->mod->ast.doc
                         );
                     }
                     for (usize i = 0; i < target->exports.cap; i++)

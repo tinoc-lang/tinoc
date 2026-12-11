@@ -4770,6 +4770,241 @@ def test_type_hierarchy_supertypes_and_subtypes(bin_path: str):
         finally:
             c.close()
 
+def test_module_doc_and_upgraded_doc_comments(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        (root / "std").mkdir()
+        (root / "std" / "io.tnc").write_text(
+            "//! Standard I/O helpers.\n"
+            "//!\n"
+            "//! Example:\n"
+            "//!     io.println(1);\n"
+            "\n"
+            "/// Prints an integer value.\n"
+            "///\n"
+            "///     io.println(42);\n"
+            "pub proc println(v: i32): void {}\n"
+        )
+        (root / "mathlib.tnc").write_text(
+            "//! Fast integer math utilities.\n"
+            "//!\n"
+            "//! Provides checked helpers:\n"
+            "//!   - `add(a, b)`\n"
+            "\n"
+            "/// Adds two integers together.\n"
+            "///\n"
+            "/// Example:\n"
+            "///     let s = mathlib.add(2, 3);\n"
+            "pub proc add(a: i32, b: i32): i32 {\n"
+            "    return a + b;\n"
+            "}\n"
+        )
+
+        main_f = root / "main.tnc"
+        main_src = (
+            "//! Application entry module.\n"
+            "//!\n"
+            "//! Uses `mathlib` and `std.io`.\n"
+            "\n"
+            "import mathlib;\n"
+            "import std.io;\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    let r = mathlib.add(10, 20);\n"
+            "    io.println(r);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path, extra_args=[f"-std={root / 'std'}"])
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            diags = c.wait_for_diag(main_uri)
+            assert diags["params"]["diagnostics"] == [], f"unexpected diags: {diags}"
+
+            # 1. Hover on `mathlib` in `let r = mathlib.add(10, 20);` (line 8, col 14)
+            hov_mod = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 8, "character": 14},
+                },
+            )
+            mod_md = hov_mod["result"]["contents"]["value"]
+            assert "Fast integer math utilities." in mod_md, f"missing module doc: {mod_md!r}"
+            assert "  - `add(a, b)`" in mod_md, f"indentation lost in module doc: {mod_md!r}"
+
+            # 2. Hover on `io` in `io.println(r);` (line 9, col 5)
+            hov_io = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 9, "character": 5},
+                },
+            )
+            io_md = hov_io["result"]["contents"]["value"]
+            assert "Standard I/O helpers." in io_md, f"missing std.io module doc: {io_md!r}"
+            assert "    io.println(1);" in io_md, f"indentation lost in std.io doc: {io_md!r}"
+
+            # 3. Hover on `add` in `mathlib.add(10, 20)` (line 8, col 21)
+            hov_add = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 8, "character": 21},
+                },
+            )
+            add_md = hov_add["result"]["contents"]["value"]
+            assert "Adds two integers together." in add_md, f"missing proc doc: {add_md!r}"
+            assert "    let s = mathlib.add(2, 3);" in add_md, f"indentation lost in proc doc: {add_md!r}"
+
+            # 4. Completion of module name `math` carries module //! doc
+            comp_mod = c.request(
+                "textDocument/completion",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 8, "character": 16},
+                },
+            )
+            items = comp_mod["result"]["items"] if isinstance(comp_mod["result"], dict) else comp_mod["result"]
+            math_items = [it for it in items if it.get("label") == "mathlib"]
+            assert math_items, f"mathlib missing from completion: {items}"
+            doc_obj = math_items[0].get("documentation", {})
+            doc_val = doc_obj.get("value", "") if isinstance(doc_obj, dict) else str(doc_obj)
+            assert "Fast integer math utilities." in doc_val, f"module completion doc missing: {math_items[0]}"
+
+            # 5. signatureHelp on `mathlib.add(10, 20)` includes /// documentation
+            sig = c.request(
+                "textDocument/signatureHelp",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 8, "character": 24},
+                },
+            )
+            sigs = sig["result"]["signatures"]
+            assert sigs, f"empty signatures: {sig}"
+            sig_doc = sigs[0].get("documentation", {})
+            sig_doc_val = sig_doc.get("value", "") if isinstance(sig_doc, dict) else str(sig_doc)
+            assert "Adds two integers together." in sig_doc_val, f"sigHelp doc missing: {sigs[0]}"
+
+            # 6. source.organizeImports preserves //! top-level docs above sorted imports
+            ca = c.request(
+                "textDocument/codeAction",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 10, "character": 0},
+                    },
+                    "context": {"diagnostics": [], "only": ["source.organizeImports"]},
+                },
+            )
+            actions = ca["result"] or []
+            org = [a for a in actions if a.get("kind") == "source.organizeImports"]
+            assert org, f"missing organizeImports action: {actions}"
+            edits = org[0]["edit"]["changes"][main_uri]
+            assert edits, f"no edits in organizeImports: {org[0]}"
+            # Edit must start at line 4 (first import), NOT line 0 (//! header)
+            assert edits[0]["range"]["start"]["line"] == 4, (
+                f"organizeImports touched //! header: {edits[0]}"
+            )
+            assert edits[0]["newText"].startswith("import std.io;"), (
+                f"imports not sorted: {edits[0]['newText']!r}"
+            )
+        finally:
+            c.close()
+
+
+def test_doc_comment_diagnostics_and_recovery(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        bad_f = root / "bad_docs.tnc"
+        bad_src = (
+            "const A: i32 = 1;\n"
+            "//! Misplaced module doc\n"
+            "/// Detached doc\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    /// Statement doc\n"
+            "    let x: i32 = A;\n"
+            "    return x;\n"
+            "}\n"
+            "/// Dangling EOF doc\n"
+        )
+        bad_f.write_text(bad_src)
+        bad_uri = path_to_uri(bad_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": bad_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": bad_src,
+                    }
+                },
+            )
+            diags = c.wait_for_diag(bad_uri)
+            msgs = [d["message"] for d in diags["params"]["diagnostics"]]
+            assert any("only allowed at the start of a file" in m for m in msgs), f"missing //! diag: {msgs}"
+            assert any("separated from declaration by a blank line" in m for m in msgs), f"missing detached /// diag: {msgs}"
+            assert any("not allowed on statements" in m for m in msgs), f"missing stmt /// diag: {msgs}"
+            assert any("dangling doc comment" in m for m in msgs), f"missing EOF /// diag: {msgs}"
+
+            # Worker must stay alive and recover cleanly after fixing the file
+            good_src = (
+                "//! Clean module doc\n"
+                "/// Clean constant\n"
+                "const A: i32 = 1;\n"
+                "/// Entry point\n"
+                "proc main(): c_int {\n"
+                "    return A;\n"
+                "}\n"
+            )
+            c.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": bad_uri, "version": 2},
+                    "contentChanges": [{"text": good_src}],
+                },
+            )
+            diags2 = c.wait_for_diag(bad_uri)
+            assert diags2["params"]["diagnostics"] == [], f"expected clean recovery: {diags2}"
+        finally:
+            c.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -4956,6 +5191,14 @@ def main():
         (
             "typeHierarchy super & subtypes",
             lambda: test_type_hierarchy_supertypes_and_subtypes(args.bin),
+        ),
+        (
+            "//! module docs & upgraded /// LSP",
+            lambda: test_module_doc_and_upgraded_doc_comments(args.bin),
+        ),
+        (
+            "doc comment diagnostics & recovery",
+            lambda: test_doc_comment_diagnostics_and_recovery(args.bin),
         ),
     ]
 

@@ -13,6 +13,7 @@ typedef enum
     TK_FLOAT,   // Floating-point literals
     TK_CHAR,    // Character literals
     TK_STR,     // String literals
+    TK_MOD_DOC, // Top-level/module doc comment (`//!`)
     TK_EOF,     // End-of-file markers
 } TokenKind;
 
@@ -24,10 +25,11 @@ struct Token
     Token      *next; // Next token
     i64         val;  // Integer or character value
     double      fval; // Floating-point value (TK_FLOAT)
-    Str         str;  // Decoded string value (TK_STR)
+    Str         str;  // Decoded string value (TK_STR, TK_MOD_DOC)
     Str         doc;  // Attached `///` doc comments immediately preceding token
-    const char *loc;  // Token location in source
-    int         len;  // Token length in source
+    Span        doc_span; // Source span covering the attached `///` block
+    const char *loc;      // Token location in source
+    int         len;      // Token length in source
 };
 
 NORETURN [[gnu::format(printf, 1, 2)]]

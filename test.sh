@@ -786,7 +786,8 @@ run_fail_test "neg_to_unsigned_init" "proc main(): c_int { let u: u32 = -1; retu
 run_diag_test "extern_hdr_quote_nl_inject" "extern \"stdio.h\\\"\n#define BAD 1\" { proc foo(): void; } proc main(): c_int { return 0; }" "invalid character in extern header path"
 run_diag_test "extern_hdr_newline_inject" "extern \"a.h\nb.h\" { proc foo(): void; } proc main(): c_int { return 0; }" "invalid character in extern header path"
 run_fail_test "extern_hdr_angle_inject" "extern \"a.h>\n#include <bad.h>\" { proc foo(): void; } proc main(): c_int { return 0; }"
-run_fail_test "extern_hdr_cr_inject" "extern \"a.hb.h\" { proc foo(): void; } proc main(): c_int { return 0; }"
+run_fail_test "extern_hdr_cr_inject" "extern \"a.h
+b.h\" { proc foo(): void; } proc main(): c_int { return 0; }"
 
 # Module visibility, qualified generic & shadowed qualified global immutability tests
 mkdir -p "$TMP_DIR/mod_audit"
@@ -849,6 +850,197 @@ proc test_fmt_str_safe(): void {
 }
 TNC_EOF
 run_cli_expect "test:pct_s_pct_n_filename" 0 "1/1 passed" test "$TMP_DIR/suite_%s%n.tnc"
+
+# ── Doc Comments (`//!` module docs & upgraded `///` declaration docs) ────
+run_pass_test "tests/test_doc_comments.tnc" 0
+run_fmt_test "doc_comments_modern" "tests/test_doc_comments.tnc" "modern"
+run_fmt_test "doc_comments_classic" "tests/test_doc_comments.tnc" "classic"
+run_cli_expect "test:doc_comments_unit" 0 "1/1 passed" test tests/test_doc_comments.tnc
+
+mkdir -p "$TMP_DIR/doc_neg"
+
+run_doc_neg_test() {
+    name="$1"
+    expected_msg="$2"
+    src_file="$TMP_DIR/doc_neg/${name}.tnc"
+    out_log="$TMP_DIR/doc_neg/${name}.err"
+    cat > "$src_file"
+    if "$TINOC" "$src_file" > "$out_log" 2>&1; then
+        printf "  %s✗%s %-34s %s(unexpectedly compiled)%s\n" "$C_RED" "$C_RESET" "doc_neg:$name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    elif grep -F -q -- "$expected_msg" "$out_log"; then
+        printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "doc_neg:$name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(wrong diagnostic: expected '%s')%s\n" "$C_RED" "$C_RESET" "doc_neg:$name" "$C_DIM" "$expected_msg" "$C_RESET"
+        cat "$out_log" >&2
+        failed=$((failed + 1))
+    fi
+}
+
+run_doc_neg_test "mod_doc_after_import" "only allowed at the start of a file" << 'TNC_EOF'
+import std.io;
+//! Late module doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "mod_doc_after_decl" "only allowed at the start of a file" << 'TNC_EOF'
+const X: i32 = 1;
+//! Late module doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "mod_doc_inside_proc" "only allowed at the start of a file" << 'TNC_EOF'
+proc main(): c_int {
+    //! Inside proc
+    return 0;
+}
+TNC_EOF
+
+run_doc_neg_test "mod_doc_after_decl_doc" "must appear before any declarations or '///' comments" << 'TNC_EOF'
+/// Decl doc first
+//! Module doc after
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_on_import" "not allowed on 'import' statements" << 'TNC_EOF'
+/// Bad import doc
+import std.io;
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_detached_blank" "separated from declaration by a blank line" << 'TNC_EOF'
+/// Detached doc
+
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_followed_by_line_comment" "cannot be followed by a regular comment" << 'TNC_EOF'
+/// Doc comment
+// Regular comment breaking doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_followed_by_block_comment" "cannot be followed by a regular comment" << 'TNC_EOF'
+/// Doc comment
+/* block comment breaking doc */
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_dangling_eof" "dangling doc comment ('///') at end of file" << 'TNC_EOF'
+proc main(): c_int { return 0; }
+/// Dangling at EOF
+TNC_EOF
+
+run_doc_neg_test "decl_doc_dangling_struct_rbrace" "not attached to any declaration" << 'TNC_EOF'
+struct S {
+    x: i32;
+    /// Dangling before closing brace
+}
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_dangling_enum_rbrace" "not attached to any declaration" << 'TNC_EOF'
+enum E {
+    A = 0,
+    /// Dangling before closing brace
+}
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_dangling_proc_rbrace" "not attached to any declaration" << 'TNC_EOF'
+proc main(): c_int {
+    let x: i32 = 0;
+    return x;
+    /// Dangling before closing brace
+}
+TNC_EOF
+
+run_doc_neg_test "decl_doc_on_stmt" "not allowed on statements" << 'TNC_EOF'
+proc main(): c_int {
+    /// Not allowed on let
+    let x: i32 = 0;
+    return x;
+}
+TNC_EOF
+
+run_doc_neg_test "decl_doc_on_param" "not allowed on parameters" << 'TNC_EOF'
+proc foo(
+    /// Not allowed on param
+    x: i32
+): i32 {
+    return x;
+}
+proc main(): c_int { return foo(0); }
+TNC_EOF
+
+run_doc_neg_test "decl_doc_dup_around_pub" "duplicate doc comment ('///') on declaration" << 'TNC_EOF'
+/// First doc
+pub
+/// Second doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "trailing_decl_doc" "cannot appear after code on the same line" << 'TNC_EOF'
+const X: i32 = 1; /// trailing doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+run_doc_neg_test "trailing_mod_doc" "cannot appear after code on the same line" << 'TNC_EOF'
+const X: i32 = 1; //! trailing mod doc
+proc main(): c_int { return 0; }
+TNC_EOF
+
+# Formatter normalization & idempotency for `//!` and `///`
+mkdir -p "$TMP_DIR/doc_fmt"
+cat > "$TMP_DIR/doc_fmt/norm.tnc" << 'TNC_EOF'
+//!Module header
+//!   
+//!   indented_code();
+//!!banner stays verbatim
+
+////section banner stays verbatim
+
+///No space before text
+///   
+///     markdown_block();
+pub proc main(): c_int {
+    return 0;
+}
+TNC_EOF
+
+cat > "$TMP_DIR/doc_fmt/expected.tnc" << 'TNC_EOF'
+//! Module header
+//!
+//!   indented_code();
+//!!banner stays verbatim
+
+////section banner stays verbatim
+
+/// No space before text
+///
+///     markdown_block();
+pub proc main(): c_int {
+    return 0;
+}
+TNC_EOF
+
+if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
+   diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+    cp "$TMP_DIR/doc_fmt/norm.tnc" "$TMP_DIR/doc_fmt/pass1.tnc"
+    if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
+       diff -u "$TMP_DIR/doc_fmt/pass1.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+        printf "  %s✓%s %-34s %snormalized & idempotent%s\n" "$C_GREEN" "$C_RESET" "fmt:doc_comment_norm" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(not idempotent)%s\n" "$C_RED" "$C_RESET" "fmt:doc_comment_norm" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+else
+    printf "  %s✗%s %-34s %s(mismatch)%s\n" "$C_RED" "$C_RESET" "fmt:doc_comment_norm" "$C_DIM" "$C_RESET"
+    diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" >&2 || true
+    failed=$((failed + 1))
+fi
 
 total=$((passed + failed))
 printf "%s\n" "$RULE"

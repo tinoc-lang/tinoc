@@ -4406,7 +4406,14 @@ static void lsp_emit_module_pub_exports(
                 continue;
             }
             strmap_put_ptr(seen, imp->alias, (void *)1);
-            emit_completion_item(sb, first, imp->alias, 9, STR_LIT("module"));
+            emit_completion_item_doc(
+                sb,
+                first,
+                imp->alias,
+                9,
+                STR_LIT("module"),
+                imp->doc
+            );
         }
     }
 
@@ -6626,12 +6633,13 @@ static void lsp_handle_completion(
                             continue;
                         }
                         strmap_put_ptr(&seen, imp->alias, (void *)1);
-                        emit_completion_item(
+                        emit_completion_item_doc(
                             &sb,
                             &first,
                             imp->alias,
                             9,
-                            STR_LIT("module")
+                            STR_LIT("module"),
+                            imp->doc
                         );
                     }
                     else if (imp->kind == IMP_SELECTIVE)
@@ -8929,6 +8937,7 @@ static void lsp_handle_signature_help(
     bool is_builtin = name_start > 0 && doc->text[name_start - 1] == '@';
 
     Str sig_label = STR_EMPTY;
+    Str sig_doc   = STR_EMPTY;
     if (is_builtin)
     {
         static const struct
@@ -9009,6 +9018,7 @@ static void lsp_handle_signature_help(
                             str_eq(e->name, callee))
                         {
                             sig_label = e->hover;
+                            sig_doc   = e->doc;
                             break;
                         }
                     }
@@ -9040,6 +9050,7 @@ static void lsp_handle_signature_help(
                     if (is_callable_decl)
                     {
                         sig_label = e->hover;
+                        sig_doc   = e->doc;
                         break;
                     }
                 }
@@ -9066,6 +9077,7 @@ static void lsp_handle_signature_help(
                 if (defs[di]->is_def && defs[di]->kind == LSP_SYM_PROC)
                 {
                     sig_label = defs[di]->hover;
+                    sig_doc   = defs[di]->doc;
                     break;
                 }
             }
@@ -9087,6 +9099,7 @@ static void lsp_handle_signature_help(
                     if (defs[k]->is_def && defs[k]->kind == LSP_SYM_PROC)
                     {
                         sig_label = defs[k]->hover;
+                        sig_doc   = defs[k]->doc;
                         break;
                     }
                 }
@@ -9103,6 +9116,15 @@ static void lsp_handle_signature_help(
 
     sb_append_cstr(&sb, ",\"result\":{\"signatures\":[{\"label\":");
     sb_append_json_str(&sb, sig_label);
+    if (sig_doc.len > 0)
+    {
+        sb_append_cstr(
+            &sb,
+            ",\"documentation\":{\"kind\":\"markdown\",\"value\":"
+        );
+        sb_append_json_str(&sb, sig_doc);
+        sb_append_char(&sb, '}');
+    }
     sb_append_cstr(&sb, ",\"parameters\":[");
 
     const char *lp = nullptr;

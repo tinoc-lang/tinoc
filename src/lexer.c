@@ -489,13 +489,32 @@ new_token(Arena *arena, TokenKind kind, const char *start, const char *end)
     return tok;
 }
 
+static void lex_doc_error(Span span, const char *msg, const char *help)
+{
+    Diag d = {
+        .stage       = DIAG_LEX,
+        .primary     = span,
+        .primary_msg = msg,
+        .help        = help,
+    };
+    if (diag_is_collecting())
+    {
+        diag_emit_soft(&d);
+        return;
+    }
+    diag_emit(&d);
+}
+
 Token *lexme(Arena *arena, const char *p)
 {
-    Token      head      = {};
-    Token     *cur       = &head;
-    StrBuilder doc_sb    = sb_init(arena);
-    bool       has_doc   = false;
-    u32        nl_streak = 0;
+    Token       head          = {};
+    Token      *cur           = &head;
+    StrBuilder  doc_sb        = sb_init(arena);
+    bool        has_doc       = false;
+    const char *doc_start     = nullptr;
+    const char *doc_end       = nullptr;
+    u32         nl_streak     = 0;
+    bool        at_line_start = true;
 
     while (*p != '\0')
     {
@@ -504,10 +523,21 @@ Token *lexme(Arena *arena, const char *p)
             if (*p == '\n')
             {
                 nl_streak++;
+                at_line_start = true;
                 if (nl_streak >= 2 && has_doc)
                 {
+                    lex_doc_error(
+                        span_make(doc_start, (u32)(doc_end - doc_start)),
+                        "detached doc comment ('///') separated from "
+                        "declaration by a blank line",
+                        "remove the blank line to attach '///' to the "
+                        "declaration, use '//!' for module docs, or use '//' "
+                        "for a regular comment"
+                    );
                     sb_clear(&doc_sb);
-                    has_doc = false;
+                    has_doc   = false;
+                    doc_start = nullptr;
+                    doc_end   = nullptr;
                 }
             }
             p++;
@@ -516,34 +546,122 @@ Token *lexme(Arena *arena, const char *p)
 
         if (p[0] == '/' && p[1] == '/')
         {
-            if (p[2] == '/' && p[3] != '/')
+            if (p[2] == '!' && p[3] != '!')
             {
+                const char *tok_start = p;
                 p += 3;
-                if (*p == ' ')
-                {
-                    p++;
-                }
-                const char *line_start = p;
                 while (*p != '\0' && *p != '\n')
                 {
                     p++;
                 }
-                const char *line_end = p;
-                while (line_end > line_start && line_end[-1] == '\r')
+                const char *raw_end = p;
+                while (raw_end > tok_start && raw_end[-1] == '\r')
+                {
+                    raw_end--;
+                }
+                if (!at_line_start)
+                {
+                    lex_doc_error(
+                        span_make(tok_start, (u32)(raw_end - tok_start)),
+                        "doc comment cannot appear after code on the same line",
+                        "move the doc comment to its own line above the "
+                        "declaration, or use '//' for a trailing comment"
+                    );
+                    continue;
+                }
+
+                Str  pending_doc      = STR_EMPTY;
+                Span pending_doc_span = {};
+                if (has_doc)
+                {
+                    pending_doc = sb_to_str(&doc_sb, arena);
+                    pending_doc_span =
+                        span_make(doc_start, (u32)(doc_end - doc_start));
+                    sb_clear(&doc_sb);
+                    has_doc   = false;
+                    doc_start = nullptr;
+                    doc_end   = nullptr;
+                }
+
+                const char *text_start = tok_start + 3;
+                if (text_start < raw_end && *text_start == ' ')
+                {
+                    text_start++;
+                }
+                const char *text_end = raw_end;
+                while (text_end > text_start &&
+                       (text_end[-1] == ' ' || text_end[-1] == '\t' ||
+                        text_end[-1] == '\r'))
+                {
+                    text_end--;
+                }
+
+                cur = cur->next =
+                    new_token(arena, TK_MOD_DOC, tok_start, raw_end);
+                cur->str =
+                    str_from_parts(text_start, (usize)(text_end - text_start));
+                cur->doc      = pending_doc;
+                cur->doc_span = pending_doc_span;
+                nl_streak     = 0;
+                at_line_start = false;
+            }
+            else if (p[2] == '/' && p[3] != '/')
+            {
+                const char *line_raw_start = p;
+                p += 3;
+                while (*p != '\0' && *p != '\n')
+                {
+                    p++;
+                }
+                const char *line_raw_end = p;
+                while (line_raw_end > line_raw_start &&
+                       line_raw_end[-1] == '\r')
+                {
+                    line_raw_end--;
+                }
+                if (!at_line_start)
+                {
+                    lex_doc_error(
+                        span_make(
+                            line_raw_start,
+                            (u32)(line_raw_end - line_raw_start)
+                        ),
+                        "doc comment cannot appear after code on the same line",
+                        "move the doc comment to its own line above the "
+                        "declaration, or use '//' for a trailing comment"
+                    );
+                    continue;
+                }
+
+                const char *line_start = line_raw_start + 3;
+                if (line_start < line_raw_end && *line_start == ' ')
+                {
+                    line_start++;
+                }
+                const char *line_end = line_raw_end;
+                while (line_end > line_start &&
+                       (line_end[-1] == ' ' || line_end[-1] == '\t' ||
+                        line_end[-1] == '\r'))
                 {
                     line_end--;
                 }
-                if (has_doc)
+                if (!has_doc)
+                {
+                    doc_start = line_raw_start;
+                }
+                else
                 {
                     sb_append_char(&doc_sb, '\n');
                 }
+                doc_end = line_raw_end;
                 sb_append_bytes(
                     &doc_sb,
                     line_start,
                     (usize)(line_end - line_start)
                 );
-                has_doc   = true;
-                nl_streak = 0;
+                has_doc       = true;
+                nl_streak     = 0;
+                at_line_start = false;
             }
             else
             {
@@ -552,6 +670,21 @@ Token *lexme(Arena *arena, const char *p)
                 {
                     p++;
                 }
+                if (has_doc)
+                {
+                    lex_doc_error(
+                        span_make(doc_start, (u32)(doc_end - doc_start)),
+                        "doc comment ('///') cannot be followed by a regular "
+                        "comment",
+                        "place regular '//' comments above '///' or convert "
+                        "them to '///'"
+                    );
+                    sb_clear(&doc_sb);
+                    has_doc   = false;
+                    doc_start = nullptr;
+                    doc_end   = nullptr;
+                }
+                at_line_start = false;
             }
             continue;
         }
@@ -575,17 +708,37 @@ Token *lexme(Arena *arena, const char *p)
                 diag_emit(&d);
             }
             p += 2;
+            if (has_doc)
+            {
+                lex_doc_error(
+                    span_make(doc_start, (u32)(doc_end - doc_start)),
+                    "doc comment ('///') cannot be followed by a regular "
+                    "comment",
+                    "place regular '//' comments above '///' or convert them "
+                    "to '///'"
+                );
+                sb_clear(&doc_sb);
+                has_doc   = false;
+                doc_start = nullptr;
+                doc_end   = nullptr;
+            }
+            at_line_start = false;
             continue;
         }
 
-        Str pending_doc = STR_EMPTY;
+        Str  pending_doc      = STR_EMPTY;
+        Span pending_doc_span = {};
         if (has_doc)
         {
-            pending_doc = sb_to_str(&doc_sb, arena);
+            pending_doc      = sb_to_str(&doc_sb, arena);
+            pending_doc_span = span_make(doc_start, (u32)(doc_end - doc_start));
             sb_clear(&doc_sb);
-            has_doc = false;
+            has_doc   = false;
+            doc_start = nullptr;
+            doc_end   = nullptr;
         }
-        nl_streak = 0;
+        nl_streak     = 0;
+        at_line_start = false;
 
         if (isdigit((unsigned char)*p))
         {
@@ -602,7 +755,8 @@ Token *lexme(Arena *arena, const char *p)
                 cur = cur->next = new_token(arena, TK_NUM, start, p);
                 cur->val        = val;
             }
-            cur->doc = pending_doc;
+            cur->doc      = pending_doc;
+            cur->doc_span = pending_doc_span;
             continue;
         }
 
@@ -638,6 +792,7 @@ Token *lexme(Arena *arena, const char *p)
             cur = cur->next = new_token(arena, TK_CHAR, start, p);
             cur->val        = (unsigned char)ch;
             cur->doc        = pending_doc;
+            cur->doc_span   = pending_doc_span;
             continue;
         }
 
@@ -679,6 +834,7 @@ Token *lexme(Arena *arena, const char *p)
             cur = cur->next = new_token(arena, TK_STR, start, p);
             cur->str        = sb_as_str(&sb);
             cur->doc        = pending_doc;
+            cur->doc_span   = pending_doc_span;
             continue;
         }
 
@@ -695,7 +851,8 @@ Token *lexme(Arena *arena, const char *p)
             {
                 cur->kind = TK_KEYWORD;
             }
-            cur->doc = pending_doc;
+            cur->doc      = pending_doc;
+            cur->doc_span = pending_doc_span;
             continue;
         }
 
@@ -704,6 +861,7 @@ Token *lexme(Arena *arena, const char *p)
         {
             cur = cur->next = new_token(arena, TK_PUNCT, p, p + punct_len);
             cur->doc        = pending_doc;
+            cur->doc_span   = pending_doc_span;
             p += punct_len;
             continue;
         }
@@ -713,6 +871,16 @@ Token *lexme(Arena *arena, const char *p)
             error_at(p, "invalid token: '%c'", *p);
         }
         error_at(p, "invalid token: 0x%02x", (unsigned int)(unsigned char)*p);
+    }
+
+    if (has_doc)
+    {
+        lex_doc_error(
+            span_make(doc_start, (u32)(doc_end - doc_start)),
+            "dangling doc comment ('///') at end of file",
+            "attach '///' directly above a declaration, or use '//' for a "
+            "regular comment"
+        );
     }
 
     cur->next = new_token(arena, TK_EOF, p, p);

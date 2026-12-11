@@ -429,6 +429,7 @@ struct ExternImport
 
 typedef struct
 {
+    Str            doc; // Optional `//!` top-level/module doc comment
     ExternHeader  *extern_headers; // #include headers from extern blocks
     ExternImport  *extern_imports; // `extern import c { ... }` namespaces
     ImportDecl    *imports;        // Top-level import declarations

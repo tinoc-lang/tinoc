@@ -4516,12 +4516,12 @@ static int scaffold_project(
         {
             sb_append_fmt(
                 &src,
-                "/// %s — Tinoc library module\n"
-                "///\n"
-                "/// Quick commands:\n"
-                "///   tinoc check   type-check the library\n"
-                "///   tinoc test    run `#test` procedures\n"
-                "///   tinoc fmt     format project source files\n"
+                "//! %s — Tinoc library module\n"
+                "//!\n"
+                "//! Quick commands:\n"
+                "//!   tinoc check   type-check the library\n"
+                "//!   tinoc test    run `#test` procedures\n"
+                "//!   tinoc fmt     format project source files\n"
                 "\n"
                 "// `pub` exports types, fields, and procedures to importers.\n"
                 "// Items without `pub` stay private to this module.\n"
@@ -4562,14 +4562,14 @@ static int scaffold_project(
         {
             sb_append_fmt(
                 &src,
-                "/// %s — Tinoc starter project\n"
-                "///\n"
-                "/// Quick commands:\n"
-                "///   tinoc run              build (or JIT) and run\n"
-                "///   tinoc test             run all `#test` procedures\n"
-                "///   tinoc build --release  compile optimized binary to "
+                "//! %s — Tinoc starter project\n"
+                "//!\n"
+                "//! Quick commands:\n"
+                "//!   tinoc run              build (or JIT) and run\n"
+                "//!   tinoc test             run all `#test` procedures\n"
+                "//!   tinoc build --release  compile optimized binary to "
                 "tinoc-out/release/\n"
-                "///   tinoc fmt              format project source files\n"
+                "//!   tinoc fmt              format project source files\n"
                 "\n"
                 "// Direct C interop: declare C functions inside an `extern "
                 "<header>` block.\n"

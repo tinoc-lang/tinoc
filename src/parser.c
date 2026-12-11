@@ -62,6 +62,47 @@ static Node *unary(Arena *arena, Token **rest, Token *tok);
 static Node *postfix(Arena *arena, Token **rest, Token *tok);
 static Node *primary(Arena *arena, Token **rest, Token *tok);
 
+static void parse_doc_error(Span span, const char *msg, const char *help)
+{
+    Diag d = {
+        .stage       = DIAG_PARSE,
+        .primary     = span,
+        .primary_msg = msg,
+        .help        = help,
+    };
+    if (diag_is_collecting())
+    {
+        diag_emit_soft(&d);
+        return;
+    }
+    diag_emit(&d);
+}
+
+static Token *reject_misplaced_mod_docs(Token *tok)
+{
+    while (tok != nullptr && tok->kind == TK_MOD_DOC)
+    {
+        parse_doc_error(
+            tok_span(tok),
+            "top-level doc comment ('//!') is only allowed at the start of a "
+            "file",
+            "move '//!' comments to the top of the file, or use '///' to "
+            "document a declaration"
+        );
+        tok = tok->next;
+    }
+    return tok;
+}
+
+static void
+reject_doc_on_tok(const Token *tok, const char *msg, const char *help)
+{
+    if (tok != nullptr && tok->doc_span.len > 0)
+    {
+        parse_doc_error(tok->doc_span, msg, help);
+    }
+}
+
 static Node *new_node(Arena *arena, NodeKind kind)
 {
     Node *node = arena_push_array(arena, Node, 1);
@@ -1040,6 +1081,11 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
         {
             break;
         }
+        if (tok->kind == TK_MOD_DOC)
+        {
+            tok = reject_misplaced_mod_docs(tok);
+            continue;
+        }
         if (tok->kind == TK_EOF)
         {
             if (diag_is_collecting())
@@ -1066,6 +1112,12 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
         bool          pushed = diag_recover_push(&renv);
         if (!pushed || setjmp(renv) == 0)
         {
+            reject_doc_on_tok(
+                tok,
+                "doc comment ('///') is not allowed on statements",
+                "use '//' for comments inside procedures, or attach '///' to "
+                "a declaration"
+            );
             Node *s = stmt(arena, &tok, tok);
             if (pushed)
             {
@@ -1079,6 +1131,16 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
             g_parse_depth   = saved_depth;
             tok             = sync_stmt(saved_tok);
         }
+    }
+
+    if (equal(tok, "}"))
+    {
+        reject_doc_on_tok(
+            tok,
+            "dangling doc comment ('///') is not attached to any declaration",
+            "attach '///' directly above a declaration, or use '//' for a "
+            "regular comment"
+        );
     }
 
     Node *node = new_node(arena, ND_BLOCK);
@@ -1319,6 +1381,11 @@ static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
 
     while (!equal(tok, "}"))
     {
+        if (tok->kind == TK_MOD_DOC)
+        {
+            tok = reject_misplaced_mod_docs(tok);
+            continue;
+        }
         if (tok->kind == TK_EOF)
         {
             diag_error(
@@ -1327,6 +1394,12 @@ static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
                 "expected '}' before end of file"
             );
         }
+        reject_doc_on_tok(
+            tok,
+            "doc comment ('///') is not allowed on statements",
+            "use '//' for comments inside procedures, or attach '///' to a "
+            "declaration"
+        );
 
         Node *arm = new_node(arena, ND_CASE);
         arm->span = tok_span(tok);
@@ -1364,6 +1437,16 @@ static Node *switch_stmt(Arena *arena, Token **rest, Token *tok)
         }
 
         cur = cur->next = arm;
+    }
+
+    if (equal(tok, "}"))
+    {
+        reject_doc_on_tok(
+            tok,
+            "dangling doc comment ('///') is not attached to any declaration",
+            "attach '///' directly above a declaration, or use '//' for a "
+            "regular comment"
+        );
     }
 
     node->body = head.next;
@@ -2714,10 +2797,22 @@ static Proc *proc_def_ext(
     Param  phead = {};
     Param *pcur  = &phead;
 
+    tok = reject_misplaced_mod_docs(tok);
     if (!equal(tok, ")"))
     {
         for (;;)
         {
+            tok = reject_misplaced_mod_docs(tok);
+            if (equal(tok, ")"))
+            {
+                break;
+            }
+            reject_doc_on_tok(
+                tok,
+                "doc comment ('///') is not allowed on parameters",
+                "document parameters in the procedure's '///' doc comment"
+            );
+
             if (equal(tok, "..."))
             {
                 fn->is_variadic = true;
@@ -2770,6 +2865,12 @@ static Proc *proc_def_ext(
         }
     }
 
+    tok = reject_misplaced_mod_docs(tok);
+    reject_doc_on_tok(
+        tok,
+        "doc comment ('///') is not allowed on parameters",
+        "document parameters in the procedure's '///' doc comment"
+    );
     tok        = expect_punct(tok, ")");
     fn->params = phead.next;
 
@@ -2874,6 +2975,11 @@ static StructDecl *struct_decl_ext(
 
     while (!equal(tok, "}"))
     {
+        if (tok->kind == TK_MOD_DOC)
+        {
+            tok = reject_misplaced_mod_docs(tok);
+            continue;
+        }
         if (tok->kind == TK_EOF)
         {
             diag_error(
@@ -2883,16 +2989,30 @@ static StructDecl *struct_decl_ext(
             );
         }
 
-        Str        fdoc = tok->doc;
-        Visibility fvis = is_header_extern ? VIS_PUB : VIS_PRIVATE;
+        Str        fdoc    = tok->doc;
+        Span       fdoc_sp = tok->doc_span;
+        Visibility fvis    = is_header_extern ? VIS_PUB : VIS_PRIVATE;
         if ((equal(tok, "pub") || equal(tok, "pkg")) &&
             tok->next->kind == TK_IDENT && equal(tok->next->next, ":"))
         {
             fvis = equal(tok, "pub") ? VIS_PUB : VIS_PKG;
             tok  = tok->next;
-            if (fdoc.len == 0)
+            if (tok->doc_span.len > 0)
             {
-                fdoc = tok->doc;
+                if (fdoc_sp.len > 0)
+                {
+                    parse_doc_error(
+                        tok->doc_span,
+                        "duplicate doc comment ('///') on field",
+                        "place a single '///' block above 'pub'/'pkg' rather "
+                        "than both before and after it"
+                    );
+                }
+                else
+                {
+                    fdoc    = tok->doc;
+                    fdoc_sp = tok->doc_span;
+                }
             }
         }
 
@@ -2911,6 +3031,11 @@ static StructDecl *struct_decl_ext(
         fcur = fcur->next = f;
     }
 
+    reject_doc_on_tok(
+        tok,
+        "dangling doc comment ('///') is not attached to any declaration",
+        "attach '///' directly above a field, or use '//' for a regular comment"
+    );
     tok = expect_punct(tok, "}");
 
     StructDecl *sd       = arena_push_array(arena, StructDecl, 1);
@@ -2970,6 +3095,11 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
 
     while (!equal(tok, "}"))
     {
+        if (tok->kind == TK_MOD_DOC)
+        {
+            tok = reject_misplaced_mod_docs(tok);
+            continue;
+        }
         if (tok->kind == TK_EOF)
         {
             diag_error(
@@ -3003,6 +3133,12 @@ static EnumDecl *enum_decl(Arena *arena, Token **rest, Token *tok, Tag *tags)
         tok = tok->next;
     }
 
+    reject_doc_on_tok(
+        tok,
+        "dangling doc comment ('///') is not attached to any declaration",
+        "attach '///' directly above an enum variant, or use '//' for a "
+        "regular comment"
+    );
     tok = expect_punct(tok, "}");
 
     EnumDecl *ed      = arena_push_array(arena, EnumDecl, 1);
@@ -3262,6 +3398,48 @@ Program parse(Arena *arena, Token *tok)
     Proc phead          = {};
     Proc *volatile pcur = &phead;
 
+    StrBuilder mod_doc_sb   = sb_init(arena);
+    bool       has_mod_doc  = false;
+    Token     *prev_mod_doc = nullptr;
+    while (tok->kind == TK_MOD_DOC)
+    {
+        if (tok->doc_span.len > 0)
+        {
+            parse_doc_error(
+                tok_span(tok),
+                "top-level doc comment ('//!') must appear before any "
+                "declarations or '///' comments",
+                "move '//!' comments above any '///' comments or declarations"
+            );
+        }
+        if (has_mod_doc)
+        {
+            u32 nl_between = 0;
+            if (prev_mod_doc != nullptr)
+            {
+                const char *scan = prev_mod_doc->loc + prev_mod_doc->len;
+                while (scan < tok->loc)
+                {
+                    if (*scan == '\n')
+                    {
+                        nl_between++;
+                    }
+                    scan++;
+                }
+            }
+            sb_append_char(&mod_doc_sb, '\n');
+            if (nl_between >= 2)
+            {
+                sb_append_char(&mod_doc_sb, '\n');
+            }
+        }
+        sb_append_str(&mod_doc_sb, tok->str);
+        has_mod_doc  = true;
+        prev_mod_doc = tok;
+        tok          = tok->next;
+    }
+    Str prog_doc = has_mod_doc ? sb_to_str(&mod_doc_sb, arena) : STR_EMPTY;
+
     while (tok->kind != TK_EOF)
     {
         if (tinoc_is_cancelled())
@@ -3279,13 +3457,38 @@ Program parse(Arena *arena, Token *tok)
             continue;
         }
 
-        Str        doc  = tok->doc;
-        Tag       *tags = parse_tags(arena, &tok, tok);
-        Visibility vis  = VIS_PRIVATE;
-
-        if (doc.len == 0)
+        if (tok->kind == TK_MOD_DOC)
         {
-            doc = tok->doc;
+            tok = reject_misplaced_mod_docs(tok);
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
+            continue;
+        }
+
+        Str        doc    = tok->doc;
+        Span       doc_sp = tok->doc_span;
+        Tag       *tags   = parse_tags(arena, &tok, tok);
+        Visibility vis    = VIS_PRIVATE;
+
+        tok = reject_misplaced_mod_docs(tok);
+        if (tags != nullptr && tok->doc_span.len > 0)
+        {
+            if (doc_sp.len > 0)
+            {
+                parse_doc_error(
+                    tok->doc_span,
+                    "duplicate doc comment ('///') on declaration",
+                    "combine doc comments into a single '///' block above the "
+                    "declaration or tags"
+                );
+            }
+            else
+            {
+                doc    = tok->doc;
+                doc_sp = tok->doc_span;
+            }
         }
 
         if (equal(tok, "pub"))
@@ -3299,9 +3502,23 @@ Program parse(Arena *arena, Token *tok)
             tok = tok->next;
         }
 
-        if (doc.len == 0)
+        tok = reject_misplaced_mod_docs(tok);
+        if (vis != VIS_PRIVATE && tok->doc_span.len > 0)
         {
-            doc = tok->doc;
+            if (doc_sp.len > 0)
+            {
+                parse_doc_error(
+                    tok->doc_span,
+                    "duplicate doc comment ('///') on declaration",
+                    "place a single '///' block above 'pub'/'pkg' rather than "
+                    "both before and after it"
+                );
+            }
+            else
+            {
+                doc    = tok->doc;
+                doc_sp = tok->doc_span;
+            }
         }
 
         if (equal(tok, "proc"))
@@ -3438,6 +3655,11 @@ Program parse(Arena *arena, Token *tok)
                 tok = expect_punct(tok, "{");
                 while (!equal(tok, "}"))
                 {
+                    if (tok->kind == TK_MOD_DOC)
+                    {
+                        tok = reject_misplaced_mod_docs(tok);
+                        continue;
+                    }
                     if (tok->kind == TK_EOF)
                     {
                         diag_error(
@@ -3446,11 +3668,26 @@ Program parse(Arena *arena, Token *tok)
                             "expected '}' before end of file in extern block"
                         );
                     }
-                    Str  mdoc  = tok->doc;
-                    Tag *mtags = parse_tags(arena, &tok, tok);
-                    if (mdoc.len == 0)
+                    Str  mdoc    = tok->doc;
+                    Span mdoc_sp = tok->doc_span;
+                    Tag *mtags   = parse_tags(arena, &tok, tok);
+                    tok          = reject_misplaced_mod_docs(tok);
+                    if (mtags != nullptr && tok->doc_span.len > 0)
                     {
-                        mdoc = tok->doc;
+                        if (mdoc_sp.len > 0)
+                        {
+                            parse_doc_error(
+                                tok->doc_span,
+                                "duplicate doc comment ('///') on declaration",
+                                "combine doc comments into a single '///' "
+                                "block above the declaration or tags"
+                            );
+                        }
+                        else
+                        {
+                            mdoc    = tok->doc;
+                            mdoc_sp = tok->doc_span;
+                        }
                     }
                     if (equal(tok, "proc"))
                     {
@@ -3486,6 +3723,13 @@ Program parse(Arena *arena, Token *tok)
                         );
                     }
                 }
+                reject_doc_on_tok(
+                    tok,
+                    "dangling doc comment ('///') is not attached to any "
+                    "declaration",
+                    "attach '///' directly above a declaration, or use '//' "
+                    "for a regular comment"
+                );
                 tok = expect_punct(tok, "}");
                 if (pushed)
                 {
@@ -3570,6 +3814,15 @@ Program parse(Arena *arena, Token *tok)
 
         if (equal(tok, "import"))
         {
+            if (doc_sp.len > 0)
+            {
+                parse_doc_error(
+                    doc_sp,
+                    "doc comment ('///') is not allowed on 'import' statements",
+                    "use '//!' at the top of the file for module docs, or "
+                    "'//' for a regular comment"
+                );
+            }
             if (tags != nullptr)
             {
                 diag_error(
@@ -3636,6 +3889,7 @@ Program parse(Arena *arena, Token *tok)
     }
 
     return (Program){
+        .doc            = prog_doc,
         .extern_headers = ehhead.next,
         .extern_imports = eihead.next,
         .imports        = ihead.next,
