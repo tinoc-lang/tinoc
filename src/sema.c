@@ -193,11 +193,11 @@ typedef struct
     U64Map         type_to_entry;         // (uptr)Type* -> TypeEntry*
     StrMap         mono_types;            // mangled_c_name -> Type*
     StrMap         mono_procs;            // mangled_c_name -> Proc*
-    u32            mono_depth;            // Generic instantiation recursion depth
-    u32            struct_mono_depth;     // Nested generic struct field resolution
+    u32            mono_depth;        // Generic instantiation recursion depth
+    u32            struct_mono_depth; // Nested generic struct field resolution
     Str            active_gen_keys[MAX_MONO_DEPTH];
     u32            active_gen_depth;
-    TypeEntryNode *pending_mono_structs;  // Deferred until Pass 0d topo-sort
+    TypeEntryNode *pending_mono_structs; // Deferred until Pass 0d topo-sort
     bool           pass0d_done;
     EnumDecl      *mono_enums_head;
     EnumDecl      *mono_enums_tail;
@@ -2877,10 +2877,10 @@ static Type *instantiate_generic_type(
     if (ctx->mono_depth >= MAX_MONO_DEPTH)
     {
         Diag d = {
-            .stage       = DIAG_SEMA,
-            .primary     = inst_span,
-            .primary_msg = "maximum generic instantiation depth exceeded",
-            .secondary   = entry->span,
+            .stage         = DIAG_SEMA,
+            .primary       = inst_span,
+            .primary_msg   = "maximum generic instantiation depth exceeded",
+            .secondary     = entry->span,
             .secondary_msg = "generic type declared here",
         };
         diag_emit(&d);
@@ -4369,12 +4369,11 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         return true;
                     case ND_DIV:
                         {
-                            bool is_u =
-                                (node->ty != nullptr &&
-                                 ty_is_unsigned(node->ty)) ||
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty));
+                            bool is_u = (node->ty != nullptr &&
+                                         ty_is_unsigned(node->ty)) ||
+                                        (node->lhs != nullptr &&
+                                         node->lhs->ty != nullptr &&
+                                         ty_is_unsigned(node->lhs->ty));
                             if (is_u)
                             {
                                 if ((u64)rv == 0)
@@ -4393,12 +4392,11 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_MOD:
                         {
-                            bool is_u =
-                                (node->ty != nullptr &&
-                                 ty_is_unsigned(node->ty)) ||
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty));
+                            bool is_u = (node->ty != nullptr &&
+                                         ty_is_unsigned(node->ty)) ||
+                                        (node->lhs != nullptr &&
+                                         node->lhs->ty != nullptr &&
+                                         ty_is_unsigned(node->lhs->ty));
                             if (is_u)
                             {
                                 if ((u64)rv == 0)
@@ -4417,15 +4415,14 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_SHL:
                         {
-                            const Type *shift_ty =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr)
-                                    ? node->lhs->ty
-                                    : node->ty;
-                            usize shift_sz = (shift_ty != nullptr &&
-                                              ty_is_integer(shift_ty))
-                                                 ? ty_size(shift_ty)
-                                                 : 8;
+                            const Type *shift_ty = (node->lhs != nullptr &&
+                                                    node->lhs->ty != nullptr)
+                                                       ? node->lhs->ty
+                                                       : node->ty;
+                            usize       shift_sz =
+                                (shift_ty != nullptr && ty_is_integer(shift_ty))
+                                          ? ty_size(shift_ty)
+                                          : 8;
                             i64 max_bits = (shift_sz > 0 && shift_sz <= 8)
                                                ? (i64)(shift_sz * 8)
                                                : 64;
@@ -4438,15 +4435,14 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_SHR:
                         {
-                            const Type *shift_ty =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr)
-                                    ? node->lhs->ty
-                                    : node->ty;
-                            usize shift_sz = (shift_ty != nullptr &&
-                                              ty_is_integer(shift_ty))
-                                                 ? ty_size(shift_ty)
-                                                 : 8;
+                            const Type *shift_ty = (node->lhs != nullptr &&
+                                                    node->lhs->ty != nullptr)
+                                                       ? node->lhs->ty
+                                                       : node->ty;
+                            usize       shift_sz =
+                                (shift_ty != nullptr && ty_is_integer(shift_ty))
+                                          ? ty_size(shift_ty)
+                                          : 8;
                             i64 max_bits = (shift_sz > 0 && shift_sz <= 8)
                                                ? (i64)(shift_sz * 8)
                                                : 64;
@@ -4478,13 +4474,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         return true;
                     case ND_LT:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv < (u64)rv) : (lv < rv))
                                        ? 1
                                        : 0;
@@ -4492,13 +4487,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_LE:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv <= (u64)rv) : (lv <= rv))
                                        ? 1
                                        : 0;
@@ -4506,13 +4500,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_GT:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv > (u64)rv) : (lv > rv))
                                        ? 1
                                        : 0;
@@ -4520,13 +4513,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_GE:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv >= (u64)rv) : (lv >= rv))
                                        ? 1
                                        : 0;
@@ -4591,8 +4583,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                             return false;
                         }
                         bool is_u =
-                            (node->ty != nullptr &&
-                             ty_is_unsigned(node->ty)) ||
+                            (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
                             (node->args != nullptr &&
                              node->args->ty != nullptr &&
                              ty_is_unsigned(node->args->ty));
@@ -4621,8 +4612,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                             return false;
                         }
                         bool is_u =
-                            (node->ty != nullptr &&
-                             ty_is_unsigned(node->ty)) ||
+                            (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
                             (node->args != nullptr &&
                              node->args->ty != nullptr &&
                              ty_is_unsigned(node->args->ty));
@@ -6406,7 +6396,7 @@ static Type *eval_generic_const_call(
     Node        *call_node
 )
 {
-    Node               *decl    = ge->decl;
+    Node *decl = ge->decl;
     if (ctx->mono_depth >= MAX_MONO_DEPTH)
     {
         Diag d = {
@@ -6652,11 +6642,11 @@ static Type *eval_generic_const_call(
             ctx->gen_env = saved_env;
             ctx->mono_depth--;
             ctx->active_gen_depth--;
-            Diag d       = {
-                      .stage       = DIAG_SEMA,
-                      .primary     = decl->init->span,
-                      .primary_msg = "generic const did not fold to a compile-time "
-                                     "string",
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = decl->init->span,
+                .primary_msg = "generic const did not fold to a compile-time "
+                               "string",
             };
             diag_emit(&d);
         }
@@ -6678,11 +6668,11 @@ static Type *eval_generic_const_call(
         ctx->gen_env = saved_env;
         ctx->mono_depth--;
         ctx->active_gen_depth--;
-        Diag d       = {
-                  .stage       = DIAG_SEMA,
-                  .primary     = decl->init->span,
-                  .primary_msg = "generic const must evaluate to a compile-time "
-                                 "constant",
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = decl->init->span,
+            .primary_msg = "generic const must evaluate to a compile-time "
+                           "constant",
         };
         diag_emit(&d);
     }
@@ -7029,8 +7019,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 for (const StructField *sf = st_ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    bool needs_init =
-                        sf->ty->kind == TY_REF || sf->ty->has_ref;
+                    bool needs_init = sf->ty->kind == TY_REF || sf->ty->has_ref;
                     if (!needs_init)
                     {
                         continue;
@@ -7543,12 +7532,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 STR_ARG(fn->name)
                             );
                             Diag d = {
-                                .stage       = DIAG_SEMA,
-                                .title       = title_buf,
-                                .primary     = node->span,
-                                .primary_msg = "generic procedures cannot be "
-                                               "used as first-class function "
-                                               "values",
+                                .stage         = DIAG_SEMA,
+                                .title         = title_buf,
+                                .primary       = node->span,
+                                .primary_msg   = "generic procedures cannot be "
+                                                 "used as first-class function "
+                                                 "values",
                                 .secondary     = fn->span,
                                 .secondary_msg = "generic procedure declared "
                                                  "here",
@@ -8170,7 +8159,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
                 else if (node->lhs != nullptr && node->lhs->kind == ND_FIELD)
                 {
-                    // 1. `extern import c` raw call: `c.malloc(64)`, `c.free(mem)`
+                    // 1. `extern import c` raw call: `c.malloc(64)`,
+                    // `c.free(mem)`
                     if (node->lhs->lhs != nullptr &&
                         node->lhs->lhs->kind == ND_IDENT &&
                         scope_lookup(scope, node->lhs->lhs->name) == nullptr &&
@@ -11148,10 +11138,10 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     ed->ty->base     = backing;
     ed->ty->is_error = ed->is_error;
 
-    EnumVariant  vhead    = {};
-    EnumVariant *vcur     = &vhead;
-    i64  next_val          = ed->is_error ? 1 : 0;
-    bool next_val_overflow = false;
+    EnumVariant  vhead             = {};
+    EnumVariant *vcur              = &vhead;
+    i64          next_val          = ed->is_error ? 1 : 0;
+    bool         next_val_overflow = false;
 
     for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
     {
@@ -11210,8 +11200,9 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
                         fits = (val >= I32_MIN_VAL && val <= I32_MAX_VAL);
                         break;
                     case TY_ISIZE:
-                        fits = (val >= (i64)ISIZE_MIN_VAL &&
-                                val <= (i64)ISIZE_MAX_VAL);
+                        fits =
+                            (val >= (i64)ISIZE_MIN_VAL &&
+                             val <= (i64)ISIZE_MAX_VAL);
                         break;
                     case TY_I64:
                         fits = true;
@@ -11448,10 +11439,8 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
         else if (inner != nullptr &&
                  (inner->kind == TY_STRUCT || inner->kind == TY_UNION))
         {
-            TypeEntry *dep = (TypeEntry *)u64map_get_ptr(
-                &ctx->type_to_entry,
-                (u64)(uptr)inner
-            );
+            TypeEntry *dep = (TypeEntry *)
+                u64map_get_ptr(&ctx->type_to_entry, (u64)(uptr)inner);
             if (dep == nullptr && inner->name != nullptr)
             {
                 Str dep_name = {
@@ -11461,10 +11450,8 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
                 ModInfo *dep_mod = find_mod_by_id(ctx, inner->owner_mod_id);
                 if (dep_mod != nullptr)
                 {
-                    dep = (TypeEntry *)strmap_get_ptr(
-                        &dep_mod->types,
-                        dep_name
-                    );
+                    dep =
+                        (TypeEntry *)strmap_get_ptr(&dep_mod->types, dep_name);
                 }
             }
             if (dep != nullptr)

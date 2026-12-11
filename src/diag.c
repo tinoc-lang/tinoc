@@ -1654,8 +1654,8 @@ NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
 
 u32 diag_edit_distance(Str a, Str b, u32 max_dist)
 {
-    constexpr usize MAX_WORD  = 64;
-    u32             fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
+    constexpr usize MAX_WORD = 64;
+    u32 fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
     if (a.ptr == nullptr || b.ptr == nullptr || a.len == 0 || b.len == 0 ||
         a.len > MAX_WORD || b.len > MAX_WORD)
     {

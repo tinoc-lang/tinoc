@@ -985,8 +985,8 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     Span open_sp = tok_span(tok);
     tok          = expect_punct(tok, "{");
 
-    Node           head = {};
-    Node *volatile cur  = &head;
+    Node head          = {};
+    Node *volatile cur = &head;
 
     while (!equal(tok, "}"))
     {
@@ -998,11 +998,11 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
                 "expected '}' before end of file"
             );
         }
-        Token *volatile saved_tok           = tok;
-        bool volatile   saved_no_struct_lit = g_no_struct_lit;
-        u32 volatile    saved_depth         = g_parse_depth;
-        jmp_buf         renv;
-        bool            pushed = diag_recover_push(&renv);
+        Token *volatile saved_tok         = tok;
+        volatile bool saved_no_struct_lit = g_no_struct_lit;
+        volatile u32  saved_depth         = g_parse_depth;
+        jmp_buf       renv;
+        bool          pushed = diag_recover_push(&renv);
         if (!pushed || setjmp(renv) == 0)
         {
             Node *s = stmt(arena, &tok, tok);
@@ -3177,29 +3177,29 @@ Program parse(Arena *arena, Token *tok)
     g_no_struct_lit = false;
     g_parse_depth   = 0;
 
-    ExternHeader           ehhead = {};
-    ExternHeader *volatile ehcur  = &ehhead;
+    ExternHeader ehhead          = {};
+    ExternHeader *volatile ehcur = &ehhead;
 
-    ExternImport           eihead = {};
-    ExternImport *volatile eicur  = &eihead;
+    ExternImport eihead          = {};
+    ExternImport *volatile eicur = &eihead;
 
-    ImportDecl           ihead = {};
-    ImportDecl *volatile icur  = &ihead;
+    ImportDecl ihead          = {};
+    ImportDecl *volatile icur = &ihead;
 
-    TypeAliasDecl           ahead = {};
-    TypeAliasDecl *volatile acur  = &ahead;
+    TypeAliasDecl ahead          = {};
+    TypeAliasDecl *volatile acur = &ahead;
 
-    EnumDecl           ehead = {};
-    EnumDecl *volatile ecur  = &ehead;
+    EnumDecl ehead          = {};
+    EnumDecl *volatile ecur = &ehead;
 
-    StructDecl           shead = {};
-    StructDecl *volatile scur  = &shead;
+    StructDecl shead          = {};
+    StructDecl *volatile scur = &shead;
 
-    Node           ghead = {};
-    Node *volatile gcur  = &ghead;
+    Node ghead          = {};
+    Node *volatile gcur = &ghead;
 
-    Proc           phead = {};
-    Proc *volatile pcur  = &phead;
+    Proc phead          = {};
+    Proc *volatile pcur = &phead;
 
     while (tok->kind != TK_EOF)
     {
@@ -3514,8 +3514,8 @@ Program parse(Arena *arena, Token *tok)
                 );
             }
             ImportDecl *icur_tmp = icur;
-            tok                  = parse_import_stmt(arena, tok, vis, &icur_tmp);
-            icur                 = icur_tmp;
+            tok  = parse_import_stmt(arena, tok, vis, &icur_tmp);
+            icur = icur_tmp;
             if (pushed)
             {
                 diag_recover_pop();

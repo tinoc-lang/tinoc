@@ -470,12 +470,9 @@ static void write_file_bytes(const char *path, const char *data, usize len)
     if (fd < 0)
     {
         char title_buf[160] = {};
-        (void)snprintf(
-            title_buf,
-            sizeof(title_buf),
-            "cannot write file '%s'",
-            path
-        );
+        (
+            void
+        )snprintf(title_buf, sizeof(title_buf), "cannot write file '%s'", path);
         Diag d = {
             .stage = DIAG_BUILD,
             .title = title_buf,
@@ -1606,8 +1603,7 @@ void tinoc_module_cache_clear(void)
     strmap_free(&g_mod_cache.canon_paths);
 }
 
-static void
-mod_cache_invalidate_canon_paths(const char *path, const char *real)
+static void mod_cache_invalidate_canon_paths(const char *path, const char *real)
 {
     if (g_mod_cache.canon_paths.len == 0)
     {
@@ -1627,11 +1623,11 @@ mod_cache_invalidate_canon_paths(const char *path, const char *real)
             Str         k = g_mod_cache.canon_paths.slots[i].key;
             const char *v =
                 (const char *)(uptr)g_mod_cache.canon_paths.slots[i].val;
-            bool match = str_eq_cstr(k, path) ||
-                         (v != nullptr && strcmp(v, path) == 0) ||
-                         (real != nullptr &&
-                          (str_eq_cstr(k, real) ||
-                           (v != nullptr && strcmp(v, real) == 0)));
+            bool match =
+                str_eq_cstr(k, path) ||
+                (v != nullptr && strcmp(v, path) == 0) ||
+                (real != nullptr && (str_eq_cstr(k, real) ||
+                                     (v != nullptr && strcmp(v, real) == 0)));
             if (match)
             {
                 void *kptr = (void *)(uptr)k.ptr;
@@ -4013,7 +4009,8 @@ static int scaffold_project(
     {
         diag_fatal(
             DIAG_BUILD,
-            "invalid project name '%s' (allowed: [A-Za-z0-9_.-]+, excluding '.' "
+            "invalid project name '%s' (allowed: [A-Za-z0-9_.-]+, excluding "
+            "'.' "
             "and '..')",
             proj_name != nullptr ? proj_name : ""
         );
@@ -4326,10 +4323,9 @@ static int run_init_or_new_command(const BuildPlan *plan)
         dir_buf[in_len] = '\0';
 
         const char *slash = strrchr(dir_buf, '/');
-        const char *name =
-            plan->init_name != nullptr
-                ? plan->init_name
-                : (slash != nullptr ? slash + 1 : dir_buf);
+        const char *name  = plan->init_name != nullptr
+                                ? plan->init_name
+                                : (slash != nullptr ? slash + 1 : dir_buf);
         return scaffold_project(
             dir_buf,
             name,
@@ -5144,7 +5140,7 @@ static void sync_all_git_deps(
         require_valid_dep_name(str_from_cstr(only_pkg));
     }
 
-    const char *root                = config_root != nullptr ? config_root : ".";
+    const char *root = config_root != nullptr ? config_root : ".";
     char        lock_path[PATH_MAX] = {};
     if (!path_fmt_checked(lock_path, sizeof(lock_path), "%s/tinoc.lock", root))
     {
@@ -5473,12 +5469,9 @@ static int run_pkg_command(const BuildPlan *plan)
     if (!is_valid_dep_name(target_name))
     {
         char bad_name[128] = {};
-        (void)snprintf(
-            bad_name,
-            sizeof(bad_name),
-            STR_FMT,
-            STR_ARG(target_name)
-        );
+        (
+            void
+        )snprintf(bad_name, sizeof(bad_name), STR_FMT, STR_ARG(target_name));
         arena_destroy(&arena);
         diag_fatal(
             DIAG_BUILD,
@@ -5747,8 +5740,10 @@ int tinoc_cli_main(int argc, char **argv)
             struct stat out_st = {};
             if (lstat(plan.project_out_dir, &out_st) == 0)
             {
-                if (S_ISLNK(out_st.st_mode) ||
-                    !is_strict_subdir_of(plan.project_out_dir, plan.project_root))
+                if (S_ISLNK(out_st.st_mode) || !is_strict_subdir_of(
+                                                   plan.project_out_dir,
+                                                   plan.project_root
+                                               ))
                 {
                     const char *bad_out = plan.project_out_dir;
                     const char *root    = plan.project_root;

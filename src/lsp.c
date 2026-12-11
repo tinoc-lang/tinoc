@@ -560,8 +560,7 @@ static void sb_append_json_str(StrBuilder *sb, Str s)
                 unsigned char b1 = (unsigned char)s.ptr[i + 1];
                 unsigned char b2 = (unsigned char)s.ptr[i + 2];
                 if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U &&
-                    !(c == 0xE0U && b1 < 0xA0U) &&
-                    !(c == 0xEDU && b1 >= 0xA0U))
+                    !(c == 0xE0U && b1 < 0xA0U) && !(c == 0xEDU && b1 >= 0xA0U))
                 {
                     sb_append_char(sb, (char)c);
                     sb_append_char(sb, (char)b1);
@@ -932,8 +931,7 @@ typedef struct
     bool      shutting_down;
 } LspState;
 
-static usize
-lsp_utf8_step(const char *text, usize len, usize i, u32 *out_u16)
+static usize lsp_utf8_step(const char *text, usize len, usize i, u32 *out_u16)
 {
     unsigned char c   = (unsigned char)text[i];
     usize         rem = len - i;
@@ -979,7 +977,7 @@ static u32 lsp_utf8_to_utf16_cols(const char *text, usize len)
             continue;
         }
         u32   u16_units = 0;
-        usize step = lsp_utf8_step(text, len, i, &u16_units);
+        usize step      = lsp_utf8_step(text, len, i, &u16_units);
         col += u16_units;
         i += step;
     }
@@ -1091,7 +1089,7 @@ static usize doc_pos_to_offset(LspDoc *doc, u32 line, u32 col)
             break;
         }
         u32   u16_units = 0;
-        usize step = lsp_utf8_step(doc->text, line_end, i, &u16_units);
+        usize step      = lsp_utf8_step(doc->text, line_end, i, &u16_units);
         cur_col += u16_units;
         i += step;
     }
@@ -1146,7 +1144,7 @@ doc_offset_to_pos(LspDoc *doc, usize target, u32 *out_line, u32 *out_col)
             continue;
         }
         u32   u16_units = 0;
-        usize step = lsp_utf8_step(doc->text, target, i, &u16_units);
+        usize step      = lsp_utf8_step(doc->text, target, i, &u16_units);
         col += u16_units;
         i += step;
     }
@@ -1828,7 +1826,7 @@ text_end_position(const char *text, usize len, u32 *out_line, u32 *out_col)
         else
         {
             u32   u16_units = 0;
-            usize step = lsp_utf8_step(text, len, i, &u16_units);
+            usize step      = lsp_utf8_step(text, len, i, &u16_units);
             col += u16_units;
             i += step;
         }
@@ -2301,7 +2299,7 @@ static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col)
             break;
         }
         u32   u16_units = 0;
-        usize step = lsp_utf8_step(text, len, i, &u16_units);
+        usize step      = lsp_utf8_step(text, len, i, &u16_units);
         cur_col += u16_units;
         i += step;
     }
@@ -3160,7 +3158,8 @@ static bool lsp_try_import_completion(
         return true;
     }
 
-    // Reject if there's whitespace, `;`, or path separators inside the module path
+    // Reject if there's whitespace, `;`, or path separators inside the module
+    // path
     for (const char *q = p; q < end; q++)
     {
         if (*q == ' ' || *q == '\t' || *q == ';' || *q == '/' || *q == '\\')
@@ -5667,8 +5666,10 @@ static void ws_scan_file(LspState *st, const char *filepath)
                 want_ident = false;
                 if (!lsp_is_keyword(tok))
                 {
-                    u32 col =
-                        lsp_utf8_to_utf16_cols(buf + line_start, s - line_start);
+                    u32 col = lsp_utf8_to_utf16_cols(
+                        buf + line_start,
+                        s - line_start
+                    );
                     u32 tok_u16 = lsp_utf8_to_utf16_cols(tok.ptr, tok.len);
                     ws_push_sym(
                         st,
@@ -6868,7 +6869,7 @@ static u32 lsp_line_utf16_len(const char *text, usize len, u32 target_line)
             break;
         }
         u32   u16_units = 0;
-        usize step = lsp_utf8_step(text, len, off, &u16_units);
+        usize step      = lsp_utf8_step(text, len, off, &u16_units);
         col += u16_units;
         off += step;
     }
@@ -8145,9 +8146,9 @@ static void supervisor_track_client_msg(
     {
         cap = mb(4);
     }
-    Arena      a   = arena_create(cap);
-    JsonParser jp  = { .arena = &a, .p = raw, .end = raw + raw_len };
-    JsonVal   *rt  = json_parse_val(&jp);
+    Arena      a  = arena_create(cap);
+    JsonParser jp = { .arena = &a, .p = raw, .end = raw + raw_len };
+    JsonVal   *rt = json_parse_val(&jp);
     if (rt == nullptr || rt->kind != JSON_OBJ)
     {
         arena_destroy(&a);
@@ -8373,12 +8374,13 @@ static bool supervisor_replay_session(
             continue;
         }
 
-        usize rcap = doc->text_len <= mb(2) ? (doc->text_len * 2 + kb(16)) : mb(4);
+        usize rcap =
+            doc->text_len <= mb(2) ? (doc->text_len * 2 + kb(16)) : mb(4);
         if (rcap > mb(4))
         {
             rcap = mb(4);
         }
-        Arena replay_arena = arena_create(rcap);
+        Arena      replay_arena = arena_create(rcap);
         StrBuilder sb           = sb_init(&replay_arena);
 
         sb_append_cstr(

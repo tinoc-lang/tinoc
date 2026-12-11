@@ -22,23 +22,23 @@ typedef enum
 
 typedef struct
 {
-    Arena         *arena;
-    StrBuilder     sb;
-    FmtStyle       style;
-    u32            indent;
-    bool           at_line_start;
-    bool           pending_space;
-    bool           just_opened_block;
-    bool           in_sys_header;
-    bool           in_import_stmt;
-    bool           in_extern_import;
-    bool           in_enum_decl;
-    bool           in_for_header;
-    bool           last_closed_bracket_is_index;
-    u32            paren_depth;
-    u32            bracket_depth;
+    Arena     *arena;
+    StrBuilder sb;
+    FmtStyle   style;
+    u32        indent;
+    bool       at_line_start;
+    bool       pending_space;
+    bool       just_opened_block;
+    bool       in_sys_header;
+    bool       in_import_stmt;
+    bool       in_extern_import;
+    bool       in_enum_decl;
+    bool       in_for_header;
+    bool       last_closed_bracket_is_index;
+    u32        paren_depth;
+    u32        bracket_depth;
     Vec(BraceKind) brace_stack;
-    Vec(bool)      bracket_is_index;
+    Vec(bool) bracket_is_index;
 } Fmt;
 
 static bool tok_is(const Token *t, const char *s)
@@ -699,14 +699,9 @@ Str tinoc_format_source(
 
             if (bk == BRACE_STRUCT_LIT_INLINE)
             {
-                (void)fmt_emit_gap(
-                    &f,
-                    gap_start,
-                    gap_end,
-                    prev == nullptr,
-                    true,
-                    0
-                );
+                (
+                    void
+                )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, true, 0);
                 vec_pop(&f.brace_stack);
                 if (need_space_between(&f, prev, prev2, prev3, tok))
                 {

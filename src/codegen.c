@@ -14,35 +14,92 @@
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
-        "alignas",       "alignof",  "auto",
-        "bool",          "break",    "case",
-        "char",          "const",    "constexpr",
-        "continue",      "default",  "do",
-        "double",        "else",     "enum",
-        "extern",        "false",    "float",
-        "for",           "goto",     "if",
-        "inline",        "int",      "long",
-        "nullptr",       "register", "restrict",
-        "return",        "short",    "signed",
-        "sizeof",        "static",   "static_assert",
-        "struct",        "switch",   "thread_local",
-        "true",          "typedef",  "typeof",
-        "typeof_unqual", "union",    "unsigned",
-        "void",          "volatile", "while",
-        "str_t",         "size_t",   "ptrdiff_t",
-        "int8_t",        "int16_t",  "int32_t",
-        "int64_t",       "uint8_t",  "uint16_t",
-        "uint32_t",      "uint64_t", "FILE",
-        "NULL",          "stdin",    "stdout",
-        "stderr",        "fprintf",  "printf",
-        "abort",         "exit",     "memcmp",
-        "memcpy",        "memset",   "strlen",
-        "va_list",       "_Alignas", "_Alignof",
-        "_Atomic",       "_BitInt",  "_Bool",
-        "_Complex",      "_Generic", "_Imaginary",
-        "_Noreturn",     "_Static_assert", "_Thread_local",
-        "asm",           "jmp_buf",  "setjmp",
-        "longjmp",       "TNC_UNUSED",
+        "alignas",
+        "alignof",
+        "auto",
+        "bool",
+        "break",
+        "case",
+        "char",
+        "const",
+        "constexpr",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "nullptr",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "struct",
+        "switch",
+        "thread_local",
+        "true",
+        "typedef",
+        "typeof",
+        "typeof_unqual",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+        "str_t",
+        "size_t",
+        "ptrdiff_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "FILE",
+        "NULL",
+        "stdin",
+        "stdout",
+        "stderr",
+        "fprintf",
+        "printf",
+        "abort",
+        "exit",
+        "memcmp",
+        "memcpy",
+        "memset",
+        "strlen",
+        "va_list",
+        "_Alignas",
+        "_Alignof",
+        "_Atomic",
+        "_BitInt",
+        "_Bool",
+        "_Complex",
+        "_Generic",
+        "_Imaginary",
+        "_Noreturn",
+        "_Static_assert",
+        "_Thread_local",
+        "asm",
+        "jmp_buf",
+        "setjmp",
+        "longjmp",
+        "TNC_UNUSED",
     };
 
     if ((name.len >= 6 && memcmp(name.ptr, "tinoc_", 6) == 0) ||
@@ -3571,11 +3628,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
 
         if (is_eu)
         {
-            sb_append_fmt(
-                sb,
-                "        if (!jumped && err_%zu == 0)\n",
-                idx
-            );
+            sb_append_fmt(sb, "        if (!jumped && err_%zu == 0)\n", idx);
         }
         else
         {
@@ -3784,7 +3837,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     {
         sb_append_cstr(
             &sb,
-            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && !defined(_GNU_SOURCE)\n"
+            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && "
+            "!defined(_GNU_SOURCE)\n"
             "#define _XOPEN_SOURCE 700\n"
             "#endif\n"
         );
@@ -4041,12 +4095,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         else if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
         {
             has_anon_fwd = true;
-            sb_append_fmt(
-                &sb,
-                "typedef struct %s %s;\n",
-                t->c_name,
-                t->c_name
-            );
+            sb_append_fmt(&sb, "typedef struct %s %s;\n", t->c_name, t->c_name);
         }
     }
     if (has_anon_fwd)
@@ -4129,20 +4178,17 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         scount++;
     }
     TypeEmitCtx emit_ctx = {
-        .sdecls       = scount > 0
-                            ? arena_push_array(arena, const StructDecl *, scount)
-                            : nullptr,
-        .scount       = scount,
-        .struct_state = scount > 0 ? arena_push_array(arena, u8, scount)
-                                   : nullptr,
-        .anon_state   = prog->anon_count > 0
-                            ? arena_push_array(
-                                  arena,
-                                  u8,
-                                  (usize)prog->anon_count + 1
-                              )
-                            : nullptr,
-        .anon_count   = prog->anon_count,
+        .sdecls = scount > 0
+                      ? arena_push_array(arena, const StructDecl *, scount)
+                      : nullptr,
+        .scount = scount,
+        .struct_state =
+            scount > 0 ? arena_push_array(arena, u8, scount) : nullptr,
+        .anon_state =
+            prog->anon_count > 0
+                ? arena_push_array(arena, u8, (usize)prog->anon_count + 1)
+                : nullptr,
+        .anon_count = prog->anon_count,
     };
     {
         usize si = 0;

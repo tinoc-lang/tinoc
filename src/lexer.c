@@ -337,7 +337,7 @@ static double read_float_literal(const char **rest, const char *start)
         error_at(p, "invalid suffix '%c' on float literal", *p);
     }
 
-    char  *end = nullptr;
+    char *end  = nullptr;
     errno      = 0;
     double val = strtod(buf, &end);
     if (end != buf + len)
