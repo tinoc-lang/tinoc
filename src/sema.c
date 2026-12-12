@@ -95,6 +95,7 @@ struct TypeEntry
     Span         span;
     Type        *resolved; // Canonical Type* once resolved
     ResolveState state;    // 3-state DFS for alias & by-value struct cycles
+    StrMap       methods;  // Associated & receiver procs: name -> Proc*
 
     union
     {
@@ -439,6 +440,10 @@ static bool node_has_generic(const Node *node)
 
 static bool proc_is_generic(const Proc *fn)
 {
+    if (fn->owner_gen_params != nullptr)
+    {
+        return true;
+    }
     for (const Param *p = fn->params; p != nullptr; p = p->next)
     {
         if (p->is_type_param || p->is_const_param ||
@@ -3376,6 +3381,22 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                    expr_has_local_provenance(scope, n->rhs);
         case ND_TRY:
             return expr_has_local_provenance(scope, n->lhs);
+        case ND_CALL:
+            if (n->callee != nullptr && n->callee->recv_kind != RECV_NONE &&
+                n->args != nullptr && n->ty != nullptr)
+            {
+                const Type *rt = n->ty;
+                if (rt->kind == TY_ERR_UNION && rt->base != nullptr)
+                {
+                    rt = rt->base;
+                }
+                if (ty_is_any_ptr(rt) || rt->kind == TY_REF ||
+                    rt->kind == TY_SLICE || rt->kind == TY_STR || rt->has_ref)
+                {
+                    return expr_has_local_provenance(scope, n->args);
+                }
+            }
+            return false;
         default:
             return false;
     }
@@ -6808,6 +6829,106 @@ static Type *analyze_expr(SemaCtx *ctx, Scope *scope, Node *node)
     return analyze_expr_expected(ctx, scope, node, nullptr);
 }
 
+static TypeExpr *node_to_type_expr(Arena *arena, const Node *arg)
+{
+    if (arg == nullptr)
+    {
+        return nullptr;
+    }
+    if (arg->kind == ND_TYPE_ARG)
+    {
+        return arg->type_expr;
+    }
+    if (arg->kind == ND_IDENT)
+    {
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = TYE_NAME;
+        te->name     = arg->name;
+        te->span     = arg->span;
+        return te;
+    }
+    if (arg->kind == ND_GENERIC_VAL)
+    {
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = TYE_GENERIC_PARAM;
+        te->name     = arg->name;
+        te->span     = arg->span;
+        return te;
+    }
+    if (arg->kind == ND_ADDR && arg->lhs != nullptr)
+    {
+        TypeExpr *inner = node_to_type_expr(arena, arg->lhs);
+        if (inner == nullptr)
+        {
+            return nullptr;
+        }
+        TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+        te->kind     = arg->is_raw ? TYE_PTR : TYE_REF;
+        te->is_mut   = arg->is_mut;
+        te->inner    = inner;
+        te->span     = arg->span;
+        return te;
+    }
+    if (arg->kind == ND_FIELD)
+    {
+        const Node *parts[32];
+        usize       part_count = 0;
+        const Node *p          = arg->lhs;
+        while (p != nullptr && p->kind == ND_FIELD && part_count < 32)
+        {
+            parts[part_count++] = p;
+            p                   = p->lhs;
+        }
+        if (p != nullptr && p->kind == ND_IDENT)
+        {
+            StrBuilder mb = sb_init(arena);
+            sb_append_str(&mb, p->name);
+            for (usize i = part_count; i > 0; i--)
+            {
+                sb_append_char(&mb, '.');
+                sb_append_str(&mb, parts[i - 1]->name);
+            }
+            TypeExpr *te = arena_push_array(arena, TypeExpr, 1);
+            te->kind     = TYE_NAME;
+            te->mod_name = sb_to_str(&mb, arena);
+            te->name     = arg->name;
+            te->span     = arg->span;
+            return te;
+        }
+        return nullptr;
+    }
+    if (arg->kind == ND_CALL && arg->lhs != nullptr)
+    {
+        TypeExpr *base = node_to_type_expr(arena, arg->lhs);
+        if (base == nullptr || base->kind != TYE_NAME)
+        {
+            return nullptr;
+        }
+        TypeArg  head = {};
+        TypeArg *cur  = &head;
+        for (const Node *a = arg->args; a != nullptr; a = a->next)
+        {
+            TypeArg  *ta = arena_push_array(arena, TypeArg, 1);
+            TypeExpr *ae = node_to_type_expr(arena, a);
+            if (ae != nullptr)
+            {
+                ta->type_expr = ae;
+            }
+            else
+            {
+                ta->expr = (Node *)a;
+            }
+            ta->span = a->span;
+            cur = cur->next = ta;
+        }
+        base->kind      = TYE_GENERIC_INST;
+        base->type_args = head.next;
+        base->span      = arg->span;
+        return base;
+    }
+    return nullptr;
+}
+
 static Type *
 resolve_call_type_arg(SemaCtx *ctx, const Node *arg, Span param_span)
 {
@@ -6884,6 +7005,14 @@ resolve_call_type_arg(SemaCtx *ctx, const Node *arg, Span param_span)
                 "unknown type argument",
                 true
             );
+        }
+    }
+    if (arg->kind == ND_CALL)
+    {
+        TypeExpr *te = node_to_type_expr(ctx->arena, arg);
+        if (te != nullptr)
+        {
+            return resolve_type_expr(ctx, te, "unknown type argument", true);
         }
     }
 
@@ -7736,6 +7865,915 @@ static Proc *instantiate_generic_proc_call(
     }
 
     return inst;
+}
+
+static TypeEntry *find_owner_entry_for_type(SemaCtx *ctx, const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return nullptr;
+    }
+    if (ty->gen_origin != nullptr)
+    {
+        return (TypeEntry *)(uptr)ty->gen_origin;
+    }
+    return (TypeEntry *)u64map_get_ptr(&ctx->type_to_entry, (u64)(uptr)ty);
+}
+
+static void check_method_visible(
+    SemaCtx         *ctx,
+    const TypeEntry *owner,
+    const Proc      *method,
+    Span             span
+)
+{
+    if (method->vis == VIS_PUB || owner == nullptr ||
+        ctx->cur_mod == owner->owner)
+    {
+        return;
+    }
+    if (method->vis == VIS_PKG &&
+        ctx->cur_mod->mod->pkg == owner->owner->mod->pkg)
+    {
+        return;
+    }
+    char title_buf[160] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "method '" STR_FMT "' on type '" STR_FMT "' is %s",
+        STR_ARG(method->name),
+        STR_ARG(owner->name),
+        method->vis == VIS_PKG ? "package-private" : "private"
+    );
+    Diag d = {
+        .stage         = DIAG_SEMA,
+        .title         = title_buf,
+        .primary       = span,
+        .primary_msg   = "cannot access non-public method",
+        .secondary     = method->span,
+        .secondary_msg = "method defined here",
+        .help          = "mark the procedure with 'pub' to expose it across "
+                         "modules",
+    };
+    diag_emit(&d);
+}
+
+static Type *proc_to_fn_type(SemaCtx *ctx, const Proc *fn)
+{
+    TypeList  phead = {};
+    TypeList *pcur  = &phead;
+    for (const Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        TypeList *item = arena_push(ctx->arena, TypeList);
+        item->next     = nullptr;
+        item->ty       = p->ty;
+        pcur = pcur->next = item;
+    }
+    return intern_fn_type(ctx, phead.next, fn->ret_ty, fn->is_variadic);
+}
+
+static TypeArg *call_args_to_type_args(
+    Arena              *arena,
+    const GenericParam *gp_head,
+    const Node         *args
+)
+{
+    TypeArg             head = {};
+    TypeArg            *cur  = &head;
+    const GenericParam *gp   = gp_head;
+    for (const Node *a = args; a != nullptr; a = a->next)
+    {
+        TypeArg *ta = arena_push_array(arena, TypeArg, 1);
+        ta->span    = a->span;
+        if (gp != nullptr && gp->is_const)
+        {
+            ta->expr = (Node *)a;
+        }
+        else
+        {
+            TypeExpr *te = node_to_type_expr(arena, a);
+            if (te != nullptr)
+            {
+                ta->type_expr = te;
+            }
+            else
+            {
+                ta->expr = (Node *)a;
+            }
+        }
+        cur = cur->next = ta;
+        if (gp != nullptr)
+        {
+            gp = gp->next;
+        }
+    }
+    return head.next;
+}
+
+static TypeEntry *
+lookup_type_entry_expr(SemaCtx *ctx, Scope *scope, Node *target)
+{
+    if (target == nullptr)
+    {
+        return nullptr;
+    }
+    if (target->kind == ND_IDENT)
+    {
+        if (scope_lookup(scope, target->name) != nullptr)
+        {
+            return nullptr;
+        }
+        return (TypeEntry *)strmap_get_ptr(&ctx->cur_mod->types, target->name);
+    }
+    if (target->kind == ND_FIELD)
+    {
+        ModInfo *ns = resolve_namespace_expr(ctx, scope, target->lhs);
+        if (ns == nullptr)
+        {
+            return nullptr;
+        }
+        ExportEntry *raw =
+            (ExportEntry *)strmap_get_ptr(&ns->exports, target->name);
+        if (raw == nullptr || raw->kind != EXP_TYPE)
+        {
+            return nullptr;
+        }
+        ExportEntry *exp =
+            lookup_mod_export(ctx, ns, target->name, target->span);
+        return exp->type_entry;
+    }
+    return nullptr;
+}
+
+static bool resolve_type_target_expr(
+    SemaCtx    *ctx,
+    Scope      *scope,
+    Node       *target,
+    TypeEntry **out_entry,
+    Type      **out_inst_ty
+)
+{
+    if (target == nullptr)
+    {
+        return false;
+    }
+
+    // Generic type instantiation: `Option(i32)`, `FixedStack(i32, 8)`,
+    // `mod.Option(i32)`
+    if (target->kind == ND_CALL)
+    {
+        TypeEntry *te = lookup_type_entry_expr(ctx, scope, target->lhs);
+        if (te == nullptr || type_entry_gen_params(te) == nullptr)
+        {
+            return false;
+        }
+        const GenericParam *gp_head = type_entry_gen_params(te);
+        TypeArg *ta = call_args_to_type_args(ctx->arena, gp_head, target->args);
+        Type    *inst_ty =
+            instantiate_generic_type(ctx, te, ta, target->span, false);
+        TypeEntry *nom = find_owner_entry_for_type(ctx, inst_ty);
+        if (nom == nullptr)
+        {
+            return false;
+        }
+        *out_entry   = nom;
+        *out_inst_ty = inst_ty;
+        return true;
+    }
+
+    TypeEntry *te = lookup_type_entry_expr(ctx, scope, target);
+    if (te == nullptr)
+    {
+        return false;
+    }
+    if (type_entry_gen_params(te) != nullptr)
+    {
+        *out_entry   = te;
+        *out_inst_ty = nullptr;
+        return true;
+    }
+    Type      *ty  = resolve_type_entry(ctx, te, target->span);
+    TypeEntry *nom = find_owner_entry_for_type(ctx, ty);
+    if (nom == nullptr)
+    {
+        return false;
+    }
+    *out_entry   = nom;
+    *out_inst_ty = ty;
+    return true;
+}
+
+static void bind_owner_gen_env(
+    SemaCtx         *ctx,
+    const TypeEntry *owner,
+    const Type      *inst_ty,
+    const Proc      *tmpl,
+    GenEnv          *env,
+    Span             use_span
+)
+{
+    if (inst_ty == nullptr || inst_ty->gen_arg_count == 0 || owner == nullptr)
+    {
+        return;
+    }
+    const GenericParam *owner_gp = type_entry_gen_params(owner);
+    const GenericParam *decl_gp  = tmpl->owner_gen_params;
+    const TypeArg      *recv_ta  = nullptr;
+
+    if (tmpl->recv_kind != RECV_NONE && tmpl->params != nullptr &&
+        tmpl->params->type_expr != nullptr)
+    {
+        const TypeExpr *inner = tmpl->params->type_expr;
+        if (inner->kind == TYE_REF || inner->kind == TYE_PTR)
+        {
+            inner = inner->inner;
+        }
+        if (inner != nullptr && inner->kind == TYE_GENERIC_INST)
+        {
+            recv_ta = inner->type_args;
+        }
+    }
+
+    for (usize i = 0; i < inst_ty->gen_arg_count && owner_gp != nullptr; i++)
+    {
+        Str param_name = owner_gp->name;
+        if (tmpl->recv_kind == RECV_NONE && decl_gp != nullptr)
+        {
+            param_name = decl_gp->name;
+        }
+        else if (recv_ta != nullptr)
+        {
+            if (recv_ta->type_expr != nullptr &&
+                recv_ta->type_expr->kind == TYE_GENERIC_PARAM)
+            {
+                param_name = recv_ta->type_expr->name;
+            }
+            else if (recv_ta->expr != nullptr &&
+                     recv_ta->expr->kind == ND_GENERIC_VAL)
+            {
+                param_name = recv_ta->expr->name;
+            }
+        }
+
+        if (inst_ty->gen_arg_is_const[i])
+        {
+            ModInfo *saved_mod = ctx->cur_mod;
+            GenEnv  *saved_env = ctx->gen_env;
+            ctx->cur_mod       = owner->owner;
+            ctx->gen_env       = env;
+            Type *cty          = resolve_type_expr(
+                ctx,
+                owner_gp->type_expr,
+                "unknown const generic parameter type",
+                false
+            );
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+            bind_or_check_gen_const(
+                ctx->arena,
+                env,
+                param_name,
+                cty,
+                inst_ty->gen_const_args[i],
+                use_span,
+                tmpl->span
+            );
+        }
+        else
+        {
+            bind_or_check_gen_type(
+                ctx->arena,
+                env,
+                param_name,
+                inst_ty->gen_type_args[i],
+                nullptr,
+                use_span,
+                tmpl->span
+            );
+        }
+
+        owner_gp = owner_gp->next;
+        if (decl_gp != nullptr)
+        {
+            decl_gp = decl_gp->next;
+        }
+        if (recv_ta != nullptr)
+        {
+            recv_ta = recv_ta->next;
+        }
+    }
+}
+
+static Str make_mono_method_c_name(
+    Arena        *arena,
+    u32           mod_id,
+    Str           owner_name,
+    Str           method_name,
+    const GenEnv *env
+)
+{
+    StrBuilder cb = sb_init(arena);
+    sb_append_fmt(
+        &cb,
+        "tnc_a%u__" STR_FMT "__" STR_FMT,
+        mod_id,
+        STR_ARG(owner_name),
+        STR_ARG(method_name)
+    );
+    for (const GenBind *b = env->binds; b != nullptr; b = b->next)
+    {
+        sb_append_cstr(&cb, "__");
+        if (b->is_const)
+        {
+            if (b->const_val < 0)
+            {
+                sb_append_fmt(
+                    &cb,
+                    "n%llu",
+                    (unsigned long long)(0ULL - (u64)b->const_val)
+                );
+            }
+            else
+            {
+                sb_append_fmt(&cb, "%lld", (long long)b->const_val);
+            }
+        }
+        else
+        {
+            sb_append_str(&cb, ty_mangle(arena, b->ty));
+        }
+    }
+    return sb_to_str(&cb, arena);
+}
+
+static Proc *finish_mono_method(
+    SemaCtx *ctx,
+    ModInfo *callee_mod,
+    Proc    *tmpl,
+    GenEnv  *env,
+    Span     use_span
+)
+{
+    ModInfo *saved_mod = ctx->cur_mod;
+    GenEnv  *saved_env = ctx->gen_env;
+    ctx->cur_mod       = callee_mod;
+    ctx->gen_env       = env;
+
+    for (const Node *wc = tmpl->where_clauses; wc != nullptr; wc = wc->next)
+    {
+        Node *cl  = clone_node(ctx->arena, wc);
+        Type *cty = analyze_expr(ctx, &callee_mod->scope, cl);
+        i64   val = 0;
+        if (cty->kind != TY_BOOL || !is_const_expr(&callee_mod->scope, cl) ||
+            !eval_const_int(&callee_mod->scope, cl, &val))
+        {
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+            Diag d       = {
+                      .stage       = DIAG_SEMA,
+                      .primary     = wc->span,
+                      .primary_msg = "'where' constraint must be a compile-time bool "
+                                     "expression",
+            };
+            diag_emit(&d);
+        }
+        if (val == 0)
+        {
+            ctx->cur_mod        = saved_mod;
+            ctx->gen_env        = saved_env;
+            Str  expr_s         = wc->span.loc != nullptr
+                                      ? str_from_parts(wc->span.loc, wc->span.len)
+                                      : STR_LIT("where");
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "generic 'where' constraint '" STR_FMT "' not satisfied",
+                STR_ARG(expr_s)
+            );
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .title         = title_buf,
+                .primary       = use_span,
+                .primary_msg   = "constraint failed for this call",
+                .secondary     = wc->span,
+                .secondary_msg = "failed 'where' constraint declared here",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    Type *ret_ty = tmpl->ret_type_expr != nullptr
+                       ? resolve_type_expr(
+                             ctx,
+                             tmpl->ret_type_expr,
+                             "unknown generic return type",
+                             true
+                         )
+                       : &ty_void;
+    check_not_opaque(ret_ty, tmpl->span, "as return type");
+
+    Param  phead = {};
+    Param *pcur  = &phead;
+    for (const Param *tp = tmpl->params; tp != nullptr; tp = tp->next)
+    {
+        if (tp->is_type_param || tp->is_const_param)
+        {
+            continue;
+        }
+        Param *cp     = arena_push(ctx->arena, Param);
+        *cp           = *tp;
+        cp->next      = nullptr;
+        cp->type_expr = clone_type_expr(ctx->arena, tp->type_expr);
+        cp->ty        = resolve_type_expr(
+            ctx,
+            cp->type_expr,
+            "unknown parameter type",
+            false
+        );
+        check_not_opaque(cp->ty, cp->span, "as parameter type");
+        pcur = pcur->next = cp;
+    }
+
+    ctx->cur_mod = saved_mod;
+    ctx->gen_env = saved_env;
+
+    Str mangled = make_mono_method_c_name(
+        ctx->arena,
+        callee_mod->mod->id,
+        tmpl->owner_name,
+        tmpl->name,
+        env
+    );
+
+    Proc *cached = (Proc *)strmap_get_ptr(&ctx->mono_procs, mangled);
+    if (cached != nullptr)
+    {
+        return cached;
+    }
+
+    Proc *inst        = arena_push(ctx->arena, Proc);
+    *inst             = *tmpl;
+    inst->next        = nullptr;
+    inst->is_generic  = false;
+    inst->is_exported = false;
+    inst->c_name      = mangled;
+    inst->params      = phead.next;
+    inst->ret_ty      = ret_ty;
+    inst->body        = clone_node(ctx->arena, tmpl->body);
+
+    strmap_put_ptr(&ctx->mono_procs, mangled, inst);
+
+    Proc *volatile saved_proc     = ctx->cur_proc;
+    volatile u32 saved_loop       = ctx->loop_depth;
+    volatile u32 saved_switch     = ctx->switch_depth;
+    volatile u32 saved_defer      = ctx->defer_depth;
+    volatile u32 saved_mono_depth = ctx->mono_depth;
+    ModInfo *volatile saved_mod_v = saved_mod;
+    GenEnv *volatile saved_env_v  = saved_env;
+    LspIndex *volatile saved_lsp  = g_lsp_index;
+    LoopInfo saved_loops[MAX_LOOP_DEPTH];
+    if (saved_loop > 0)
+    {
+        memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
+    }
+
+    g_lsp_index  = nullptr;
+    ctx->gen_env = env;
+    ctx->mono_depth++;
+    bool mono_failed = false;
+    if (diag_is_collecting() || diag_is_suppressed())
+    {
+        jmp_buf renv;
+        bool    pushed = diag_recover_push(&renv);
+        if (!pushed || setjmp(renv) == 0)
+        {
+            analyze_proc(ctx, callee_mod, inst);
+            if (pushed)
+            {
+                diag_recover_pop();
+            }
+        }
+        else
+        {
+            (void)strmap_remove(&ctx->mono_procs, mangled);
+            mono_failed = true;
+        }
+    }
+    else
+    {
+        analyze_proc(ctx, callee_mod, inst);
+    }
+    ctx->mono_depth   = saved_mono_depth;
+    g_lsp_index       = saved_lsp;
+    ctx->cur_mod      = saved_mod_v;
+    ctx->cur_proc     = saved_proc;
+    ctx->gen_env      = saved_env_v;
+    ctx->loop_depth   = saved_loop;
+    ctx->switch_depth = saved_switch;
+    ctx->defer_depth  = saved_defer;
+    if (saved_loop > 0)
+    {
+        memcpy(ctx->loop_stack, saved_loops, saved_loop * sizeof(LoopInfo));
+    }
+    if (mono_failed)
+    {
+        return inst;
+    }
+
+    if (ctx->mono_procs_tail == nullptr)
+    {
+        ctx->mono_procs_head = inst;
+        ctx->mono_procs_tail = inst;
+    }
+    else
+    {
+        ctx->mono_procs_tail->next = inst;
+        ctx->mono_procs_tail       = inst;
+    }
+
+    return inst;
+}
+
+static bool node_all_gen_bound(const Node *n, const GenEnv *env)
+{
+    if (n == nullptr)
+    {
+        return true;
+    }
+    if (n->kind == ND_GENERIC_VAL)
+    {
+        return gen_env_lookup(env, n->name) != nullptr;
+    }
+    if (!node_all_gen_bound(n->lhs, env) || !node_all_gen_bound(n->rhs, env) ||
+        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env))
+    {
+        return false;
+    }
+    for (const Node *a = n->args; a != nullptr; a = a->next)
+    {
+        if (!node_all_gen_bound(a, env))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool type_expr_all_bound(const TypeExpr *te, const GenEnv *env)
+{
+    if (te == nullptr)
+    {
+        return true;
+    }
+    switch (te->kind)
+    {
+        case TYE_GENERIC_PARAM:
+            return gen_env_lookup(env, te->name) != nullptr;
+        case TYE_PTR:
+        case TYE_MPTR:
+        case TYE_REF:
+        case TYE_SLICE:
+            return type_expr_all_bound(te->inner, env);
+        case TYE_ARRAY:
+            return type_expr_all_bound(te->inner, env) &&
+                   node_all_gen_bound(te->len_expr, env);
+        case TYE_ERR_UNION:
+            return type_expr_all_bound(te->err_type, env) &&
+                   type_expr_all_bound(te->inner, env);
+        case TYE_FN:
+            for (const Param *p = te->params; p != nullptr; p = p->next)
+            {
+                if (!type_expr_all_bound(p->type_expr, env))
+                {
+                    return false;
+                }
+            }
+            return type_expr_all_bound(te->inner, env);
+        case TYE_GENERIC_INST:
+            for (const TypeArg *ta = te->type_args; ta != nullptr;
+                 ta                = ta->next)
+            {
+                if (ta->type_expr != nullptr &&
+                    !type_expr_all_bound(ta->type_expr, env))
+                {
+                    return false;
+                }
+                if (ta->expr != nullptr && !node_all_gen_bound(ta->expr, env))
+                {
+                    return false;
+                }
+            }
+            return true;
+        case TYE_NAME:
+            return true;
+    }
+    return true;
+}
+
+static Proc *instantiate_generic_method_call(
+    SemaCtx   *ctx,
+    Scope     *scope,
+    TypeEntry *owner,
+    Type      *inst_ty,
+    Proc      *tmpl,
+    Node      *call_node,
+    bool       recv_already_analyzed
+)
+{
+    if (ctx->mono_depth >= MAX_MONO_DEPTH)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = call_node->span,
+            .primary_msg   = "maximum generic instantiation depth exceeded",
+            .secondary     = tmpl->span,
+            .secondary_msg = "generic method declared here",
+        };
+        diag_emit(&d);
+    }
+
+    ModInfo *callee_mod = find_mod_by_id(ctx, tmpl->owner_mod_id);
+    if (callee_mod == nullptr)
+    {
+        callee_mod = ctx->cur_mod;
+    }
+
+    GenEnv env = { .parent = nullptr, .binds = nullptr };
+    bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, call_node->span);
+
+    Node  rt_head = {};
+    Node *rt_cur  = &rt_head;
+
+    Param *p = tmpl->params;
+    Node  *a = call_node->args;
+
+    while (p != nullptr && a != nullptr)
+    {
+        Node *next_a = a->next;
+
+        if (p->is_type_param)
+        {
+            Type *arg_ty = resolve_call_type_arg(ctx, a, p->span);
+            bind_or_check_gen_type(
+                ctx->arena,
+                &env,
+                p->name,
+                arg_ty,
+                nullptr,
+                a->span,
+                p->span
+            );
+        }
+        else if (p->is_const_param)
+        {
+            ModInfo *saved_mod = ctx->cur_mod;
+            GenEnv  *saved_env = ctx->gen_env;
+            ctx->cur_mod       = callee_mod;
+            ctx->gen_env       = &env;
+            Type *cty          = resolve_type_expr(
+                ctx,
+                p->type_expr,
+                "unknown const generic parameter type",
+                false
+            );
+            ctx->cur_mod = saved_mod;
+            ctx->gen_env = saved_env;
+
+            (void)analyze_expr_expected(ctx, scope, a, cty);
+            i64 cval = 0;
+            if (!is_const_expr(scope, a) || !eval_const_int(scope, a, &cval))
+            {
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .primary       = a->span,
+                    .primary_msg   = "generic const argument must be a "
+                                     "compile-time integer constant",
+                    .secondary     = p->span,
+                    .secondary_msg = "const generic parameter declared here",
+                };
+                diag_emit(&d);
+            }
+            check_init_type(
+                a->span,
+                p->span,
+                "const generic parameter declared here",
+                cty,
+                a,
+                "generic const argument type mismatch"
+            );
+            bind_or_check_gen_const(
+                ctx->arena,
+                &env,
+                p->name,
+                cty,
+                cval,
+                a->span,
+                p->span
+            );
+        }
+        else
+        {
+            if (recv_already_analyzed && p == tmpl->params)
+            {
+                if (type_expr_has_generic(p->type_expr))
+                {
+                    unify_type_expr(
+                        ctx,
+                        callee_mod,
+                        &env,
+                        p->type_expr,
+                        a->ty,
+                        a,
+                        a->span,
+                        p->span
+                    );
+                }
+            }
+            else if (type_expr_has_generic(p->type_expr))
+            {
+                if (type_expr_all_bound(p->type_expr, &env))
+                {
+                    ModInfo *saved_mod = ctx->cur_mod;
+                    GenEnv  *saved_env = ctx->gen_env;
+                    ctx->cur_mod       = callee_mod;
+                    ctx->gen_env       = &env;
+                    Type *exp_ty       = resolve_type_expr(
+                        ctx,
+                        p->type_expr,
+                        "unknown parameter type",
+                        false
+                    );
+                    ctx->cur_mod = saved_mod;
+                    ctx->gen_env = saved_env;
+
+                    (void)analyze_expr_expected(ctx, scope, a, exp_ty);
+                    check_init_type(
+                        a->span,
+                        p->span,
+                        "parameter declared here",
+                        exp_ty,
+                        a,
+                        "argument type mismatch"
+                    );
+                }
+                else
+                {
+                    Type *arg_ty = analyze_expr(ctx, scope, a);
+                    unify_type_expr(
+                        ctx,
+                        callee_mod,
+                        &env,
+                        p->type_expr,
+                        arg_ty,
+                        a,
+                        a->span,
+                        p->span
+                    );
+                }
+            }
+            else
+            {
+                ModInfo *saved_mod = ctx->cur_mod;
+                GenEnv  *saved_env = ctx->gen_env;
+                ctx->cur_mod       = callee_mod;
+                ctx->gen_env       = &env;
+                Type *exp_ty       = resolve_type_expr(
+                    ctx,
+                    p->type_expr,
+                    "unknown parameter type",
+                    false
+                );
+                ctx->cur_mod = saved_mod;
+                ctx->gen_env = saved_env;
+
+                (void)analyze_expr_expected(ctx, scope, a, exp_ty);
+                check_init_type(
+                    a->span,
+                    p->span,
+                    "parameter declared here",
+                    exp_ty,
+                    a,
+                    "argument type mismatch"
+                );
+            }
+
+            a->next = nullptr;
+            rt_cur = rt_cur->next = a;
+        }
+
+        p = p->next;
+        a = next_a;
+    }
+
+    if (p != nullptr || (a != nullptr && !tmpl->is_variadic))
+    {
+        emit_call_arity_err(tmpl, call_node);
+    }
+
+    while (a != nullptr)
+    {
+        Node *next_a = a->next;
+        (void)analyze_expr(ctx, scope, a);
+        a->next = nullptr;
+        rt_cur = rt_cur->next = a;
+        a                     = next_a;
+    }
+
+    // Verify all owner generic params were bound
+    for (const GenericParam *ogp = tmpl->owner_gen_params; ogp != nullptr;
+         ogp                     = ogp->next)
+    {
+        if (gen_env_lookup(&env, ogp->name) == nullptr)
+        {
+            char title_buf[128] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "cannot infer generic parameter '$" STR_FMT "' for '" STR_FMT
+                "." STR_FMT "'",
+                STR_ARG(ogp->name),
+                STR_ARG(tmpl->owner_name),
+                STR_ARG(tmpl->name)
+            );
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .title       = title_buf,
+                .primary     = call_node->span,
+                .primary_msg = "specify generic arguments on the owner type",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    Proc *inst =
+        finish_mono_method(ctx, callee_mod, tmpl, &env, call_node->span);
+
+    call_node->args = rt_head.next;
+
+    Param *cp_chk = inst->params;
+    Node  *ra_chk = call_node->args;
+    while (cp_chk != nullptr && ra_chk != nullptr)
+    {
+        check_init_type(
+            ra_chk->span,
+            cp_chk->span,
+            "parameter declared here",
+            cp_chk->ty,
+            ra_chk,
+            "argument type mismatch"
+        );
+        cp_chk = cp_chk->next;
+        ra_chk = ra_chk->next;
+    }
+
+    return inst;
+}
+
+static Proc *instantiate_generic_method_fn_ptr(
+    SemaCtx   *ctx,
+    TypeEntry *owner,
+    Type      *inst_ty,
+    Proc      *tmpl,
+    Span       use_span
+)
+{
+    if (inst_ty == nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = use_span,
+            .primary_msg = "cannot take function pointer of generic method "
+                           "without concrete type arguments",
+            .help        = "specify generic arguments on the type, e.g. "
+                           "'Option(i32).some'",
+        };
+        diag_emit(&d);
+    }
+    for (const Param *p = tmpl->params; p != nullptr; p = p->next)
+    {
+        if (p->is_type_param || p->is_const_param)
+        {
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = use_span,
+                .primary_msg = "cannot take function pointer of a method with "
+                               "unbound method-level generic parameters",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    ModInfo *callee_mod = find_mod_by_id(ctx, tmpl->owner_mod_id);
+    if (callee_mod == nullptr)
+    {
+        callee_mod = ctx->cur_mod;
+    }
+
+    GenEnv env = { .parent = nullptr, .binds = nullptr };
+    bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, use_span);
+    return finish_mono_method(ctx, callee_mod, tmpl, &env, use_span);
 }
 
 static Type *eval_generic_const_call(
@@ -9192,6 +10230,38 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     ty_find_variant(et, node->name);
                                 if (v == nullptr)
                                 {
+                                    TypeEntry *nom_e =
+                                        find_owner_entry_for_type(ctx, et);
+                                    Proc *meth = nom_e != nullptr
+                                                     ? (Proc *)strmap_get_ptr(
+                                                           &nom_e->methods,
+                                                           node->name
+                                                       )
+                                                     : nullptr;
+                                    if (meth != nullptr)
+                                    {
+                                        check_method_visible(
+                                            ctx,
+                                            nom_e,
+                                            meth,
+                                            node->span
+                                        );
+                                        Proc *conc =
+                                            meth->is_generic
+                                                ? instantiate_generic_method_fn_ptr(
+                                                      ctx,
+                                                      nom_e,
+                                                      et,
+                                                      meth,
+                                                      node->span
+                                                  )
+                                                : meth;
+                                        node->kind   = ND_IDENT;
+                                        node->name   = conc->name;
+                                        node->c_name = conc->c_name;
+                                        node->ty = proc_to_fn_type(ctx, conc);
+                                        return node->ty;
+                                    }
                                     char title_buf[96] = {};
                                     (void)snprintf(
                                         title_buf,
@@ -9384,6 +10454,38 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 ty_find_variant(et, node->name);
                             if (v == nullptr)
                             {
+                                TypeEntry *nom_e =
+                                    find_owner_entry_for_type(ctx, et);
+                                Proc *meth = nom_e != nullptr
+                                                 ? (Proc *)strmap_get_ptr(
+                                                       &nom_e->methods,
+                                                       node->name
+                                                   )
+                                                 : nullptr;
+                                if (meth != nullptr)
+                                {
+                                    check_method_visible(
+                                        ctx,
+                                        nom_e,
+                                        meth,
+                                        node->span
+                                    );
+                                    Proc *conc =
+                                        meth->is_generic
+                                            ? instantiate_generic_method_fn_ptr(
+                                                  ctx,
+                                                  nom_e,
+                                                  et,
+                                                  meth,
+                                                  node->span
+                                              )
+                                            : meth;
+                                    node->kind   = ND_IDENT;
+                                    node->name   = conc->name;
+                                    node->c_name = conc->c_name;
+                                    node->ty     = proc_to_fn_type(ctx, conc);
+                                    return node->ty;
+                                }
                                 char title_buf[96] = {};
                                 (void)snprintf(
                                     title_buf,
@@ -9459,6 +10561,65 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             node->ty   = et;
                             return node->ty;
                         }
+                    }
+                }
+
+                // 2c. First-class function pointer value from
+                // associated/receiver proc: `Vec2.scale`, `mod.Vec2.new`,
+                // `FixedStack(i32, 8).push`
+                {
+                    TypeEntry *owner_e = nullptr;
+                    Type      *inst_ty = nullptr;
+                    if (resolve_type_target_expr(
+                            ctx,
+                            scope,
+                            node->lhs,
+                            &owner_e,
+                            &inst_ty
+                        ))
+                    {
+                        Proc *meth = (Proc *)
+                            strmap_get_ptr(&owner_e->methods, node->name);
+                        if (meth != nullptr)
+                        {
+                            check_method_visible(
+                                ctx,
+                                owner_e,
+                                meth,
+                                node->span
+                            );
+                            Proc *conc =
+                                meth->is_generic
+                                    ? instantiate_generic_method_fn_ptr(
+                                          ctx,
+                                          owner_e,
+                                          inst_ty,
+                                          meth,
+                                          node->span
+                                      )
+                                    : meth;
+                            node->kind   = ND_IDENT;
+                            node->name   = conc->name;
+                            node->c_name = conc->c_name;
+                            node->ty     = proc_to_fn_type(ctx, conc);
+                            return node->ty;
+                        }
+                        char title_buf[160] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "no associated procedure or method '" STR_FMT
+                            "' on type '" STR_FMT "'",
+                            STR_ARG(node->name),
+                            STR_ARG(owner_e->name)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .title       = title_buf,
+                            .primary     = node->span,
+                            .primary_msg = "method not found on type",
+                        };
+                        diag_emit(&d);
                     }
                 }
 
@@ -9768,6 +10929,544 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             diag_emit(&d);
                         }
                         callee = exp->proc;
+                    }
+
+                    // 2b. Qualified associated / UFCS call:
+                    // `Vec2.new(...)`, `Vec2.scale(&mut v, 2.0)`,
+                    // `Option(i32).some(42)`, `mod.FixedStack(i32, 8).init()`
+                    if (callee == nullptr)
+                    {
+                        TypeEntry *owner_e = nullptr;
+                        Type      *inst_ty = nullptr;
+                        if (resolve_type_target_expr(
+                                ctx,
+                                scope,
+                                node->lhs->lhs,
+                                &owner_e,
+                                &inst_ty
+                            ))
+                        {
+                            Proc *meth = (Proc *)strmap_get_ptr(
+                                &owner_e->methods,
+                                node->lhs->name
+                            );
+                            if (meth == nullptr)
+                            {
+                                char title_buf[160] = {};
+                                (void)snprintf(
+                                    title_buf,
+                                    sizeof(title_buf),
+                                    "no associated procedure or method "
+                                    "'" STR_FMT "' on type '" STR_FMT "'",
+                                    STR_ARG(node->lhs->name),
+                                    STR_ARG(owner_e->name)
+                                );
+                                Diag d = {
+                                    .stage       = DIAG_SEMA,
+                                    .title       = title_buf,
+                                    .primary     = node->lhs->span,
+                                    .primary_msg = "method not found on type",
+                                };
+                                diag_emit(&d);
+                            }
+                            check_method_visible(
+                                ctx,
+                                owner_e,
+                                meth,
+                                node->lhs->span
+                            );
+                            if (meth->is_generic)
+                            {
+                                Proc *inst = instantiate_generic_method_call(
+                                    ctx,
+                                    scope,
+                                    owner_e,
+                                    inst_ty,
+                                    meth,
+                                    node,
+                                    false
+                                );
+                                node->callee = inst;
+                                node->ty     = inst->ret_ty;
+                                return node->ty;
+                            }
+                            callee = meth;
+                        }
+                    }
+
+                    // 2c. Value / Receiver dot-call: `x.method(args...)`
+                    if (callee == nullptr)
+                    {
+                        Node *obj_expr = node->lhs->lhs;
+                        Type *obj_ty   = analyze_expr(ctx, scope, obj_expr);
+
+                        // Preserve precedence for struct/union fields of TY_FN
+                        // (e.g. `obj.callback(args)`) without re-analyzing
+                        // `obj_expr`.
+                        if (obj_ty->kind == TY_STRUCT ||
+                            obj_ty->kind == TY_UNION)
+                        {
+                            const StructField *sf =
+                                ty_find_field(obj_ty, node->lhs->name);
+                            if (sf != nullptr && sf->ty != nullptr &&
+                                sf->ty->kind == TY_FN)
+                            {
+                                check_field_visible(
+                                    ctx,
+                                    obj_ty,
+                                    sf,
+                                    node->lhs->span
+                                );
+                                Type *ft          = sf->ty;
+                                node->lhs->ty     = ft;
+                                const TypeList *p = ft->params;
+                                Node           *a = node->args;
+                                while (p != nullptr && a != nullptr)
+                                {
+                                    analyze_expr_expected(ctx, scope, a, p->ty);
+                                    check_init_type(
+                                        a->span,
+                                        node->lhs->span,
+                                        "function pointer called here",
+                                        p->ty,
+                                        a,
+                                        "argument type mismatch"
+                                    );
+                                    p = p->next;
+                                    a = a->next;
+                                }
+                                if (p != nullptr ||
+                                    (a != nullptr && !ft->is_variadic))
+                                {
+                                    Diag d = {
+                                        .stage   = DIAG_SEMA,
+                                        .primary = node->span,
+                                        .primary_msg =
+                                            "wrong number of arguments in "
+                                            "function pointer call",
+                                    };
+                                    diag_emit(&d);
+                                }
+                                while (a != nullptr)
+                                {
+                                    (void)analyze_expr(ctx, scope, a);
+                                    a = a->next;
+                                }
+                                node->ty = ft->base;
+                                return node->ty;
+                            }
+                        }
+                        ReceiverKind obj_mode   = RECV_VAL;
+                        Type        *nominal_ty = obj_ty;
+                        if (obj_ty->kind == TY_REF)
+                        {
+                            obj_mode = obj_ty->is_mut ? RECV_MUT_REF : RECV_REF;
+                            nominal_ty = obj_ty->base;
+                        }
+                        else if (obj_ty->kind == TY_PTR)
+                        {
+                            obj_mode = obj_ty->is_mut ? RECV_MUT_PTR : RECV_PTR;
+                            nominal_ty = obj_ty->base;
+                        }
+
+                        TypeEntry *owner_e =
+                            find_owner_entry_for_type(ctx, nominal_ty);
+                        Proc *meth = owner_e != nullptr
+                                         ? (Proc *)strmap_get_ptr(
+                                               &owner_e->methods,
+                                               node->lhs->name
+                                           )
+                                         : nullptr;
+
+                        if (meth != nullptr)
+                        {
+                            if (meth->recv_kind == RECV_NONE)
+                            {
+                                char title_buf[160] = {};
+                                char help_buf[160]  = {};
+                                (void)snprintf(
+                                    title_buf,
+                                    sizeof(title_buf),
+                                    "'" STR_FMT "." STR_FMT
+                                    "' is an associated procedure with no "
+                                    "receiver",
+                                    STR_ARG(owner_e->name),
+                                    STR_ARG(meth->name)
+                                );
+                                (void)snprintf(
+                                    help_buf,
+                                    sizeof(help_buf),
+                                    "call it on the type instead: '" STR_FMT
+                                    "." STR_FMT "(...)'",
+                                    STR_ARG(owner_e->name),
+                                    STR_ARG(meth->name)
+                                );
+                                Diag d = {
+                                    .stage   = DIAG_SEMA,
+                                    .title   = title_buf,
+                                    .primary = node->lhs->span,
+                                    .primary_msg =
+                                        "cannot call associated procedure "
+                                        "with dot-receiver syntax",
+                                    .secondary     = meth->span,
+                                    .secondary_msg = "procedure declared "
+                                                     "here",
+                                    .help          = help_buf,
+                                };
+                                diag_emit(&d);
+                            }
+
+                            check_method_visible(
+                                ctx,
+                                owner_e,
+                                meth,
+                                node->lhs->span
+                            );
+
+                            Node *recv_arg = nullptr;
+                            switch (meth->recv_kind)
+                            {
+                                case RECV_VAL:
+                                    if (obj_mode == RECV_VAL)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_REF ||
+                                             obj_mode == RECV_MUT_REF)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly copy "
+                                                "by-value receiver through "
+                                                "a reference",
+                                            .found    = ty_name(obj_ty),
+                                            .expected = ty_name(nominal_ty),
+                                            .help = "dereference explicitly "
+                                                    "with '.&' before calling",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call by-value "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found    = ty_name(obj_ty),
+                                            .expected = ty_name(nominal_ty),
+                                            .help = "dereference explicitly "
+                                                    "with '.*' after checking "
+                                                    "for nullptr",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_REF:
+                                    if (obj_mode == RECV_REF ||
+                                        obj_mode == RECV_MUT_REF)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_VAL)
+                                    {
+                                        bool        is_mut   = false;
+                                        Span        decl_sp  = obj_expr->span;
+                                        const char *decl_msg = "target here";
+                                        bool        is_lval  = check_lvalue_mut(
+                                            scope,
+                                            obj_expr,
+                                            &is_mut,
+                                            &decl_sp,
+                                            &decl_msg
+                                        );
+                                        Node *addr = arena_push_array(
+                                            ctx->arena,
+                                            Node,
+                                            1
+                                        );
+                                        addr->kind           = ND_ADDR;
+                                        addr->lhs            = obj_expr;
+                                        addr->is_mut         = false;
+                                        addr->is_raw         = false;
+                                        addr->is_rvalue_temp = !is_lval;
+                                        addr->ty             = ty_make_ref(
+                                            ctx->arena,
+                                            nominal_ty,
+                                            false
+                                        );
+                                        addr->span = obj_expr->span;
+                                        recv_arg   = addr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&T' receiver "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.*' after checking "
+                                                     "for nullptr",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_MUT_REF:
+                                    if (obj_mode == RECV_MUT_REF)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_REF)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&mut' "
+                                                "receiver method on a "
+                                                "shared reference",
+                                            .found     = ty_name(obj_ty),
+                                            .secondary = meth->span,
+                                            .secondary_msg =
+                                                "mutable receiver method "
+                                                "declared here",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else if (obj_mode == RECV_VAL)
+                                    {
+                                        bool        is_mut   = false;
+                                        Span        decl_sp  = obj_expr->span;
+                                        const char *decl_msg = "target here";
+                                        bool        is_lval  = check_lvalue_mut(
+                                            scope,
+                                            obj_expr,
+                                            &is_mut,
+                                            &decl_sp,
+                                            &decl_msg
+                                        );
+                                        if (!is_lval)
+                                        {
+                                            Diag d = {
+                                                .stage   = DIAG_SEMA,
+                                                .primary = obj_expr->span,
+                                                .primary_msg =
+                                                    "cannot call '&mut' "
+                                                    "receiver method on a "
+                                                    "temporary value",
+                                            };
+                                            diag_emit(&d);
+                                        }
+                                        if (!is_mut)
+                                        {
+                                            Diag d = {
+                                                .stage   = DIAG_SEMA,
+                                                .primary = obj_expr->span,
+                                                .primary_msg =
+                                                    "cannot call '&mut' "
+                                                    "receiver method on an "
+                                                    "immutable value",
+                                                .secondary     = decl_sp,
+                                                .secondary_msg = decl_msg,
+                                                .help = "declare with 'mut' to "
+                                                        "allow mutable "
+                                                        "borrowing",
+                                            };
+                                            diag_emit(&d);
+                                        }
+                                        Node *addr = arena_push_array(
+                                            ctx->arena,
+                                            Node,
+                                            1
+                                        );
+                                        addr->kind   = ND_ADDR;
+                                        addr->lhs    = obj_expr;
+                                        addr->is_mut = true;
+                                        addr->is_raw = false;
+                                        addr->ty     = ty_make_ref(
+                                            ctx->arena,
+                                            nominal_ty,
+                                            true
+                                        );
+                                        addr->span = obj_expr->span;
+                                        recv_arg   = addr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&mut' "
+                                                "receiver method directly "
+                                                "on a raw pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.*' after checking "
+                                                     "for nullptr",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_PTR:
+                                    if (obj_mode == RECV_PTR ||
+                                        obj_mode == RECV_MUT_PTR)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly convert "
+                                                "receiver to raw pointer "
+                                                "'*T'",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "take an explicit raw "
+                                                     "pointer with '&raw' "
+                                                     "first",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_MUT_PTR:
+                                    if (obj_mode == RECV_MUT_PTR)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_PTR)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '*mut' "
+                                                "receiver method on a "
+                                                "const raw pointer '*T'",
+                                            .found     = ty_name(obj_ty),
+                                            .secondary = meth->span,
+                                            .secondary_msg =
+                                                "mutable pointer receiver "
+                                                "declared here",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly convert "
+                                                "receiver to raw pointer "
+                                                "'*mut T'",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "take an explicit mutable "
+                                                     "raw pointer with '&raw "
+                                                     "mut' first",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_NONE:
+                                    break;
+                            }
+
+                            // Prepend receiver argument to call args
+                            recv_arg->next = node->args;
+                            node->args     = recv_arg;
+
+                            if (meth->is_generic)
+                            {
+                                Proc *inst = instantiate_generic_method_call(
+                                    ctx,
+                                    scope,
+                                    owner_e,
+                                    nominal_ty,
+                                    meth,
+                                    node,
+                                    true
+                                );
+                                node->callee = inst;
+                                node->ty     = inst->ret_ty;
+                                return node->ty;
+                            }
+
+                            // Non-generic receiver method: recv_arg is
+                            // already analyzed, check it and remaining args
+                            Param *p = meth->params;
+                            Node  *a = node->args;
+                            check_init_type(
+                                a->span,
+                                p->span,
+                                "receiver parameter declared here",
+                                p->ty,
+                                a,
+                                "receiver type mismatch"
+                            );
+                            p = p->next;
+                            a = a->next;
+                            while (p != nullptr && a != nullptr)
+                            {
+                                analyze_expr_expected(ctx, scope, a, p->ty);
+                                check_init_type(
+                                    a->span,
+                                    p->span,
+                                    "parameter declared here",
+                                    p->ty,
+                                    a,
+                                    "argument type mismatch"
+                                );
+                                p = p->next;
+                                a = a->next;
+                            }
+                            if (p != nullptr ||
+                                (a != nullptr && !meth->is_variadic))
+                            {
+                                emit_call_arity_err(meth, node);
+                            }
+                            while (a != nullptr)
+                            {
+                                (void)analyze_expr(ctx, scope, a);
+                                a = a->next;
+                            }
+                            node->callee = meth;
+                            node->ty     = meth->ret_ty;
+                            return node->ty;
+                        }
+
+                        // No matching method or TY_FN field: emit clean
+                        // diagnostic without re-analyzing `obj_expr`.
+                        char title_buf[160] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "no method '" STR_FMT "' found on type '%s'",
+                            STR_ARG(node->lhs->name),
+                            ty_name(obj_ty)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .title       = title_buf,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "method not found on receiver type",
+                        };
+                        diag_emit(&d);
                     }
                 }
 
@@ -12584,8 +14283,212 @@ static GlobalEntry *register_globals(SemaCtx *ctx, ModInfo *mi, Node *globals)
     return head.next;
 }
 
+static Str make_assoc_mangled_name(
+    Arena *arena,
+    u32    mod_id,
+    Str    owner_name,
+    Str    method_name
+)
+{
+    StrBuilder sb = sb_init(arena);
+    sb_append_fmt(
+        &sb,
+        "tnc_a%u__" STR_FMT "__" STR_FMT,
+        mod_id,
+        STR_ARG(owner_name),
+        STR_ARG(method_name)
+    );
+    return sb_to_str(&sb, arena);
+}
+
 static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
 {
+    if (fn->is_assoc)
+    {
+        validate_tags(fn->tags, TAG_TARGET_PROC, false);
+
+        TypeEntry *owner =
+            (TypeEntry *)strmap_get_ptr(&mi->types, fn->owner_name);
+        if (owner == nullptr || owner->owner != mi)
+        {
+            char title_buf[128] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "cannot define method '" STR_FMT "' on type '" STR_FMT "'",
+                STR_ARG(fn->name),
+                STR_ARG(fn->owner_name)
+            );
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .title       = title_buf,
+                .primary     = fn->owner_span,
+                .primary_msg = "type is not declared in this module",
+                .help        = "associated and receiver procedures must be "
+                               "defined in the same module as the type",
+            };
+            diag_emit(&d);
+        }
+
+        if (owner->kind == TY_DECL_ALIAS)
+        {
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .primary       = fn->owner_span,
+                .primary_msg   = "cannot define methods on a type alias",
+                .secondary     = owner->span,
+                .secondary_msg = "type alias declared here",
+                .help          = "define methods on the underlying struct, "
+                                 "union, or enum instead",
+            };
+            diag_emit(&d);
+        }
+
+        const GenericParam *owner_gp  = type_entry_gen_params(owner);
+        usize               owner_cnt = 0;
+        for (const GenericParam *g = owner_gp; g != nullptr; g = g->next)
+        {
+            owner_cnt++;
+        }
+
+        if (fn->recv_kind == RECV_NONE)
+        {
+            usize decl_cnt = 0;
+            for (const GenericParam *g = fn->owner_gen_params; g != nullptr;
+                 g                     = g->next)
+            {
+                decl_cnt++;
+            }
+            if (owner_cnt == 0 && decl_cnt > 0)
+            {
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .primary       = fn->owner_span,
+                    .primary_msg   = "owner type is not generic",
+                    .secondary     = owner->span,
+                    .secondary_msg = "type declared here",
+                };
+                diag_emit(&d);
+            }
+            if (owner_cnt > 0 && decl_cnt != owner_cnt)
+            {
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .primary       = fn->owner_span,
+                    .primary_msg   = "generic parameter count on associated "
+                                     "procedure does not match owner type",
+                    .secondary     = owner->span,
+                    .secondary_msg = "generic type declared here",
+                };
+                diag_emit(&d);
+            }
+        }
+        else if (fn->params != nullptr && fn->params->type_expr != nullptr)
+        {
+            const TypeExpr *inner = fn->params->type_expr;
+            if (inner->kind == TYE_REF || inner->kind == TYE_PTR)
+            {
+                inner = inner->inner;
+            }
+            usize arg_cnt = 0;
+            if (inner != nullptr && inner->kind == TYE_GENERIC_INST)
+            {
+                for (const TypeArg *ta = inner->type_args; ta != nullptr;
+                     ta                = ta->next)
+                {
+                    arg_cnt++;
+                }
+            }
+            if (owner_cnt == 0 && inner != nullptr &&
+                inner->kind == TYE_GENERIC_INST)
+            {
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .primary       = inner->span,
+                    .primary_msg   = "receiver owner type is not generic",
+                    .secondary     = owner->span,
+                    .secondary_msg = "type declared here",
+                };
+                diag_emit(&d);
+            }
+            if (owner_cnt > 0 &&
+                (inner == nullptr || inner->kind != TYE_GENERIC_INST ||
+                 arg_cnt != owner_cnt))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = fn->params->span,
+                    .primary_msg = "generic arguments on receiver type do not "
+                                   "match owner type declaration",
+                    .secondary   = owner->span,
+                    .secondary_msg = "generic type declared here",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        Proc *existing = (Proc *)strmap_get_ptr(&owner->methods, fn->name);
+        if (existing != nullptr)
+        {
+            Diag d = {
+                .stage         = DIAG_SEMA,
+                .primary       = fn->span,
+                .primary_msg   = "duplicate method definition on type",
+                .secondary     = existing->span,
+                .secondary_msg = "previously defined here",
+            };
+            diag_emit(&d);
+        }
+
+        Str  c_name      = STR_EMPTY;
+        bool is_exported = false;
+        for (const Tag *t = fn->tags; t != nullptr; t = t->next)
+        {
+            if (t->kind == TAG_CNAME && t->str_val.len > 0)
+            {
+                c_name      = t->str_val;
+                is_exported = true;
+                break;
+            }
+            if (t->kind == TAG_EXPORT)
+            {
+                is_exported = true;
+                if (t->str_val.len > 0 && c_name.len == 0)
+                {
+                    c_name = t->str_val;
+                }
+            }
+            if (t->kind == TAG_TEST)
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = t->span,
+                    .primary_msg = "'#test' cannot be applied to an "
+                                   "associated or receiver procedure",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        if (c_name.len == 0)
+        {
+            c_name = make_assoc_mangled_name(
+                ctx->arena,
+                mi->mod->id,
+                fn->owner_name,
+                fn->name
+            );
+        }
+
+        fn->owner_mod_id = mi->mod->id;
+        fn->is_generic   = (owner_cnt > 0) || proc_is_generic(fn);
+        fn->is_exported  = is_exported;
+        fn->c_name       = c_name;
+
+        strmap_put_ptr(&owner->methods, fn->name, fn);
+        return;
+    }
+
     bool is_main = str_eq_cstr(fn->name, "main");
     validate_tags(fn->tags, TAG_TARGET_PROC, is_main);
 
@@ -12709,7 +14612,7 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         check_not_opaque(p->ty, p->span, "as parameter type");
     }
 
-    if (str_eq_cstr(fn->name, "main") && !fn->is_extern)
+    if (!fn->is_assoc && str_eq_cstr(fn->name, "main") && !fn->is_extern)
     {
         if (fn->ret_ty == nullptr || fn->ret_ty->kind != TY_I32)
         {
@@ -13006,6 +14909,7 @@ static void register_type_entry(SemaCtx *ctx, ModInfo *mi, TypeEntry *entry)
         diag_emit(&d);
     }
 
+    entry->methods = strmap_init(ctx->arena);
     strmap_put_ptr(&mi->types, entry->name, entry);
 
     ExportEntry *exp = arena_push(ctx->arena, ExportEntry);
@@ -14158,6 +16062,7 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                           .enum_decl = ed,
             };
             register_type_entry(&ctx, mi, e);
+            (void)u64map_put_ptr(&ctx.type_to_entry, (u64)(uptr)ed->ty, e);
         }
 
         for (ExternImport *ei = prg->extern_imports; ei != nullptr;

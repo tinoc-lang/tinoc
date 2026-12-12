@@ -779,6 +779,7 @@ typedef struct HoistEntry
     bool        is_try;
     bool        is_void;
     bool        is_sc;
+    bool        is_rtmp;
 } HoistEntry;
 
 typedef struct
@@ -1849,6 +1850,15 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case ND_ADDR:
             {
+                if (node->is_rvalue_temp)
+                {
+                    const HoistEntry *he = hoist_lookup(node);
+                    if (he != nullptr && he->is_rtmp)
+                    {
+                        sb_append_fmt(sb, "(&_tnc_rtmp_%u)", he->id);
+                        return;
+                    }
+                }
                 if (parens)
                 {
                     sb_append_char(sb, '(');
@@ -2344,6 +2354,19 @@ static void hoist_record_sc(const Node *node, u32 id)
     vec_push(&g_defer.hoists, nullptr, entry);
 }
 
+static void hoist_record_rtmp(const Node *node, u32 id)
+{
+    HoistEntry entry = {
+        .node    = node,
+        .id      = id,
+        .is_try  = false,
+        .is_void = false,
+        .is_sc   = false,
+        .is_rtmp = true,
+    };
+    vec_push(&g_defer.hoists, nullptr, entry);
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
 static void emit_defer_item(
@@ -2663,7 +2686,8 @@ static bool expr_has_try_or_catch(const Node *node)
     {
         return false;
     }
-    if (node->kind == ND_TRY || node->kind == ND_CATCH)
+    if (node->kind == ND_TRY || node->kind == ND_CATCH ||
+        (node->kind == ND_ADDR && node->is_rvalue_temp))
     {
         return true;
     }
@@ -2861,6 +2885,19 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         sb_append_cstr(sb, "}\n");
 
         hoist_record_sc(node, id);
+        return;
+    }
+
+    if (node->kind == ND_ADDR && node->is_rvalue_temp)
+    {
+        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        u32 id = ++(*tmp_id);
+        sb_append_indent(sb, indent);
+        gen_c_type(sb, node->lhs->ty);
+        sb_append_fmt(sb, " const _tnc_rtmp_%u = ", id);
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ";\n");
+        hoist_record_rtmp(node, id);
         return;
     }
 
@@ -3586,7 +3623,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 {
-    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    if (!fn->is_assoc && str_eq_cstr(fn->name, "main") && fn->params != nullptr)
     {
         sb_append_cstr(sb, "int main(int _tnc_argc, char **_tnc_argv)");
         return;
@@ -3596,12 +3633,13 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     {
         sb_append_cstr(sb, "extern ");
     }
-    else if (!fn->is_exported && !str_eq_cstr(fn->name, "main"))
+    else if (!fn->is_exported &&
+             (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
     {
         sb_append_cstr(sb, "TNC_UNUSED static ");
     }
 
-    if (str_eq_cstr(fn->name, "main"))
+    if (!fn->is_assoc && str_eq_cstr(fn->name, "main"))
     {
         sb_append_cstr(sb, "int");
     }
@@ -3647,7 +3685,7 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     defer_reset(fn);
     gen_proc_sig(sb, fn);
     sb_append_cstr(sb, "\n{\n");
-    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    if (!fn->is_assoc && str_eq_cstr(fn->name, "main") && fn->params != nullptr)
     {
         const Param *p0 = fn->params;
         const Param *p1 = p0->next;
@@ -5554,7 +5592,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         {
             continue;
         }
-        if (!str_eq_cstr(fn->name, "main") && !fn->is_header_extern)
+        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) &&
+            !fn->is_header_extern)
         {
             gen_proc_sig(&sb, fn);
             sb_append_cstr(&sb, ";\n");
@@ -5577,7 +5616,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         {
             continue;
         }
-        if (opts.test_mode && str_eq_cstr(fn->name, "main"))
+        if (opts.test_mode && !fn->is_assoc && str_eq_cstr(fn->name, "main"))
         {
             continue;
         }

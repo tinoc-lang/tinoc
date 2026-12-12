@@ -1,0 +1,441 @@
+//! Comprehensive integration & unit tests for Associated Procs & Receiver Procs.
+
+pub struct Vec2 {
+    pub x: f32;
+    pub y: f32;
+}
+
+/// Constructs a Vec2 from coordinates.
+pub proc Vec2.new(x: f32, y: f32): Vec2 {
+    return .{ .x = x, .y = y };
+}
+
+/// Returns the origin vector.
+pub proc Vec2.zero(): Vec2 {
+    return .{ .x = 0.0, .y = 0.0 };
+}
+
+/// Mode 1: By-value receiver (`T`).
+pub proc (v: Vec2) dot(other: Vec2): f32 {
+    return (v.x * other.x) + (v.y * other.y);
+}
+
+pub proc (v: Vec2) mag_sq(): f32 {
+    return v.dot(v);
+}
+
+pub proc (v: Vec2) add_pure(other: Vec2): Vec2 {
+    return .{ .x = v.x + other.x, .y = v.y + other.y };
+}
+
+/// Mode 2: Shared reference receiver (`&T`).
+pub proc (v: &Vec2) is_zero(): bool {
+    return v.&.x == 0.0 and v.&.y == 0.0;
+}
+
+/// Mode 3: Mutable reference receiver (`&mut T`).
+pub proc (v: &mut Vec2) scale(factor: f32): void {
+    v.&.x *= factor;
+    v.&.y *= factor;
+}
+
+pub proc (v: &mut Vec2) add_assign(other: Vec2): void {
+    v.&.x += other.x;
+    v.&.y += other.y;
+}
+
+/// Mode 4: Const raw pointer receiver (`*T`).
+pub proc (p: *Vec2) read_x(): f32 {
+    if p == nullptr {
+        return -1.0;
+    }
+    return p.*.x;
+}
+
+/// Mode 5: Mutable raw pointer receiver (`*mut T`).
+pub proc (p: *mut Vec2) write_xy(x: f32, y: f32): void {
+    if p == nullptr {
+        return;
+    }
+    p.*.x = x;
+    p.*.y = y;
+}
+
+pub proc (p: *mut Vec2) zero_in_place(): void {
+    p.write_xy(0.0, 0.0);
+}
+
+// --- Field vs. Method Disambiguation & TY_FN Field Precedence ---
+
+pub struct Buf {
+    pub len: usize;
+}
+
+pub proc (b: &Buf) len(): usize {
+    return b.&.len + 100;
+}
+
+pub struct Hooks {
+    pub cb: proc(x: i32): i32;
+}
+
+proc triple(x: i32): i32 {
+    return x * 3;
+}
+
+// --- Generic Struct + Associated & Receiver Procs + Method-Level $U ---
+
+pub struct Option($T) {
+    pub has_val: bool;
+    pub val: $T;
+}
+
+pub proc Option($T).some(val: $T): Option($T) {
+    return .{ .has_val = true, .val = val };
+}
+
+pub proc Option($T).none(): Option($T) {
+    return .{ .has_val = false };
+}
+
+pub proc Option($T).from_ptr(p: *$T): Option($T) {
+    if p == nullptr {
+        return Option($T).none();
+    }
+    return Option($T).some(p.*);
+}
+
+pub proc (o: &Option($T)) is_some(): bool {
+    return o.&.has_val;
+}
+
+pub proc (o: &Option($T)) unwrap_or(fallback: $T): $T {
+    if o.&.has_val {
+        return o.&.val;
+    }
+    return fallback;
+}
+
+pub proc (o: &mut Option($T)) set(val: $T): void {
+    o.&.has_val = true;
+    o.&.val = val;
+}
+
+pub proc (o: &mut Option($T)) take(): Option($T) {
+    let prev = o.&;
+    o.&.has_val = false;
+    return prev;
+}
+
+pub proc (o: Option($T)) map($U, f: proc(v: $T): $U): Option($U) {
+    if !o.has_val {
+        return Option($U).none();
+    }
+    return Option($U).some(f(o.val));
+}
+
+proc widen_double(x: i32): i64 {
+    return @cast(i64, x) * 2;
+}
+
+// --- Const-Generic Struct + `where` Clause + Error Union + UMMM Peek ---
+
+pub enum StackErr : error {
+    Full,
+    Empty,
+}
+
+pub struct FixedStack($T, $N: usize) {
+    pub data: [$N]$T;
+    pub top: usize;
+}
+
+pub proc FixedStack($T, $N: usize).init(): FixedStack($T, $N) where $N > 0 {
+    return .{};
+}
+
+pub proc (s: &FixedStack($T, $N)) len(): usize {
+    return s.&.top;
+}
+
+pub proc (s: &mut FixedStack($T, $N)) push(val: $T): StackErr!void where $N > 0 {
+    if s.&.top >= $N {
+        return StackErr.Full;
+    }
+    s.&.data[s.&.top] = val;
+    s.&.top += 1;
+}
+
+pub proc (s: &mut FixedStack($T, $N)) push_twice(val: $T): StackErr!void where $N > 0 {
+    try s.push(val);
+    try s.push(val);
+}
+
+pub proc (s: &mut FixedStack($T, $N)) pop(): StackErr!$T {
+    if s.&.top == 0 {
+        return StackErr.Empty;
+    }
+    s.&.top -= 1;
+    return s.&.data[s.&.top];
+}
+
+pub proc (s: &FixedStack($T, $N)) peek(): &$T {
+    return &s.&.data[s.&.top - 1];
+}
+
+// Valid UMMM borrow return from parameter receiver
+proc ok_peek(s: &FixedStack(i32, 4)): &i32 {
+    return s.peek();
+}
+
+// --- Default Generic Arguments ---
+
+pub struct Ring($T = i32, $N: usize = 4) {
+    pub buf: [$N]$T;
+    pub count: usize;
+}
+
+pub proc Ring($T, $N: usize).init(): Ring($T, $N) where $N > 0 {
+    return .{};
+}
+
+pub proc (r: &Ring($T, $N)) capacity(): usize {
+    return $N;
+}
+
+// --- Enum & Union Associated / Receiver Procs ---
+
+pub enum Color : u8 {
+    Red = 1,
+    Green = 2,
+    Blue = 3,
+}
+
+pub proc Color.default(): Color {
+    return .Red;
+}
+
+pub proc (c: Color) is_red(): bool {
+    return c == .Red;
+}
+
+pub proc (c: &mut Color) reset(): void {
+    c.& = .Red;
+}
+
+pub union IntOrFloat {
+    pub i: i32;
+    pub f: f32;
+}
+
+pub proc IntOrFloat.from_i32(x: i32): IntOrFloat {
+    return .{ .i = x };
+}
+
+pub proc (u: &IntOrFloat) as_i32(): i32 {
+    return u.&.i;
+}
+
+// --- Type Aliases (Non-Generic & Generic) ---
+
+type Vec2Alias = Vec2;
+type IntStack($N: usize) = FixedStack(i32, $N);
+
+// --- Non-Conflicting `App.main` Associated Proc ---
+
+pub struct App {
+    pub code: i32;
+}
+
+pub proc App.main(): i32 {
+    return 77;
+}
+
+// --- Higher-Order Function Pointer Test ---
+
+proc apply_vec_op(v: &mut Vec2, factor: f32, op: proc(v: &mut Vec2, f: f32): void): void {
+    op(v, factor);
+}
+
+#test "vec2 all 5 receiver modes and UFCS"
+proc test_vec2_modes(): void {
+    mut v = Vec2.new(3.0, 4.0);
+    @assert_eq(v.mag_sq(), 25.0);
+    @assert(!v.is_zero());
+
+    v.scale(2.0);
+    @assert_eq(v.x, 6.0);
+    @assert_eq(v.y, 8.0);
+
+    // UFCS call
+    Vec2.add_assign(&mut v, Vec2.new(1.0, 2.0));
+    @assert_eq(v.x, 7.0);
+    @assert_eq(v.y, 10.0);
+
+    // Raw pointer receivers (*T and *mut T)
+    let p_const: *Vec2 = &raw v;
+    @assert_eq(p_const.read_x(), 7.0);
+
+    let p_null: *Vec2 = nullptr;
+    @assert_eq(p_null.read_x(), -1.0);
+
+    let p_mut: *mut Vec2 = &raw mut v;
+    @assert_eq(p_mut.read_x(), 7.0); // *mut T -> *T downgrade
+    p_mut.write_xy(9.0, 12.0);
+    @assert_eq(v.x, 9.0);
+    @assert_eq(v.y, 12.0);
+
+    p_mut.zero_in_place();
+    @assert(v.is_zero());
+
+    // Reference downgrade &mut T -> &T
+    let r_mut: &mut Vec2 = &mut v;
+    @assert(r_mut.is_zero());
+}
+
+#test "generic option, fixed stack, and method-level $U"
+proc test_generic_methods(): void {
+    mut opt = Option(i32).some(21);
+    @assert(opt.is_some());
+    @assert_eq(opt.unwrap_or(0), 21);
+
+    let mapped = opt.map(i64, widen_double);
+    @assert(mapped.is_some());
+    @assert_eq(mapped.unwrap_or(0), 42);
+
+    let mapped_ufcs = Option(i32).map(opt, i64, widen_double);
+    @assert_eq(mapped_ufcs.unwrap_or(0), 42);
+
+    let taken = opt.take();
+    @assert(!opt.is_some());
+    @assert_eq(taken.unwrap_or(0), 21);
+
+    mut st = FixedStack(i32, 4).init();
+    st.push_twice(10) catch { @assert(false); };
+    @assert_eq(st.len(), 2);
+    @assert_eq(ok_peek(&st).&, 10);
+    let popped = st.pop() catch 0;
+    @assert_eq(popped, 10);
+}
+
+proc main(): i32 {
+    // 1. All 5 receiver modes on Vec2
+    mut v = Vec2.new(3.0, 4.0);
+    @assert_eq(v.mag_sq(), 25.0);
+    @assert_eq(Vec2.dot(v, v), 25.0);
+
+    // Explicit .& deref for by-value receiver through reference
+    let rv: &Vec2 = &v;
+    @assert_eq(rv.&.dot(v), 25.0);
+    @assert(!rv.is_zero());
+
+    // &mut T mutation
+    v.scale(2.0);
+    @assert_eq(v.x, 6.0);
+    @assert_eq(v.y, 8.0);
+
+    // First-class function pointer values
+    let scale_fn: proc(v: &mut Vec2, factor: f32): void = Vec2.scale;
+    apply_vec_op(&mut v, 0.5, scale_fn);
+    @assert_eq(v.x, 3.0);
+    @assert_eq(v.y, 4.0);
+
+    let ctor_fn = Vec2.new;
+    let v2 = ctor_fn(1.0, 2.0);
+    @assert_eq(v2.x, 1.0);
+    @assert_eq(v2.y, 2.0);
+
+    // Rvalue &T temp hoisting + chaining + short-circuit
+    @assert(Vec2.zero().is_zero());
+    @assert(!Vec2.new(1.0, 0.0).is_zero());
+    @assert(Vec2.new(1.0, 2.0).add_pure(Vec2.new(-1.0, -2.0)).is_zero());
+    let sc_false = false and Vec2.zero().is_zero();
+    @assert(!sc_false);
+    let sc_true = true and Vec2.zero().is_zero();
+    @assert(sc_true);
+
+    // Raw pointer receivers (*T and *mut T)
+    let p_const: *Vec2 = &raw v;
+    @assert_eq(p_const.read_x(), 3.0);
+    let p_mut: *mut Vec2 = &raw mut v;
+    @assert_eq(p_mut.read_x(), 3.0);
+    p_mut.zero_in_place();
+    @assert(v.is_zero());
+    let p_null: *mut Vec2 = nullptr;
+    p_null.write_xy(1.0, 2.0);
+    @assert_eq(p_null.read_x(), -1.0);
+
+    // 2. Field vs. Method Disambiguation & TY_FN Field Precedence
+    let b = Buf { .len = 7 };
+    @assert_eq(b.len, 7);
+    @assert_eq(b.len(), 107);
+
+    let hk = Hooks { .cb = triple };
+    @assert_eq(hk.cb(14), 42);
+
+    // 3. Generic Option($T), nested Option(Option(i32)), from_ptr, map($U)
+    mut num: i32 = 99;
+    let opt_p = Option(i32).from_ptr(&raw num);
+    @assert_eq(opt_p.unwrap_or(0), 99);
+    let opt_null = Option(i32).from_ptr(nullptr);
+    @assert(!opt_null.is_some());
+    @assert_eq(opt_null.unwrap_or(55), 55);
+
+    let nested = Option(Option(i32)).some(Option(i32).some(123));
+    @assert(nested.is_some());
+    @assert_eq(nested.val.unwrap_or(0), 123);
+
+    let mapped = opt_p.map(i64, widen_double);
+    @assert_eq(mapped.unwrap_or(0), 198);
+
+    // 4. Const-generic FixedStack($T, $N: usize) + UFCS + first-class generic fn ptr
+    mut st = FixedStack(i32, 4).init();
+    let push_fn = FixedStack(i32, 4).push;
+    push_fn(&mut st, 11) catch { return 1; };
+    FixedStack(i32, 4).push(&mut st, 22) catch { return 2; };
+    st.push_twice(33) catch { return 3; };
+    @assert_eq(st.len(), 4);
+    @assert_eq(ok_peek(&st).&, 33);
+
+    // Full error
+    mut full_hit = false;
+    st.push(44) catch -> e {
+        @assert(e == StackErr.Full);
+        full_hit = true;
+    };
+    @assert(full_hit);
+
+    let top_val = st.pop() catch { return 4; };
+    @assert_eq(top_val, 33);
+
+    // 5. Default generic args
+    let r1 = Ring(i64).init();
+    @assert_eq(r1.capacity(), 4);
+    let r2 = Ring().init();
+    @assert_eq(r2.capacity(), 4);
+
+    // 6. Enum & Union associated + receiver procs
+    mut c = Color.default();
+    @assert(c.is_red());
+    c = Color.Blue;
+    @assert(!c.is_red());
+    c.reset();
+    @assert(c.is_red());
+    let color_def_fn = Color.default;
+    @assert(color_def_fn() == Color.Red);
+
+    let u = IntOrFloat.from_i32(4242);
+    @assert_eq(u.as_i32(), 4242);
+
+    // 7. Type aliases (non-generic & generic)
+    let va = Vec2Alias.new(5.0, 12.0);
+    @assert_eq(va.mag_sq(), 169.0);
+    mut ist = IntStack(4).init();
+    ist.push(7) catch { return 5; };
+    @assert_eq(ist.len(), 1);
+
+    // 8. Non-conflicting App.main
+    @assert_eq(App.main(), 77);
+
+    return 0;
+}

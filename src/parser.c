@@ -2865,7 +2865,42 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
     diag_emit(&d);
 }
 
-// proc_def = "proc" ident "(" ")" (":" ident)? compound_stmt
+// Returns true if `tok` begins a generic associated proc header:
+// `Owner($T, $N: usize).method_name(...)`.
+static bool is_generic_assoc_proc_head(const Token *tok)
+{
+    if (tok == nullptr || tok->kind != TK_IDENT || !equal(tok->next, "("))
+    {
+        return false;
+    }
+    const Token *p     = tok->next;
+    u32          depth = 0;
+    while (p != nullptr && p->kind != TK_EOF)
+    {
+        if (equal(p, "("))
+        {
+            depth++;
+        }
+        else if (equal(p, ")"))
+        {
+            if (depth == 0)
+            {
+                return false;
+            }
+            depth--;
+            if (depth == 0)
+            {
+                return equal(p->next, ".");
+            }
+        }
+        p = p->next;
+    }
+    return false;
+}
+
+// proc_def = "proc" ( "(" ident ":" type_expr ")" ident
+//                   | ident ( generic_params )? "." ident
+//                   | ident ) "(" params? ")" (":" type_expr)? where? block
 static Proc *proc_def_ext(
     Arena  *arena,
     Token **rest,
@@ -2882,13 +2917,154 @@ static Proc *proc_def_ext(
     fn->tags             = tags;
     fn->is_extern        = is_extern;
     fn->is_header_extern = is_header_extern;
-    fn->name             = consume_ident(&tok, tok);
     fn->span             = proc_sp;
+
+    Param *recv_param = nullptr;
+
+    if (equal(tok, "("))
+    {
+        // Receiver proc: `proc (self: TypeExpr) name(...)`
+        if (is_extern)
+        {
+            Diag d = {
+                .stage   = DIAG_PARSE,
+                .primary = tok_span(tok),
+                .primary_msg =
+                    "receiver procedures cannot be declared 'extern'",
+            };
+            diag_emit(&d);
+        }
+
+        tok = tok->next;
+        tok = reject_misplaced_mod_docs(tok);
+        reject_doc_on_tok(
+            tok,
+            "doc comment ('///') is not allowed on receiver parameter",
+            "document the receiver in the procedure's '///' doc comment"
+        );
+
+        Span rsp      = tok_span(tok);
+        Str  rnm      = consume_ident(&tok, tok);
+        tok           = expect_punct(tok, ":");
+        TypeExpr *rte = parse_type_expr(arena, &tok, tok);
+
+        if (equal(tok, ","))
+        {
+            Diag d = {
+                .stage   = DIAG_PARSE,
+                .primary = tok_span(tok),
+                .primary_msg =
+                    "receiver list must contain exactly one parameter",
+                .help = "put additional parameters after the method name",
+            };
+            diag_emit(&d);
+        }
+        tok = expect_punct(tok, ")");
+
+        ReceiverKind rkind = RECV_VAL;
+        TypeExpr    *inner = rte;
+        if (rte->kind == TYE_REF)
+        {
+            rkind = rte->is_mut ? RECV_MUT_REF : RECV_REF;
+            inner = rte->inner;
+        }
+        else if (rte->kind == TYE_PTR)
+        {
+            rkind = rte->is_mut ? RECV_MUT_PTR : RECV_PTR;
+            inner = rte->inner;
+        }
+
+        if (inner == nullptr ||
+            (inner->kind != TYE_NAME && inner->kind != TYE_GENERIC_INST))
+        {
+            Diag d = {
+                .stage       = DIAG_PARSE,
+                .primary     = rte->span,
+                .primary_msg = "receiver type must be a nominal type "
+                               "(T, &T, &mut T, *T, or *mut T)",
+            };
+            diag_emit(&d);
+        }
+        if (inner->mod_name.len > 0)
+        {
+            Diag d = {
+                .stage   = DIAG_PARSE,
+                .primary = inner->span,
+                .primary_msg =
+                    "cannot define methods on a qualified/imported type",
+                .help =
+                    "define receiver procedures in the same module as the type",
+            };
+            diag_emit(&d);
+        }
+
+        recv_param            = arena_push_array(arena, Param, 1);
+        recv_param->name      = rnm;
+        recv_param->type_expr = rte;
+        recv_param->span      = span_join(rsp, rte->span);
+
+        fn->is_assoc   = true;
+        fn->recv_kind  = rkind;
+        fn->owner_name = inner->name;
+        fn->owner_span = inner->span;
+        fn->name       = consume_ident(&tok, tok);
+    }
+    else if (tok->kind == TK_IDENT && equal(tok->next, "."))
+    {
+        // Non-generic associated proc: `proc Type.name(...)`
+        if (is_extern)
+        {
+            Diag d = {
+                .stage   = DIAG_PARSE,
+                .primary = tok_span(tok),
+                .primary_msg =
+                    "associated procedures cannot be declared 'extern'",
+            };
+            diag_emit(&d);
+        }
+        Span osp       = tok_span(tok);
+        fn->is_assoc   = true;
+        fn->recv_kind  = RECV_NONE;
+        fn->owner_name = consume_ident(&tok, tok);
+        fn->owner_span = osp;
+        tok            = expect_punct(tok, ".");
+        fn->name       = consume_ident(&tok, tok);
+    }
+    else if (is_generic_assoc_proc_head(tok))
+    {
+        // Generic associated proc: `proc Type($T, $N: usize).name(...)`
+        if (is_extern)
+        {
+            Diag d = {
+                .stage   = DIAG_PARSE,
+                .primary = tok_span(tok),
+                .primary_msg =
+                    "associated procedures cannot be declared 'extern'",
+            };
+            diag_emit(&d);
+        }
+        Span osp             = tok_span(tok);
+        fn->is_assoc         = true;
+        fn->recv_kind        = RECV_NONE;
+        fn->owner_name       = consume_ident(&tok, tok);
+        fn->owner_span       = osp;
+        fn->owner_gen_params = parse_generic_params(arena, &tok, tok);
+        tok                  = expect_punct(tok, ".");
+        fn->name             = consume_ident(&tok, tok);
+    }
+    else
+    {
+        fn->name = consume_ident(&tok, tok);
+    }
 
     tok = expect_punct(tok, "(");
 
     Param  phead = {};
     Param *pcur  = &phead;
+    if (recv_param != nullptr)
+    {
+        pcur = pcur->next = recv_param;
+    }
 
     tok = reject_misplaced_mod_docs(tok);
     if (!equal(tok, ")"))

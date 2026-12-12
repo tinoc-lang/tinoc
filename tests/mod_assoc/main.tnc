@@ -1,0 +1,40 @@
+//! Cross-module test for associated & receiver procs.
+
+import .geo;
+import .geo : Boxed;
+
+proc main(): i32 {
+    // Namespace-qualified associated proc & UFCS
+    mut v = geo.Vec2.new(3.0, 4.0);
+    @assert_eq(v.dot(v), 25.0);
+
+    // Dot-call across module boundary
+    v.scale(2.0);
+    @assert_eq(v.x, 6.0);
+    @assert_eq(v.y, 8.0);
+
+    // UFCS across module boundary
+    geo.Vec2.scale(&mut v, 0.5);
+    @assert_eq(v.x, 3.0);
+    @assert_eq(v.y, 4.0);
+
+    // First-class function pointer across module boundary
+    let dot_fn = geo.Vec2.dot;
+    @assert_eq(dot_fn(v, v), 25.0);
+
+    // Calling pub method that internally calls private method
+    @assert_eq(v.sum_via_secret(), 7.0);
+
+    // Generic associated + receiver proc via namespace AND selective import
+    let b1 = geo.Boxed(i32).make(42);
+    @assert_eq(b1.get(), 42);
+
+    let b2 = Boxed(i64).make(100);
+    @assert_eq(b2.get(), 100);
+
+    let make_fn = geo.Boxed(i32).make;
+    let b3 = make_fn(77);
+    @assert_eq(b3.get(), 77);
+
+    return 0;
+}

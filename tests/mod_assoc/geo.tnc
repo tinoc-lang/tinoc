@@ -1,0 +1,39 @@
+//! Geometry helper module for cross-module associated/receiver proc tests.
+
+pub struct Vec2 {
+    pub x: f32;
+    pub y: f32;
+}
+
+pub proc Vec2.new(x: f32, y: f32): Vec2 {
+    return .{ .x = x, .y = y };
+}
+
+pub proc (v: Vec2) dot(other: Vec2): f32 {
+    return (v.x * other.x) + (v.y * other.y);
+}
+
+pub proc (v: &mut Vec2) scale(f: f32): void {
+    v.&.x *= f;
+    v.&.y *= f;
+}
+
+proc (v: &Vec2) secret(): f32 {
+    return v.&.x + v.&.y;
+}
+
+pub proc (v: &Vec2) sum_via_secret(): f32 {
+    return v.secret();
+}
+
+pub struct Boxed($T) {
+    pub val: $T;
+}
+
+pub proc Boxed($T).make(val: $T): Boxed($T) {
+    return .{ .val = val };
+}
+
+pub proc (b: &Boxed($T)) get(): $T {
+    return b.&.val;
+}

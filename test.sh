@@ -1132,6 +1132,76 @@ run_fmt_expect "unary_minus_no_fuse" 'proc main(): c_int { let x: i32 = 1; let a
 run_fmt_expect "generic_empty_struct_oneline" 'struct Box($T) { v: $T; } proc main(): c_int { let b = Box(i32) {}; return 0; }' 'Box(i32) {}' ''
 run_fmt_expect "multi_inline_block_comments" 'proc main(): c_int { let x: i32 = /* a */ /* b */ 1; return x; }' '/* a */ /* b */' ''
 
+# 5. Associated Procs & Receiver Procs (Phases 1-3: Parser, Sema, Codegen)
+run_pass_test "tests/test_associated_receiver_procs.tnc" 0
+run_c11_pedantic_test "tests/test_associated_receiver_procs.tnc"
+run_build_test "tests/test_associated_receiver_procs.tnc" 0
+run_build_test "tests/test_associated_receiver_procs.tnc" 0 --release
+run_cli_expect "jit:associated_receiver_procs" 0 "" run -q tests/test_associated_receiver_procs.tnc
+run_cli_expect "check:associated_receiver_procs" 0 "ok" check tests/test_associated_receiver_procs.tnc
+run_cli_expect "test:associated_receiver_procs" 0 "2/2 passed" test tests/test_associated_receiver_procs.tnc
+
+run_pass_test "tests/mod_assoc/main.tnc" 0
+run_c11_pedantic_test "tests/mod_assoc/main.tnc"
+run_build_test "tests/mod_assoc/main.tnc" 0
+run_build_test "tests/mod_assoc/main.tnc" 0 --release
+run_cli_expect "jit:mod_assoc" 0 "" run -q tests/mod_assoc/main.tnc
+run_cli_expect "check:mod_assoc" 0 "ok" check tests/mod_assoc/main.tnc
+
+# Negative tests for Associated & Receiver Procs
+run_fail_test "assoc_extern_recv" 'struct V { x: i32; } extern proc (v: V) foo(): void; proc main(): i32 { return 0; }'
+run_fail_test "assoc_extern_assoc" 'struct V { x: i32; } extern proc V.foo(): void; proc main(): i32 { return 0; }'
+run_fail_test "assoc_test_tag" 'struct V { x: i32; } #test proc V.t(): void {} proc main(): i32 { return 0; }'
+run_fail_test "assoc_double_ptr_recv" 'struct V { x: i32; } proc (p: **V) foo(): void {} proc main(): i32 { return 0; }'
+run_fail_test "assoc_primitive_recv" 'proc (x: i32) foo(): i32 { return x; } proc main(): i32 { return 0; }'
+run_fail_test "assoc_alias_owner" 'struct V { x: i32; } type A = V; proc A.foo(): void {} proc main(): i32 { return 0; }'
+run_fail_test "assoc_dup_method" 'struct V { x: i32; } proc V.foo(): void {} proc (v: V) foo(): void {} proc main(): i32 { return 0; }'
+run_fail_test "assoc_call_assoc_via_dot" 'struct V { x: i32; } proc V.new(x: i32): V { return .{ .x = x }; } proc main(): i32 { let v = V.new(1); let _w = v.new(2); return 0; }'
+run_fail_test "assoc_let_mut_recv" 'struct V { x: i32; } proc (v: &mut V) inc(): void { v.&.x += 1; } proc main(): i32 { let v = V { .x = 1 }; v.inc(); return 0; }'
+run_fail_test "assoc_rvalue_mut_recv" 'struct V { x: i32; } proc V.new(x: i32): V { return .{ .x = x }; } proc (v: &mut V) inc(): void { v.&.x += 1; } proc main(): i32 { V.new(1).inc(); return 0; }'
+run_fail_test "assoc_shared_ref_mut_recv" 'struct V { x: i32; } proc (v: &mut V) inc(): void { v.&.x += 1; } proc main(): i32 { mut v = V { .x = 1 }; let r: &V = &v; r.inc(); return 0; }'
+run_fail_test "assoc_val_to_ptr_recv" 'struct V { x: i32; } proc (p: *V) rx(): i32 { return p.*.x; } proc main(): i32 { let v = V { .x = 1 }; return v.rx(); }'
+run_fail_test "assoc_val_to_mut_ptr_recv" 'struct V { x: i32; } proc (p: *mut V) wx(x: i32): void { p.*.x = x; } proc main(): i32 { mut v = V { .x = 1 }; v.wx(2); return 0; }'
+run_fail_test "assoc_const_ptr_mut_ptr_recv" 'struct V { x: i32; } proc (p: *mut V) wx(x: i32): void { p.*.x = x; } proc main(): i32 { mut v = V { .x = 1 }; let p: *V = &raw v; p.wx(2); return 0; }'
+run_fail_test "assoc_ptr_to_ref_recv" 'struct V { x: i32; } proc (v: &V) rx(): i32 { return v.&.x; } proc main(): i32 { let v = V { .x = 1 }; let p: *V = &raw v; return p.rx(); }'
+run_fail_test "assoc_ref_to_val_recv" 'struct V { x: i32; } proc (v: V) rx(): i32 { return v.x; } proc main(): i32 { let v = V { .x = 1 }; let r: &V = &v; return r.rx(); }'
+run_fail_test "assoc_where_fail" 'struct S($T, $N: usize) { data: [$N]$T; } proc S($T, $N: usize).init(): S($T, $N) where $N > 0 { return .{}; } proc main(): i32 { let _s = S(i32, 0).init(); return 0; }'
+run_fail_test "assoc_ummm_escape_peek" 'struct S($T, $N: usize) { data: [$N]$T; } proc S($T, $N: usize).init(): S($T, $N) { return .{}; } proc (s: &S($T, $N)) peek(): &$T { return &s.&.data[0]; } proc bad(): &i32 { mut s = S(i32, 4).init(); return s.peek(); } proc main(): i32 { let _r = bad(); return 0; }'
+run_fail_test "assoc_generic_fn_ptr_unbound" 'struct O($T) { v: $T; } proc O($T).some(v: $T): O($T) { return .{ .v = v }; } proc main(): i32 { let _f = O.some; return 0; }'
+
+# Cross-module coherence & private method negative tests
+mkdir -p "$TMP_DIR/mod_assoc_neg"
+cp tests/mod_assoc/geo.tnc "$TMP_DIR/mod_assoc_neg/geo.tnc"
+
+cat > "$TMP_DIR/mod_assoc_neg/coherence.tnc" << 'TNC_EOF'
+import .geo : Vec2;
+proc (v: &Vec2) extra(): f32 { return v.&.x; }
+proc main(): i32 { return 0; }
+TNC_EOF
+if "$TINOC" check "$TMP_DIR/mod_assoc_neg/coherence.tnc" > /dev/null 2>&1; then
+    printf "  %s✗%s %-34s %s(unexpectedly passed)%s\n" "$C_RED" "$C_RESET" "neg:assoc_cross_mod_coherence" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:assoc_cross_mod_coherence" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+cat > "$TMP_DIR/mod_assoc_neg/priv_meth.tnc" << 'TNC_EOF'
+import .geo;
+proc main(): i32 {
+    let v = geo.Vec2.new(1.0, 2.0);
+    let _s = v.secret();
+    return 0;
+}
+TNC_EOF
+if "$TINOC" check "$TMP_DIR/mod_assoc_neg/priv_meth.tnc" > /dev/null 2>&1; then
+    printf "  %s✗%s %-34s %s(unexpectedly passed)%s\n" "$C_RED" "$C_RESET" "neg:assoc_private_method" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:assoc_private_method" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
 total=$((passed + failed))
 printf "%s\n" "$RULE"
 if [ "$failed" -eq 0 ]; then
