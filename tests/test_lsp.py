@@ -5017,7 +5017,7 @@ def test_real_std_module_doc_hover(bin_path: str):
             "\n"
             "proc main(): c_int {\n"
             "    let _sz = mem.kb(1);\n"
-            "    let _ext = fs.path_ext(\"a.txt\");\n"
+            "    let _ok = fs.exists(\"a.txt\");\n"
             "    return 0;\n"
             "}\n"
         )
@@ -5059,7 +5059,7 @@ def test_real_std_module_doc_hover(bin_path: str):
                 },
             )
             mem_md = hov_mem["result"]["contents"]["value"]
-            assert "Low-level memory helpers" in mem_md, f"missing std.mem //! doc: {mem_md!r}"
+            assert "Memory utilities and bump-pointer arena allocator" in mem_md, f"missing std.mem //! doc: {mem_md!r}"
             assert "Arena" in mem_md, f"missing Arena doc in std.mem hover: {mem_md!r}"
 
             # Hover on `fs` in `let _ext = fs.path_ext("a.txt");` (line 5, col 15)
@@ -5067,12 +5067,12 @@ def test_real_std_module_doc_hover(bin_path: str):
                 "textDocument/hover",
                 {
                     "textDocument": {"uri": main_uri},
-                    "position": {"line": 5, "character": 15},
+                    "position": {"line": 5, "character": 14},
                 },
             )
             fs_md = hov_fs["result"]["contents"]["value"]
-            assert "File reading and writing" in fs_md, f"missing std.fs //! doc: {fs_md!r}"
-            assert "POSIX path helpers" in fs_md, f"missing path helpers doc in std.fs hover: {fs_md!r}"
+            assert "Filesystem operations" in fs_md, f"missing std.fs //! doc: {fs_md!r}"
+            assert "read_to_string" in fs_md, f"missing read_to_string doc in std.fs hover: {fs_md!r}"
         finally:
             c.close()
 

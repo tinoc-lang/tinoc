@@ -1,4 +1,4 @@
-import std;
+import std.io;
 
 proc identity(val: $T): $T {
     return val;
@@ -9,11 +9,11 @@ proc main(): c_int {
     let arr = [1, 2, 3];
     //arr.len = 3;
     for 1..=100 -> i {
-        std.io.print_i64(@cast(i64, i));
+        io.print(@cast(i64, i));
     }
-    std.io.println("");
+    io.println("");
     let result = identity("str");
-    std.io.println(result);
+    io.println(result);
     return 0;
 }
 
@@ -33,17 +33,16 @@ enum Direction {
 proc run_test1(): void {
     TypeInfo(143);
     TypeInfo("Hero");
-    TypeInfo(Person(str, i32) {}
-    );
+    TypeInfo(Person(str, i32) {});
     TypeInfo(Direction.East);
 }
 
 proc TypeInfo(t: $T): void {
     when @is_int($T) {
-        std.io.println("This is int");
+        io.println("This is int");
     } else when $T == str {
-        std.io.println("This is str");
+        io.println("This is str");
     } else when @is_struct($T) {
-        std.io.println("This is struct");
+        io.println("This is struct");
     }
 }

@@ -1,119 +1,193 @@
-//! Math constants, C `<math.h>` wrappers, bit helpers, and checked integer math.
+//! Math helpers, numeric limits, bit operations, and checked integer math (`std.math`).
 //!
-//! Use this module for floating-point functions, power-of-two and bit counts,
-//! and 64-bit integer math that returns `MathErr` instead of overflowing.
-//!
-//! Nothing in `std.math` allocates memory.
+//! This module wraps `<math.h>` for floating-point functions, adds generic
+//! `min`, `max`, `clamp`, and `abs`, and provides bit helpers plus overflow-checked
+//! integer arithmetic.
 //!
 //! Example:
 //!     import std.math;
 //!
-//!     let root: f64 = math.sqrt(16.0);
-//!     let sum: i64 = math.add_checked_i64(10, 20) catch 0;
-//!     let p2: u64 = math.next_pow2(100); // 128
+//!     let root = math.sqrt(25.0);
+//!     let clamped = math.clamp(150, 0, 100);
 
-#link "m"
 extern <math.h> {
+    #link "m"
     #cname "sqrt"
     proc c_sqrt(x: f64): f64;
-
+    #link "m"
     #cname "pow"
-    proc c_pow(base: f64, exp: f64): f64;
-
+    proc c_pow(base: f64, exponent: f64): f64;
+    #link "m"
     #cname "sin"
     proc c_sin(x: f64): f64;
-
+    #link "m"
     #cname "cos"
     proc c_cos(x: f64): f64;
-
+    #link "m"
     #cname "tan"
     proc c_tan(x: f64): f64;
-
+    #link "m"
+    #cname "asin"
+    proc c_asin(x: f64): f64;
+    #link "m"
+    #cname "acos"
+    proc c_acos(x: f64): f64;
+    #link "m"
+    #cname "atan"
+    proc c_atan(x: f64): f64;
+    #link "m"
     #cname "atan2"
     proc c_atan2(y: f64, x: f64): f64;
-
+    #link "m"
     #cname "floor"
     proc c_floor(x: f64): f64;
-
+    #link "m"
     #cname "ceil"
     proc c_ceil(x: f64): f64;
-
+    #link "m"
     #cname "round"
     proc c_round(x: f64): f64;
-
+    #link "m"
+    #cname "trunc"
+    proc c_trunc(x: f64): f64;
+    #link "m"
     #cname "fabs"
     proc c_fabs(x: f64): f64;
-
+    #link "m"
     #cname "fmod"
     proc c_fmod(x: f64, y: f64): f64;
-
+    #link "m"
     #cname "log"
     proc c_log(x: f64): f64;
-
+    #link "m"
+    #cname "log2"
+    proc c_log2(x: f64): f64;
+    #link "m"
+    #cname "log10"
+    proc c_log10(x: f64): f64;
+    #link "m"
     #cname "exp"
     proc c_exp(x: f64): f64;
 }
 
-//// Mathematical constants.
-
-/// Ratio of a circle's circumference to its diameter (`pi`).
+/// Pi constant (3.14159...).
 pub const PI: f64 = 3.14159265358979323846;
-/// Full circle constant (`2 * PI`).
+/// Tau constant (2 * Pi).
 pub const TAU: f64 = 6.28318530717958647692;
-/// Euler's number (`e`).
+/// Euler's number (2.71828...).
 pub const E: f64 = 2.71828182845904523536;
 /// Square root of 2.
 pub const SQRT2: f64 = 1.41421356237309504880;
 
-//// Integer limits.
-
-/// Largest signed 32-bit integer (`2^31 - 1`).
-pub const I32_MAX: i32 = 2147483647;
-/// Smallest signed 32-bit integer (`-2^31`).
+/// Numeric limits for signed and unsigned integer types.
+pub const I8_MIN: i8 = -128;
+pub const I8_MAX: i8 = 127;
+pub const I16_MIN: i16 = -32768;
+pub const I16_MAX: i16 = 32767;
 pub const I32_MIN: i32 = -2147483647 - 1;
-/// Largest signed 64-bit integer (`2^63 - 1`).
-pub const I64_MAX: i64 = 9223372036854775807;
-/// Smallest signed 64-bit integer (`-2^63`).
+pub const I32_MAX: i32 = 2147483647;
 pub const I64_MIN: i64 = -9223372036854775807 - 1;
-/// Largest unsigned 64-bit integer (`2^64 - 1`).
+pub const I64_MAX: i64 = 9223372036854775807;
+pub const U8_MAX: u8 = 255;
+pub const U16_MAX: u16 = 65535;
+pub const U32_MAX: u32 = 4294967295;
 pub const U64_MAX: u64 = 18446744073709551615;
 
-/// Errors returned by checked integer math functions.
+/// Generic concept for numeric types (integers or floats).
+pub const Numeric($T): bool = @is_int($T) or @is_float($T);
+
+/// Error values returned by checked math procedures.
 pub enum MathErr : error {
-    /// The result does not fit in the target integer type.
     Overflow,
-    /// Tried to divide by zero.
-    DivByZero,
+    Underflow,
+    DivisionByZero,
 }
 
-//// Floating-point math.
+/// Returns the smaller of `a` and `b`.
+pub proc min(a: $T, b: $T): $T where Numeric($T) {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+/// Returns the larger of `a` and `b`.
+pub proc max(a: $T, b: $T): $T where Numeric($T) {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+/// Clamps `v` into the inclusive range `[lo, hi]`.
+pub proc clamp(v: $T, lo: $T, hi: $T): $T where Numeric($T) {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+/// Returns the absolute value of `v`.
+pub proc abs(v: $T): $T where Numeric($T) {
+    when @is_unsigned($T) {
+        return v;
+    } else when @is_float($T) {
+        if v < @cast($T, 0.0) {
+            return -v;
+        }
+        return v;
+    } else {
+        if v < @cast($T, 0) {
+            return -v;
+        }
+        return v;
+    }
+}
 
 /// Returns the square root of `x`.
 pub proc sqrt(x: f64): f64 {
     return c_sqrt(x);
 }
 
-/// Raises `base` to the power of `exponent`.
+/// Returns `base` raised to `exponent`.
 pub proc pow(base: f64, exponent: f64): f64 {
     return c_pow(base, exponent);
 }
 
-/// Returns the sine of `x` (in radians).
+/// Returns the sine of `x` (radians).
 pub proc sin(x: f64): f64 {
     return c_sin(x);
 }
 
-/// Returns the cosine of `x` (in radians).
+/// Returns the cosine of `x` (radians).
 pub proc cos(x: f64): f64 {
     return c_cos(x);
 }
 
-/// Returns the tangent of `x` (in radians).
+/// Returns the tangent of `x` (radians).
 pub proc tan(x: f64): f64 {
     return c_tan(x);
 }
 
-/// Returns the angle in radians between the positive x-axis and `(x, y)`.
+/// Returns the arc-sine of `x` (radians).
+pub proc asin(x: f64): f64 {
+    return c_asin(x);
+}
+
+/// Returns the arc-cosine of `x` (radians).
+pub proc acos(x: f64): f64 {
+    return c_acos(x);
+}
+
+/// Returns the arc-tangent of `x` (radians).
+pub proc atan(x: f64): f64 {
+    return c_atan(x);
+}
+
+/// Returns the two-argument arc-tangent `atan2(y, x)` (radians).
 pub proc atan2(y: f64, x: f64): f64 {
     return c_atan2(y, x);
 }
@@ -128,12 +202,17 @@ pub proc ceil(x: f64): f64 {
     return c_ceil(x);
 }
 
-/// Rounds `x` to the nearest whole number (halfway cases away from zero).
+/// Rounds `x` to the nearest whole number.
 pub proc round(x: f64): f64 {
     return c_round(x);
 }
 
-/// Returns the absolute value of `x`.
+/// Drops the fractional part of `x` (rounds toward zero).
+pub proc trunc(x: f64): f64 {
+    return c_trunc(x);
+}
+
+/// Returns the absolute value of a float.
 pub proc fabs(x: f64): f64 {
     return c_fabs(x);
 }
@@ -148,44 +227,75 @@ pub proc log(x: f64): f64 {
     return c_log(x);
 }
 
-/// Returns `e` raised to the power of `x`.
+/// Returns the base-2 logarithm of `x`.
+pub proc log2(x: f64): f64 {
+    return c_log2(x);
+}
+
+/// Returns the base-10 logarithm of `x`.
+pub proc log10(x: f64): f64 {
+    return c_log10(x);
+}
+
+/// Returns `e` raised to `x`.
 pub proc exp(x: f64): f64 {
     return c_exp(x);
 }
 
-/// Linearly blends between `a` and `b` using factor `t` (`a + (b - a) * t`).
+/// Linearly interpolates between `a` and `b` using factor `t`.
 pub proc lerp(a: f64, b: f64, t: f64): f64 {
     return a + (b - a) * t;
 }
 
-/// Returns `true` if `a` and `b` are equal or within `eps` of each other.
-///
-/// Exact equality is checked first, so `approx_eq(Inf, Inf, 0.0)` returns
-/// `true` and any `NaN` input returns `false`.
+/// Returns `true` when `|a - b| <= eps`.
 pub proc approx_eq(a: f64, b: f64, eps: f64): bool {
     if a == b {
         return true;
     }
-    return c_fabs(a - b) <= eps;
+    return fabs(a - b) <= eps;
 }
 
-//// Integer and bit utilities.
+/// Converts degrees to radians.
+pub proc deg_to_rad(deg: f64): f64 {
+    return deg * (PI / 180.0);
+}
+
+/// Converts radians to degrees.
+pub proc rad_to_deg(rad: f64): f64 {
+    return rad * (180.0 / PI);
+}
+
+/// Returns `true` if `x` is NaN.
+pub proc is_nan(x: f64): bool {
+    return x != x;
+}
+
+/// Returns `true` if `x` is positive or negative infinity.
+pub proc is_inf(x: f64): bool {
+    if is_nan(x) {
+        return false;
+    }
+    return fabs(x) > 1.7976931348623157e308;
+}
+
+/// Returns `true` if `x` is neither NaN nor infinite.
+pub proc is_finite(x: f64): bool {
+    return !is_nan(x) and !is_inf(x);
+}
 
 /// Returns the greatest common divisor of `a` and `b`.
 pub proc gcd(a: u64, b: u64): u64 {
     mut x: u64 = a;
     mut y: u64 = b;
     while y != 0 {
-        let r: u64 = x % y;
+        let t: u64 = x % y;
         x = y;
-        y = r;
+        y = t;
     }
     return x;
 }
 
-/// Returns the least common multiple of `a` and `b`.
-///
-/// Returns `0` if either input is `0` or if the result would overflow `u64`.
+/// Returns the least common multiple of `a` and `b` (0 if either is 0).
 pub proc lcm(a: u64, b: u64): u64 {
     if a == 0 or b == 0 {
         return 0;
@@ -197,99 +307,109 @@ pub proc lcm(a: u64, b: u64): u64 {
     return q * b;
 }
 
-/// Returns `true` if `x` is a non-zero power of two (1, 2, 4, 8, ...).
+/// Returns `true` when `x` is a non-zero power of two.
 pub proc is_pow2(x: u64): bool {
     return x != 0 and (x & (x - 1)) == 0;
 }
 
-/// Returns the smallest power of two that is `>= x`.
-///
-/// Returns `1` for `0` and `1`, and returns `0` if the result does not fit in `u64`.
+/// Returns the smallest power of two >= `x` (returns `1` for `0`, `0` on overflow).
 pub proc next_pow2(x: u64): u64 {
     if x <= 1 {
         return 1;
     }
-    if x > 0x8000000000000000 {
+    if x > (@cast(u64, 1) << 63) {
         return 0;
     }
     mut v: u64 = x - 1;
-    v = v | (v >> 1);
-    v = v | (v >> 2);
-    v = v | (v >> 4);
-    v = v | (v >> 8);
-    v = v | (v >> 16);
-    v = v | (v >> 32);
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    v |= v >> 32;
     return v + 1;
 }
 
-/// Counts how many bits in `x` are set to `1`.
+/// Counts how many 1-bits are set in `x`.
 pub proc popcount_u64(x: u64): u32 {
     mut v: u64 = x;
     mut count: u32 = 0;
     while v != 0 {
-        v = v & (v - 1);
+        v &= v - 1;
         count += 1;
     }
     return count;
 }
 
-/// Counts the leading `0` bits in `x`, starting from the highest bit.
-///
-/// Returns `64` when `x == 0`.
+/// Counts leading zero bits in `x` (returns 64 for `0`).
 pub proc clz_u64(x: u64): u32 {
     if x == 0 {
         return 64;
     }
-    mut v: u64 = x;
-    mut n: u32 = 0;
-    while (v & 0x8000000000000000) == 0 {
-        v = v << 1;
-        n += 1;
+    mut count: u32 = 0;
+    mut mask: u64 = @cast(u64, 1) << 63;
+    while (x & mask) == 0 {
+        count += 1;
+        mask >>= 1;
     }
-    return n;
+    return count;
 }
 
-/// Counts the trailing `0` bits in `x`, starting from the lowest bit.
-///
-/// Returns `64` when `x == 0`.
+/// Counts trailing zero bits in `x` (returns 64 for `0`).
 pub proc ctz_u64(x: u64): u32 {
     if x == 0 {
         return 64;
     }
+    mut count: u32 = 0;
     mut v: u64 = x;
-    mut n: u32 = 0;
     while (v & 1) == 0 {
-        v = v >> 1;
-        n += 1;
+        count += 1;
+        v >>= 1;
     }
-    return n;
+    return count;
 }
 
-//// Checked 64-bit arithmetic.
+/// Rotates `x` left by `shift` bits (modulo 64).
+pub proc rotl_u64(x: u64, shift: u32): u64 {
+    let s: u32 = shift & 63;
+    if s == 0 {
+        return x;
+    }
+    return (x << s) | (x >> (64 - s));
+}
 
-/// Adds two `i64` values and returns `MathErr.Overflow` if the sum is out of range.
+/// Rotates `x` right by `shift` bits (modulo 64).
+pub proc rotr_u64(x: u64, shift: u32): u64 {
+    let s: u32 = shift & 63;
+    if s == 0 {
+        return x;
+    }
+    return (x >> s) | (x << (64 - s));
+}
+
+/// Checked signed 64-bit addition.
 pub proc add_checked_i64(a: i64, b: i64): MathErr!i64 {
     if b > 0 and a > I64_MAX - b {
-        return .Overflow;
+        return MathErr.Overflow;
     }
     if b < 0 and a < I64_MIN - b {
-        return .Overflow;
+        return MathErr.Underflow;
     }
     return a + b;
 }
 
-/// Subtracts `b` from `a` and returns `MathErr.Overflow` if the result is out of range.
+/// Checked signed 64-bit subtraction.
 pub proc sub_checked_i64(a: i64, b: i64): MathErr!i64 {
     if b < 0 and a > I64_MAX + b {
-        return .Overflow;
+        return MathErr.Overflow;
     }
     if b > 0 and a < I64_MIN + b {
-        return .Overflow;
+        return MathErr.Underflow;
     }
     return a - b;
 }
 
-/// Multiplies two `i64` values and returns `MathErr.Overflow` if the product is out of range.
+/// Checked signed 64-bit multiplication.
 pub proc mul_checked_i64(a: i64, b: i64): MathErr!i64 {
     if a == 0 or b == 0 {
         return 0;
@@ -297,63 +417,409 @@ pub proc mul_checked_i64(a: i64, b: i64): MathErr!i64 {
     if a > 0 {
         if b > 0 {
             if a > I64_MAX / b {
-                return .Overflow;
+                return MathErr.Overflow;
             }
         } else {
             if b < I64_MIN / a {
-                return .Overflow;
+                return MathErr.Underflow;
             }
         }
     } else {
         if b > 0 {
             if a < I64_MIN / b {
-                return .Overflow;
+                return MathErr.Underflow;
             }
         } else {
-            if b < I64_MAX / a {
-                return .Overflow;
+            if a < I64_MAX / b {
+                return MathErr.Overflow;
             }
         }
     }
     return a * b;
 }
 
-/// Divides `a` by `b`.
-///
-/// Returns `MathErr.DivByZero` when `b == 0`, and `MathErr.Overflow` for `I64_MIN / -1`.
+/// Checked signed 64-bit division.
 pub proc div_checked_i64(a: i64, b: i64): MathErr!i64 {
     if b == 0 {
-        return .DivByZero;
+        return MathErr.DivisionByZero;
     }
     if a == I64_MIN and b == -1 {
-        return .Overflow;
+        return MathErr.Overflow;
     }
     return a / b;
 }
 
-/// Adds two `u64` values and returns `MathErr.Overflow` if the sum exceeds `U64_MAX`.
+/// Checked unsigned 64-bit addition.
 pub proc add_checked_u64(a: u64, b: u64): MathErr!u64 {
     if a > U64_MAX - b {
-        return .Overflow;
+        return MathErr.Overflow;
     }
     return a + b;
 }
 
-/// Subtracts `b` from `a` and returns `MathErr.Overflow` if `a < b`.
+/// Checked unsigned 64-bit subtraction.
 pub proc sub_checked_u64(a: u64, b: u64): MathErr!u64 {
     if a < b {
-        return .Overflow;
+        return MathErr.Underflow;
     }
     return a - b;
 }
 
-/// Multiplies two `u64` values and returns `MathErr.Overflow` if the product exceeds `U64_MAX`.
+/// Checked unsigned 64-bit multiplication.
 pub proc mul_checked_u64(a: u64, b: u64): MathErr!u64 {
     if a == 0 or b == 0 {
         return 0;
     }
     if a > U64_MAX / b {
-        return .Overflow;
+        return MathErr.Overflow;
     }
     return a * b;
+}
+
+/// Checked unsigned 64-bit division.
+pub proc div_checked_u64(a: u64, b: u64): MathErr!u64 {
+    if b == 0 {
+        return MathErr.DivisionByZero;
+    }
+    return a / b;
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (36 tests)
+// -----------------------------------------------------------------------------
+
+#test "math: constants"
+proc test_math_01(): void {
+    @assert(approx_eq(TAU, PI * 2.0, 1e-12));
+    @assert(approx_eq(SQRT2 * SQRT2, 2.0, 1e-12));
+    @assert(E > 2.71 and E < 2.72);
+}
+
+#test "math: generic min i32 and f64"
+proc test_math_02(): void {
+    @assert_eq(min(3, 9), 3);
+    @assert_eq(min(-5, -2), -5);
+    @assert_eq(min(1.5, 0.5), 0.5);
+}
+
+#test "math: generic max i32 and u64"
+proc test_math_03(): void {
+    @assert_eq(max(3, 9), 9);
+    @assert_eq(max(-5, -2), -2);
+    @assert_eq(max(@cast(u64, 10), @cast(u64, 20)), 20);
+}
+
+#test "math: generic clamp"
+proc test_math_04(): void {
+    @assert_eq(clamp(5, 0, 10), 5);
+    @assert_eq(clamp(-3, 0, 10), 0);
+    @assert_eq(clamp(25, 0, 10), 10);
+    @assert_eq(clamp(1.5, 0.0, 1.0), 1.0);
+}
+
+#test "math: generic abs signed unsigned float"
+proc test_math_05(): void {
+    @assert_eq(abs(-42), 42);
+    @assert_eq(abs(42), 42);
+    @assert_eq(abs(@cast(u32, 7)), 7);
+    @assert_eq(abs(-2.5), 2.5);
+}
+
+#test "math: sqrt"
+proc test_math_06(): void {
+    @assert(approx_eq(sqrt(0.0), 0.0, 1e-12));
+    @assert(approx_eq(sqrt(25.0), 5.0, 1e-12));
+    @assert(approx_eq(sqrt(2.0), SQRT2, 1e-12));
+}
+
+#test "math: pow"
+proc test_math_07(): void {
+    @assert(approx_eq(pow(2.0, 10.0), 1024.0, 1e-9));
+    @assert(approx_eq(pow(9.0, 0.5), 3.0, 1e-12));
+}
+
+#test "math: sin cos tan"
+proc test_math_08(): void {
+    @assert(approx_eq(sin(0.0), 0.0, 1e-12));
+    @assert(approx_eq(cos(0.0), 1.0, 1e-12));
+    @assert(approx_eq(sin(PI / 2.0), 1.0, 1e-12));
+    @assert(approx_eq(tan(0.0), 0.0, 1e-12));
+}
+
+#test "math: asin acos atan atan2"
+proc test_math_09(): void {
+    @assert(approx_eq(asin(1.0), PI / 2.0, 1e-12));
+    @assert(approx_eq(acos(1.0), 0.0, 1e-12));
+    @assert(approx_eq(atan(1.0), PI / 4.0, 1e-12));
+    @assert(approx_eq(atan2(1.0, 1.0), PI / 4.0, 1e-12));
+}
+
+#test "math: floor ceil round trunc"
+proc test_math_10(): void {
+    @assert_eq(floor(2.9), 2.0);
+    @assert_eq(floor(-2.1), -3.0);
+    @assert_eq(ceil(2.1), 3.0);
+    @assert_eq(round(2.6), 3.0);
+    @assert_eq(trunc(-2.9), -2.0);
+}
+
+#test "math: fabs and fmod"
+proc test_math_11(): void {
+    @assert_eq(fabs(-9.25), 9.25);
+    @assert(approx_eq(fmod(7.5, 2.0), 1.5, 1e-12));
+}
+
+#test "math: log log2 log10 exp"
+proc test_math_12(): void {
+    @assert(approx_eq(log(E), 1.0, 1e-12));
+    @assert(approx_eq(log2(1024.0), 10.0, 1e-12));
+    @assert(approx_eq(log10(1000.0), 3.0, 1e-12));
+    @assert(approx_eq(exp(1.0), E, 1e-12));
+}
+
+#test "math: lerp"
+proc test_math_13(): void {
+    @assert(approx_eq(lerp(10.0, 20.0, 0.0), 10.0, 1e-12));
+    @assert(approx_eq(lerp(10.0, 20.0, 0.5), 15.0, 1e-12));
+    @assert(approx_eq(lerp(10.0, 20.0, 1.0), 20.0, 1e-12));
+}
+
+#test "math: deg_to_rad and rad_to_deg"
+proc test_math_14(): void {
+    @assert(approx_eq(deg_to_rad(180.0), PI, 1e-12));
+    @assert(approx_eq(rad_to_deg(PI), 180.0, 1e-12));
+}
+
+#test "math: is_nan is_inf is_finite"
+proc test_math_15(): void {
+    let nan_v: f64 = sqrt(-1.0);
+    let zero_v: f64 = 0.0;
+    let inf_v: f64 = 1.0 / zero_v;
+    @assert(is_nan(nan_v));
+    @assert(!is_finite(nan_v));
+    @assert(is_inf(inf_v));
+    @assert(!is_finite(inf_v));
+    @assert(is_finite(42.0));
+}
+
+#test "math: gcd"
+proc test_math_16(): void {
+    @assert_eq(gcd(48, 18), 6);
+    @assert_eq(gcd(17, 13), 1);
+    @assert_eq(gcd(0, 9), 9);
+    @assert_eq(gcd(0, 0), 0);
+}
+
+#test "math: lcm"
+proc test_math_17(): void {
+    @assert_eq(lcm(12, 18), 36);
+    @assert_eq(lcm(0, 5), 0);
+    @assert_eq(lcm(7, 1), 7);
+}
+
+#test "math: is_pow2"
+proc test_math_18(): void {
+    @assert(is_pow2(1));
+    @assert(is_pow2(2));
+    @assert(is_pow2(1024));
+    @assert(!is_pow2(0));
+    @assert(!is_pow2(3));
+    @assert(!is_pow2(100));
+}
+
+#test "math: next_pow2"
+proc test_math_19(): void {
+    @assert_eq(next_pow2(0), 1);
+    @assert_eq(next_pow2(1), 1);
+    @assert_eq(next_pow2(2), 2);
+    @assert_eq(next_pow2(3), 4);
+    @assert_eq(next_pow2(17), 32);
+    @assert_eq(next_pow2(64), 64);
+}
+
+#test "math: next_pow2 overflow returns 0"
+proc test_math_20(): void {
+    let big: u64 = (@cast(u64, 1) << 63) + 1;
+    @assert_eq(next_pow2(big), 0);
+}
+
+#test "math: popcount_u64"
+proc test_math_21(): void {
+    @assert_eq(popcount_u64(0), 0);
+    @assert_eq(popcount_u64(1), 1);
+    @assert_eq(popcount_u64(0xFF), 8);
+    @assert_eq(popcount_u64(U64_MAX), 64);
+}
+
+#test "math: clz_u64"
+proc test_math_22(): void {
+    @assert_eq(clz_u64(0), 64);
+    @assert_eq(clz_u64(1), 63);
+    @assert_eq(clz_u64(@cast(u64, 1) << 63), 0);
+    @assert_eq(clz_u64(0xFF), 56);
+}
+
+#test "math: ctz_u64"
+proc test_math_23(): void {
+    @assert_eq(ctz_u64(0), 64);
+    @assert_eq(ctz_u64(1), 0);
+    @assert_eq(ctz_u64(8), 3);
+    @assert_eq(ctz_u64(@cast(u64, 1) << 63), 63);
+}
+
+#test "math: rotl_u64 and rotr_u64"
+proc test_math_24(): void {
+    let v: u64 = 0x123456789ABCDEF0;
+    @assert_eq(rotl_u64(v, 0), v);
+    @assert_eq(rotr_u64(v, 0), v);
+    @assert_eq(rotr_u64(rotl_u64(v, 13), 13), v);
+    @assert_eq(rotl_u64(1, 4), 16);
+}
+
+#test "math: add_checked_i64 ok"
+proc test_math_25(): void {
+    let r = add_checked_i64(10, 20) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 30);
+}
+
+#test "math: add_checked_i64 overflow"
+proc test_math_26(): void {
+    mut err_ok: bool = false;
+    add_checked_i64(I64_MAX, 1) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: add_checked_i64 underflow"
+proc test_math_27(): void {
+    mut err_ok: bool = false;
+    add_checked_i64(I64_MIN, -1) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: sub_checked_i64 ok and underflow"
+proc test_math_28(): void {
+    let r = sub_checked_i64(50, 20) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 30);
+    mut err_ok: bool = false;
+    sub_checked_i64(I64_MIN, 1) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: mul_checked_i64 ok and overflow"
+proc test_math_29(): void {
+    let r = mul_checked_i64(-7, 6) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, -42);
+    mut err_ok: bool = false;
+    mul_checked_i64(I64_MAX, 2) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: div_checked_i64 ok"
+proc test_math_30(): void {
+    let r = div_checked_i64(42, 6) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 7);
+}
+
+#test "math: div_checked_i64 zero and min/-1"
+proc test_math_31(): void {
+    mut e1: bool = false;
+    div_checked_i64(10, 0) catch {
+        e1 = true;
+        return;
+    };
+    @assert(e1);
+}
+
+#test "math: div_checked_i64 I64_MIN / -1 overflows"
+proc test_math_32(): void {
+    mut e2: bool = false;
+    div_checked_i64(I64_MIN, -1) catch {
+        e2 = true;
+        return;
+    };
+    @assert(e2);
+}
+
+#test "math: add_checked_u64 ok and overflow"
+proc test_math_33(): void {
+    let r = add_checked_u64(100, 200) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 300);
+    mut err_ok: bool = false;
+    add_checked_u64(U64_MAX, 1) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: sub_checked_u64 ok and underflow"
+proc test_math_34(): void {
+    let r = sub_checked_u64(50, 20) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 30);
+    mut err_ok: bool = false;
+    sub_checked_u64(5, 10) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: mul_checked_u64 ok and overflow"
+proc test_math_35(): void {
+    let r = mul_checked_u64(12, 12) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 144);
+    mut err_ok: bool = false;
+    mul_checked_u64(U64_MAX, 2) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
+}
+
+#test "math: div_checked_u64 ok and div by zero"
+proc test_math_36(): void {
+    let r = div_checked_u64(99, 9) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r, 11);
+    mut err_ok: bool = false;
+    div_checked_u64(99, 0) catch {
+        err_ok = true;
+        return;
+    };
+    @assert(err_ok);
 }

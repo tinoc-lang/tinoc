@@ -1,124 +1,92 @@
-// ============================================================================
-// std.fs - Guide and Runnable Example
-// ============================================================================
-// Run with:
-//   ./out/tinoc run -std=std examples/std_fs.tnc
-//
-// What is std.fs?
-//   std.fs lets you check files, read and write data, create folders, and
-//   split file paths.
-//
-// How memory works here:
-//   - Reading a file (`read_file` and `read_bytes`) puts the file data into
-//     your Arena. Because of this, you do not have to free each file string
-//     one by one.
-//   - Path helpers (`path_dir`, `path_base`, `path_stem`, `path_ext`) only
-//     slice the string you pass in, so they do not allocate any memory.
-//
-// Note on paths:
-//   We use `.tinoc/fs_example_tmp` here instead of `/tmp` because Termux on
-//   Android does not have a `/tmp` folder.
-// ============================================================================
+//! std.fs + std.path - Guide and Runnable Example
+//!
+//! Run with:
+//!   ./out/tinoc run -std=std examples/std_fs.tnc
+//!
+//! `std.path` handles zero-allocation path splitting, while `std.fs` reads
+//! and writes files, checks metadata, and creates or removes directories.
 
 import std.mem;
+import std.path;
 import std.fs;
 import std.io;
 
 proc main(): c_int {
-    mut arena: mem.Arena = mem.arena_create(mem.kb(16));
+    mut arena: mem.Arena = mem.Arena.create(mem.kb(16));
+    defer arena.destroy();
 
-    // ------------------------------------------------------------------------
     // 1. Path helpers (zero allocation)
-    // ------------------------------------------------------------------------
-    // These slice your path string directly, so they are fast and simple.
     let src_path: str = "src/std/fs.tnc";
-    @assert(fs.path_dir(src_path) == "src/std");
-    @assert(fs.path_base(src_path) == "fs.tnc");
-    @assert(fs.path_stem(src_path) == "fs");
-    @assert(fs.path_ext(src_path) == ".tnc");
+    @assert(path.dirname(src_path) == "src/std");
+    @assert(path.basename(src_path) == "fs.tnc");
+    @assert(path.stem(src_path) == "fs");
+    @assert(path.extension(src_path).unwrap() == "tnc");
 
-    // Edge cases: plain file name, root file, and hidden dotfile.
-    @assert(fs.path_dir("main.tnc") == ".");
-    @assert(fs.path_dir("/etc") == "/");
-    @assert(fs.path_ext(".gitignore") == "");
-    @assert(fs.path_stem(".gitignore") == ".gitignore");
+    @assert(path.dirname("main.tnc") == ".");
+    @assert(path.dirname("/etc") == "/");
+    @assert(path.extension(".gitignore").is_none());
+    @assert(path.stem(".gitignore") == ".gitignore");
 
-    // ------------------------------------------------------------------------
-    // 2. Creating nested directories with mkdir_p
-    // ------------------------------------------------------------------------
-    // `mkdir_p` creates any missing parent folders automatically.
-    let root_dir: c_str = ".tinoc/fs_example_tmp";
-    let sub_dir: c_str = ".tinoc/fs_example_tmp/nested";
-    let text_path: c_str = ".tinoc/fs_example_tmp/nested/hello.txt";
-    let bin_path: c_str = ".tinoc/fs_example_tmp/nested/data.bin";
+    // 2. Creating directories
+    let root_dir: str = ".tinoc/fs_example_tmp";
+    let sub_dir: str = ".tinoc/fs_example_tmp/nested";
+    let text_path: str = ".tinoc/fs_example_tmp/nested/hello.txt";
+    let bin_path: str = ".tinoc/fs_example_tmp/nested/data.bin";
 
-    fs.mkdir_p(sub_dir) catch {
-        return 1;
-    };
-    @assert(fs.dir_exists(sub_dir));
+    fs.mkdir(".tinoc") catch {};
+    fs.mkdir(root_dir) catch {};
+    fs.mkdir(sub_dir) catch {};
+    @assert(fs.is_dir(sub_dir));
     @assert(fs.exists(sub_dir));
-    @assert(!fs.file_exists(sub_dir));
+    @assert(!fs.is_file(sub_dir));
 
-    // ------------------------------------------------------------------------
     // 3. Writing and reading a text file
-    // ------------------------------------------------------------------------
-    // `write_file` creates or overwrites a file from a `str`.
-    // `read_file` loads the whole file into your Arena and returns `FsErr!str`.
     let content: str = "hello from std.fs!\nline 2\n";
     fs.write_file(text_path, content) catch {
         return 1;
     };
-    @assert(fs.file_exists(text_path));
+    @assert(fs.is_file(text_path));
     let sz: usize = fs.file_size(text_path) catch 0;
     @assert(sz == content.len);
 
     let data: str = fs.read_file(&mut arena, text_path) catch "";
     @assert(data == content);
 
-    // Reading a missing file returns `.NotFound` without crashing.
+    // Missing file returns an error without crashing
     let missing: str = fs.read_file(&mut arena, ".tinoc/does_not_exist.txt") catch "__MISSING__";
     @assert(missing == "__MISSING__");
-    let missing_sz: usize = fs.file_size(".tinoc/does_not_exist.txt") catch 999999;
-    @assert(missing_sz == 999999);
 
-    // ------------------------------------------------------------------------
     // 4. Writing and reading raw bytes
-    // ------------------------------------------------------------------------
-    // Use `write_bytes` and `read_bytes` when working with binary files.
     let raw_out: [4]u8 = [0, 255, 65, 90];
     fs.write_bytes(bin_path, raw_out[..]) catch {
         return 1;
     };
 
-    let bin_data: []mut u8 = fs.read_bytes(&mut arena, bin_path) catch {
+    mut bin_data = fs.read_bytes(bin_path) catch {
         return 1;
     };
-    @assert(bin_data.len == 4);
-    @assert(bin_data[0] == 0 and bin_data[1] == 255);
-    @assert(bin_data[2] == 65 and bin_data[3] == 90);
+    defer bin_data.deinit();
+    @assert(bin_data.len() == 4);
+    @assert(bin_data.at(0) == 0 and bin_data.at(1) == 255);
+    @assert(bin_data.at(2) == 65 and bin_data.at(3) == 90);
 
-    // ------------------------------------------------------------------------
-    // 5. Cleaning up files and empty directories
-    // ------------------------------------------------------------------------
-    // Remove the files first, then remove the empty directories from inner
-    // to outer.
-    fs.remove_file(text_path) catch {
+    // 5. Cleaning up files and directories
+    fs.remove(text_path) catch {
         return 1;
     };
-    fs.remove_file(bin_path) catch {
+    fs.remove(bin_path) catch {
         return 1;
     };
-    @assert(!fs.file_exists(text_path));
+    @assert(!fs.is_file(text_path));
 
-    fs.remove_dir(sub_dir) catch {
+    fs.rmdir(sub_dir) catch {
         return 1;
     };
-    fs.remove_dir(root_dir) catch {
+    fs.rmdir(root_dir) catch {
         return 1;
     };
-    @assert(!fs.dir_exists(root_dir));
+    @assert(!fs.is_dir(root_dir));
 
     io.println("std.fs example ok");
-    mem.arena_destroy(&mut arena);
     return 0;
 }

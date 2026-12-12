@@ -46,6 +46,7 @@ import std.mem;
 import std.string;
 import std.io;
 import std.os;
+import std.collections : String;
 
 // === C Interop: ncurses ===
 
@@ -576,7 +577,7 @@ proc app_run_command(app: &mut App): void {
     if cmd == "c" or cmd == "clear" {
         app.&.hist_len = 0;
         app.&.selected = 0;
-        mem.arena_reset(&mut app.&.hist_arena);
+        app.&.hist_arena.reset();
         app.&.status_msg = "history cleared";
         app.&.status_is_err = false;
         return;
@@ -587,7 +588,7 @@ proc app_run_command(app: &mut App): void {
         app.&.ans = 0.0;
         app.&.input_len = 0;
         app.&.cursor = 0;
-        mem.arena_reset(&mut app.&.hist_arena);
+        app.&.hist_arena.reset();
         app.&.status_msg = "calculator reset";
         app.&.status_is_err = false;
         return;
@@ -615,7 +616,7 @@ proc draw_str(y: c_int, x: c_int, s: str, max_w: c_int): void {
 proc draw_ui(app: &mut App): void {
     // Rewind the per-frame arena at the end of `draw_ui` so string formatting
     // never grows memory over time.
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(&mut app.&.frame_arena);
+    let tmp: mem.ArenaTemp = app.&.frame_arena.temp();
 
     erase();
 
@@ -624,7 +625,7 @@ proc draw_ui(app: &mut App): void {
     if rows < 6 or cols < 24 {
         draw_str(0, 0, "Terminal too small", cols);
         refresh();
-        mem.arena_temp_end(tmp);
+        tmp.end();
         return;
     }
 
@@ -635,10 +636,11 @@ proc draw_ui(app: &mut App): void {
     mvhline(0, 0, 32, cols);
     draw_str(0, 1, "tinoc-calc  [helix mode]", cols - 2);
 
-    mut ans_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
-    string.sb_push_str(&mut ans_sb, "ans = ");
-    string.sb_push_f64(&mut ans_sb, app.&.ans);
-    let ans_s: str = string.sb_as_str(&ans_sb);
+    mut ans_sb = String.init();
+    defer ans_sb.deinit();
+    ans_sb.push_str("ans = ");
+    ans_sb.push_f64(app.&.ans);
+    let ans_s: str = ans_sb.as_str();
     let ans_x: c_int = cols - @cast(c_int, ans_s.len) - 2;
     if ans_x > 26 {
         draw_str(0, ans_x, ans_s, cols - ans_x);
@@ -681,13 +683,14 @@ proc draw_ui(app: &mut App): void {
             if !is_sel {
                 attron(COLOR_PAIR(PAIR_GUTTER));
             }
-            mut num_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            mut num_sb = String.init();
+            defer num_sb.deinit();
             if idx + 1 < 10 {
-                string.sb_push_str(&mut num_sb, " ");
+                num_sb.push_str(" ");
             }
-            string.sb_push_u64(&mut num_sb, @cast(u64, idx + 1));
-            string.sb_push_str(&mut num_sb, " │ ");
-            draw_str(row, 1, string.sb_as_str(&num_sb), 6);
+            num_sb.push_u64(@cast(u64, idx + 1));
+            num_sb.push_str(" │ ");
+            draw_str(row, 1, num_sb.as_str(), 6);
             if !is_sel {
                 attroff(COLOR_PAIR(PAIR_GUTTER));
             }
@@ -696,15 +699,16 @@ proc draw_ui(app: &mut App): void {
             draw_str(row, 7, item.expr, cols - 24);
 
             // Result on the right side
-            mut res_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
+            mut res_sb = String.init();
+            defer res_sb.deinit();
             if item.ok {
-                string.sb_push_str(&mut res_sb, "= ");
-                string.sb_push_f64(&mut res_sb, item.result);
+                res_sb.push_str("= ");
+                res_sb.push_f64(item.result);
             } else {
-                string.sb_push_str(&mut res_sb, "err: ");
-                string.sb_push_str(&mut res_sb, item.err);
+                res_sb.push_str("err: ");
+                res_sb.push_str(item.err);
             }
-            let res_s: str = string.sb_as_str(&res_sb);
+            let res_s: str = res_sb.as_str();
             let res_x: c_int = cols - @cast(c_int, res_s.len) - 2;
 
             mut res_pair: c_int = PAIR_ERROR;
@@ -749,11 +753,12 @@ proc draw_ui(app: &mut App): void {
     if inp.len > 0 {
         let preview: EvalResult = eval_expression(inp, app.&.ans);
         if preview.ok {
-            mut pv_sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
-            string.sb_push_str(&mut pv_sb, "= ");
-            string.sb_push_f64(&mut pv_sb, preview.val);
+            mut pv_sb = String.init();
+            defer pv_sb.deinit();
+            pv_sb.push_str("= ");
+            pv_sb.push_f64(preview.val);
             attron(COLOR_PAIR(PAIR_RESULT));
-            draw_str(preview_row, 3, string.sb_as_str(&pv_sb), cols - 4);
+            draw_str(preview_row, 3, pv_sb.as_str(), cols - 4);
             attroff(COLOR_PAIR(PAIR_RESULT));
         } else {
             attron(A_DIM);
@@ -817,7 +822,7 @@ proc draw_ui(app: &mut App): void {
     }
 
     refresh();
-    mem.arena_temp_end(tmp);
+    tmp.end();
 }
 
 // ============================================================================
@@ -886,11 +891,12 @@ proc handle_normal_key(app: &mut App, ch: c_int): void {
     } else if ch == 121 // 'y' -> yank selected history result into input
     {
         if app.&.hist_len > 0 and app.&.history[app.&.selected].ok {
-            let tmp: mem.ArenaTemp = mem.arena_temp_begin(&mut app.&.frame_arena);
-            mut sb: string.StrBuilder = string.sb_init(&raw mut app.&.frame_arena);
-            string.sb_push_f64(&mut sb, app.&.history[app.&.selected].result);
-            app_set_input(app, string.sb_as_str(&sb));
-            mem.arena_temp_end(tmp);
+            let tmp: mem.ArenaTemp = app.&.frame_arena.temp();
+            mut sb = String.init();
+            defer sb.deinit();
+            sb.push_f64(app.&.history[app.&.selected].result);
+            app_set_input(app, sb.as_str());
+            tmp.end();
             app.&.status_msg = "yanked result into input";
             app.&.status_is_err = false;
         }
@@ -984,8 +990,9 @@ proc run_self_tests(): c_int {
 // ============================================================================
 
 proc main(argc: c_int, argv: [*]c_str): c_int {
-    let args: os.Args = os.args_init(argc, argv);
-    if args.count >= 2 and os.args_get(&args, 1) == "--test" {
+    mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    defer args.deinit();
+    if args.len() >= 2 and args.at(1) == "--test" {
         return run_self_tests();
     }
 
@@ -1013,8 +1020,8 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
         .ans = 0.0,
         .status_msg = "Press 'i' to type an expression, ':' for commands, 'q' to quit",
         .status_is_err = false,
-        .hist_arena = mem.arena_create(mem.kb(16)),
-        .frame_arena = mem.arena_create(mem.kb(8)),
+        .hist_arena = mem.Arena.create(mem.kb(16)),
+        .frame_arena = mem.Arena.create(mem.kb(8)),
     };
 
     while app.running {
@@ -1030,7 +1037,7 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     }
 
     endwin();
-    mem.arena_destroy(&mut app.hist_arena);
-    mem.arena_destroy(&mut app.frame_arena);
+    app.hist_arena.destroy();
+    app.frame_arena.destroy();
     return 0;
 }

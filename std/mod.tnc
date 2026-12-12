@@ -1,25 +1,298 @@
-//! Root module for the Tinoc standard library (`std`).
+//! Tinoc Standard Library (`std`).
 //!
-//! It re-exports every built-in module so you can import them directly:
-//!     import std.mem;
-//!     import std.string;
+//! `std` provides the core building blocks for everyday programs and
+//! self-hosted tools:
+//! - Core types and memory: `std.option`, `std.mem`, `std.slice`, `std.testing`.
+//! - Numbers and data: `std.math`, `std.hash`, `std.rand`, `std.utf8`, `std.string`, `std.path`.
+//! - Collections (`std.collections`): `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`.
+//! - Formatting, I/O, and OS: `std.fmt`, `std.io`, `std.fs`, `std.os`, `std.term`, `std.time`.
+//!
+//! Example:
+//!     import std;
+//!     import std.collections : Vec, String, HashMap;
 //!     import std.io;
-//!     import std.fs;
-//!     import std.os;
-//!     import std.map;
-//!     import std.vec;
-//!     import std.term;
-//!     import std.math;
 //!
-//! You can also import `std` as a group when you only need a few items.
-//! See `std/README.md` for memory rules, error handling, and full examples.
+//!     proc main(): void {
+//!         io.println("Tinoc v0.3.5-p1");
+//!     }
 
-pub import .mem;
-pub import .string;
-pub import .io;
-pub import .fs;
-pub import .os;
-pub import .map;
-pub import .vec;
-pub import .term;
-pub import .math;
+/// Standard library version string matching the Tinoc compiler release.
+pub const STD_VERSION: str = "0.3.5-p1";
+
+pub import .option : Option;
+pub import .mem : Arena, ArenaTemp, MemErr;
+pub import .collections : Vec, String, HashMap, HashSet, Deque, BitSet, StrPool;
+
+// ---------------------------------------------------------------------------
+// Built-in tests (top-level std facade & cross-module integration)
+// ---------------------------------------------------------------------------
+
+import .math;
+import .hash;
+import .utf8;
+import .rand;
+import .term;
+import .time;
+import .testing;
+import .slice;
+import .string;
+import .path;
+import .fmt;
+import .io;
+import .fs;
+import .os;
+
+#test "std: STD_VERSION matches 0.3.5-p1"
+proc test_std_01(): void {
+    testing.expect_str_eq(STD_VERSION, "0.3.5-p1");
+}
+
+#test "std: Option re-export"
+proc test_std_02(): void {
+    let o: Option(i32) = Option(i32).some(42);
+    testing.expect_eq(testing.expect_some(o), 42);
+}
+
+#test "std: Arena re-export"
+proc test_std_03(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let s: str = string.clone(&mut a, "tinoc");
+    testing.expect_str_eq(s, "tinoc");
+}
+
+#test "std: Vec re-export"
+proc test_std_04(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    testing.expect_eq(v.len(), @cast(usize, 2));
+}
+
+#test "std: String re-export"
+proc test_std_05(): void {
+    mut s: String = String.from_str("std");
+    defer s.deinit();
+    s.push_str("::ok");
+    testing.expect_str_eq(s.as_str(), "std::ok");
+}
+
+#test "std: HashMap re-export"
+proc test_std_06(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("k", 7);
+    testing.expect_eq(m.get("k").unwrap(), 7);
+}
+
+#test "std: HashSet re-export"
+proc test_std_07(): void {
+    mut s: HashSet(str) = HashSet(str).init();
+    defer s.deinit();
+    @assert(s.insert("one"));
+    @assert(s.contains("one"));
+}
+
+#test "std: Deque re-export"
+proc test_std_08(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.push_front(0);
+    testing.expect_eq(d.pop_front().unwrap(), 0);
+}
+
+#test "std: BitSet re-export"
+proc test_std_09(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(12);
+    @assert(b.test(12));
+}
+
+#test "std: StrPool re-export"
+proc test_std_10(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("main");
+    testing.expect_eq(p.intern("main"), id);
+}
+
+#test "std: math integration"
+proc test_std_11(): void {
+    testing.expect_eq(math.clamp(15, 0, 10), 10);
+    testing.expect_approx(math.sqrt(81.0), 9.0, 1e-12);
+}
+
+#test "std: hash integration"
+proc test_std_12(): void {
+    let h1: u64 = hash.fnv1a_str("tinoc");
+    let h2: u64 = hash.hash_value("tinoc");
+    testing.expect_eq(h1, h2);
+}
+
+#test "std: utf8 integration"
+proc test_std_13(): void {
+    @assert(utf8.is_valid("tinoc"));
+    testing.expect_eq((utf8.codepoint_count("abc") catch 0), @cast(usize, 3));
+}
+
+#test "std: rand integration"
+proc test_std_14(): void {
+    mut rng: rand.Rng = rand.Rng.seed(42);
+    let v: u64 = rng.range_u64(1, 10);
+    @assert(v >= 1 and v <= 10);
+}
+
+#test "std: term integration"
+proc test_std_15(): void {
+    testing.expect_str_eq(term.Color.Red.fg_code(), term.RED);
+}
+
+#test "std: time integration"
+proc test_std_16(): void {
+    let d: time.Duration = time.Duration.from_ms(500);
+    testing.expect_eq(d.as_us(), @cast(i64, 500000));
+}
+
+#test "std: slice sort and binary_search integration"
+proc test_std_17(): void {
+    mut a: [5]i32 = [50, 10, 40, 20, 30];
+    let s: []mut i32 = a[0..5];
+    slice.sort(s);
+    testing.expect_eq(slice.binary_search(a[0..5], 30).unwrap(), @cast(usize, 2));
+}
+
+#test "std: string trim and parse_i64 integration"
+proc test_std_18(): void {
+    let raw: str = string.trim("  -256 \n");
+    let v: i64 = string.parse_i64(raw) catch 0;
+    testing.expect_eq(v, @cast(i64, -256));
+}
+
+#test "std: path normalize and with_ext integration"
+proc test_std_19(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let norm: str = path.normalize(&mut a, "src/./std/../main.tnc");
+    let out: str = path.with_ext(&mut a, norm, "c");
+    testing.expect_str_eq(out, "src/main.c");
+}
+
+#test "std: fmt format2 integration"
+proc test_std_20(): void {
+    mut s: String = fmt.format2("v{} ({})", STD_VERSION, true);
+    defer s.deinit();
+    testing.expect_str_eq(s.as_str(), "v0.3.5-p1 (true)");
+}
+
+#test "std: io constants integration"
+proc test_std_21(): void {
+    testing.expect_eq(io.STDOUT_FD, 1);
+    testing.expect_eq(io.STDERR_FD, 2);
+}
+
+#test "std: fs roundtrip integration"
+proc test_std_22(): void {
+    let p: str = "/tmp/tinoc_std_mod_test_22.txt";
+    fs.write_file(p, "std-ok") catch { @assert(false); };
+    defer { fs.remove(p) catch {}; }
+    mut got: String = fs.read_to_string(p) catch String.init();
+    defer got.deinit();
+    testing.expect_str_eq(got.as_str(), "std-ok");
+}
+
+#test "std: os run_capture integration"
+proc test_std_23(): void {
+    mut res: os.CmdResult = os.run_capture("printf 'ok'") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(res.ok());
+    testing.expect_str_eq(res.stdout.as_str(), "ok");
+}
+
+#test "std: compiler pipeline mini-test (StrPool + Vec + fmt + fs)"
+proc test_std_24(): void {
+    mut pool: StrPool = StrPool.init();
+    defer pool.deinit();
+    mut tokens: Vec(u32) = Vec(u32).init();
+    defer tokens.deinit();
+    tokens.push(pool.intern("proc"));
+    tokens.push(pool.intern("main"));
+    tokens.push(pool.intern("proc"));
+
+    mut out: String = fmt.format2("unique={} total={}", pool.len(), tokens.len());
+    defer out.deinit();
+    testing.expect_str_eq(out.as_str(), "unique=2 total=3");
+}
+
+#test "std: Arena temp checkpoint integration"
+proc test_std_25(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let keep: str = string.clone(&mut a, "keep");
+    let t: ArenaTemp = a.temp();
+    let scratch: str = string.repeat(&mut a, "x", 100);
+    testing.expect_eq(scratch.len, @cast(usize, 100));
+    t.end();
+    testing.expect_str_eq(keep, "keep");
+}
+
+#test "std: Vec + slice.sort integration"
+proc test_std_26(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(9);
+    v.push(3);
+    v.push(6);
+    let ms: []mut i32 = v.as_mut_slice();
+    slice.sort(ms);
+    testing.expect_eq(v.at(0), 3);
+    testing.expect_eq(v.at(1), 6);
+    testing.expect_eq(v.at(2), 9);
+}
+
+#test "std: HashMap + fmt integration"
+proc test_std_27(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("errors", 0);
+    mut line: String = fmt.format1("errors={}", m.get("errors").unwrap());
+    defer line.deinit();
+    testing.expect_str_eq(line.as_str(), "errors=0");
+}
+
+#test "std: string.split into Vec integration"
+proc test_std_28(): void {
+    mut parts: Vec(str) = Vec(str).init();
+    defer parts.deinit();
+    mut it: string.SplitIter = string.split("a,b,c", ",");
+    while true {
+        let item: Option(str) = it.next();
+        if item.is_none() {
+            break;
+        }
+        parts.push(item.unwrap());
+    }
+    testing.expect_eq(parts.len(), @cast(usize, 3));
+    testing.expect_str_eq(parts.at(1), "b");
+}
+
+#test "std: path.join + fs.exists integration"
+proc test_std_29(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let p: str = path.join(&mut a, os.temp_dir(), "tinoc_std_mod_29.txt");
+    fs.write_file(p, "hi") catch { @assert(false); };
+    defer { fs.remove(p) catch {}; }
+    @assert(fs.is_file(p));
+}
+
+#test "std: Stopwatch + math.min integration"
+proc test_std_30(): void {
+    mut sw: time.Stopwatch = time.Stopwatch.start_new();
+    let v: i32 = math.min(10, 20);
+    sw.pause();
+    testing.expect_eq(v, 10);
+    @assert(sw.elapsed().ns >= 0);
+}

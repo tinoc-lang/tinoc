@@ -1,0 +1,705 @@
+//! Generic growable array (`std.collections.vec`).
+//!
+//! `Vec($T)` stores elements next to each other on the heap and grows
+//! automatically when you push new items. Always call `deinit()` (for example
+//! with `defer v.deinit();`) when you are done so the memory is freed.
+//!
+//! Example:
+//!     import std.collections.vec : Vec;
+//!
+//!     mut nums = Vec(i32).init();
+//!     defer nums.deinit();
+//!     nums.push(10);
+//!     nums.push(20);
+
+import std.option : Option;
+
+extern <stdlib.h> {
+    #cname "malloc"
+    proc c_malloc(size: usize): *mut void;
+    #cname "realloc"
+    proc c_realloc(ptr: *mut void, size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+extern <string.h> {
+    #cname "memcpy"
+    proc c_memcpy(dst: *mut void, src: *void, n: usize): *mut void;
+}
+
+/// Heap-allocated dynamic array of `$T`.
+pub struct Vec($T) {
+    data: [*]mut $T;
+    count: usize;
+    capacity: usize;
+}
+
+proc elem_eq(a: $T, b: $T): bool {
+    when $T == str {
+        if a.len != b.len {
+            return false;
+        }
+        mut i: usize = 0;
+        while i < a.len {
+            if a.ptr[i] != b.ptr[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    } else {
+        return a == b;
+    }
+}
+
+/// Creates an empty `Vec($T)` without allocating.
+pub proc Vec($T).init(): Vec($T) {
+    return .{ .data = nullptr, .count = 0, .capacity = 0 };
+}
+
+/// Creates an empty `Vec($T)` with room for at least `cap` elements.
+pub proc Vec($T).with_capacity(cap: usize): Vec($T) {
+    if cap == 0 {
+        return Vec($T).init();
+    }
+    let elem_sz: usize = @size_of($T);
+    let raw: *mut void = c_malloc(cap * elem_sz);
+    @assert(raw != nullptr);
+    return .{
+        .data = @cast([*]mut $T, raw),
+        .count = 0,
+        .capacity = cap,
+    };
+}
+
+/// Frees the backing buffer and resets the vector to empty.
+pub proc (v: &mut Vec($T)) deinit(): void {
+    if v.&.data != nullptr {
+        c_free(@cast(*mut void, v.&.data));
+    }
+    v.&.data = nullptr;
+    v.&.count = 0;
+    v.&.capacity = 0;
+}
+
+/// Returns the number of elements currently stored.
+pub proc (v: &Vec($T)) len(): usize {
+    return v.&.count;
+}
+
+/// Returns how many elements fit without reallocating.
+pub proc (v: &Vec($T)) cap(): usize {
+    return v.&.capacity;
+}
+
+/// Returns true when the vector has zero elements.
+pub proc (v: &Vec($T)) is_empty(): bool {
+    return v.&.count == 0;
+}
+
+/// Ensures there is room for at least `extra` more elements.
+pub proc (v: &mut Vec($T)) reserve(extra: usize): void {
+    let needed: usize = v.&.count + extra;
+    if needed <= v.&.capacity {
+        return;
+    }
+    mut new_cap: usize = v.&.capacity * 2;
+    if new_cap < 8 {
+        new_cap = 8;
+    }
+    if new_cap < needed {
+        new_cap = needed;
+    }
+    let elem_sz: usize = @size_of($T);
+    let bytes: usize = new_cap * elem_sz;
+    let raw: *mut void = c_realloc(@cast(*mut void, v.&.data), bytes);
+    @assert(raw != nullptr);
+    v.&.data = @cast([*]mut $T, raw);
+    v.&.capacity = new_cap;
+}
+
+/// Shrinks capacity to match `len()` (or frees the buffer if empty).
+pub proc (v: &mut Vec($T)) shrink_to_fit(): void {
+    if v.&.count == v.&.capacity {
+        return;
+    }
+    if v.&.count == 0 {
+        v.deinit();
+        return;
+    }
+    let bytes: usize = v.&.count * @size_of($T);
+    let raw: *mut void = c_realloc(@cast(*mut void, v.&.data), bytes);
+    @assert(raw != nullptr);
+    v.&.data = @cast([*]mut $T, raw);
+    v.&.capacity = v.&.count;
+}
+
+/// Removes all elements while keeping the allocated capacity.
+pub proc (v: &mut Vec($T)) clear(): void {
+    v.&.count = 0;
+}
+
+/// Appends `val` to the end of the vector.
+pub proc (v: &mut Vec($T)) push(val: $T): void {
+    if v.&.count == v.&.capacity {
+        v.reserve(1);
+    }
+    v.&.data[v.&.count] = val;
+    v.&.count = v.&.count + 1;
+}
+
+/// Removes and returns the last element, or `Option.none()` when empty.
+pub proc (v: &mut Vec($T)) pop(): Option($T) {
+    if v.&.count == 0 {
+        return Option($T).none();
+    }
+    v.&.count = v.&.count - 1;
+    return Option($T).some(v.&.data[v.&.count]);
+}
+
+/// Returns the element at `idx`, or `Option.none()` if out of bounds.
+pub proc (v: &Vec($T)) get(idx: usize): Option($T) {
+    if idx >= v.&.count {
+        return Option($T).none();
+    }
+    return Option($T).some(v.&.data[idx]);
+}
+
+/// Returns the element at `idx`, asserting that `idx < len()`.
+pub proc (v: &Vec($T)) at(idx: usize): $T {
+    @assert(idx < v.&.count);
+    return v.&.data[idx];
+}
+
+/// Replaces the element at `idx`, asserting that `idx < len()`.
+pub proc (v: &mut Vec($T)) set(idx: usize, val: $T): void {
+    @assert(idx < v.&.count);
+    v.&.data[idx] = val;
+}
+
+/// Returns the first element, or `Option.none()` when empty.
+pub proc (v: &Vec($T)) first(): Option($T) {
+    return v.get(0);
+}
+
+/// Returns the last element, or `Option.none()` when empty.
+pub proc (v: &Vec($T)) last(): Option($T) {
+    if v.&.count == 0 {
+        return Option($T).none();
+    }
+    return Option($T).some(v.&.data[v.&.count - 1]);
+}
+
+/// Borrows the elements as an immutable slice.
+pub proc (v: &Vec($T)) as_slice(): []$T {
+    if v.&.count == 0 {
+        return [];
+    }
+    return v.&.data[0..v.&.count];
+}
+
+/// Borrows the elements as a mutable slice.
+pub proc (v: &mut Vec($T)) as_mut_slice(): []mut $T {
+    if v.&.count == 0 {
+        return [];
+    }
+    return v.&.data[0..v.&.count];
+}
+
+/// Appends every element from `items` to the end of the vector.
+pub proc (v: &mut Vec($T)) append_slice(items: []$T): void {
+    if items.len == 0 {
+        return;
+    }
+    v.reserve(items.len);
+    mut i: usize = 0;
+    while i < items.len {
+        v.&.data[v.&.count + i] = items[i];
+        i = i + 1;
+    }
+    v.&.count = v.&.count + items.len;
+}
+
+/// Inserts `val` at `idx`, shifting later elements right.
+pub proc (v: &mut Vec($T)) insert(idx: usize, val: $T): void {
+    @assert(idx <= v.&.count);
+    v.reserve(1);
+    mut i: usize = v.&.count;
+    while i > idx {
+        v.&.data[i] = v.&.data[i - 1];
+        i = i - 1;
+    }
+    v.&.data[idx] = val;
+    v.&.count = v.&.count + 1;
+}
+
+/// Removes and returns the element at `idx`, shifting later elements left.
+pub proc (v: &mut Vec($T)) remove(idx: usize): Option($T) {
+    if idx >= v.&.count {
+        return Option($T).none();
+    }
+    let removed: $T = v.&.data[idx];
+    mut i: usize = idx;
+    while i + 1 < v.&.count {
+        v.&.data[i] = v.&.data[i + 1];
+        i = i + 1;
+    }
+    v.&.count = v.&.count - 1;
+    return Option($T).some(removed);
+}
+
+/// Removes and returns the element at `idx` in `O(1)` by moving the last
+/// element into its slot. Does not preserve order.
+pub proc (v: &mut Vec($T)) swap_remove(idx: usize): Option($T) {
+    if idx >= v.&.count {
+        return Option($T).none();
+    }
+    let removed: $T = v.&.data[idx];
+    v.&.count = v.&.count - 1;
+    if idx < v.&.count {
+        v.&.data[idx] = v.&.data[v.&.count];
+    }
+    return Option($T).some(removed);
+}
+
+/// Shortens the vector to at most `new_len` elements.
+pub proc (v: &mut Vec($T)) truncate(new_len: usize): void {
+    if new_len < v.&.count {
+        v.&.count = new_len;
+    }
+}
+
+/// Resizes the vector to `new_len`, filling any new slots with `fill_val`.
+pub proc (v: &mut Vec($T)) resize(new_len: usize, fill_val: $T): void {
+    if new_len <= v.&.count {
+        v.&.count = new_len;
+        return;
+    }
+    let extra: usize = new_len - v.&.count;
+    v.reserve(extra);
+    mut i: usize = v.&.count;
+    while i < new_len {
+        v.&.data[i] = fill_val;
+        i = i + 1;
+    }
+    v.&.count = new_len;
+}
+
+/// Reverses all elements in place.
+pub proc (v: &mut Vec($T)) reverse(): void {
+    if v.&.count < 2 {
+        return;
+    }
+    mut lo: usize = 0;
+    mut hi: usize = v.&.count - 1;
+    while lo < hi {
+        let tmp: $T = v.&.data[lo];
+        v.&.data[lo] = v.&.data[hi];
+        v.&.data[hi] = tmp;
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+/// Returns the first index of `needle`, or `Option.none()`.
+pub proc (v: &Vec($T)) index_of(needle: $T): Option(usize) {
+    mut i: usize = 0;
+    while i < v.&.count {
+        if elem_eq(v.&.data[i], needle) {
+            return Option(usize).some(i);
+        }
+        i = i + 1;
+    }
+    return Option(usize).none();
+}
+
+/// Returns true when `needle` is present in the vector.
+pub proc (v: &Vec($T)) contains(needle: $T): bool {
+    return v.index_of(needle).is_some();
+}
+
+/// Returns an independent heap-allocated copy of the vector.
+pub proc (v: &Vec($T)) clone(): Vec($T) {
+    if v.&.count == 0 {
+        return Vec($T).init();
+    }
+    mut out: Vec($T) = Vec($T).with_capacity(v.&.count);
+    let bytes: usize = v.&.count * @size_of($T);
+    c_memcpy(@cast(*mut void, out.data), @cast(*void, v.&.data), bytes);
+    out.count = v.&.count;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+struct Point {
+    x: i32;
+    y: i32;
+}
+
+#test "vec: init empty"
+proc test_vec_01(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    @assert(v.is_empty());
+    @assert_eq(v.len(), 0);
+    @assert_eq(v.cap(), 0);
+}
+
+#test "vec: with_capacity preallocates"
+proc test_vec_02(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(16);
+    defer v.deinit();
+    @assert(v.is_empty());
+    @assert_eq(v.cap(), 16);
+}
+
+#test "vec: with_capacity zero is empty"
+proc test_vec_03(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(0);
+    defer v.deinit();
+    @assert_eq(v.cap(), 0);
+}
+
+#test "vec: push and at"
+proc test_vec_04(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    @assert_eq(v.len(), 3);
+    @assert_eq(v.at(0), 10);
+    @assert_eq(v.at(1), 20);
+    @assert_eq(v.at(2), 30);
+}
+
+#test "vec: growth across many pushes"
+proc test_vec_05(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    mut i: i32 = 0;
+    while i < 200 {
+        v.push(i * 3);
+        i = i + 1;
+    }
+    @assert_eq(v.len(), 200);
+    @assert(v.cap() >= 200);
+    @assert_eq(v.at(0), 0);
+    @assert_eq(v.at(199), 597);
+}
+
+#test "vec: pop returns LIFO order"
+proc test_vec_06(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    @assert_eq(v.pop().unwrap(), 2);
+    @assert_eq(v.pop().unwrap(), 1);
+    @assert(v.pop().is_none());
+    @assert(v.is_empty());
+}
+
+#test "vec: get in bounds and out of bounds"
+proc test_vec_07(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(42);
+    @assert_eq(v.get(0).unwrap(), 42);
+    @assert(v.get(1).is_none());
+    @assert(v.get(99).is_none());
+}
+
+#test "vec: set updates element"
+proc test_vec_08(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.set(1, 99);
+    @assert_eq(v.at(1), 99);
+}
+
+#test "vec: first and last"
+proc test_vec_09(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    @assert(v.first().is_none());
+    @assert(v.last().is_none());
+    v.push(7);
+    @assert_eq(v.first().unwrap(), 7);
+    @assert_eq(v.last().unwrap(), 7);
+    v.push(11);
+    @assert_eq(v.first().unwrap(), 7);
+    @assert_eq(v.last().unwrap(), 11);
+}
+
+#test "vec: clear keeps capacity"
+proc test_vec_10(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(16);
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    let old_cap: usize = v.cap();
+    v.clear();
+    @assert(v.is_empty());
+    @assert_eq(v.cap(), old_cap);
+}
+
+#test "vec: reserve increases capacity"
+proc test_vec_11(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.reserve(50);
+    @assert(v.cap() >= 50);
+    @assert_eq(v.len(), 0);
+}
+
+#test "vec: shrink_to_fit trims excess"
+proc test_vec_12(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(64);
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.shrink_to_fit();
+    @assert_eq(v.cap(), 3);
+    @assert_eq(v.at(2), 3);
+}
+
+#test "vec: shrink_to_fit on empty frees buffer"
+proc test_vec_13(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(32);
+    defer v.deinit();
+    v.shrink_to_fit();
+    @assert_eq(v.cap(), 0);
+}
+
+#test "vec: as_slice and as_mut_slice"
+proc test_vec_14(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(5);
+    v.push(10);
+    let ms: []mut i32 = v.as_mut_slice();
+    ms[0] = 50;
+    let s: []i32 = v.as_slice();
+    @assert_eq(s.len, 2);
+    @assert_eq(s[0], 50);
+    @assert_eq(s[1], 10);
+}
+
+#test "vec: as_slice on empty"
+proc test_vec_15(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    @assert_eq(v.as_slice().len, 0);
+    @assert_eq(v.as_mut_slice().len, 0);
+}
+
+#test "vec: append_slice"
+proc test_vec_16(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    let more: [3]i32 = [2, 3, 4];
+    v.append_slice(more[0..3]);
+    @assert_eq(v.len(), 4);
+    @assert_eq(v.at(0), 1);
+    @assert_eq(v.at(3), 4);
+}
+
+#test "vec: append_slice empty is no-op"
+proc test_vec_17(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    let arr: [1]i32 = [9];
+    v.append_slice(arr[0..0]);
+    @assert(v.is_empty());
+}
+
+#test "vec: insert at start middle end"
+proc test_vec_18(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.insert(0, 20);
+    v.insert(0, 10);
+    v.insert(2, 30);
+    v.insert(1, 15);
+    @assert_eq(v.len(), 4);
+    @assert_eq(v.at(0), 10);
+    @assert_eq(v.at(1), 15);
+    @assert_eq(v.at(2), 20);
+    @assert_eq(v.at(3), 30);
+}
+
+#test "vec: remove preserves order"
+proc test_vec_19(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let got: Option(i32) = v.remove(1);
+    @assert_eq(got.unwrap(), 20);
+    @assert_eq(v.len(), 2);
+    @assert_eq(v.at(0), 10);
+    @assert_eq(v.at(1), 30);
+}
+
+#test "vec: remove out of bounds returns none"
+proc test_vec_20(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(5);
+    @assert(v.remove(1).is_none());
+    @assert_eq(v.len(), 1);
+}
+
+#test "vec: swap_remove O(1)"
+proc test_vec_21(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    let got: Option(i32) = v.swap_remove(0);
+    @assert_eq(got.unwrap(), 10);
+    @assert_eq(v.len(), 2);
+    @assert_eq(v.at(0), 30);
+    @assert_eq(v.at(1), 20);
+}
+
+#test "vec: swap_remove last and out of bounds"
+proc test_vec_22(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(9);
+    @assert_eq(v.swap_remove(0).unwrap(), 9);
+    @assert(v.swap_remove(0).is_none());
+}
+
+#test "vec: truncate shorter and longer"
+proc test_vec_23(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.truncate(10);
+    @assert_eq(v.len(), 3);
+    v.truncate(1);
+    @assert_eq(v.len(), 1);
+    @assert_eq(v.at(0), 1);
+}
+
+#test "vec: resize grow and shrink"
+proc test_vec_24(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.resize(4, 7);
+    @assert_eq(v.len(), 4);
+    @assert_eq(v.at(0), 7);
+    @assert_eq(v.at(3), 7);
+    v.resize(2, 9);
+    @assert_eq(v.len(), 2);
+    @assert_eq(v.at(1), 7);
+}
+
+#test "vec: reverse"
+proc test_vec_25(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    v.reverse();
+    @assert_eq(v.at(0), 4);
+    @assert_eq(v.at(1), 3);
+    @assert_eq(v.at(2), 2);
+    @assert_eq(v.at(3), 1);
+}
+
+#test "vec: index_of and contains"
+proc test_vec_26(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    @assert(v.contains(20));
+    @assert(!v.contains(99));
+    @assert_eq(v.index_of(30).unwrap(), 2);
+    @assert(v.index_of(99).is_none());
+}
+
+#test "vec: str elements contains and index_of"
+proc test_vec_27(): void {
+    mut v: Vec(str) = Vec(str).init();
+    defer v.deinit();
+    v.push("alpha");
+    v.push("beta");
+    v.push("gamma");
+    @assert(v.contains("beta"));
+    @assert(!v.contains("delta"));
+    @assert_eq(v.index_of("gamma").unwrap(), 2);
+}
+
+#test "vec: clone produces independent copy"
+proc test_vec_28(): void {
+    mut a: Vec(i32) = Vec(i32).init();
+    defer a.deinit();
+    a.push(1);
+    a.push(2);
+    mut b: Vec(i32) = a.clone();
+    defer b.deinit();
+    b.set(0, 99);
+    @assert_eq(a.at(0), 1);
+    @assert_eq(b.at(0), 99);
+}
+
+#test "vec: clone empty"
+proc test_vec_29(): void {
+    mut a: Vec(i32) = Vec(i32).init();
+    defer a.deinit();
+    mut b: Vec(i32) = a.clone();
+    defer b.deinit();
+    @assert(b.is_empty());
+}
+
+#test "vec: stores user structs"
+proc test_vec_30(): void {
+    mut pts: Vec(Point) = Vec(Point).init();
+    defer pts.deinit();
+    pts.push(.{ .x = 3, .y = 4 });
+    pts.push(.{ .x = -1, .y = 9 });
+    @assert_eq(pts.len(), 2);
+    @assert_eq(pts.at(0).x, 3);
+    @assert_eq(pts.at(1).y, 9);
+}
+
+#test "vec: double deinit is safe"
+proc test_vec_31(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    v.push(1);
+    v.deinit();
+    v.deinit();
+    @assert(v.is_empty());
+}
+
+#test "vec: push after clear reuses buffer"
+proc test_vec_32(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.clear();
+    v.push(30);
+    @assert_eq(v.len(), 1);
+    @assert_eq(v.at(0), 30);
+}

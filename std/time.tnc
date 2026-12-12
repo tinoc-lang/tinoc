@@ -1,0 +1,515 @@
+//! Monotonic clocks, durations, stopwatches, and sleep (`std.time`).
+//!
+//! Use `Instant.now()` when you want to measure how long something takes,
+//! because monotonic time never jumps backwards. Use `unix_secs()` or
+//! `unix_ms()` when you need wall-clock timestamps.
+//!
+//! Example:
+//!     import std.time;
+//!
+//!     let start = time.Instant.now();
+//!     time.sleep_ms(5);
+//!     let dt = start.elapsed();
+
+#cname "clock_gettime"
+extern proc c_clock_gettime(clk_id: i32, tp: *void): i32;
+#cname "nanosleep"
+extern proc c_nanosleep(req: *void, rem: *void): i32;
+
+/// Nanoseconds in one microsecond.
+pub const NS_PER_US: i64 = 1000;
+/// Nanoseconds in one millisecond.
+pub const NS_PER_MS: i64 = 1000000;
+/// Nanoseconds in one second.
+pub const NS_PER_SEC: i64 = 1000000000;
+
+const CLOCK_REALTIME: i32  = 0;
+const CLOCK_MONOTONIC: i32 = 1;
+
+struct RawTimespec {
+    tv_sec: i64;
+    tv_nsec: i64;
+}
+
+/// A signed span of time stored in nanoseconds.
+pub struct Duration {
+    pub ns: i64;
+}
+
+/// A point in monotonic time, useful for measuring elapsed durations.
+pub struct Instant {
+    pub sec: i64;
+    pub nsec: i64;
+}
+
+/// A reusable timer that supports pause, resume, and reset.
+pub struct Stopwatch {
+    start: Instant;
+    accumulated_ns: i64;
+    running: bool;
+}
+
+/// Returns a zero-length duration.
+pub proc Duration.zero(): Duration {
+    return .{ .ns = 0 };
+}
+
+/// Creates a `Duration` from nanoseconds.
+pub proc Duration.from_ns(ns: i64): Duration {
+    return .{ .ns = ns };
+}
+
+/// Creates a `Duration` from microseconds.
+pub proc Duration.from_us(us: i64): Duration {
+    return .{ .ns = us * NS_PER_US };
+}
+
+/// Creates a `Duration` from milliseconds.
+pub proc Duration.from_ms(ms: i64): Duration {
+    return .{ .ns = ms * NS_PER_MS };
+}
+
+/// Creates a `Duration` from whole seconds.
+pub proc Duration.from_secs(secs: i64): Duration {
+    return .{ .ns = secs * NS_PER_SEC };
+}
+
+/// Returns the total nanoseconds.
+pub proc (d: Duration) as_ns(): i64 {
+    return d.ns;
+}
+
+/// Returns whole microseconds (truncated toward zero).
+pub proc (d: Duration) as_us(): i64 {
+    return d.ns / NS_PER_US;
+}
+
+/// Returns whole milliseconds (truncated toward zero).
+pub proc (d: Duration) as_ms(): i64 {
+    return d.ns / NS_PER_MS;
+}
+
+/// Returns whole seconds (truncated toward zero).
+pub proc (d: Duration) as_secs(): i64 {
+    return d.ns / NS_PER_SEC;
+}
+
+/// Returns the duration in seconds as a floating-point number.
+pub proc (d: Duration) as_secs_f64(): f64 {
+    return @cast(f64, d.ns) / 1000000000.0;
+}
+
+/// Returns true when the duration is exactly zero.
+pub proc (d: Duration) is_zero(): bool {
+    return d.ns == 0;
+}
+
+/// Returns the sum of two durations.
+pub proc (d: Duration) add(other: Duration): Duration {
+    return .{ .ns = d.ns + other.ns };
+}
+
+/// Returns the difference `d - other`.
+pub proc (d: Duration) sub(other: Duration): Duration {
+    return .{ .ns = d.ns - other.ns };
+}
+
+/// Scales the duration by an integer factor.
+pub proc (d: Duration) mul(factor: i64): Duration {
+    return .{ .ns = d.ns * factor };
+}
+
+/// Returns true when two durations are equal.
+pub proc (d: Duration) eq(other: Duration): bool {
+    return d.ns == other.ns;
+}
+
+/// Returns true when `d` is shorter than `other`.
+pub proc (d: Duration) lt(other: Duration): bool {
+    return d.ns < other.ns;
+}
+
+/// Captures the current monotonic timestamp.
+pub proc Instant.now(): Instant {
+    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_MONOTONIC, @cast(*void, &ts));
+    return .{ .sec = ts.tv_sec, .nsec = ts.tv_nsec };
+}
+
+/// Returns the duration from `earlier` up to `self`.
+pub proc (self: Instant) duration_since(earlier: Instant): Duration {
+    let dsec: i64 = self.sec - earlier.sec;
+    let dnsec: i64 = self.nsec - earlier.nsec;
+    return .{ .ns = dsec * NS_PER_SEC + dnsec };
+}
+
+/// Returns how much time has passed since `self` was captured.
+pub proc (self: Instant) elapsed(): Duration {
+    let now: Instant = Instant.now();
+    return now.duration_since(self);
+}
+
+/// Creates a stopwatch that starts running right away.
+pub proc Stopwatch.start_new(): Stopwatch {
+    return .{
+        .start = Instant.now(),
+        .accumulated_ns = 0,
+        .running = true,
+    };
+}
+
+/// Creates a stopwatch in the paused state at zero.
+pub proc Stopwatch.stopped(): Stopwatch {
+    return .{
+        .start = Instant.now(),
+        .accumulated_ns = 0,
+        .running = false,
+    };
+}
+
+/// Returns true while the stopwatch is actively counting.
+pub proc (sw: &Stopwatch) is_running(): bool {
+    return sw.&.running;
+}
+
+/// Pauses the stopwatch and keeps the time counted so far.
+pub proc (sw: &mut Stopwatch) pause(): void {
+    if !sw.&.running {
+        return;
+    }
+    let dt: Duration = sw.&.start.elapsed();
+    sw.&.accumulated_ns = sw.&.accumulated_ns + dt.ns;
+    sw.&.running = false;
+}
+
+/// Resumes a paused stopwatch without clearing its accumulated time.
+pub proc (sw: &mut Stopwatch) resume(): void {
+    if sw.&.running {
+        return;
+    }
+    sw.&.start = Instant.now();
+    sw.&.running = true;
+}
+
+/// Resets the stopwatch back to zero. If it was running, it stays running.
+pub proc (sw: &mut Stopwatch) reset(): void {
+    sw.&.accumulated_ns = 0;
+    sw.&.start = Instant.now();
+}
+
+/// Returns the total elapsed time on the stopwatch.
+pub proc (sw: &Stopwatch) elapsed(): Duration {
+    if !sw.&.running {
+        return .{ .ns = sw.&.accumulated_ns };
+    }
+    let dt: Duration = sw.&.start.elapsed();
+    return .{ .ns = sw.&.accumulated_ns + dt.ns };
+}
+
+/// Returns the current wall-clock Unix timestamp in seconds.
+pub proc unix_secs(): i64 {
+    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    return ts.tv_sec;
+}
+
+/// Returns the current wall-clock Unix timestamp in milliseconds.
+pub proc unix_ms(): i64 {
+    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    return ts.tv_sec * 1000 + ts.tv_nsec / NS_PER_MS;
+}
+
+/// Returns the current wall-clock Unix timestamp in nanoseconds.
+pub proc unix_ns(): i64 {
+    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    return ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
+}
+
+/// Sleeps for the given `Duration`. Non-positive durations return immediately.
+pub proc sleep(d: Duration): void {
+    if d.ns <= 0 {
+        return;
+    }
+    mut req: RawTimespec = .{
+        .tv_sec = d.ns / NS_PER_SEC,
+        .tv_nsec = d.ns % NS_PER_SEC,
+    };
+    c_nanosleep(@cast(*void, &req), nullptr);
+}
+
+/// Sleeps for `ms` milliseconds.
+pub proc sleep_ms(ms: u64): void {
+    sleep(Duration.from_ms(@cast(i64, ms)));
+}
+
+/// Sleeps for `us` microseconds.
+pub proc sleep_us(us: u64): void {
+    sleep(Duration.from_us(@cast(i64, us)));
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "time: unit constants"
+proc test_time_01(): void {
+    @assert_eq(NS_PER_US, 1000);
+    @assert_eq(NS_PER_MS, 1000000);
+    @assert_eq(NS_PER_SEC, 1000000000);
+}
+
+#test "time: Duration.zero"
+proc test_time_02(): void {
+    let d: Duration = Duration.zero();
+    @assert(d.is_zero());
+    @assert_eq(d.as_ns(), 0);
+}
+
+#test "time: Duration.from_ns"
+proc test_time_03(): void {
+    let d: Duration = Duration.from_ns(12345);
+    @assert(!d.is_zero());
+    @assert_eq(d.as_ns(), 12345);
+    @assert_eq(d.as_us(), 12);
+}
+
+#test "time: Duration.from_us"
+proc test_time_04(): void {
+    let d: Duration = Duration.from_us(500);
+    @assert_eq(d.as_ns(), 500000);
+    @assert_eq(d.as_us(), 500);
+    @assert_eq(d.as_ms(), 0);
+}
+
+#test "time: Duration.from_ms"
+proc test_time_05(): void {
+    let d: Duration = Duration.from_ms(250);
+    @assert_eq(d.as_ms(), 250);
+    @assert_eq(d.as_us(), 250000);
+    @assert_eq(d.as_secs(), 0);
+}
+
+#test "time: Duration.from_secs"
+proc test_time_06(): void {
+    let d: Duration = Duration.from_secs(3);
+    @assert_eq(d.as_secs(), 3);
+    @assert_eq(d.as_ms(), 3000);
+    @assert_eq(d.as_us(), 3000000);
+    @assert_eq(d.as_ns(), 3000000000);
+}
+
+#test "time: Duration.as_secs_f64"
+proc test_time_07(): void {
+    let d: Duration = Duration.from_ms(1500);
+    let s: f64 = d.as_secs_f64();
+    @assert(s > 1.499 and s < 1.501);
+}
+
+#test "time: Duration.add"
+proc test_time_08(): void {
+    let a: Duration = Duration.from_ms(400);
+    let b: Duration = Duration.from_ms(600);
+    let c: Duration = a.add(b);
+    @assert_eq(c.as_secs(), 1);
+    @assert_eq(c.as_ms(), 1000);
+}
+
+#test "time: Duration.sub"
+proc test_time_09(): void {
+    let a: Duration = Duration.from_secs(5);
+    let b: Duration = Duration.from_ms(1500);
+    let c: Duration = a.sub(b);
+    @assert_eq(c.as_ms(), 3500);
+}
+
+#test "time: Duration.sub negative"
+proc test_time_10(): void {
+    let a: Duration = Duration.from_ms(100);
+    let b: Duration = Duration.from_ms(250);
+    let c: Duration = a.sub(b);
+    @assert_eq(c.as_ms(), -150);
+}
+
+#test "time: Duration.mul"
+proc test_time_11(): void {
+    let d: Duration = Duration.from_ms(250);
+    @assert_eq(d.mul(4).as_secs(), 1);
+    @assert(d.mul(0).is_zero());
+}
+
+#test "time: Duration.eq and lt"
+proc test_time_12(): void {
+    let a: Duration = Duration.from_ms(1000);
+    let b: Duration = Duration.from_secs(1);
+    let c: Duration = Duration.from_ms(1001);
+    @assert(a.eq(b));
+    @assert(!a.eq(c));
+    @assert(a.lt(c));
+    @assert(!c.lt(a));
+    @assert(!a.lt(b));
+}
+
+#test "time: Instant.now non-negative"
+proc test_time_13(): void {
+    let t: Instant = Instant.now();
+    @assert(t.sec >= 0);
+    @assert(t.nsec >= 0 and t.nsec < NS_PER_SEC);
+}
+
+#test "time: Instant monotonic non-decreasing"
+proc test_time_14(): void {
+    let t1: Instant = Instant.now();
+    let t2: Instant = Instant.now();
+    let dt: Duration = t2.duration_since(t1);
+    @assert(dt.ns >= 0);
+}
+
+#test "time: Instant.duration_since synthetic"
+proc test_time_15(): void {
+    let a: Instant = .{ .sec = 10, .nsec = 200000000 };
+    let b: Instant = .{ .sec = 12, .nsec = 700000000 };
+    let dt: Duration = b.duration_since(a);
+    @assert_eq(dt.as_ms(), 2500);
+}
+
+#test "time: Instant.duration_since borrow across second"
+proc test_time_16(): void {
+    let a: Instant = .{ .sec = 10, .nsec = 800000000 };
+    let b: Instant = .{ .sec = 11, .nsec = 300000000 };
+    let dt: Duration = b.duration_since(a);
+    @assert_eq(dt.as_ms(), 500);
+}
+
+#test "time: Instant.elapsed non-negative"
+proc test_time_17(): void {
+    let start: Instant = Instant.now();
+    let dt: Duration = start.elapsed();
+    @assert(dt.ns >= 0);
+}
+
+#test "time: Stopwatch.start_new is running"
+proc test_time_18(): void {
+    let sw: Stopwatch = Stopwatch.start_new();
+    @assert(sw.is_running());
+    @assert(sw.elapsed().ns >= 0);
+}
+
+#test "time: Stopwatch.stopped is paused at zero"
+proc test_time_19(): void {
+    let sw: Stopwatch = Stopwatch.stopped();
+    @assert(!sw.is_running());
+    @assert(sw.elapsed().is_zero());
+}
+
+#test "time: Stopwatch pause freezes elapsed"
+proc test_time_20(): void {
+    mut sw: Stopwatch = Stopwatch.start_new();
+    sleep_us(200);
+    sw.pause();
+    @assert(!sw.is_running());
+    let t1: Duration = sw.elapsed();
+    sleep_us(200);
+    let t2: Duration = sw.elapsed();
+    @assert(t1.eq(t2));
+}
+
+#test "time: Stopwatch double pause is safe"
+proc test_time_21(): void {
+    mut sw: Stopwatch = Stopwatch.start_new();
+    sw.pause();
+    let t1: Duration = sw.elapsed();
+    sw.pause();
+    let t2: Duration = sw.elapsed();
+    @assert(t1.eq(t2));
+}
+
+#test "time: Stopwatch resume continues counting"
+proc test_time_22(): void {
+    mut sw: Stopwatch = Stopwatch.stopped();
+    sw.resume();
+    @assert(sw.is_running());
+    sleep_us(500);
+    sw.pause();
+    @assert(sw.elapsed().ns > 0);
+}
+
+#test "time: Stopwatch double resume is safe"
+proc test_time_23(): void {
+    mut sw: Stopwatch = Stopwatch.start_new();
+    sw.resume();
+    @assert(sw.is_running());
+}
+
+#test "time: Stopwatch reset clears accumulated"
+proc test_time_24(): void {
+    mut sw: Stopwatch = Stopwatch.start_new();
+    sleep_us(300);
+    sw.pause();
+    @assert(sw.elapsed().ns > 0);
+    sw.reset();
+    @assert(sw.elapsed().is_zero());
+    @assert(!sw.is_running());
+}
+
+#test "time: Stopwatch reset keeps running state"
+proc test_time_25(): void {
+    mut sw: Stopwatch = Stopwatch.start_new();
+    sw.reset();
+    @assert(sw.is_running());
+}
+
+#test "time: unix_secs is plausible modern epoch"
+proc test_time_26(): void {
+    let s: i64 = unix_secs();
+    @assert(s > 1700000000);
+}
+
+#test "time: unix_ms matches unix_secs scale"
+proc test_time_27(): void {
+    let s: i64 = unix_secs();
+    let ms: i64 = unix_ms();
+    @assert(ms >= s * 1000 - 1000);
+    @assert(ms <= (s + 2) * 1000);
+}
+
+#test "time: unix_ns matches unix_ms scale"
+proc test_time_28(): void {
+    let ms: i64 = unix_ms();
+    let ns: i64 = unix_ns();
+    @assert(ns >= (ms - 100) * NS_PER_MS);
+}
+
+#test "time: sleep zero and negative return immediately"
+proc test_time_29(): void {
+    let t0: Instant = Instant.now();
+    sleep(Duration.zero());
+    sleep(Duration.from_ns(-5000));
+    let dt: Duration = t0.elapsed();
+    @assert(dt.as_ms() < 50);
+}
+
+#test "time: sleep_us waits at least requested time"
+proc test_time_30(): void {
+    let t0: Instant = Instant.now();
+    sleep_us(1000);
+    let dt: Duration = t0.elapsed();
+    @assert(dt.as_us() >= 500);
+}
+
+#test "time: sleep_ms waits cleanly"
+proc test_time_31(): void {
+    let t0: Instant = Instant.now();
+    sleep_ms(2);
+    let dt: Duration = t0.elapsed();
+    @assert(dt.as_us() >= 1000);
+}
+
+#test "time: sleep Duration waits cleanly"
+proc test_time_32(): void {
+    let t0: Instant = Instant.now();
+    sleep(Duration.from_ms(2));
+    let dt: Duration = t0.elapsed();
+    @assert(dt.as_us() >= 1000);
+}

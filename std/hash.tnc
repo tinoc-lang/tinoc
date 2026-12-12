@@ -1,0 +1,347 @@
+//! Non-cryptographic hashing helpers (`std.hash`).
+//!
+//! This module gives you fast, deterministic 64-bit hashes for hash tables,
+//! string interning, and compiler symbol tables. It includes FNV-1a for bytes
+//! and strings, splitmix64 for integers, a streaming `Hasher`, and a generic
+//! `hash_value($T)` proc.
+//!
+//! Example:
+//!     import std.hash;
+//!
+//!     let h1 = hash.fnv1a_str("tinoc");
+//!     let h2 = hash.hash_value(42);
+
+/// FNV-1a 64-bit offset basis.
+pub const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+
+/// FNV-1a 64-bit prime multiplier.
+pub const FNV_PRIME: u64 = 0x100000001b3;
+
+/// Streaming FNV-1a 64-bit hasher.
+pub struct Hasher {
+    /// Current internal hash state.
+    pub state: u64;
+}
+
+/// Creates a new `Hasher` with the standard FNV-1a seed.
+pub proc Hasher.init(): Hasher {
+    return .{ .state = FNV_OFFSET_BASIS };
+}
+
+/// Creates a new `Hasher` with a custom seed.
+pub proc Hasher.with_seed(seed: u64): Hasher {
+    return .{ .state = seed };
+}
+
+/// Feeds a single byte into the hasher.
+pub proc (h: &mut Hasher) write_u8(b: u8): void {
+    h.&.state ^= @cast(u64, b);
+    h.&.state *= FNV_PRIME;
+}
+
+/// Feeds a 64-bit unsigned integer (little-endian bytes) into the hasher.
+pub proc (h: &mut Hasher) write_u64(v: u64): void {
+    mut x: u64 = v;
+    for 0..8 -> _ {
+        h.write_u8(@cast(u8, x & 0xFF));
+        x >>= 8;
+    }
+}
+
+/// Feeds a byte slice into the hasher.
+pub proc (h: &mut Hasher) write_bytes(data: []u8): void {
+    for 0..data.len -> i {
+        h.&.state ^= @cast(u64, data[i]);
+        h.&.state *= FNV_PRIME;
+    }
+}
+
+/// Feeds a string slice into the hasher.
+pub proc (h: &mut Hasher) write_str(s: str): void {
+    for 0..s.len -> i {
+        h.&.state ^= @cast(u64, s.ptr[i]);
+        h.&.state *= FNV_PRIME;
+    }
+}
+
+/// Returns the current 64-bit hash value.
+pub proc (h: &Hasher) finish(): u64 {
+    return h.&.state;
+}
+
+/// Computes the 64-bit FNV-1a hash of a byte slice.
+pub proc fnv1a_bytes(data: []u8): u64 {
+    mut h: u64 = FNV_OFFSET_BASIS;
+    for 0..data.len -> i {
+        h ^= @cast(u64, data[i]);
+        h *= FNV_PRIME;
+    }
+    return h;
+}
+
+/// Computes the 64-bit FNV-1a hash of a `str`.
+pub proc fnv1a_str(s: str): u64 {
+    mut h: u64 = FNV_OFFSET_BASIS;
+    for 0..s.len -> i {
+        h ^= @cast(u64, s.ptr[i]);
+        h *= FNV_PRIME;
+    }
+    return h;
+}
+
+/// Mixes a 64-bit integer using splitmix64 finalization.
+pub proc splitmix64(x: u64): u64 {
+    mut z: u64 = x + 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+/// Combines two 64-bit hashes into one.
+pub proc combine(a: u64, b: u64): u64 {
+    return splitmix64(a ^ (b + 0x9e3779b97f4a7c15 + (a << 6) + (a >> 2)));
+}
+
+/// Hashes any primitive value (`str`, integers, `bool`, `char`, pointers, enums).
+pub proc hash_value(val: $T): u64 {
+    when $T == str {
+        return fnv1a_str(val);
+    } else when @is_int($T) {
+        return splitmix64(@cast(u64, val));
+    } else when @is_bool($T) {
+        if val {
+            return splitmix64(1);
+        }
+        return splitmix64(0);
+    } else when $T == char {
+        return splitmix64(@cast(u64, val));
+    } else when @is_pointer($T) {
+        return splitmix64(@cast(u64, @cast(usize, val)));
+    } else when @is_enum($T) {
+        return splitmix64(@cast(u64, @cast(i64, val)));
+    } else {
+        @compile_error("std.hash.hash_value: unsupported key type");
+    }
+}
+
+/// Checks equality for any hashable key type (`str`, integers, `bool`, `char`, pointers, enums).
+pub proc key_eq(a: $T, b: $T): bool {
+    when $T == str {
+        if a.len != b.len {
+            return false;
+        }
+        for 0..a.len -> i {
+            if a.ptr[i] != b.ptr[i] {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        return a == b;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (32 tests)
+// -----------------------------------------------------------------------------
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+#test "hash: fnv1a_str empty equals offset basis"
+proc test_hash_01(): void {
+    @assert_eq(fnv1a_str(""), FNV_OFFSET_BASIS);
+}
+
+#test "hash: fnv1a_str known vector foobar"
+proc test_hash_02(): void {
+    @assert_eq(fnv1a_str("foobar"), 0x85944171f73967e8);
+}
+
+#test "hash: fnv1a_str known vector a"
+proc test_hash_03(): void {
+    @assert_eq(fnv1a_str("a"), 0xaf63dc4c8601ec8c);
+}
+
+#test "hash: fnv1a_str deterministic"
+proc test_hash_04(): void {
+    @assert_eq(fnv1a_str("tinoc"), fnv1a_str("tinoc"));
+}
+
+#test "hash: fnv1a_str distinct strings differ"
+proc test_hash_05(): void {
+    @assert(fnv1a_str("alpha") != fnv1a_str("beta"));
+    @assert(fnv1a_str("abc") != fnv1a_str("abd"));
+}
+
+#test "hash: fnv1a_bytes matches fnv1a_str"
+proc test_hash_06(): void {
+    let s: str = "hello world";
+    let b: []u8 = @cast([]u8, s);
+    @assert_eq(fnv1a_bytes(b), fnv1a_str(s));
+}
+
+#test "hash: fnv1a_bytes empty"
+proc test_hash_07(): void {
+    let arr: [1]u8 = [0];
+    @assert_eq(fnv1a_bytes(arr[0..0]), FNV_OFFSET_BASIS);
+}
+
+#test "hash: splitmix64 zero is non-zero"
+proc test_hash_08(): void {
+    @assert(splitmix64(0) != 0);
+}
+
+#test "hash: splitmix64 deterministic"
+proc test_hash_09(): void {
+    @assert_eq(splitmix64(12345), splitmix64(12345));
+}
+
+#test "hash: splitmix64 avalanche for adjacent ints"
+proc test_hash_10(): void {
+    @assert(splitmix64(0) != splitmix64(1));
+    @assert(splitmix64(1) != splitmix64(2));
+    @assert(splitmix64(100) != splitmix64(101));
+}
+
+#test "hash: combine is deterministic"
+proc test_hash_11(): void {
+    @assert_eq(combine(11, 22), combine(11, 22));
+}
+
+#test "hash: combine is order sensitive"
+proc test_hash_12(): void {
+    @assert(combine(11, 22) != combine(22, 11));
+}
+
+#test "hash: Hasher init equals offset basis"
+proc test_hash_13(): void {
+    let h = Hasher.init();
+    @assert_eq(h.finish(), FNV_OFFSET_BASIS);
+}
+
+#test "hash: Hasher with_seed"
+proc test_hash_14(): void {
+    let h = Hasher.with_seed(99);
+    @assert_eq(h.finish(), 99);
+}
+
+#test "hash: Hasher write_str matches fnv1a_str"
+proc test_hash_15(): void {
+    mut h = Hasher.init();
+    h.write_str("foobar");
+    @assert_eq(h.finish(), fnv1a_str("foobar"));
+}
+
+#test "hash: Hasher streaming chunks matches single string"
+proc test_hash_16(): void {
+    mut h = Hasher.init();
+    h.write_str("foo");
+    h.write_str("bar");
+    @assert_eq(h.finish(), fnv1a_str("foobar"));
+}
+
+#test "hash: Hasher write_u8"
+proc test_hash_17(): void {
+    mut h = Hasher.init();
+    h.write_u8('a');
+    @assert_eq(h.finish(), fnv1a_str("a"));
+}
+
+#test "hash: Hasher write_bytes"
+proc test_hash_18(): void {
+    let arr: [3]u8 = ['x', 'y', 'z'];
+    mut h = Hasher.init();
+    h.write_bytes(arr[..]);
+    @assert_eq(h.finish(), fnv1a_str("xyz"));
+}
+
+#test "hash: Hasher write_u64 changes state"
+proc test_hash_19(): void {
+    mut h1 = Hasher.init();
+    mut h2 = Hasher.init();
+    h1.write_u64(1);
+    h2.write_u64(2);
+    @assert(h1.finish() != h2.finish());
+}
+
+#test "hash: hash_value str"
+proc test_hash_20(): void {
+    @assert_eq(hash_value("foobar"), fnv1a_str("foobar"));
+}
+
+#test "hash: hash_value i32"
+proc test_hash_21(): void {
+    @assert_eq(hash_value(@cast(i32, 42)), splitmix64(42));
+}
+
+#test "hash: hash_value u64"
+proc test_hash_22(): void {
+    @assert_eq(hash_value(@cast(u64, 999)), splitmix64(999));
+}
+
+#test "hash: hash_value negative i64"
+proc test_hash_23(): void {
+    @assert(hash_value(@cast(i64, -1)) != hash_value(@cast(i64, 1)));
+}
+
+#test "hash: hash_value bool"
+proc test_hash_24(): void {
+    @assert(hash_value(true) != hash_value(false));
+}
+
+#test "hash: hash_value char"
+proc test_hash_25(): void {
+    @assert(hash_value('A') != hash_value('B'));
+}
+
+#test "hash: hash_value pointer"
+proc test_hash_26(): void {
+    let a: i32 = 1;
+    let b: i32 = 2;
+    let pa: *i32 = &raw a;
+    let pb: *i32 = &raw b;
+    @assert(hash_value(pa) != hash_value(pb));
+}
+
+#test "hash: hash_value enum"
+proc test_hash_27(): void {
+    @assert(hash_value(Color.Red) != hash_value(Color.Blue));
+    @assert_eq(hash_value(Color.Green), hash_value(Color.Green));
+}
+
+#test "hash: key_eq str equal and not equal"
+proc test_hash_28(): void {
+    @assert(key_eq("tinoc", "tinoc"));
+    @assert(!key_eq("tinoc", "tino"));
+    @assert(!key_eq("tinoc", "tinox"));
+}
+
+#test "hash: key_eq str empty"
+proc test_hash_29(): void {
+    @assert(key_eq("", ""));
+    @assert(!key_eq("", "a"));
+}
+
+#test "hash: key_eq ints"
+proc test_hash_30(): void {
+    @assert(key_eq(42, 42));
+    @assert(!key_eq(42, 43));
+}
+
+#test "hash: key_eq bool and char"
+proc test_hash_31(): void {
+    @assert(key_eq(true, true));
+    @assert(!key_eq(true, false));
+    @assert(key_eq('k', 'k'));
+    @assert(!key_eq('k', 'm'));
+}
+
+#test "hash: key_eq enum"
+proc test_hash_32(): void {
+    @assert(key_eq(Color.Red, Color.Red));
+    @assert(!key_eq(Color.Red, Color.Green));
+}

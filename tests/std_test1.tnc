@@ -1,38 +1,40 @@
 import std.mem;
 import std.string;
-import std.map;
-import std.vec;
+import std.collections : Vec, HashMap, StrPool;
 import std.math;
 import std.term;
 import std.io;
 
 proc main(): c_int {
-    mut a: mem.Arena = mem.arena_create(mem.kb(64));
-    defer mem.arena_destroy(&mut a);
+    mut a: mem.Arena = mem.Arena.create(mem.kb(64));
+    defer a.destroy();
 
-    // 1. std.map (StrMap + backward-shift remove + U64Map + StrPool)
-    mut m: map.StrMap = map.strmap_init(&raw mut a);
-    @assert(map.strmap_put_u32(&mut m, "alpha", 10));
-    @assert(map.strmap_put_u32(&mut m, "beta", 20));
-    @assert(!map.strmap_put_u32(&mut m, "alpha", 99));
-    mut v: u32 = 0;
-    @assert(map.strmap_get_u32(&m, "alpha", &raw mut v) and v == 99);
-    @assert(map.strmap_remove(&mut m, "alpha"));
-    @assert(!map.strmap_has(&m, "alpha"));
-    @assert(map.strmap_has(&m, "beta"));
+    // 1. HashMap + StrPool
+    mut m = HashMap(str, u32).init();
+    defer m.deinit();
+    @assert(m.put("alpha", 10).is_none());
+    @assert(m.put("beta", 20).is_none());
+    @assert(m.put("alpha", 99).unwrap() == 10);
+    @assert(m.get("alpha").unwrap() == 99);
+    @assert(m.remove("alpha").unwrap() == 99);
+    @assert(!m.contains("alpha"));
+    @assert(m.contains("beta"));
 
-    mut pool: map.StrPool = map.strpool_init(&raw mut a);
-    let s1: str = map.strpool_intern(&mut pool, "tinoc");
-    let s2: str = map.strpool_intern(&mut pool, "tinoc");
-    @assert(s1 == s2 and s1.ptr == s2.ptr);
+    mut pool = StrPool.init();
+    defer pool.deinit();
+    let id1: u32 = pool.intern("tinoc");
+    let id2: u32 = pool.intern("tinoc");
+    @assert(id1 == id2);
+    @assert(pool.get(id1).unwrap() == "tinoc");
 
-    // 2. std.vec (I32Vec + StrVec)
-    mut iv: vec.I32Vec = vec.i32vec_init(&raw mut a);
-    vec.i32vec_push(&mut iv, 10);
-    vec.i32vec_push(&mut iv, 20);
-    vec.i32vec_push(&mut iv, 30);
-    vec.i32vec_ordered_remove(&mut iv, 1);
-    @assert(iv.len == 2 and iv.items[0] == 10 and iv.items[1] == 30);
+    // 2. Vec
+    mut iv = Vec(i32).init();
+    defer iv.deinit();
+    iv.push(10);
+    iv.push(20);
+    iv.push(30);
+    @assert(iv.remove(1).unwrap() == 20);
+    @assert(iv.len() == 2 and iv.at(0) == 10 and iv.at(1) == 30);
 
     // 3. std.math (checked math + bits + <math.h>)
     @assert(math.gcd(48, 18) == 6);
@@ -42,18 +44,23 @@ proc main(): c_int {
     let ov: i64 = math.add_checked_i64(math.I64_MAX, 1) catch -1;
     @assert(ov == -1);
 
-    // 4. std.string (parse_i64 + split_next)
+    // 4. std.string (parse_i64 + split_byte)
     let n: i64 = string.parse_i64("-420") catch 0;
     @assert(n == -420);
-    mut it: string.SplitIter = string.split_init("a,b,c", 44);
-    mut part: str = "";
-    @assert(string.split_next(&mut it, &mut part) and part == "a");
-    @assert(string.split_next(&mut it, &mut part) and part == "b");
-    @assert(string.split_next(&mut it, &mut part) and part == "c");
-    @assert(!string.split_next(&mut it, &mut part));
+    mut it = string.split_byte("a,b,c", 44);
+    @assert(it.next().unwrap() == "a");
+    @assert(it.next().unwrap() == "b");
+    @assert(it.next().unwrap() == "c");
+    @assert(it.next().is_none());
 
-    io.print(term.code(term.has_color(io.STDOUT_FD), term.GREEN));
+    if term.supports_color() {
+        io.print(term.Color.Green.fg_code());
+    }
     io.print("std batch 3 ok");
-    io.println(term.code(term.has_color(io.STDOUT_FD), term.RESET));
+    if term.supports_color() {
+        io.println(term.RESET);
+    } else {
+        io.newline();
+    }
     return 0;
 }

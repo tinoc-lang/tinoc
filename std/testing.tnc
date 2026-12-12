@@ -1,0 +1,421 @@
+//! Test assertion helpers for `#test` blocks (`std.testing`).
+//!
+//! Tinoc gives you `@assert` and `@assert_eq` out of the box, and this module
+//! adds higher-level checks for strings, slices, floats, pointers, ordering,
+//! and `Option` values.
+//!
+//! Example:
+//!     import std.testing;
+//!
+//!     #test "my check"
+//!     proc test_example(): void {
+//!         testing.expect_str_eq("tinoc", "tinoc");
+//!         testing.expect_approx(0.1 + 0.2, 0.3, 1e-9);
+//!     }
+
+import std.option : Option;
+
+proc str_eq_raw(a: str, b: str): bool {
+    if a.len != b.len {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < a.len {
+        if a.ptr[i] != b.ptr[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+proc str_starts_with_raw(s: str, prefix: str): bool {
+    if prefix.len > s.len {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < prefix.len {
+        if s.ptr[i] != prefix.ptr[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+proc str_ends_with_raw(s: str, suffix: str): bool {
+    if suffix.len > s.len {
+        return false;
+    }
+    let off: usize = s.len - suffix.len;
+    mut i: usize = 0;
+    while i < suffix.len {
+        if s.ptr[off + i] != suffix.ptr[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+proc str_contains_raw(haystack: str, needle: str): bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if needle.len > haystack.len {
+        return false;
+    }
+    let last: usize = haystack.len - needle.len;
+    mut i: usize = 0;
+    while i <= last {
+        mut ok: bool = true;
+        mut j: usize = 0;
+        while j < needle.len {
+            if haystack.ptr[i + j] != needle.ptr[j] {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Asserts that `cond` is true.
+pub proc expect(cond: bool): void {
+    @assert(cond);
+}
+
+/// Asserts that `cond` is true.
+pub proc expect_true(cond: bool): void {
+    @assert(cond);
+}
+
+/// Asserts that `cond` is false.
+pub proc expect_false(cond: bool): void {
+    @assert(!cond);
+}
+
+/// Asserts that `a` and `b` are equal, including value equality for `str`.
+pub proc expect_eq(a: $T, b: $T): void {
+    when $T == str {
+        @assert(str_eq_raw(a, b));
+    } else {
+        @assert(a == b);
+    }
+}
+
+/// Asserts that `a` and `b` are not equal, including value comparison for `str`.
+pub proc expect_ne(a: $T, b: $T): void {
+    when $T == str {
+        @assert(!str_eq_raw(a, b));
+    } else {
+        @assert(a != b);
+    }
+}
+
+/// Asserts that `a < b`.
+pub proc expect_lt(a: $T, b: $T): void {
+    @assert(a < b);
+}
+
+/// Asserts that `a <= b`.
+pub proc expect_le(a: $T, b: $T): void {
+    @assert(a <= b);
+}
+
+/// Asserts that `a > b`.
+pub proc expect_gt(a: $T, b: $T): void {
+    @assert(a > b);
+}
+
+/// Asserts that `a >= b`.
+pub proc expect_ge(a: $T, b: $T): void {
+    @assert(a >= b);
+}
+
+/// Asserts that `|a - b| <= eps`.
+pub proc expect_approx(a: f64, b: f64, eps: f64): void {
+    mut diff: f64 = a - b;
+    if diff < 0.0 {
+        diff = -diff;
+    }
+    @assert(diff <= eps);
+}
+
+/// Asserts that two strings have identical bytes.
+pub proc expect_str_eq(a: str, b: str): void {
+    @assert(str_eq_raw(a, b));
+}
+
+/// Asserts that two strings differ.
+pub proc expect_str_ne(a: str, b: str): void {
+    @assert(!str_eq_raw(a, b));
+}
+
+/// Asserts that `haystack` contains `needle`.
+pub proc expect_str_contains(haystack: str, needle: str): void {
+    @assert(str_contains_raw(haystack, needle));
+}
+
+/// Asserts that `s` starts with `prefix`.
+pub proc expect_str_starts_with(s: str, prefix: str): void {
+    @assert(str_starts_with_raw(s, prefix));
+}
+
+/// Asserts that `s` ends with `suffix`.
+pub proc expect_str_ends_with(s: str, suffix: str): void {
+    @assert(str_ends_with_raw(s, suffix));
+}
+
+/// Asserts that two slices have the same length and equal elements.
+pub proc expect_slice_eq(a: []$T, b: []$T): void {
+    @assert_eq(a.len, b.len);
+    mut i: usize = 0;
+    while i < a.len {
+        when $T == str {
+            @assert(str_eq_raw(a[i], b[i]));
+        } else {
+            @assert(a[i] == b[i]);
+        }
+        i = i + 1;
+    }
+}
+
+/// Asserts that a pointer is nullptr.
+pub proc expect_null(p: *$T): void {
+    @assert(p == nullptr);
+}
+
+/// Asserts that a pointer is non-nullptr.
+pub proc expect_not_null(p: *$T): void {
+    @assert(p != nullptr);
+}
+
+/// Asserts that `opt` contains a value and returns it.
+pub proc expect_some(opt: Option($T)): $T {
+    @assert(opt.is_some());
+    return opt.unwrap();
+}
+
+/// Asserts that `opt` is empty.
+pub proc expect_none(opt: Option($T)): void {
+    @assert(opt.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+enum SampleKind {
+    Alpha,
+    Beta,
+}
+
+#test "testing: expect and expect_true"
+proc test_testing_01(): void {
+    expect(true);
+    expect_true(1 + 1 == 2);
+}
+
+#test "testing: expect_false"
+proc test_testing_02(): void {
+    expect_false(false);
+    expect_false(2 > 5);
+}
+
+#test "testing: expect_eq integers"
+proc test_testing_03(): void {
+    expect_eq(42, 42);
+    expect_eq(@cast(i64, -99), @cast(i64, -99));
+    expect_eq(@cast(u8, 255), @cast(u8, 255));
+}
+
+#test "testing: expect_eq bool and char"
+proc test_testing_04(): void {
+    expect_eq(true, true);
+    expect_eq(false, false);
+    expect_eq('A', 'A');
+}
+
+#test "testing: expect_eq str"
+proc test_testing_05(): void {
+    expect_eq("hello", "hello");
+    expect_eq("", "");
+}
+
+#test "testing: expect_eq enum"
+proc test_testing_06(): void {
+    expect_eq(SampleKind.Alpha, SampleKind.Alpha);
+}
+
+#test "testing: expect_ne integers"
+proc test_testing_07(): void {
+    expect_ne(1, 2);
+    expect_ne(@cast(i64, -1), @cast(i64, 1));
+}
+
+#test "testing: expect_ne str"
+proc test_testing_08(): void {
+    expect_ne("hello", "world");
+    expect_ne("a", "ab");
+}
+
+#test "testing: expect_ne enum"
+proc test_testing_09(): void {
+    expect_ne(SampleKind.Alpha, SampleKind.Beta);
+}
+
+#test "testing: expect_lt"
+proc test_testing_10(): void {
+    expect_lt(1, 2);
+    expect_lt(-5, 0);
+    expect_lt(1.5, 2.5);
+}
+
+#test "testing: expect_le"
+proc test_testing_11(): void {
+    expect_le(2, 2);
+    expect_le(1, 2);
+    expect_le(3.0, 3.0);
+}
+
+#test "testing: expect_gt"
+proc test_testing_12(): void {
+    expect_gt(10, 3);
+    expect_gt(0, -1);
+    expect_gt(9.5, 9.4);
+}
+
+#test "testing: expect_ge"
+proc test_testing_13(): void {
+    expect_ge(5, 5);
+    expect_ge(6, 5);
+    expect_ge(1.0, 0.5);
+}
+
+#test "testing: expect_approx equal"
+proc test_testing_14(): void {
+    expect_approx(3.14, 3.14, 0.0);
+}
+
+#test "testing: expect_approx within epsilon"
+proc test_testing_15(): void {
+    expect_approx(0.1 + 0.2, 0.3, 1e-9);
+    expect_approx(1.0, 1.0005, 0.001);
+}
+
+#test "testing: expect_approx negative numbers"
+proc test_testing_16(): void {
+    expect_approx(-2.5, -2.5001, 0.001);
+}
+
+#test "testing: expect_str_eq"
+proc test_testing_17(): void {
+    expect_str_eq("tinoc", "tinoc");
+    expect_str_eq("", "");
+}
+
+#test "testing: expect_str_ne"
+proc test_testing_18(): void {
+    expect_str_ne("tinoc", "Tinoc");
+    expect_str_ne("abc", "abcd");
+}
+
+#test "testing: expect_str_contains middle"
+proc test_testing_19(): void {
+    expect_str_contains("hello world", "lo wo");
+}
+
+#test "testing: expect_str_contains edges and empty"
+proc test_testing_20(): void {
+    expect_str_contains("hello", "he");
+    expect_str_contains("hello", "lo");
+    expect_str_contains("hello", "");
+    expect_str_contains("", "");
+}
+
+#test "testing: expect_str_starts_with"
+proc test_testing_21(): void {
+    expect_str_starts_with("tinoc_compiler", "tinoc");
+    expect_str_starts_with("abc", "");
+    expect_str_starts_with("abc", "abc");
+}
+
+#test "testing: expect_str_ends_with"
+proc test_testing_22(): void {
+    expect_str_ends_with("main.tnc", ".tnc");
+    expect_str_ends_with("abc", "");
+    expect_str_ends_with("abc", "abc");
+}
+
+#test "testing: expect_slice_eq i32"
+proc test_testing_23(): void {
+    let a: [4]i32 = [1, 2, 3, 4];
+    let b: [4]i32 = [1, 2, 3, 4];
+    expect_slice_eq(a[0..4], b[0..4]);
+}
+
+#test "testing: expect_slice_eq empty"
+proc test_testing_24(): void {
+    let a: [1]i32 = [9];
+    expect_slice_eq(a[0..0], a[0..0]);
+}
+
+#test "testing: expect_slice_eq str"
+proc test_testing_25(): void {
+    let a: [2]str = ["foo", "bar"];
+    let b: [2]str = ["foo", "bar"];
+    expect_slice_eq(a[0..2], b[0..2]);
+}
+
+#test "testing: expect_null"
+proc test_testing_26(): void {
+    let p: *i32 = nullptr;
+    expect_null(p);
+}
+
+#test "testing: expect_not_null"
+proc test_testing_27(): void {
+    let x: i32 = 7;
+    expect_not_null(@cast(*i32, &x));
+}
+
+#test "testing: expect_some returns inner value"
+proc test_testing_28(): void {
+    let o: Option(i32) = Option(i32).some(77);
+    let v: i32 = expect_some(o);
+    expect_eq(v, 77);
+}
+
+#test "testing: expect_some with str"
+proc test_testing_29(): void {
+    let o: Option(str) = Option(str).some("ok");
+    let v: str = expect_some(o);
+    expect_str_eq(v, "ok");
+}
+
+#test "testing: expect_none"
+proc test_testing_30(): void {
+    let o: Option(i32) = Option(i32).none();
+    expect_none(o);
+}
+
+#test "testing: str_contains_raw negative cases"
+proc test_testing_31(): void {
+    expect_false(str_contains_raw("abc", "abcd"));
+    expect_false(str_contains_raw("abc", "xyz"));
+    expect_false(str_contains_raw("", "a"));
+}
+
+#test "testing: str_starts_with and ends_with negative cases"
+proc test_testing_32(): void {
+    expect_false(str_starts_with_raw("abc", "bc"));
+    expect_false(str_starts_with_raw("ab", "abc"));
+    expect_false(str_ends_with_raw("abc", "ab"));
+    expect_false(str_ends_with_raw("ab", "abc"));
+}

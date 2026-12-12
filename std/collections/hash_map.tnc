@@ -1,0 +1,682 @@
+//! Generic open-addressing hash map (`std.collections.hash_map`).
+//!
+//! `HashMap($K, $V)` works for any key type supported by `std.hash.hash_value`
+//! and `std.hash.key_eq` (including `str`, integers, `bool`, `char`, pointers,
+//! and enums). It grows automatically at 70% load and reuses tombstone slots
+//! on insert.
+//!
+//! Example:
+//!     import std.collections.hash_map : HashMap;
+//!
+//!     mut scores = HashMap(str, i32).init();
+//!     defer scores.deinit();
+//!     scores.put("alice", 95);
+
+import std.option : Option;
+import std.hash;
+
+extern <stdlib.h> {
+    #cname "calloc"
+    proc c_calloc(nmemb: usize, size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+const SLOT_EMPTY: u8     = 0;
+const SLOT_OCCUPIED: u8  = 1;
+const SLOT_TOMBSTONE: u8 = 2;
+
+struct MapSlot($K, $V) {
+    state: u8;
+    key: $K;
+    val: $V;
+}
+
+/// Key-value pair yielded while iterating over a `HashMap($K, $V)`.
+pub struct MapEntry($K, $V) {
+    pub key: $K;
+    pub val: $V;
+}
+
+/// Open-addressing hash map with linear probing.
+pub struct HashMap($K, $V) {
+    slots: [*]mut MapSlot($K, $V);
+    capacity: usize;
+    count: usize;
+    tombstones: usize;
+}
+
+/// Forward iterator over occupied entries in a `HashMap($K, $V)`.
+pub struct HashMapIter($K, $V) {
+    slots: [*]mut MapSlot($K, $V);
+    capacity: usize;
+    idx: usize;
+}
+
+proc next_pow2_min(n: usize): usize {
+    mut cap: usize = 16;
+    while cap < n {
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+/// Creates an empty `HashMap($K, $V)` without allocating.
+pub proc HashMap($K, $V).init(): HashMap($K, $V) {
+    return .{
+        .slots = nullptr,
+        .capacity = 0,
+        .count = 0,
+        .tombstones = 0,
+    };
+}
+
+/// Creates an empty `HashMap($K, $V)` pre-sized for `expected` entries.
+pub proc HashMap($K, $V).with_capacity(expected: usize): HashMap($K, $V) {
+    if expected == 0 {
+        return HashMap($K, $V).init();
+    }
+    let cap: usize = next_pow2_min((expected * 10) / 7 + 1);
+    let raw: *mut void = c_calloc(cap, @size_of(MapSlot($K, $V)));
+    @assert(raw != nullptr);
+    return .{
+        .slots = @cast([*]mut MapSlot($K, $V), raw),
+        .capacity = cap,
+        .count = 0,
+        .tombstones = 0,
+    };
+}
+
+/// Frees the backing table and resets the map to empty.
+pub proc (m: &mut HashMap($K, $V)) deinit(): void {
+    if m.&.slots != nullptr {
+        c_free(@cast(*mut void, m.&.slots));
+    }
+    m.&.slots = nullptr;
+    m.&.capacity = 0;
+    m.&.count = 0;
+    m.&.tombstones = 0;
+}
+
+/// Returns how many active key-value pairs are stored.
+pub proc (m: &HashMap($K, $V)) len(): usize {
+    return m.&.count;
+}
+
+/// Returns the current slot table capacity.
+pub proc (m: &HashMap($K, $V)) cap(): usize {
+    return m.&.capacity;
+}
+
+/// Returns true when the map has zero entries.
+pub proc (m: &HashMap($K, $V)) is_empty(): bool {
+    return m.&.count == 0;
+}
+
+/// Removes all entries while keeping the allocated slot table.
+pub proc (m: &mut HashMap($K, $V)) clear(): void {
+    mut i: usize = 0;
+    while i < m.&.capacity {
+        m.&.slots[i].state = SLOT_EMPTY;
+        i = i + 1;
+    }
+    m.&.count = 0;
+    m.&.tombstones = 0;
+}
+
+proc (m: &mut HashMap($K, $V)) rehash(new_cap: usize): void {
+    let raw: *mut void = c_calloc(new_cap, @size_of(MapSlot($K, $V)));
+    @assert(raw != nullptr);
+    let new_slots: [*]mut MapSlot($K, $V) = @cast([*]mut MapSlot($K, $V), raw);
+    let mask: usize = new_cap - 1;
+
+    mut i: usize = 0;
+    while i < m.&.capacity {
+        if m.&.slots[i].state == SLOT_OCCUPIED {
+            let k: $K = m.&.slots[i].key;
+            let v: $V = m.&.slots[i].val;
+            mut idx: usize = @cast(usize, hash.hash_value(k)) & mask;
+            while new_slots[idx].state == SLOT_OCCUPIED {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx].state = SLOT_OCCUPIED;
+            new_slots[idx].key = k;
+            new_slots[idx].val = v;
+        }
+        i = i + 1;
+    }
+
+    if m.&.slots != nullptr {
+        c_free(@cast(*mut void, m.&.slots));
+    }
+    m.&.slots = new_slots;
+    m.&.capacity = new_cap;
+    m.&.tombstones = 0;
+}
+
+/// Ensures space for at least `additional` new entries without rehashing.
+pub proc (m: &mut HashMap($K, $V)) reserve(additional: usize): void {
+    let needed: usize = m.&.count + m.&.tombstones + additional;
+    if m.&.capacity > 0 and needed * 10 <= m.&.capacity * 7 {
+        return;
+    }
+    let target: usize = next_pow2_min(((m.&.count + additional) * 10) / 7 + 1);
+    m.rehash(target);
+}
+
+/// Inserts or updates `key -> val`. Returns the previous value if `key`
+/// already existed, or `Option.none()`.
+pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
+    if m.&.capacity == 0 or (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
+        let next_cap: usize = next_pow2_min((m.&.count + 1) * 2);
+        m.rehash(next_cap);
+    }
+    let mask: usize = m.&.capacity - 1;
+    mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
+    mut first_tomb: usize = m.&.capacity;
+
+    while true {
+        let st: u8 = m.&.slots[idx].state;
+        if st == SLOT_EMPTY {
+            mut target: usize = idx;
+            if first_tomb < m.&.capacity {
+                target = first_tomb;
+                m.&.tombstones = m.&.tombstones - 1;
+            }
+            m.&.slots[target].state = SLOT_OCCUPIED;
+            m.&.slots[target].key = key;
+            m.&.slots[target].val = val;
+            m.&.count = m.&.count + 1;
+            return Option($V).none();
+        }
+        if st == SLOT_TOMBSTONE {
+            if first_tomb == m.&.capacity {
+                first_tomb = idx;
+            }
+        } else if hash.key_eq(m.&.slots[idx].key, key) {
+            let prev: $V = m.&.slots[idx].val;
+            m.&.slots[idx].val = val;
+            return Option($V).some(prev);
+        }
+        idx = (idx + 1) & mask;
+    }
+    return Option($V).none();
+}
+
+/// Inserts `key -> val` only if `key` is not already present.
+/// Returns true if inserted, false if `key` already existed.
+pub proc (m: &mut HashMap($K, $V)) put_if_absent(key: $K, val: $V): bool {
+    if m.contains(key) {
+        return false;
+    }
+    m.put(key, val);
+    return true;
+}
+
+/// Looks up `key` and returns its value, or `Option.none()`.
+pub proc (m: &HashMap($K, $V)) get(key: $K): Option($V) {
+    if m.&.count == 0 or m.&.capacity == 0 {
+        return Option($V).none();
+    }
+    let mask: usize = m.&.capacity - 1;
+    mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
+    mut probes: usize = 0;
+    while probes < m.&.capacity {
+        let st: u8 = m.&.slots[idx].state;
+        if st == SLOT_EMPTY {
+            return Option($V).none();
+        }
+        if st == SLOT_OCCUPIED and hash.key_eq(m.&.slots[idx].key, key) {
+            return Option($V).some(m.&.slots[idx].val);
+        }
+        idx = (idx + 1) & mask;
+        probes = probes + 1;
+    }
+    return Option($V).none();
+}
+
+/// Looks up `key`, returning `fallback` when missing.
+pub proc (m: &HashMap($K, $V)) get_or(key: $K, fallback: $V): $V {
+    return m.get(key).unwrap_or(fallback);
+}
+
+/// Returns a mutable pointer to the value stored for `key`, or `nullptr`.
+pub proc (m: &mut HashMap($K, $V)) get_ptr(key: $K): *mut $V {
+    if m.&.count == 0 or m.&.capacity == 0 {
+        return nullptr;
+    }
+    let mask: usize = m.&.capacity - 1;
+    mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
+    mut probes: usize = 0;
+    while probes < m.&.capacity {
+        let st: u8 = m.&.slots[idx].state;
+        if st == SLOT_EMPTY {
+            return nullptr;
+        }
+        if st == SLOT_OCCUPIED and hash.key_eq(m.&.slots[idx].key, key) {
+            return @cast(*mut $V, &mut m.&.slots[idx].val);
+        }
+        idx = (idx + 1) & mask;
+        probes = probes + 1;
+    }
+    return nullptr;
+}
+
+/// Returns true when `key` exists in the map.
+pub proc (m: &HashMap($K, $V)) contains(key: $K): bool {
+    return m.get(key).is_some();
+}
+
+/// Removes `key` and returns its value, or `Option.none()` if not found.
+pub proc (m: &mut HashMap($K, $V)) remove(key: $K): Option($V) {
+    if m.&.count == 0 or m.&.capacity == 0 {
+        return Option($V).none();
+    }
+    let mask: usize = m.&.capacity - 1;
+    mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
+    mut probes: usize = 0;
+    while probes < m.&.capacity {
+        let st: u8 = m.&.slots[idx].state;
+        if st == SLOT_EMPTY {
+            return Option($V).none();
+        }
+        if st == SLOT_OCCUPIED and hash.key_eq(m.&.slots[idx].key, key) {
+            let old_val: $V = m.&.slots[idx].val;
+            m.&.slots[idx].state = SLOT_TOMBSTONE;
+            m.&.count = m.&.count - 1;
+            m.&.tombstones = m.&.tombstones + 1;
+            return Option($V).some(old_val);
+        }
+        idx = (idx + 1) & mask;
+        probes = probes + 1;
+    }
+    return Option($V).none();
+}
+
+/// Returns an iterator over all occupied `(key, val)` pairs.
+pub proc (m: &HashMap($K, $V)) iter(): HashMapIter($K, $V) {
+    return .{
+        .slots = m.&.slots,
+        .capacity = m.&.capacity,
+        .idx = 0,
+    };
+}
+
+/// Advances the iterator and returns the next entry, or `Option.none()`.
+pub proc (it: &mut HashMapIter($K, $V)) next(): Option(MapEntry($K, $V)) {
+    while it.&.idx < it.&.capacity {
+        let i: usize = it.&.idx;
+        it.&.idx = i + 1;
+        if it.&.slots[i].state == SLOT_OCCUPIED {
+            return Option(MapEntry($K, $V)).some(.{
+                .key = it.&.slots[i].key,
+                .val = it.&.slots[i].val,
+            });
+        }
+    }
+    return Option(MapEntry($K, $V)).none();
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+enum TokenKind {
+    Ident,
+    Number,
+    Plus,
+}
+
+#test "HashMap: init empty"
+proc test_hmap_01(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.is_empty());
+    @assert_eq(m.len(), 0);
+    @assert_eq(m.cap(), 0);
+}
+
+#test "HashMap: with_capacity"
+proc test_hmap_02(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).with_capacity(20);
+    defer m.deinit();
+    @assert(m.is_empty());
+    @assert(m.cap() >= 32);
+}
+
+#test "HashMap: put and get str keys"
+proc test_hmap_03(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.put("a", 1).is_none());
+    @assert(m.put("b", 2).is_none());
+    @assert_eq(m.len(), 2);
+    @assert_eq(m.get("a").unwrap(), 1);
+    @assert_eq(m.get("b").unwrap(), 2);
+    @assert(m.get("c").is_none());
+}
+
+#test "HashMap: put overwrites and returns old value"
+proc test_hmap_04(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("x", 10);
+    let prev: Option(i32) = m.put("x", 99);
+    @assert_eq(prev.unwrap(), 10);
+    @assert_eq(m.get("x").unwrap(), 99);
+    @assert_eq(m.len(), 1);
+}
+
+#test "HashMap: put_if_absent"
+proc test_hmap_05(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.put_if_absent("k", 5));
+    @assert(!m.put_if_absent("k", 99));
+    @assert_eq(m.get("k").unwrap(), 5);
+}
+
+#test "HashMap: contains and get_or"
+proc test_hmap_06(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("present", 42);
+    @assert(m.contains("present"));
+    @assert(!m.contains("missing"));
+    @assert_eq(m.get_or("present", -1), 42);
+    @assert_eq(m.get_or("missing", -1), -1);
+}
+
+#test "HashMap: get_ptr mutates in place"
+proc test_hmap_07(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("counter", 1);
+    let p: *mut i32 = m.get_ptr("counter");
+    @assert(p != nullptr);
+    p.* = p.* + 10;
+    @assert_eq(m.get("counter").unwrap(), 11);
+    @assert(m.get_ptr("nope") == nullptr);
+}
+
+#test "HashMap: remove existing and missing"
+proc test_hmap_08(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("a", 1);
+    m.put("b", 2);
+    @assert_eq(m.remove("a").unwrap(), 1);
+    @assert(m.remove("a").is_none());
+    @assert(!m.contains("a"));
+    @assert(m.contains("b"));
+    @assert_eq(m.len(), 1);
+}
+
+#test "HashMap: reinsert after remove reuses tombstone"
+proc test_hmap_09(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("k", 1);
+    m.remove("k");
+    @assert(m.put("k", 2).is_none());
+    @assert_eq(m.get("k").unwrap(), 2);
+    @assert_eq(m.len(), 1);
+}
+
+#test "HashMap: clear resets count and lookup"
+proc test_hmap_10(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("a", 1);
+    m.put("b", 2);
+    let old_cap: usize = m.cap();
+    m.clear();
+    @assert(m.is_empty());
+    @assert_eq(m.cap(), old_cap);
+    @assert(m.get("a").is_none());
+}
+
+#test "HashMap: integer keys many entries trigger rehash"
+proc test_hmap_11(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    mut i: i32 = 0;
+    while i < 200 {
+        m.put(i, i * 10);
+        i = i + 1;
+    }
+    @assert_eq(m.len(), 200);
+    i = 0;
+    while i < 200 {
+        @assert_eq(m.get(i).unwrap(), i * 10);
+        i = i + 1;
+    }
+}
+
+#test "HashMap: negative i64 keys"
+proc test_hmap_12(): void {
+    mut m: HashMap(i64, i64) = HashMap(i64, i64).init();
+    defer m.deinit();
+    m.put(-1, 100);
+    m.put(-999999, 200);
+    m.put(0, 300);
+    @assert_eq(m.get(-1).unwrap(), 100);
+    @assert_eq(m.get(-999999).unwrap(), 200);
+    @assert_eq(m.get(0).unwrap(), 300);
+}
+
+#test "HashMap: u64 keys"
+proc test_hmap_13(): void {
+    mut m: HashMap(u64, str) = HashMap(u64, str).init();
+    defer m.deinit();
+    m.put(1, "one");
+    m.put(2, "two");
+    @assert(hash.key_eq(m.get(1).unwrap(), "one"));
+    @assert(hash.key_eq(m.get(2).unwrap(), "two"));
+}
+
+#test "HashMap: enum keys"
+proc test_hmap_14(): void {
+    mut m: HashMap(TokenKind, i32) = HashMap(TokenKind, i32).init();
+    defer m.deinit();
+    m.put(TokenKind.Ident, 1);
+    m.put(TokenKind.Number, 2);
+    m.put(TokenKind.Plus, 3);
+    @assert_eq(m.get(TokenKind.Ident).unwrap(), 1);
+    @assert_eq(m.get(TokenKind.Plus).unwrap(), 3);
+}
+
+#test "HashMap: bool keys"
+proc test_hmap_15(): void {
+    mut m: HashMap(bool, i32) = HashMap(bool, i32).init();
+    defer m.deinit();
+    m.put(true, 1);
+    m.put(false, 0);
+    @assert_eq(m.get(true).unwrap(), 1);
+    @assert_eq(m.get(false).unwrap(), 0);
+}
+
+#test "HashMap: char keys"
+proc test_hmap_16(): void {
+    mut m: HashMap(char, i32) = HashMap(char, i32).init();
+    defer m.deinit();
+    m.put('a', 1);
+    m.put('z', 26);
+    @assert_eq(m.get('a').unwrap(), 1);
+    @assert_eq(m.get('z').unwrap(), 26);
+}
+
+#test "HashMap: empty string key"
+proc test_hmap_17(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("", 777);
+    @assert_eq(m.get("").unwrap(), 777);
+}
+
+#test "HashMap: iter visits all entries"
+proc test_hmap_18(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    m.put(1, 10);
+    m.put(2, 20);
+    m.put(3, 30);
+    mut it: HashMapIter(i32, i32) = m.iter();
+    mut count: usize = 0;
+    mut sum_v: i32 = 0;
+    while true {
+        let e: Option(MapEntry(i32, i32)) = it.next();
+        if e.is_none() {
+            break;
+        }
+        count = count + 1;
+        sum_v = sum_v + e.unwrap().val;
+    }
+    @assert_eq(count, 3);
+    @assert_eq(sum_v, 60);
+}
+
+#test "HashMap: iter on empty map"
+proc test_hmap_19(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    mut it: HashMapIter(i32, i32) = m.iter();
+    @assert(it.next().is_none());
+}
+
+#test "HashMap: iter skips removed tombstones"
+proc test_hmap_20(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    m.put(1, 10);
+    m.put(2, 20);
+    m.put(3, 30);
+    m.remove(2);
+    mut it: HashMapIter(i32, i32) = m.iter();
+    mut sum_v: i32 = 0;
+    while true {
+        let e: Option(MapEntry(i32, i32)) = it.next();
+        if e.is_none() {
+            break;
+        }
+        sum_v = sum_v + e.unwrap().val;
+    }
+    @assert_eq(sum_v, 40);
+}
+
+#test "HashMap: reserve preallocates"
+proc test_hmap_21(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    m.reserve(50);
+    @assert(m.cap() >= 64);
+    @assert(m.is_empty());
+}
+
+#test "HashMap: heavy insert and delete churn"
+proc test_hmap_22(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    mut i: i32 = 0;
+    while i < 100 {
+        m.put(i, i);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 100 {
+        if i % 2 == 0 {
+            m.remove(i);
+        }
+        i = i + 1;
+    }
+    @assert_eq(m.len(), 50);
+    i = 0;
+    while i < 100 {
+        if i % 2 == 0 {
+            @assert(!m.contains(i));
+        } else {
+            @assert_eq(m.get(i).unwrap(), i);
+        }
+        i = i + 1;
+    }
+}
+
+#test "HashMap: double deinit safe"
+proc test_hmap_23(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    m.put(1, 2);
+    m.deinit();
+    m.deinit();
+    @assert(m.is_empty());
+}
+
+#test "HashMap: reuse after clear"
+proc test_hmap_24(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("old", 1);
+    m.clear();
+    m.put("new", 2);
+    @assert(!m.contains("old"));
+    @assert_eq(m.get("new").unwrap(), 2);
+}
+
+#test "HashMap: remove from empty map"
+proc test_hmap_25(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.remove("x").is_none());
+}
+
+#test "HashMap: get from empty map"
+proc test_hmap_26(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.get("x").is_none());
+}
+
+#test "HashMap: get_ptr on empty map"
+proc test_hmap_27(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    @assert(m.get_ptr("x") == nullptr);
+}
+
+#test "HashMap: str values"
+proc test_hmap_28(): void {
+    mut m: HashMap(str, str) = HashMap(str, str).init();
+    defer m.deinit();
+    m.put("lang", "tinoc");
+    m.put("ver", "0.3.5-p1");
+    @assert(hash.key_eq(m.get("lang").unwrap(), "tinoc"));
+    @assert(hash.key_eq(m.get("ver").unwrap(), "0.3.5-p1"));
+}
+
+#test "HashMap: pointer keys"
+proc test_hmap_29(): void {
+    mut m: HashMap(*i32, i32) = HashMap(*i32, i32).init();
+    defer m.deinit();
+    let a: i32 = 1;
+    let b: i32 = 2;
+    let pa: *i32 = @cast(*i32, &a);
+    let pb: *i32 = @cast(*i32, &b);
+    m.put(pa, 100);
+    m.put(pb, 200);
+    @assert_eq(m.get(pa).unwrap(), 100);
+    @assert_eq(m.get(pb).unwrap(), 200);
+}
+
+#test "HashMap: tombstone pressure triggers rehash cleanly"
+proc test_hmap_30(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).with_capacity(8);
+    defer m.deinit();
+    mut round: i32 = 0;
+    while round < 40 {
+        m.put(round, round * 2);
+        m.remove(round);
+        round = round + 1;
+    }
+    m.put(999, 1234);
+    @assert_eq(m.len(), 1);
+    @assert_eq(m.get(999).unwrap(), 1234);
+}

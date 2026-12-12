@@ -1,0 +1,691 @@
+//! UTF-8 decoding, encoding, validation, and ASCII helpers (`std.utf8`).
+//!
+//! This module gives lexers, parsers, and text tools fast ASCII checks
+//! (`is_alpha`, `is_digit`, `is_ident_start`, `hex_val`) and safe UTF-8
+//! decoding/encoding without heap allocations.
+//!
+//! Example:
+//!     import std.utf8;
+//!
+//!     let ok = utf8.is_valid("hello");
+//!     mut it = utf8.CodepointIter.init("abc");
+
+/// Error values returned by UTF-8 decoding and encoding procedures.
+pub enum Utf8Err : error {
+    Empty,
+    InvalidByte,
+    Truncated,
+    Overlong,
+    InvalidCodepoint,
+    BufferTooSmall,
+}
+
+/// A decoded Unicode scalar value and how many UTF-8 bytes it used.
+pub struct DecodedChar {
+    /// Unicode codepoint (`0..=0x10FFFF`, excluding surrogates).
+    pub cp: u32;
+    /// Number of bytes consumed (1 to 4).
+    pub len: usize;
+}
+
+/// Iterator over UTF-8 codepoints in a `str`.
+pub struct CodepointIter {
+    /// Remaining text to decode.
+    pub rest: str;
+}
+
+/// Creates a new codepoint iterator over `s`.
+pub proc CodepointIter.init(s: str): CodepointIter {
+    return .{ .rest = s };
+}
+
+/// Decodes the next codepoint into `out`. Returns `false` at end or invalid UTF-8.
+pub proc (it: &mut CodepointIter) next(out: &mut u32): bool {
+    if it.&.rest.len == 0 {
+        return false;
+    }
+    let dec = decode_first(it.&.rest) catch {
+        return false;
+    };
+    out.& = dec.cp;
+    it.&.rest = it.&.rest[dec.len..];
+    return true;
+}
+
+/// Returns `true` when `b` is a 7-bit ASCII byte (`0..=127`).
+pub proc is_ascii(b: u8): bool {
+    return b < 128;
+}
+
+/// Returns `true` for ASCII letters `A-Z` or `a-z`.
+pub proc is_alpha(b: u8): bool {
+    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z');
+}
+
+/// Returns `true` for ASCII digits `0-9`.
+pub proc is_digit(b: u8): bool {
+    return b >= '0' and b <= '9';
+}
+
+/// Returns `true` for ASCII letters or digits.
+pub proc is_alnum(b: u8): bool {
+    return is_alpha(b) or is_digit(b);
+}
+
+/// Returns `true` for hexadecimal digits `0-9`, `a-f`, `A-F`.
+pub proc is_hex(b: u8): bool {
+    return is_digit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
+}
+
+/// Returns `true` for octal digits `0-7`.
+pub proc is_oct(b: u8): bool {
+    return b >= '0' and b <= '7';
+}
+
+/// Returns `true` for binary digits `0` or `1`.
+pub proc is_bin(b: u8): bool {
+    return b == '0' or b == '1';
+}
+
+/// Returns `true` for ASCII whitespace (` `, `\t`, `\n`, `\r`, `\v`, `\f`).
+pub proc is_space(b: u8): bool {
+    return b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 11 or b == 12;
+}
+
+/// Returns `true` for horizontal whitespace (` ` or `\t`).
+pub proc is_blank(b: u8): bool {
+    return b == ' ' or b == '\t';
+}
+
+/// Returns `true` for uppercase ASCII letters `A-Z`.
+pub proc is_upper(b: u8): bool {
+    return b >= 'A' and b <= 'Z';
+}
+
+/// Returns `true` for lowercase ASCII letters `a-z`.
+pub proc is_lower(b: u8): bool {
+    return b >= 'a' and b <= 'z';
+}
+
+/// Returns `true` for printable ASCII characters (`0x20..=0x7E`).
+pub proc is_print(b: u8): bool {
+    return b >= 0x20 and b <= 0x7E;
+}
+
+/// Returns `true` when `b` can start a Tinoc identifier (`A-Z`, `a-z`, `_`).
+pub proc is_ident_start(b: u8): bool {
+    return is_alpha(b) or b == '_';
+}
+
+/// Returns `true` when `b` can continue a Tinoc identifier (`A-Z`, `a-z`, `0-9`, `_`).
+pub proc is_ident_cont(b: u8): bool {
+    return is_alnum(b) or b == '_';
+}
+
+/// Converts an ASCII lowercase letter to uppercase; other bytes stay unchanged.
+pub proc to_upper_ascii(b: u8): u8 {
+    if b >= 'a' and b <= 'z' {
+        return b - 32;
+    }
+    return b;
+}
+
+/// Converts an ASCII uppercase letter to lowercase; other bytes stay unchanged.
+pub proc to_lower_ascii(b: u8): u8 {
+    if b >= 'A' and b <= 'Z' {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Returns the numeric value (`0..=15`) of a hex digit, or `-1` if invalid.
+pub proc hex_val(b: u8): i32 {
+    if b >= '0' and b <= '9' {
+        return @cast(i32, b - '0');
+    }
+    if b >= 'a' and b <= 'f' {
+        return @cast(i32, b - 'a') + 10;
+    }
+    if b >= 'A' and b <= 'F' {
+        return @cast(i32, b - 'A') + 10;
+    }
+    return -1;
+}
+
+/// Returns how many UTF-8 bytes a codepoint needs (1 to 4), or 0 if invalid.
+pub proc char_len(cp: u32): usize {
+    if cp <= 0x7F {
+        return 1;
+    }
+    if cp <= 0x7FF {
+        return 2;
+    }
+    if cp >= 0xD800 and cp <= 0xDFFF {
+        return 0;
+    }
+    if cp <= 0xFFFF {
+        return 3;
+    }
+    if cp <= 0x10FFFF {
+        return 4;
+    }
+    return 0;
+}
+
+/// Encodes a Unicode codepoint into `out` and returns the byte count (1 to 4).
+pub proc encode(cp: u32, out: []mut u8): Utf8Err!usize {
+    let need: usize = char_len(cp);
+    if need == 0 {
+        return Utf8Err.InvalidCodepoint;
+    }
+    if out.len < need {
+        return Utf8Err.BufferTooSmall;
+    }
+    if need == 1 {
+        out[0] = @cast(u8, cp);
+        return 1;
+    }
+    if need == 2 {
+        out[0] = @cast(u8, 0xC0 | (cp >> 6));
+        out[1] = @cast(u8, 0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if need == 3 {
+        out[0] = @cast(u8, 0xE0 | (cp >> 12));
+        out[1] = @cast(u8, 0x80 | ((cp >> 6) & 0x3F));
+        out[2] = @cast(u8, 0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = @cast(u8, 0xF0 | (cp >> 18));
+    out[1] = @cast(u8, 0x80 | ((cp >> 12) & 0x3F));
+    out[2] = @cast(u8, 0x80 | ((cp >> 6) & 0x3F));
+    out[3] = @cast(u8, 0x80 | (cp & 0x3F));
+    return 4;
+}
+
+/// Decodes the first UTF-8 codepoint from `s`.
+pub proc decode_first(s: str): Utf8Err!DecodedChar {
+    if s.len == 0 {
+        return Utf8Err.Empty;
+    }
+    let b0: u8 = s.ptr[0];
+    if b0 < 0x80 {
+        return .{ .cp = @cast(u32, b0), .len = 1 };
+    }
+    if (b0 & 0xE0) == 0xC0 {
+        if s.len < 2 {
+            return Utf8Err.Truncated;
+        }
+        let b1: u8 = s.ptr[1];
+        if (b1 & 0xC0) != 0x80 {
+            return Utf8Err.InvalidByte;
+        }
+        let cp: u32 = (@cast(u32, b0 & 0x1F) << 6) | @cast(u32, b1 & 0x3F);
+        if cp < 0x80 {
+            return Utf8Err.Overlong;
+        }
+        return .{ .cp = cp, .len = 2 };
+    }
+    if (b0 & 0xF0) == 0xE0 {
+        if s.len < 3 {
+            return Utf8Err.Truncated;
+        }
+        let b1: u8 = s.ptr[1];
+        let b2: u8 = s.ptr[2];
+        if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 {
+            return Utf8Err.InvalidByte;
+        }
+        let cp: u32 = (@cast(u32, b0 & 0x0F) << 12) | (@cast(u32, b1 & 0x3F) << 6) | @cast(u32, b2 & 0x3F);
+        if cp < 0x800 {
+            return Utf8Err.Overlong;
+        }
+        if cp >= 0xD800 and cp <= 0xDFFF {
+            return Utf8Err.InvalidCodepoint;
+        }
+        return .{ .cp = cp, .len = 3 };
+    }
+    if (b0 & 0xF8) == 0xF0 {
+        if s.len < 4 {
+            return Utf8Err.Truncated;
+        }
+        let b1: u8 = s.ptr[1];
+        let b2: u8 = s.ptr[2];
+        let b3: u8 = s.ptr[3];
+        if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80 or (b3 & 0xC0) != 0x80 {
+            return Utf8Err.InvalidByte;
+        }
+        let cp: u32 = (@cast(u32, b0 & 0x07) << 18) | (@cast(u32, b1 & 0x3F) << 12) | (@cast(u32, b2 & 0x3F) << 6) | @cast(u32, b3 & 0x3F);
+        if cp < 0x10000 {
+            return Utf8Err.Overlong;
+        }
+        if cp > 0x10FFFF {
+            return Utf8Err.InvalidCodepoint;
+        }
+        return .{ .cp = cp, .len = 4 };
+    }
+    return Utf8Err.InvalidByte;
+}
+
+/// Returns `true` when `s` is valid UTF-8 from start to end.
+pub proc is_valid(s: str): bool {
+    mut off: usize = 0;
+    while off < s.len {
+        let dec = decode_first(s[off..]) catch {
+            return false;
+        };
+        off += dec.len;
+    }
+    return true;
+}
+
+/// Counts Unicode codepoints in `s`. Returns `Utf8Err` if `s` has invalid UTF-8.
+pub proc codepoint_count(s: str): Utf8Err!usize {
+    mut off: usize = 0;
+    mut count: usize = 0;
+    while off < s.len {
+        let dec = try decode_first(s[off..]);
+        off += dec.len;
+        count += 1;
+    }
+    return count;
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (35 tests)
+// -----------------------------------------------------------------------------
+
+#test "utf8: is_ascii"
+proc test_utf8_01(): void {
+    @assert(is_ascii(0));
+    @assert(is_ascii('A'));
+    @assert(is_ascii(127));
+    @assert(!is_ascii(128));
+    @assert(!is_ascii(255));
+}
+
+#test "utf8: is_alpha"
+proc test_utf8_02(): void {
+    @assert(is_alpha('a'));
+    @assert(is_alpha('z'));
+    @assert(is_alpha('A'));
+    @assert(is_alpha('Z'));
+    @assert(!is_alpha('0'));
+    @assert(!is_alpha('_'));
+}
+
+#test "utf8: is_digit"
+proc test_utf8_03(): void {
+    @assert(is_digit('0'));
+    @assert(is_digit('9'));
+    @assert(!is_digit('a'));
+    @assert(!is_digit('/'));
+}
+
+#test "utf8: is_alnum"
+proc test_utf8_04(): void {
+    @assert(is_alnum('a'));
+    @assert(is_alnum('Z'));
+    @assert(is_alnum('5'));
+    @assert(!is_alnum('_'));
+    @assert(!is_alnum(' '));
+}
+
+#test "utf8: is_hex"
+proc test_utf8_05(): void {
+    @assert(is_hex('0'));
+    @assert(is_hex('9'));
+    @assert(is_hex('a'));
+    @assert(is_hex('f'));
+    @assert(is_hex('A'));
+    @assert(is_hex('F'));
+    @assert(!is_hex('g'));
+    @assert(!is_hex('G'));
+}
+
+#test "utf8: is_oct and is_bin"
+proc test_utf8_06(): void {
+    @assert(is_oct('0'));
+    @assert(is_oct('7'));
+    @assert(!is_oct('8'));
+    @assert(is_bin('0'));
+    @assert(is_bin('1'));
+    @assert(!is_bin('2'));
+}
+
+#test "utf8: is_space and is_blank"
+proc test_utf8_07(): void {
+    @assert(is_space(' '));
+    @assert(is_space('\t'));
+    @assert(is_space('\n'));
+    @assert(is_space('\r'));
+    @assert(!is_space('a'));
+    @assert(is_blank(' '));
+    @assert(is_blank('\t'));
+    @assert(!is_blank('\n'));
+}
+
+#test "utf8: is_upper and is_lower"
+proc test_utf8_08(): void {
+    @assert(is_upper('A'));
+    @assert(!is_upper('a'));
+    @assert(is_lower('m'));
+    @assert(!is_lower('M'));
+}
+
+#test "utf8: is_print"
+proc test_utf8_09(): void {
+    @assert(is_print(' '));
+    @assert(is_print('~'));
+    @assert(!is_print('\n'));
+    @assert(!is_print(0x7F));
+}
+
+#test "utf8: is_ident_start and is_ident_cont"
+proc test_utf8_10(): void {
+    @assert(is_ident_start('a'));
+    @assert(is_ident_start('_'));
+    @assert(!is_ident_start('0'));
+    @assert(is_ident_cont('0'));
+    @assert(is_ident_cont('_'));
+    @assert(!is_ident_cont('-'));
+}
+
+#test "utf8: to_upper_ascii and to_lower_ascii"
+proc test_utf8_11(): void {
+    @assert_eq(to_upper_ascii('a'), 'A');
+    @assert_eq(to_upper_ascii('z'), 'Z');
+    @assert_eq(to_upper_ascii('1'), '1');
+    @assert_eq(to_lower_ascii('A'), 'a');
+    @assert_eq(to_lower_ascii('Z'), 'z');
+    @assert_eq(to_lower_ascii('!'), '!');
+}
+
+#test "utf8: hex_val valid and invalid"
+proc test_utf8_12(): void {
+    @assert_eq(hex_val('0'), 0);
+    @assert_eq(hex_val('9'), 9);
+    @assert_eq(hex_val('a'), 10);
+    @assert_eq(hex_val('f'), 15);
+    @assert_eq(hex_val('A'), 10);
+    @assert_eq(hex_val('F'), 15);
+    @assert_eq(hex_val('z'), -1);
+}
+
+#test "utf8: char_len 1 to 4 bytes"
+proc test_utf8_13(): void {
+    @assert_eq(char_len(0x41), 1);
+    @assert_eq(char_len(0x00E9), 2);
+    @assert_eq(char_len(0x20AC), 3);
+    @assert_eq(char_len(0x1F600), 4);
+}
+
+#test "utf8: char_len rejects surrogates and out of range"
+proc test_utf8_14(): void {
+    @assert_eq(char_len(0xD800), 0);
+    @assert_eq(char_len(0xDFFF), 0);
+    @assert_eq(char_len(0x110000), 0);
+}
+
+#test "utf8: encode 1-byte ASCII"
+proc test_utf8_15(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode('A', buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 1);
+    @assert_eq(buf[0], 0x41);
+}
+
+#test "utf8: encode 2-byte codepoint"
+proc test_utf8_16(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x00E9, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 2);
+    @assert_eq(buf[0], 0xC3);
+    @assert_eq(buf[1], 0xA9);
+}
+
+#test "utf8: encode 3-byte codepoint"
+proc test_utf8_17(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x20AC, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 3);
+    @assert_eq(buf[0], 0xE2);
+    @assert_eq(buf[1], 0x82);
+    @assert_eq(buf[2], 0xAC);
+}
+
+#test "utf8: encode 4-byte codepoint"
+proc test_utf8_18(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x1F600, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 4);
+    @assert_eq(buf[0], 0xF0);
+    @assert_eq(buf[1], 0x9F);
+    @assert_eq(buf[2], 0x98);
+    @assert_eq(buf[3], 0x80);
+}
+
+#test "utf8: encode rejects surrogate"
+proc test_utf8_19(): void {
+    mut buf: [4]u8 = [0; 4];
+    mut failed: bool = false;
+    encode(0xD800, buf[..]) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: encode rejects small buffer"
+proc test_utf8_20(): void {
+    mut buf: [2]u8 = [0; 2];
+    mut failed: bool = false;
+    encode(0x20AC, buf[..]) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: decode_first empty returns error"
+proc test_utf8_21(): void {
+    mut failed: bool = false;
+    decode_first("") catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: decode_first ASCII"
+proc test_utf8_22(): void {
+    let d = decode_first("Tinoc") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(d.cp, 'T');
+    @assert_eq(d.len, 1);
+}
+
+#test "utf8: decode_first 2-byte roundtrip"
+proc test_utf8_23(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x00E9, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = @cast(str, buf[0..n]);
+    let d = decode_first(s) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(d.cp, 0x00E9);
+    @assert_eq(d.len, 2);
+}
+
+#test "utf8: decode_first 3-byte roundtrip"
+proc test_utf8_24(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x20AC, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = @cast(str, buf[0..n]);
+    let d = decode_first(s) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(d.cp, 0x20AC);
+    @assert_eq(d.len, 3);
+}
+
+#test "utf8: decode_first 4-byte roundtrip"
+proc test_utf8_25(): void {
+    mut buf: [4]u8 = [0; 4];
+    let n = encode(0x1F600, buf[..]) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = @cast(str, buf[0..n]);
+    let d = decode_first(s) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(d.cp, 0x1F600);
+    @assert_eq(d.len, 4);
+}
+
+#test "utf8: decode_first rejects overlong 2-byte"
+proc test_utf8_26(): void {
+    let bad: [2]u8 = [0xC0, 0xAF];
+    let s: str = @cast(str, bad[..]);
+    mut failed: bool = false;
+    decode_first(s) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: decode_first rejects truncated 3-byte"
+proc test_utf8_27(): void {
+    let bad: [2]u8 = [0xE2, 0x82];
+    let s: str = @cast(str, bad[..]);
+    mut failed: bool = false;
+    decode_first(s) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: decode_first rejects continuation lead byte"
+proc test_utf8_28(): void {
+    let bad: [1]u8 = [0x80];
+    let s: str = @cast(str, bad[..]);
+    mut failed: bool = false;
+    decode_first(s) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: decode_first rejects surrogate sequence"
+proc test_utf8_29(): void {
+    let bad: [3]u8 = [0xED, 0xA0, 0x80];
+    let s: str = @cast(str, bad[..]);
+    mut failed: bool = false;
+    decode_first(s) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "utf8: is_valid true for ASCII and empty"
+proc test_utf8_30(): void {
+    @assert(is_valid(""));
+    @assert(is_valid("Hello, Tinoc!"));
+}
+
+#test "utf8: is_valid false for invalid bytes"
+proc test_utf8_31(): void {
+    let bad: [2]u8 = [0xFF, 0xFE];
+    let s: str = @cast(str, bad[..]);
+    @assert(!is_valid(s));
+}
+
+#test "utf8: codepoint_count ASCII"
+proc test_utf8_32(): void {
+    let n = codepoint_count("tinoc") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 5);
+}
+
+#test "utf8: codepoint_count multi-byte"
+proc test_utf8_33(): void {
+    mut buf: [8]u8 = [0; 8];
+    buf[0] = 'a';
+    let n1 = encode(0x00E9, buf[1..]) catch {
+        @assert(false);
+        return;
+    };
+    let n2 = encode(0x20AC, buf[1 + n1..]) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = @cast(str, buf[0..1 + n1 + n2]);
+    let cnt = codepoint_count(s) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(cnt, 3);
+}
+
+#test "utf8: CodepointIter iterates ASCII"
+proc test_utf8_34(): void {
+    mut it = CodepointIter.init("abc");
+    mut cp: u32 = 0;
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 'a');
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 'b');
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 'c');
+    @assert(!it.next(&mut cp));
+}
+
+#test "utf8: CodepointIter iterates multi-byte"
+proc test_utf8_35(): void {
+    mut buf: [8]u8 = [0; 8];
+    let n1 = encode(0x00E9, buf[0..]) catch {
+        @assert(false);
+        return;
+    };
+    let n2 = encode(0x1F600, buf[n1..]) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = @cast(str, buf[0..n1 + n2]);
+    mut it = CodepointIter.init(s);
+    mut cp: u32 = 0;
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 0x00E9);
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 0x1F600);
+    @assert(!it.next(&mut cp));
+}

@@ -1,457 +1,649 @@
-//! Console output and raw file descriptor reading and writing.
+//! Unified console and file-descriptor I/O (`std.io`).
 //!
-//! The `print*` and `eprint*` helpers write directly to stdout (fd 1) and
-//! stderr (fd 2) with OS `write` calls, so they do not allocate heap memory.
-//! For reading streams or checking write errors, use the fallible `IoErr!T`
-//! procs (`write_all`, `write_str`, `read_fd`, `read_all_fd`, `read_line`).
+//! Instead of separate `print_i64`, `print_f64`, and `print_bool` calls,
+//! `io.print` and `io.println` accept any value supported by `std.fmt`
+//! (`str`, `String`, integers, floats, `bool`, `char`, pointers, and enums).
+//! Use `printlnf1`..`printlnf3` for `{}` template printing, and `fprint` /
+//! `fprintln` / `write_all` / `read_all` for raw POSIX file descriptors.
 //!
 //! Example:
 //!     import std.io;
 //!
-//!     io.println("hello from tinoc");
-//!     io.print("count = ");
-//!     io.println_i64(42);
+//!     io.println("hello");
+//!     io.println(42);
+//!     io.printlnf2("x={}, ok={}", 10, true);
 
-import .mem;
-import .string;
+import std.option : Option;
+import std.collections.string : String;
+import std.fmt;
 
-#link "c"
 extern <unistd.h> {
-    proc read(fd: c_int, buf: *mut void, count: usize): isize;
-    proc write(fd: c_int, buf: *void, count: usize): isize;
+    #cname "read"
+    proc c_read(fd: i32, buf: *mut void, count: usize): isize;
+    #cname "write"
+    proc c_write(fd: i32, buf: *void, count: usize): isize;
+    #cname "close"
+    proc c_close(fd: i32): i32;
+    #cname "pipe"
+    proc c_pipe(fds: [*]mut i32): i32;
 }
 
-#link "c"
-extern <errno.h> {
-    mut errno: c_int;
-    const EINTR: c_int;
-}
-
-#link "c"
 extern <stdio.h> {
-    struct FILE;
-    mut stdout: *mut FILE;
-    mut stderr: *mut FILE;
-
-    proc fflush(stream: *mut FILE): c_int;
-    proc snprintf(buf: [*]mut char, n: usize, fmt: c_str, ...): c_int;
+    #cname "fflush"
+    proc c_fflush(stream: *mut void): i32;
 }
 
-/// POSIX file descriptor for standard input (`0`).
-pub const STDIN_FD: c_int = 0;
-/// POSIX file descriptor for standard output (`1`).
-pub const STDOUT_FD: c_int = 1;
-/// POSIX file descriptor for standard error (`2`).
-pub const STDERR_FD: c_int = 2;
+/// Standard POSIX file descriptors.
+pub const STDIN_FD: i32  = 0;
+pub const STDOUT_FD: i32 = 1;
+pub const STDERR_FD: i32 = 2;
 
-/// Maximum bytes `read_line` will read before returning `IoErr.TooLarge` (64 MiB).
-pub const READ_LINE_MAX_BYTES: usize = 67108864;
-
-/// Errors returned by fallible I/O operations.
+/// Error values returned by fallible I/O procedures.
 pub enum IoErr : error {
-    /// Writing to the file descriptor failed or stopped short.
-    WriteFailed,
-    /// Reading from the file descriptor returned an OS error.
     ReadFailed,
-    /// Reached end-of-file before reading any bytes.
-    UnexpectedEof,
-    /// Input went past the caller's `max_bytes` or `READ_LINE_MAX_BYTES` cap.
-    TooLarge,
+    WriteFailed,
+    InvalidFd,
 }
 
-// Writes all `len` bytes from `ptr` to file descriptor `fd`.
-proc write_all_raw(fd: c_int, ptr: *void, len: usize): usize {
-    if ptr == nullptr or len == 0 {
-        return 0;
+/// Writes all bytes of `data` to `fd`, retrying partial writes.
+pub proc write_all(fd: i32, data: []u8): IoErr!void {
+    if fd < 0 {
+        return IoErr.InvalidFd;
     }
-
-    mut total: usize = 0;
-    while total < len {
-        let chunk_addr: usize = @cast(usize, ptr) + total;
-        let n: isize = write(fd, @cast(*void, chunk_addr), len - total);
-        if n < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            break;
+    mut offset: usize = 0;
+    while offset < data.len {
+        let n: isize = c_write(fd, @cast(*void, &data[offset]), data.len - offset);
+        if n <= 0 {
+            return IoErr.WriteFailed;
         }
-        if n == 0 {
-            break;
+        offset = offset + @cast(usize, n);
+    }
+    return;
+}
+
+/// Writes `s` to `fd`.
+pub proc write_str(fd: i32, s: str): IoErr!void {
+    if s.len == 0 {
+        if fd < 0 {
+            return IoErr.InvalidFd;
         }
-        total += @cast(usize, n);
-    }
-    return total;
-}
-
-// Writes `s` plus a trailing '\n' in one write call when `s.len <= 1024`.
-proc write_line_fd(fd: c_int, s: str): void {
-    if s.len <= 1024 {
-        mut buf: [1025]u8 = [];
-        if s.len > 0 {
-            mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
-        }
-        buf[s.len] = 10; // '\n'
-        write_all_raw(fd, @cast(*void, buf.ptr), s.len + 1);
         return;
     }
-    write_str_fd(fd, s);
-    write_str_fd(fd, "\n");
+    return write_all(fd, s.ptr[0..s.len]);
 }
 
-proc write_u64_fd(fd: c_int, v: u64): void {
-    if v == 0 {
-        write_str_fd(fd, "0");
-        return;
+/// Reads up to `buf.len` bytes from `fd`. Returns `0` on EOF.
+pub proc read_some(fd: i32, buf: []mut u8): IoErr!usize {
+    if fd < 0 {
+        return IoErr.InvalidFd;
     }
-
-    mut rev: [24]u8 = [];
-    mut count: usize = 0;
-    mut n: u64 = v;
-
-    while n > 0 {
-        rev[count] = @cast(u8, 48 + (n % 10));
-        n /= 10;
-        count += 1;
-    }
-
-    mut out: [24]u8 = [];
-    for 0..count -> i {
-        out[i] = rev[count - 1 - i];
-    }
-
-    write_all_raw(fd, @cast(*void, out.ptr), count);
-}
-
-proc write_i64_fd(fd: c_int, v: i64): void {
-    if v < 0 {
-        write_str_fd(fd, "-");
-        // Safe for INT64_MIN without signed overflow.
-        let mag: u64 = @cast(u64, - (v + 1)) + 1;
-        write_u64_fd(fd, mag);
-        return;
-    }
-    write_u64_fd(fd, @cast(u64, v));
-}
-
-proc write_hex_fd(fd: c_int, v: u64): void {
-    let digits: str = "0123456789abcdef";
-    if v == 0 {
-        write_str_fd(fd, "0x0");
-        return;
-    }
-
-    mut rev: [16]u8 = [];
-    mut count: usize = 0;
-    mut n: u64 = v;
-    while n > 0 {
-        rev[count] = digits[@cast(usize, n & 15)];
-        n = n >> 4;
-        count += 1;
-    }
-
-    mut out: [18]u8 = [];
-    out[0] = 48; // '0'
-    out[1] = 120; // 'x'
-    for 0..count -> i {
-        out[2 + i] = rev[count - 1 - i];
-    }
-    write_all_raw(fd, @cast(*void, out.ptr), count + 2);
-}
-
-proc write_f64_fd(fd: c_int, v: f64): void {
-    mut buf: [64]char = [];
-    let written: c_int = snprintf(buf.ptr, buf.len, "%g", v);
-    if written <= 0 {
-        return;
-    }
-    mut len: usize = @cast(usize, written);
-    if len >= buf.len {
-        len = buf.len - 1;
-    }
-    write_all_raw(fd, @cast(*void, buf.ptr), len);
-}
-
-proc write_bool_fd(fd: c_int, v: bool): void {
-    if v {
-        write_str_fd(fd, "true");
-    } else {
-        write_str_fd(fd, "false");
-    }
-}
-
-//// Fallible fd reading and writing.
-
-/// Writes all bytes of `data` to `fd`, retrying on `EINTR`.
-///
-/// Returns `IoErr.WriteFailed` if the OS cannot write the full slice.
-pub proc write_all(fd: c_int, data: []u8): IoErr!void {
-    let n: usize = write_all_raw(fd, @cast(*void, data.ptr), data.len);
-    if n != data.len {
-        return .WriteFailed;
-    }
-}
-
-/// Writes all bytes of `s` to `fd`, retrying on `EINTR`.
-///
-/// Returns `IoErr.WriteFailed` on a short write or broken pipe.
-pub proc write_str(fd: c_int, s: str): IoErr!void {
-    return write_all(fd, @cast([]u8, s));
-}
-
-/// Reads up to `buf.len` bytes from `fd` into `buf` and returns the byte count.
-///
-/// Returns `0` on end-of-file (or when `buf.len == 0`), and `IoErr.ReadFailed`
-/// on an OS read error. Retries automatically on `EINTR`.
-pub proc read_fd(fd: c_int, buf: []mut u8): IoErr!usize {
     if buf.len == 0 {
         return 0;
     }
-    loop {
-        let n: isize = read(fd, @cast(*mut void, buf.ptr), buf.len);
-        if n < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return .ReadFailed;
-        }
-        return @cast(usize, n);
+    let n: isize = c_read(fd, @cast(*mut void, &mut buf[0]), buf.len);
+    if n < 0 {
+        return IoErr.ReadFailed;
     }
+    return @cast(usize, n);
 }
 
-/// Reads from `fd` until EOF into `a`, stopping if the input exceeds `max_bytes`.
-///
-/// Returns `IoErr.ReadFailed` on OS errors or `IoErr.TooLarge` if the stream
-/// goes over `max_bytes`. On error, arena memory is rolled back via `errdefer`.
-/// The returned byte slice is owned by `a`.
-pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mut u8 {
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-    errdefer mem.arena_temp_end(tmp);
-
-    mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
-    mut chunk: [4096]u8 = [];
-
-    loop {
-        let n: isize = read(fd, @cast(*mut void, chunk.ptr), chunk.len);
+/// Reads all remaining bytes from `fd` until EOF into an owned `String`.
+pub proc read_all(fd: i32): IoErr!String {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    mut out: String = String.init();
+    errdefer out.deinit();
+    mut chunk: [1024]u8 = [0; 1024];
+    while true {
+        let n: isize = c_read(fd, @cast(*mut void, &mut chunk[0]), 1024);
         if n < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return .ReadFailed;
+            return IoErr.ReadFailed;
         }
         if n == 0 {
             break;
         }
-        let got: usize = @cast(usize, n);
-        if got > max_bytes or sb.len > max_bytes - got {
-            return .TooLarge;
-        }
-        string.sb_push_str(&mut sb, @cast(str, chunk[0..got]));
-    }
-
-    if sb.len == 0 {
-        return mem.arena_alloc_bytes(a, 0);
-    }
-    return sb.items[0..sb.len];
-}
-
-/// Reads from `fd` until EOF into `a` and returns the result as a `str`.
-///
-/// Returns `IoErr.ReadFailed` or `IoErr.TooLarge` on failure, rolling back
-/// arena memory. The returned `str` is owned by `a`.
-pub proc read_all_fd_str(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr!str {
-    let bytes: []mut u8 = try read_all_fd(a, fd, max_bytes);
-    return @cast(str, bytes);
-}
-
-/// Reads one line from `fd` into `a` and strips any trailing `\n` or `\r\n`.
-///
-/// Returns `IoErr.UnexpectedEof` if EOF happens before any byte is read,
-/// `IoErr.ReadFailed` on OS error, or `IoErr.TooLarge` if the line exceeds
-/// `READ_LINE_MAX_BYTES`. Rolls back `a` on error. The returned `str` is owned by `a`.
-pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-    errdefer mem.arena_temp_end(tmp);
-
-    mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
-    mut b: [1]u8 = [];
-    mut any: bool = false;
-
-    loop {
-        let n: isize = read(fd, @cast(*mut void, b.ptr), 1);
-        if n < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return .ReadFailed;
-        }
-        if n == 0 {
-            break;
-        }
-        any = true;
-        if b[0] == 10 {
-            // '\n'
-            break;
-        }
-        if sb.len >= READ_LINE_MAX_BYTES {
-            return .TooLarge;
-        }
-        string.sb_push_byte(&mut sb, b[0]);
-    }
-
-    if !any {
-        return .UnexpectedEof;
-    }
-
-    mut out: str = string.sb_as_str(&sb);
-    if out.len > 0 and out[out.len - 1] == 13 {
-        // '\r'
-        out = out[0..(out.len - 1)];
+        out.push_str(@cast(str, chunk[0..@cast(usize, n)]));
     }
     return out;
 }
 
-//// Raw descriptor and byte slice writing.
-
-/// Writes `data` to `fd` and returns the number of bytes written.
-pub proc write_fd(fd: c_int, data: []u8): usize {
-    return write_all_raw(fd, @cast(*void, data.ptr), data.len);
+/// Reads a single line from `fd` (stripping trailing `\n` and `\r\n`).
+/// Returns `Option.none()` on immediate EOF.
+pub proc read_line_fd(fd: i32): IoErr!Option(String) {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    mut out: String = String.init();
+    errdefer out.deinit();
+    mut b: u8 = 0;
+    mut saw_any: bool = false;
+    while true {
+        let n: isize = c_read(fd, @cast(*mut void, &mut b), 1);
+        if n < 0 {
+            return IoErr.ReadFailed;
+        }
+        if n == 0 {
+            break;
+        }
+        saw_any = true;
+        if b == 10 {
+            break;
+        }
+        out.push_byte(b);
+    }
+    if !saw_any {
+        out.deinit();
+        return Option(String).none();
+    }
+    if out.len() > 0 and out.byte_at(out.len() - 1).unwrap() == 13 {
+        out.truncate(out.len() - 1);
+    }
+    return Option(String).some(out);
 }
 
-/// Writes `s` to `fd` and returns the number of bytes written.
-pub proc write_str_fd(fd: c_int, s: str): usize {
-    return write_all_raw(fd, @cast(*void, s.ptr), s.len);
+/// Reads a single line from standard input.
+pub proc read_line(): IoErr!Option(String) {
+    return read_line_fd(STDIN_FD);
 }
 
-/// Writes `data` to stdout (`STDOUT_FD`) and returns the number of bytes written.
-pub proc write_stdout(data: []u8): usize {
-    return write_fd(STDOUT_FD, data);
+/// Flushes all open C stdio output streams.
+pub proc flush(): void {
+    c_fflush(nullptr);
 }
 
-/// Writes `data` to stderr (`STDERR_FD`) and returns the number of bytes written.
-pub proc write_stderr(data: []u8): usize {
-    return write_fd(STDERR_FD, data);
+/// Writes any formattable value `val` to file descriptor `fd`.
+pub proc fprint(fd: i32, val: $T): void {
+    when $T == str {
+        write_str(fd, val) catch {};
+    } else when $T == String {
+        write_str(fd, val.as_str()) catch {};
+    } else {
+        mut tmp: String = fmt.to_string(val);
+        defer tmp.deinit();
+        write_str(fd, tmp.as_str()) catch {};
+    }
 }
 
-//// Standard output (stdout).
-
-/// Prints `s` to stdout without a trailing newline.
-pub proc print(s: str): void {
-    write_str_fd(STDOUT_FD, s);
+/// Writes any formattable value `val` followed by a newline to `fd`.
+pub proc fprintln(fd: i32, val: $T): void {
+    fprint(fd, val);
+    write_str(fd, "\n") catch {};
 }
 
-/// Prints `s` followed by `'\n'` to stdout.
-///
-/// Strings up to 1024 bytes are combined with the newline into one `write`
-/// call so concurrent output does not split the line.
-pub proc println(s: str): void {
-    write_line_fd(STDOUT_FD, s);
+/// Prints any formattable value `val` to standard output (no newline).
+pub proc print(val: $T): void {
+    fprint(STDOUT_FD, val);
 }
 
-/// Prints a single byte character `ch` to stdout.
-pub proc print_char(ch: char): void {
-    mut b: [1]u8 = [@cast(u8, ch)];
-    write_all_raw(STDOUT_FD, @cast(*void, b.ptr), 1);
+/// Prints any formattable value `val` to standard output followed by a newline.
+pub proc println(val: $T): void {
+    fprintln(STDOUT_FD, val);
 }
 
-/// Prints a signed 64-bit integer to stdout in base 10.
-pub proc print_i64(v: i64): void {
-    write_i64_fd(STDOUT_FD, v);
+/// Prints a single newline to standard output.
+pub proc newline(): void {
+    write_str(STDOUT_FD, "\n") catch {};
 }
 
-/// Prints a signed 64-bit integer followed by `'\n'` to stdout.
-pub proc println_i64(v: i64): void {
-    write_i64_fd(STDOUT_FD, v);
-    write_str_fd(STDOUT_FD, "\n");
+/// Prints any formattable value `val` to standard error (no newline).
+pub proc eprint(val: $T): void {
+    fprint(STDERR_FD, val);
 }
 
-/// Prints an unsigned 64-bit integer to stdout in base 10.
-pub proc print_u64(v: u64): void {
-    write_u64_fd(STDOUT_FD, v);
+/// Prints any formattable value `val` to standard error followed by a newline.
+pub proc eprintln(val: $T): void {
+    fprintln(STDERR_FD, val);
 }
 
-/// Prints an unsigned 64-bit integer followed by `'\n'` to stdout.
-pub proc println_u64(v: u64): void {
-    write_u64_fd(STDOUT_FD, v);
-    write_str_fd(STDOUT_FD, "\n");
+/// Formats `tmpl` with 1 argument and writes it to `fd`.
+pub proc fprintf1(fd: i32, tmpl: str, a: $A): void {
+    mut s: String = fmt.format1(tmpl, a);
+    defer s.deinit();
+    write_str(fd, s.as_str()) catch {};
 }
 
-/// Prints an unsigned 64-bit integer to stdout in lowercase hex with a `0x` prefix.
-pub proc print_hex(v: u64): void {
-    write_hex_fd(STDOUT_FD, v);
+/// Formats `tmpl` with 1 argument and writes it with a newline to `fd`.
+pub proc fprintlnf1(fd: i32, tmpl: str, a: $A): void {
+    mut s: String = fmt.format1(tmpl, a);
+    defer s.deinit();
+    s.push_byte(10);
+    write_str(fd, s.as_str()) catch {};
 }
 
-/// Prints an unsigned 64-bit integer in `0x` hex followed by `'\n'` to stdout.
-pub proc println_hex(v: u64): void {
-    write_hex_fd(STDOUT_FD, v);
-    write_str_fd(STDOUT_FD, "\n");
+/// Formats `tmpl` with 2 arguments and writes it to `fd`.
+pub proc fprintf2(fd: i32, tmpl: str, a: $A, b: $B): void {
+    mut s: String = fmt.format2(tmpl, a, b);
+    defer s.deinit();
+    write_str(fd, s.as_str()) catch {};
 }
 
-/// Prints a 64-bit floating-point number to stdout using `%g` formatting.
-pub proc print_f64(v: f64): void {
-    write_f64_fd(STDOUT_FD, v);
+/// Formats `tmpl` with 2 arguments and writes it with a newline to `fd`.
+pub proc fprintlnf2(fd: i32, tmpl: str, a: $A, b: $B): void {
+    mut s: String = fmt.format2(tmpl, a, b);
+    defer s.deinit();
+    s.push_byte(10);
+    write_str(fd, s.as_str()) catch {};
 }
 
-/// Prints `"true"` or `"false"` to stdout.
-pub proc print_bool(v: bool): void {
-    write_bool_fd(STDOUT_FD, v);
+/// Formats `tmpl` with 3 arguments and writes it to `fd`.
+pub proc fprintf3(fd: i32, tmpl: str, a: $A, b: $B, c: $C): void {
+    mut s: String = fmt.format3(tmpl, a, b, c);
+    defer s.deinit();
+    write_str(fd, s.as_str()) catch {};
 }
 
-//// Standard error (stderr).
-
-/// Prints `s` to stderr without a trailing newline.
-pub proc eprint(s: str): void {
-    write_str_fd(STDERR_FD, s);
+/// Formats `tmpl` with 3 arguments and writes it with a newline to `fd`.
+pub proc fprintlnf3(fd: i32, tmpl: str, a: $A, b: $B, c: $C): void {
+    mut s: String = fmt.format3(tmpl, a, b, c);
+    defer s.deinit();
+    s.push_byte(10);
+    write_str(fd, s.as_str()) catch {};
 }
 
-/// Prints `s` followed by `'\n'` to stderr.
-///
-/// Strings up to 1024 bytes are combined with the newline into one `write`
-/// call so concurrent output does not split the line.
-pub proc eprintln(s: str): void {
-    write_line_fd(STDERR_FD, s);
+/// Prints formatted `tmpl` with 1 argument to stdout.
+pub proc printf1(tmpl: str, a: $A): void {
+    fprintf1(STDOUT_FD, tmpl, a);
 }
 
-/// Prints a single byte character `ch` to stderr.
-pub proc eprint_char(ch: char): void {
-    mut b: [1]u8 = [@cast(u8, ch)];
-    write_all_raw(STDERR_FD, @cast(*void, b.ptr), 1);
+/// Prints formatted `tmpl` with 1 argument + newline to stdout.
+pub proc printlnf1(tmpl: str, a: $A): void {
+    fprintlnf1(STDOUT_FD, tmpl, a);
 }
 
-/// Prints a signed 64-bit integer to stderr in base 10.
-pub proc eprint_i64(v: i64): void {
-    write_i64_fd(STDERR_FD, v);
+/// Prints formatted `tmpl` with 2 arguments to stdout.
+pub proc printf2(tmpl: str, a: $A, b: $B): void {
+    fprintf2(STDOUT_FD, tmpl, a, b);
 }
 
-/// Prints an unsigned 64-bit integer to stderr in base 10.
-pub proc eprint_u64(v: u64): void {
-    write_u64_fd(STDERR_FD, v);
+/// Prints formatted `tmpl` with 2 arguments + newline to stdout.
+pub proc printlnf2(tmpl: str, a: $A, b: $B): void {
+    fprintlnf2(STDOUT_FD, tmpl, a, b);
 }
 
-/// Prints an unsigned 64-bit integer to stderr in lowercase hex with a `0x` prefix.
-pub proc eprint_hex(v: u64): void {
-    write_hex_fd(STDERR_FD, v);
+/// Prints formatted `tmpl` with 3 arguments to stdout.
+pub proc printf3(tmpl: str, a: $A, b: $B, c: $C): void {
+    fprintf3(STDOUT_FD, tmpl, a, b, c);
 }
 
-/// Prints a 64-bit floating-point number to stderr using `%g` formatting.
-pub proc eprint_f64(v: f64): void {
-    write_f64_fd(STDERR_FD, v);
+/// Prints formatted `tmpl` with 3 arguments + newline to stdout.
+pub proc printlnf3(tmpl: str, a: $A, b: $B, c: $C): void {
+    fprintlnf3(STDOUT_FD, tmpl, a, b, c);
 }
 
-/// Prints `"true"` or `"false"` to stderr.
-pub proc eprint_bool(v: bool): void {
-    write_bool_fd(STDERR_FD, v);
+/// Prints formatted `tmpl` with 1 argument + newline to stderr.
+pub proc eprintlnf1(tmpl: str, a: $A): void {
+    fprintlnf1(STDERR_FD, tmpl, a);
 }
 
-//// Stream flushing.
-
-/// Flushes C's buffered `stdout` stream.
-///
-/// Useful if your program mixes `std.io` with C `printf` calls.
-pub proc flush_stdout(): void {
-    fflush(stdout);
+/// Prints formatted `tmpl` with 2 arguments + newline to stderr.
+pub proc eprintlnf2(tmpl: str, a: $A, b: $B): void {
+    fprintlnf2(STDERR_FD, tmpl, a, b);
 }
 
-/// Flushes C's buffered `stderr` stream.
-pub proc flush_stderr(): void {
-    fflush(stderr);
+/// Prints formatted `tmpl` with 3 arguments + newline to stderr.
+pub proc eprintlnf3(tmpl: str, a: $A, b: $B, c: $C): void {
+    fprintlnf3(STDERR_FD, tmpl, a, b, c);
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests (using POSIX pipes so test output stays clean)
+// ---------------------------------------------------------------------------
+
+enum SampleState {
+    Off,
+    On,
+}
+
+#test "io: descriptor constants"
+proc test_io_01(): void {
+    @assert_eq(STDIN_FD, 0);
+    @assert_eq(STDOUT_FD, 1);
+    @assert_eq(STDERR_FD, 2);
+}
+
+#test "io: write_all and read_all roundtrip via pipe"
+proc test_io_02(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    let data: str = "hello pipe";
+    write_all(fds[1], data.ptr[0..data.len]) catch { @assert(false); };
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("hello pipe"));
+}
+
+#test "io: write_str empty succeeds on valid fd"
+proc test_io_03(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    write_str(fds[1], "") catch { @assert(false); };
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.is_empty());
+}
+
+#test "io: write_all invalid fd returns error"
+proc test_io_04(): void {
+    let s: str = "x";
+    mut failed: bool = false;
+    write_all(-1, s.ptr[0..1]) catch { failed = true; };
+    @assert(failed);
+}
+
+#test "io: write_str invalid fd returns error"
+proc test_io_05(): void {
+    mut failed: bool = false;
+    write_str(-1, "x") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "io: read_some invalid fd returns error"
+proc test_io_06(): void {
+    mut buf: [8]u8 = [0; 8];
+    let s: []mut u8 = buf[0..8];
+    read_some(-1, s) catch { return; };
+    @assert(false);
+}
+
+#test "io: read_some empty slice returns 0"
+proc test_io_07(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut buf: [4]u8 = [0; 4];
+    let empty: []mut u8 = buf[0..0];
+    let n: usize = read_some(fds[0], empty) catch 99;
+    c_close(fds[0]);
+    c_close(fds[1]);
+    @assert_eq(n, 0);
+}
+
+#test "io: read_some reads exact bytes"
+proc test_io_08(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    write_str(fds[1], "abcde") catch {};
+    c_close(fds[1]);
+    mut buf: [3]u8 = [0; 3];
+    let s: []mut u8 = buf[0..3];
+    let n: usize = read_some(fds[0], s) catch 0;
+    c_close(fds[0]);
+    @assert_eq(n, 3);
+    @assert_eq(buf[0], 97);
+    @assert_eq(buf[2], 99);
+}
+
+#test "io: read_all invalid fd returns error"
+proc test_io_09(): void {
+    mut failed: bool = false;
+    mut s: String = read_all(-1) catch {
+        failed = true;
+        return;
+    };
+    s.deinit();
+    @assert(failed);
+}
+
+#test "io: read_line_fd multiple lines"
+proc test_io_10(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    write_str(fds[1], "first\nsecond\r\nthird") catch {};
+    c_close(fds[1]);
+
+    let o1: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    mut l1: String = o1.unwrap();
+    defer l1.deinit();
+    let o2: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    mut l2: String = o2.unwrap();
+    defer l2.deinit();
+    let o3: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    mut l3: String = o3.unwrap();
+    defer l3.deinit();
+    let l4: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    c_close(fds[0]);
+
+    @assert(l1.eq("first"));
+    @assert(l2.eq("second"));
+    @assert(l3.eq("third"));
+    @assert(l4.is_none());
+}
+
+#test "io: read_line_fd empty stream returns none"
+proc test_io_11(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    c_close(fds[1]);
+    let res: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    c_close(fds[0]);
+    @assert(res.is_none());
+}
+
+#test "io: read_line_fd invalid fd errors"
+proc test_io_12(): void {
+    read_line_fd(-1) catch { return; };
+    @assert(false);
+}
+
+#test "io: fprint str"
+proc test_io_13(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], "tinoc");
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("tinoc"));
+}
+
+#test "io: fprint String"
+proc test_io_14(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut s: String = String.from_str("owned");
+    defer s.deinit();
+    fprint(fds[1], s);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("owned"));
+}
+
+#test "io: fprint signed int"
+proc test_io_15(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], -1234);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("-1234"));
+}
+
+#test "io: fprint unsigned int"
+proc test_io_16(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], @cast(u64, 987654));
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("987654"));
+}
+
+#test "io: fprint f64"
+proc test_io_17(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], 2.5);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("2.5"));
+}
+
+#test "io: fprint bool"
+proc test_io_18(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], true);
+    fprint(fds[1], "/");
+    fprint(fds[1], false);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("true/false"));
+}
+
+#test "io: fprint char"
+proc test_io_19(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], 'K');
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("K"));
+}
+
+#test "io: fprint pointer nullptr"
+proc test_io_20(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    let p: *i32 = nullptr;
+    fprint(fds[1], p);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("nullptr"));
+}
+
+#test "io: fprint enum"
+proc test_io_21(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprint(fds[1], SampleState.On);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("1"));
+}
+
+#test "io: fprintln appends newline"
+proc test_io_22(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintln(fds[1], 42);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("42\n"));
+}
+
+#test "io: fprintf1"
+proc test_io_23(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintf1(fds[1], "n={}", 7);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("n=7"));
+}
+
+#test "io: fprintlnf1"
+proc test_io_24(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintlnf1(fds[1], "hello {}", "tinoc");
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("hello tinoc\n"));
+}
+
+#test "io: fprintf2"
+proc test_io_25(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintf2(fds[1], "{}={}", "ok", true);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("ok=true"));
+}
+
+#test "io: fprintlnf2"
+proc test_io_26(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintlnf2(fds[1], "{}+{}", 2, 3);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("2+3\n"));
+}
+
+#test "io: fprintf3"
+proc test_io_27(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintf3(fds[1], "{}-{}-{}", 1, 2, 3);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("1-2-3"));
+}
+
+#test "io: fprintlnf3"
+proc test_io_28(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    fprintlnf3(fds[1], "{}:{}:{}", "a.tnc", 10, 4);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("a.tnc:10:4\n"));
+}
+
+#test "io: read_all large multi-chunk stream"
+proc test_io_29(): void {
+    mut fds: [2]i32 = [-1, -1];
+    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut payload: String = String.init();
+    defer payload.deinit();
+    payload.push_repeat("0123456789abcdef", 100);
+    write_str(fds[1], payload.as_str()) catch { @assert(false); };
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch String.init();
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert_eq(got.len(), 1600);
+    @assert(got.eq(payload.as_str()));
+}
+
+#test "io: flush runs cleanly"
+proc test_io_30(): void {
+    flush();
+    @assert(true);
 }

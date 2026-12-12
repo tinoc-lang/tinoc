@@ -1,0 +1,599 @@
+//! Dynamic bitset for compact boolean flags and compiler dataflow sets (`std.collections.bitset`).
+//!
+//! `BitSet` packs 64 flags per `u64` word and grows on demand when you set a
+//! bit past its current capacity. It supports fast bitwise union,
+//! intersection, difference, population count, and iterating over set bits.
+//!
+//! Example:
+//!     import std.collections.bitset : BitSet;
+//!
+//!     mut live = BitSet.with_bits(128);
+//!     defer live.deinit();
+//!     live.set(5);
+//!     live.set(70);
+
+import std.option : Option;
+import std.math;
+
+extern <stdlib.h> {
+    #cname "calloc"
+    proc c_calloc(nmemb: usize, size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+/// Dynamic growable bitset stored as 64-bit words.
+pub struct BitSet {
+    words: [*]mut u64;
+    word_count: usize;
+}
+
+proc words_for_bits(bits: usize): usize {
+    if bits == 0 {
+        return 0;
+    }
+    return (bits + 63) / 64;
+}
+
+/// Creates an empty `BitSet` without allocating.
+pub proc BitSet.init(): BitSet {
+    return .{ .words = nullptr, .word_count = 0 };
+}
+
+/// Creates a zeroed `BitSet` able to hold at least `bits` flags.
+pub proc BitSet.with_bits(bits: usize): BitSet {
+    let wc: usize = words_for_bits(bits);
+    if wc == 0 {
+        return BitSet.init();
+    }
+    let raw: *mut void = c_calloc(wc, @size_of(u64));
+    @assert(raw != nullptr);
+    return .{ .words = @cast([*]mut u64, raw), .word_count = wc };
+}
+
+/// Frees the backing word array and resets the bitset to empty.
+pub proc (b: &mut BitSet) deinit(): void {
+    if b.&.words != nullptr {
+        c_free(@cast(*mut void, b.&.words));
+    }
+    b.&.words = nullptr;
+    b.&.word_count = 0;
+}
+
+proc (b: &mut BitSet) ensure_words(needed: usize): void {
+    if needed <= b.&.word_count {
+        return;
+    }
+    let raw: *mut void = c_calloc(needed, @size_of(u64));
+    @assert(raw != nullptr);
+    let next: [*]mut u64 = @cast([*]mut u64, raw);
+    mut i: usize = 0;
+    while i < b.&.word_count {
+        next[i] = b.&.words[i];
+        i = i + 1;
+    }
+    if b.&.words != nullptr {
+        c_free(@cast(*mut void, b.&.words));
+    }
+    b.&.words = next;
+    b.&.word_count = needed;
+}
+
+/// Returns the current bit capacity (always a multiple of 64).
+pub proc (b: &BitSet) bit_cap(): usize {
+    return b.&.word_count * 64;
+}
+
+/// Sets bit `idx` to 1, growing the bitset if needed.
+pub proc (b: &mut BitSet) set(idx: usize): void {
+    let w: usize = idx / 64;
+    let bit: u64 = @cast(u64, idx % 64);
+    b.ensure_words(w + 1);
+    b.&.words[w] = b.&.words[w] | (@cast(u64, 1) << bit);
+}
+
+/// Clears bit `idx` to 0. Out-of-range indices are a safe no-op.
+pub proc (b: &mut BitSet) clear(idx: usize): void {
+    let w: usize = idx / 64;
+    if w >= b.&.word_count {
+        return;
+    }
+    let bit: u64 = @cast(u64, idx % 64);
+    b.&.words[w] = b.&.words[w] & (~(@cast(u64, 1) << bit));
+}
+
+/// Flips bit `idx`, growing the bitset if needed.
+pub proc (b: &mut BitSet) toggle(idx: usize): void {
+    let w: usize = idx / 64;
+    let bit: u64 = @cast(u64, idx % 64);
+    b.ensure_words(w + 1);
+    b.&.words[w] = b.&.words[w] ^ (@cast(u64, 1) << bit);
+}
+
+/// Returns true when bit `idx` is set to 1.
+pub proc (b: &BitSet) test(idx: usize): bool {
+    let w: usize = idx / 64;
+    if w >= b.&.word_count {
+        return false;
+    }
+    let bit: u64 = @cast(u64, idx % 64);
+    return (b.&.words[w] & (@cast(u64, 1) << bit)) != 0;
+}
+
+/// Clears all bits to 0 without freeing memory.
+pub proc (b: &mut BitSet) clear_all(): void {
+    mut i: usize = 0;
+    while i < b.&.word_count {
+        b.&.words[i] = 0;
+        i = i + 1;
+    }
+}
+
+/// Sets bits `[0..n)` to 1.
+pub proc (b: &mut BitSet) set_range(n: usize): void {
+    if n == 0 {
+        return;
+    }
+    let full_words: usize = n / 64;
+    let rem: usize = n % 64;
+    b.ensure_words(words_for_bits(n));
+    mut i: usize = 0;
+    while i < full_words {
+        b.&.words[i] = 18446744073709551615;
+        i = i + 1;
+    }
+    if rem > 0 {
+        let mask: u64 = (@cast(u64, 1) << @cast(u64, rem)) - 1;
+        b.&.words[full_words] = b.&.words[full_words] | mask;
+    }
+}
+
+/// Returns the total number of bits currently set to 1.
+pub proc (b: &BitSet) count_ones(): usize {
+    mut total: usize = 0;
+    mut i: usize = 0;
+    while i < b.&.word_count {
+        total = total + @cast(usize, math.popcount_u64(b.&.words[i]));
+        i = i + 1;
+    }
+    return total;
+}
+
+/// Returns true when no bits are set.
+pub proc (b: &BitSet) is_empty(): bool {
+    mut i: usize = 0;
+    while i < b.&.word_count {
+        if b.&.words[i] != 0 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Returns the lowest set bit index >= `from`, or `Option.none()`.
+pub proc (b: &BitSet) next_set(from: usize): Option(usize) {
+    let start_w: usize = from / 64;
+    if start_w >= b.&.word_count {
+        return Option(usize).none();
+    }
+    let shift: u64 = @cast(u64, from % 64);
+    let first_word: u64 = b.&.words[start_w] & (~((@cast(u64, 1) << shift) - 1));
+    if first_word != 0 {
+        return Option(usize).some(start_w * 64 + @cast(usize, math.ctz_u64(first_word)));
+    }
+    mut w: usize = start_w + 1;
+    while w < b.&.word_count {
+        if b.&.words[w] != 0 {
+            return Option(usize).some(w * 64 + @cast(usize, math.ctz_u64(b.&.words[w])));
+        }
+        w = w + 1;
+    }
+    return Option(usize).none();
+}
+
+/// Returns the lowest set bit index, or `Option.none()`.
+pub proc (b: &BitSet) first_set(): Option(usize) {
+    return b.next_set(0);
+}
+
+/// Computes `b = b | other` in place.
+pub proc (b: &mut BitSet) union_in_place(other: &BitSet): void {
+    if other.&.word_count > b.&.word_count {
+        b.ensure_words(other.&.word_count);
+    }
+    mut i: usize = 0;
+    while i < other.&.word_count {
+        b.&.words[i] = b.&.words[i] | other.&.words[i];
+        i = i + 1;
+    }
+}
+
+/// Computes `b = b & other` in place.
+pub proc (b: &mut BitSet) intersect_in_place(other: &BitSet): void {
+    mut common: usize = b.&.word_count;
+    if other.&.word_count < common {
+        common = other.&.word_count;
+    }
+    mut i: usize = 0;
+    while i < common {
+        b.&.words[i] = b.&.words[i] & other.&.words[i];
+        i = i + 1;
+    }
+    while i < b.&.word_count {
+        b.&.words[i] = 0;
+        i = i + 1;
+    }
+}
+
+/// Computes `b = b & ~other` in place.
+pub proc (b: &mut BitSet) diff_in_place(other: &BitSet): void {
+    mut common: usize = b.&.word_count;
+    if other.&.word_count < common {
+        common = other.&.word_count;
+    }
+    mut i: usize = 0;
+    while i < common {
+        b.&.words[i] = b.&.words[i] & (~other.&.words[i]);
+        i = i + 1;
+    }
+}
+
+/// Returns true when `b` and `other` have the exact same set bits.
+pub proc (b: &BitSet) equals(other: &BitSet): bool {
+    mut max_w: usize = b.&.word_count;
+    if other.&.word_count > max_w {
+        max_w = other.&.word_count;
+    }
+    mut i: usize = 0;
+    while i < max_w {
+        mut wa: u64 = 0;
+        mut wb: u64 = 0;
+        if i < b.&.word_count {
+            wa = b.&.words[i];
+        }
+        if i < other.&.word_count {
+            wb = other.&.words[i];
+        }
+        if wa != wb {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Returns an independent copy of `b`.
+pub proc (b: &BitSet) clone(): BitSet {
+    if b.&.word_count == 0 {
+        return BitSet.init();
+    }
+    mut out: BitSet = BitSet.with_bits(b.&.word_count * 64);
+    mut i: usize = 0;
+    while i < b.&.word_count {
+        out.words[i] = b.&.words[i];
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "BitSet: init empty"
+proc test_bset_01(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    @assert(b.is_empty());
+    @assert_eq(b.count_ones(), 0);
+    @assert_eq(b.bit_cap(), 0);
+}
+
+#test "BitSet: with_bits allocates multiples of 64"
+proc test_bset_02(): void {
+    mut b: BitSet = BitSet.with_bits(10);
+    defer b.deinit();
+    @assert_eq(b.bit_cap(), 64);
+    @assert(b.is_empty());
+}
+
+#test "BitSet: with_bits 65 allocates 128"
+proc test_bset_03(): void {
+    mut b: BitSet = BitSet.with_bits(65);
+    defer b.deinit();
+    @assert_eq(b.bit_cap(), 128);
+}
+
+#test "BitSet: set and test bit 0"
+proc test_bset_04(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(0);
+    @assert(b.test(0));
+    @assert(!b.test(1));
+    @assert_eq(b.count_ones(), 1);
+}
+
+#test "BitSet: set across word boundary"
+proc test_bset_05(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(63);
+    b.set(64);
+    b.set(127);
+    @assert(b.test(63));
+    @assert(b.test(64));
+    @assert(b.test(127));
+    @assert(!b.test(65));
+    @assert_eq(b.count_ones(), 3);
+}
+
+#test "BitSet: set high index grows dynamically"
+proc test_bset_06(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(500);
+    @assert(b.test(500));
+    @assert(!b.test(499));
+    @assert_eq(b.count_ones(), 1);
+}
+
+#test "BitSet: clear bit"
+proc test_bset_07(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(10);
+    b.set(20);
+    b.clear(10);
+    @assert(!b.test(10));
+    @assert(b.test(20));
+    @assert_eq(b.count_ones(), 1);
+}
+
+#test "BitSet: clear out of range is safe"
+proc test_bset_08(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.clear(999);
+    @assert(b.is_empty());
+}
+
+#test "BitSet: test out of range returns false"
+proc test_bset_09(): void {
+    mut b: BitSet = BitSet.with_bits(64);
+    defer b.deinit();
+    @assert(!b.test(1000));
+}
+
+#test "BitSet: toggle flips bit twice"
+proc test_bset_10(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.toggle(7);
+    @assert(b.test(7));
+    b.toggle(7);
+    @assert(!b.test(7));
+}
+
+#test "BitSet: clear_all zeroes everything"
+proc test_bset_11(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(1);
+    b.set(70);
+    b.set(140);
+    b.clear_all();
+    @assert(b.is_empty());
+    @assert_eq(b.count_ones(), 0);
+}
+
+#test "BitSet: set_range exact word"
+proc test_bset_12(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set_range(64);
+    @assert_eq(b.count_ones(), 64);
+    @assert(b.test(0));
+    @assert(b.test(63));
+    @assert(!b.test(64));
+}
+
+#test "BitSet: set_range partial word"
+proc test_bset_13(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set_range(70);
+    @assert_eq(b.count_ones(), 70);
+    @assert(b.test(69));
+    @assert(!b.test(70));
+}
+
+#test "BitSet: set_range zero is no-op"
+proc test_bset_14(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set_range(0);
+    @assert(b.is_empty());
+}
+
+#test "BitSet: first_set on empty returns none"
+proc test_bset_15(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    @assert(b.first_set().is_none());
+}
+
+#test "BitSet: first_set finds lowest bit"
+proc test_bset_16(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(95);
+    b.set(12);
+    @assert_eq(b.first_set().unwrap(), 12);
+}
+
+#test "BitSet: next_set iterates all set bits"
+proc test_bset_17(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(2);
+    b.set(63);
+    b.set(64);
+    b.set(130);
+    @assert_eq(b.next_set(0).unwrap(), 2);
+    @assert_eq(b.next_set(3).unwrap(), 63);
+    @assert_eq(b.next_set(64).unwrap(), 64);
+    @assert_eq(b.next_set(65).unwrap(), 130);
+    @assert(b.next_set(131).is_none());
+}
+
+#test "BitSet: next_set past capacity returns none"
+proc test_bset_18(): void {
+    mut b: BitSet = BitSet.with_bits(64);
+    defer b.deinit();
+    b.set(5);
+    @assert(b.next_set(200).is_none());
+}
+
+#test "BitSet: union_in_place same size"
+proc test_bset_19(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    a.set(1);
+    a.set(3);
+    b.set(2);
+    b.set(3);
+    a.union_in_place(&b);
+    @assert_eq(a.count_ones(), 3);
+    @assert(a.test(1) and a.test(2) and a.test(3));
+}
+
+#test "BitSet: union_in_place grows receiver"
+proc test_bset_20(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    a.set(1);
+    b.set(200);
+    a.union_in_place(&b);
+    @assert(a.test(1) and a.test(200));
+    @assert_eq(a.count_ones(), 2);
+}
+
+#test "BitSet: intersect_in_place"
+proc test_bset_21(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    a.set(1);
+    a.set(2);
+    a.set(100);
+    b.set(2);
+    b.set(3);
+    a.intersect_in_place(&b);
+    @assert_eq(a.count_ones(), 1);
+    @assert(a.test(2));
+    @assert(!a.test(1) and !a.test(100));
+}
+
+#test "BitSet: diff_in_place"
+proc test_bset_22(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    a.set(1);
+    a.set(2);
+    a.set(100);
+    b.set(2);
+    a.diff_in_place(&b);
+    @assert_eq(a.count_ones(), 2);
+    @assert(a.test(1) and a.test(100));
+    @assert(!a.test(2));
+}
+
+#test "BitSet: equals with different capacities"
+proc test_bset_23(): void {
+    mut a: BitSet = BitSet.with_bits(64);
+    defer a.deinit();
+    mut b: BitSet = BitSet.with_bits(256);
+    defer b.deinit();
+    a.set(5);
+    b.set(5);
+    @assert(a.equals(&b));
+    b.set(200);
+    @assert(!a.equals(&b));
+}
+
+#test "BitSet: clone independent"
+proc test_bset_24(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    a.set(4);
+    a.set(80);
+    mut b: BitSet = a.clone();
+    defer b.deinit();
+    b.clear(4);
+    @assert(a.test(4));
+    @assert(!b.test(4));
+    @assert(b.test(80));
+}
+
+#test "BitSet: clone empty"
+proc test_bset_25(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = a.clone();
+    defer b.deinit();
+    @assert(b.is_empty());
+}
+
+#test "BitSet: double deinit safe"
+proc test_bset_26(): void {
+    mut b: BitSet = BitSet.with_bits(64);
+    b.set(3);
+    b.deinit();
+    b.deinit();
+    @assert(b.is_empty());
+}
+
+#test "BitSet: duplicate set idempotent"
+proc test_bset_27(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(42);
+    b.set(42);
+    @assert_eq(b.count_ones(), 1);
+}
+
+#test "BitSet: is_empty false then true after clear"
+proc test_bset_28(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(10);
+    @assert(!b.is_empty());
+    b.clear(10);
+    @assert(b.is_empty());
+}
+
+#test "BitSet: with_bits zero is empty"
+proc test_bset_29(): void {
+    mut b: BitSet = BitSet.with_bits(0);
+    defer b.deinit();
+    @assert_eq(b.bit_cap(), 0);
+}
+
+#test "BitSet: set_range 200 bits count"
+proc test_bset_30(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set_range(200);
+    @assert_eq(b.count_ones(), 200);
+    @assert(b.test(199));
+    @assert(!b.test(200));
+}

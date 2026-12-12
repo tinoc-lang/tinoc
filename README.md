@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# tinoc · v0.3.0-p1
+# tinoc · v0.3.5-p1
 
 Tinoc is a procedural programming language for fast, small, and easy-to-maintain software.
 

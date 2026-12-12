@@ -1,342 +1,454 @@
-//! Operating system tools for CLI arguments, environment variables, processes,
-//! working directories, sleep, and monotonic timing.
+//! Operating system environment, working directory, and process execution (`std.os`).
 //!
-//! Functions that return new strings (`cwd`, `realpath_str`) copy their result
-//! into the `mem.Arena` you pass in. Functions like `args_get` and `getenv`
-//! borrow OS memory directly and do not allocate.
+//! This module wraps environment variables (`env`, `set_env`, `unset_env`),
+//! process info (`pid`, `cwd`, `chdir`, `exit`), command-line argument
+//! conversion (`args`), and subprocess execution (`run` and `run_capture`).
 //!
 //! Example:
-//!     import std.io;
 //!     import std.os;
 //!
-//!     let start: f64 = os.now_ms();
-//!     let home: str = os.getenv("HOME") catch "";
-//!     io.println(home);
+//!     mut res = try os.run_capture("echo hello");
+//!     defer res.deinit();
 
-import .mem;
-import .string;
-import .term;
+import std.option : Option;
+import std.string as str_util;
+import std.collections.string : String;
+import std.collections.vec : Vec;
 
-#link "c"
 extern <stdlib.h> {
     #cname "getenv"
-    proc c_getenv(name: c_str): c_str;
-
-    #cname "setenv"
-    proc c_setenv(name: c_str, value: c_str, overwrite: c_int): c_int;
-
-    #cname "unsetenv"
-    proc c_unsetenv(name: c_str): c_int;
-
+    proc c_getenv(name: [*]u8): [*]u8;
+    #cname "system"
+    proc c_system(cmd: [*]u8): i32;
     #cname "exit"
-    proc c_exit(status: c_int): void;
-
+    proc c_exit(status: i32): void;
     #cname "abort"
     proc c_abort(): void;
-
-    #cname "realpath"
-    proc c_realpath(path: c_str, resolved: *mut void): *mut void;
 }
 
-#link "c"
 extern <unistd.h> {
-    #cname "isatty"
-    proc c_isatty(fd: c_int): c_int;
-
     #cname "getcwd"
-    proc c_getcwd(buf: [*]mut char, size: usize): [*]mut char;
-
+    proc c_getcwd(buf: [*]mut u8, size: usize): [*]mut u8;
     #cname "chdir"
-    proc c_chdir(path: c_str): c_int;
-
+    proc c_chdir(path: [*]u8): i32;
     #cname "getpid"
-    proc c_getpid(): c_int;
-
-    proc fork(): c_int;
-    proc execvp(file: c_str, argv: *mut void): c_int;
-    proc _exit(status: c_int): void;
+    proc c_getpid(): i32;
 }
 
-#link "c"
-extern <errno.h> {
-    mut errno: c_int;
-    const EINTR: c_int;
+extern <stdio.h> {
+    struct FILE;
+    #cname "fread"
+    proc c_fread(ptr: *mut void, size: usize, nmemb: usize, fp: *mut FILE): usize;
 }
 
-#link "c"
-extern <sys/wait.h> {
-    proc waitpid(pid: c_int, status: *mut c_int, options: c_int): c_int;
-}
+#cname "setenv"
+extern proc c_setenv(name: c_str, val: c_str, overwrite: i32): i32;
+#cname "unsetenv"
+extern proc c_unsetenv(name: c_str): i32;
+#cname "popen"
+extern proc c_popen(cmd: c_str, mode: c_str): *mut FILE;
+#cname "pclose"
+extern proc c_pclose(stream: *mut FILE): i32;
 
-#link "c"
-extern <time.h> {
-    const CLOCK_MONOTONIC: c_int;
-
-    #c_struct
-    struct timespec {
-        tv_sec: c_long;
-        tv_nsec: c_long;
-    }
-
-    proc clock_gettime(clk_id: c_int, tp: *mut timespec): c_int;
-    proc nanosleep(req: *timespec, rem: *mut timespec): c_int;
-}
-
-/// Errors returned by operating system calls.
+/// Error values returned by OS and process operations.
 pub enum OsErr : error {
-    /// Environment variable or path does not exist.
-    NotFound,
-    /// A null or empty required argument was passed.
-    InvalidArg,
-    /// `fork` failed to start a child process.
+    EnvFailed,
+    GetCwdFailed,
+    ChdirFailed,
     SpawnFailed,
-    /// `waitpid` failed while waiting for a child process.
-    WaitFailed,
-    /// The underlying OS call returned a general error.
-    Failed,
 }
 
-/// Wrapper around the `argc` and `argv` values passed into `main`.
-pub struct Args {
-    /// Number of command-line arguments (including program name at index 0).
-    pub count: usize;
-    /// Raw pointer to the OS argument array.
-    pub raw: [*]c_str;
+/// Output and exit code captured from `run_capture`.
+pub struct CmdResult {
+    pub exit_code: i32;
+    pub stdout: String;
 }
 
-proc null_cstr(): c_str {
-    return @cast(c_str, @cast(*void, nullptr));
+/// Frees the captured stdout buffer.
+pub proc (r: &mut CmdResult) deinit(): void {
+    r.&.stdout.deinit();
 }
 
-//// Command-line arguments.
-
-/// Wraps `argc` and `argv` from `main` into an `Args` view.
-///
-/// Negative `argc` values are treated as `0`. Does not allocate memory.
-pub proc args_init(argc: c_int, argv: [*]c_str): Args {
-    mut count: usize = 0;
-    if argc > 0 {
-        count = @cast(usize, argc);
-    }
-    return .{
-        .count = count,
-        .raw = argv,
-    };
+/// Returns true when the command exited with status 0.
+pub proc (r: &CmdResult) ok(): bool {
+    return r.&.exit_code == 0;
 }
 
-/// Returns argument `idx` as a `str`, or `""` if `idx` is out of bounds.
-///
-/// The returned `str` borrows `argv` directly and does not allocate.
-pub proc args_get(args: &Args, idx: usize): str {
-    if idx >= args.&.count or args.&.raw == nullptr {
-        return "";
+/// Looks up environment variable `name`, returning `Option.none()` if unset.
+pub proc env(name: str): Option(str) {
+    mut key: String = String.from_str(name);
+    defer key.deinit();
+    let val: [*]u8 = c_getenv(key.as_cstr());
+    if val == nullptr {
+        return Option(str).none();
     }
-    return string.from_cstr(args.&.raw[idx]);
+    return Option(str).some(str_util.from_cstr(val));
 }
 
-/// Returns argument `idx` as a `c_str`, or `nullptr` if `idx` is out of bounds.
-///
-/// Borrows `argv` directly and does not allocate.
-pub proc args_get_cstr(args: &Args, idx: usize): c_str {
-    if idx >= args.&.count or args.&.raw == nullptr {
-        return null_cstr();
-    }
-    return args.&.raw[idx];
+/// Looks up environment variable `name`, returning `fallback` if unset.
+pub proc env_or(name: str, fallback: str): str {
+    return env(name).unwrap_or(fallback);
 }
 
-//// Environment variables.
-
-/// Looks up environment variable `name` and returns its value as a `str`.
-///
-/// Returns `OsErr.InvalidArg` if `name` is null, or `OsErr.NotFound` if the
-/// variable is not set. The returned `str` borrows OS environment memory, so
-/// clone it if you plan to call `setenv` or `unsetenv` later.
-pub proc getenv(name: c_str): OsErr!str {
-    if name == nullptr {
-        return .InvalidArg;
-    }
-
-    let raw: c_str = c_getenv(name);
-    if raw == nullptr {
-        return .NotFound;
-    }
-
-    return string.from_cstr(raw);
+/// Returns true when environment variable `name` is set.
+pub proc has_env(name: str): bool {
+    return env(name).is_some();
 }
 
-/// Sets or overwrites environment variable `name` to `value`.
-///
-/// Returns `OsErr.InvalidArg` if either pointer is null, or `OsErr.Failed`
-/// if `setenv` fails.
-pub proc setenv(name: c_str, value: c_str): OsErr!void {
-    if name == nullptr or value == nullptr {
-        return .InvalidArg;
+/// Sets or overwrites environment variable `name` to `val`.
+pub proc set_env(name: str, val: str): OsErr!void {
+    if name.len == 0 {
+        return OsErr.EnvFailed;
     }
-    if c_setenv(name, value, 1) != 0 {
-        return .Failed;
+    mut k: String = String.from_str(name);
+    defer k.deinit();
+    mut v: String = String.from_str(val);
+    defer v.deinit();
+    if c_setenv(@cast(c_str, k.as_cstr()), @cast(c_str, v.as_cstr()), 1) != 0 {
+        return OsErr.EnvFailed;
     }
+    return;
 }
 
 /// Removes environment variable `name`.
-///
-/// Returns `OsErr.InvalidArg` if `name` is null, or `OsErr.Failed` if `unsetenv` fails.
-pub proc unsetenv(name: c_str): OsErr!void {
-    if name == nullptr {
-        return .InvalidArg;
+pub proc unset_env(name: str): OsErr!void {
+    if name.len == 0 {
+        return OsErr.EnvFailed;
     }
-    if c_unsetenv(name) != 0 {
-        return .Failed;
+    mut k: String = String.from_str(name);
+    defer k.deinit();
+    if c_unsetenv(@cast(c_str, k.as_cstr())) != 0 {
+        return OsErr.EnvFailed;
     }
+    return;
 }
 
-//// Process control.
+/// Returns the current working directory as an owned `String`.
+pub proc cwd(): OsErr!String {
+    mut buf: [4096]u8 = [0; 4096];
+    let p: [*]mut u8 = c_getcwd(@cast([*]mut u8, &mut buf[0]), 4096);
+    if p == nullptr {
+        return OsErr.GetCwdFailed;
+    }
+    return String.from_str(str_util.from_cstr(@cast([*]u8, p)));
+}
 
-/// Ends the current process right away with exit status `code`.
-pub proc exit(code: c_int): void {
+/// Changes the current working directory to `path`.
+pub proc chdir(path: str): OsErr!void {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    if c_chdir(p.as_cstr()) != 0 {
+        return OsErr.ChdirFailed;
+    }
+    return;
+}
+
+/// Returns the preferred temporary directory (`TMPDIR` or `"/tmp"`).
+pub proc temp_dir(): str {
+    let t: Option(str) = env("TMPDIR");
+    if t.is_some() {
+        let s: str = t.unwrap();
+        if s.len > 0 {
+            return s;
+        }
+    }
+    return "/tmp";
+}
+
+/// Returns the current process ID.
+pub proc pid(): i32 {
+    return c_getpid();
+}
+
+/// Terminates the process immediately with exit status `code`.
+pub proc exit(code: i32): void {
     c_exit(code);
 }
 
-/// Aborts the current process immediately (raises `SIGABRT`).
+/// Aborts the process abnormally.
 pub proc abort(): void {
     c_abort();
 }
 
-/// Returns the current process ID (PID).
-pub proc getpid(): i32 {
-    return @cast(i32, c_getpid());
+proc decode_wait_status(raw: i32): i32 {
+    if raw < 0 {
+        return -1;
+    }
+    return (raw >> 8) & 255;
 }
 
-/// Runs an external program (`argv` must end with a null `c_str`) and waits for it.
-///
-/// Returns the child's exit code, or `128 + signal` if it was stopped by a
-/// signal. If `execvp` cannot find or run the program, the child exits with `127`.
-/// Returns `OsErr.InvalidArg`, `OsErr.SpawnFailed`, or `OsErr.WaitFailed` on error.
-pub proc run_process(argv: [*]c_str): OsErr!i32 {
-    if argv == nullptr or argv[0] == nullptr {
-        return .InvalidArg;
-    }
-
-    let pid: c_int = fork();
-    if pid < 0 {
-        return .SpawnFailed;
-    }
-
-    if pid == 0 {
-        execvp(argv[0], @cast(*mut void, @cast(usize, argv)));
-        _exit(127);
-    }
-
-    mut status: c_int = 0;
-    loop {
-        let w: c_int = waitpid(pid, &raw mut status, 0);
-        if w < 0 {
-            if errno == EINTR {
-                continue;
-            }
-            return .WaitFailed;
-        }
-        break;
-    }
-
-    let sig: i32 = status & 127;
-    if sig == 0 {
-        return (status >> 8) & 255;
-    }
-    return 128 + sig;
+/// Runs a shell command via `/bin/sh -c` and returns its exit code.
+pub proc run(cmd: str): i32 {
+    mut c: String = String.from_str(cmd);
+    defer c.deinit();
+    let raw: i32 = c_system(c.as_cstr());
+    return decode_wait_status(raw);
 }
 
-//// Working directory and paths.
-
-/// Returns the current working directory copied into `a`.
-///
-/// Returns `OsErr.Failed` if `getcwd` fails (for example, if the path exceeds
-/// 4096 bytes). The returned `str` is owned by `a`.
-pub proc cwd(a: &mut mem.Arena): OsErr!str {
-    mut buf: [4096]char = [];
-    let res: [*]mut char = c_getcwd(buf.ptr, buf.len);
-    if res == nullptr {
-        return .Failed;
+/// Runs a shell command and captures its standard output and exit code.
+pub proc run_capture(cmd: str): OsErr!CmdResult {
+    mut c: String = String.from_str(cmd);
+    defer c.deinit();
+    let fp: *mut FILE = c_popen(@cast(c_str, c.as_cstr()), "r");
+    if fp == nullptr {
+        return OsErr.SpawnFailed;
     }
-    return string.clone(a, string.from_cstr(@cast(c_str, buf.ptr)));
-}
-
-/// Changes the current working directory to `path`.
-///
-/// Returns `OsErr.InvalidArg` if `path` is null, or `OsErr.Failed` on OS error.
-pub proc chdir(path: c_str): OsErr!void {
-    if path == nullptr {
-        return .InvalidArg;
-    }
-    if c_chdir(path) != 0 {
-        return .Failed;
-    }
-}
-
-/// Resolves `path` (following symlinks and `.` / `..`) into an absolute path in `a`.
-///
-/// Returns `OsErr.InvalidArg` if `path` is null, or `OsErr.NotFound` if the path
-/// cannot be resolved. The returned `str` is owned by `a`.
-pub proc realpath_str(a: &mut mem.Arena, path: c_str): OsErr!str {
-    if path == nullptr {
-        return .InvalidArg;
-    }
-
-    let raw: *mut void = c_realpath(path, nullptr);
-    if raw == nullptr {
-        return .NotFound;
-    }
-    defer mem.free_raw(raw);
-
-    return string.clone(a, string.from_cstr(@cast(c_str, raw)));
-}
-
-//// Terminal detection.
-
-/// Returns `true` if file descriptor `fd` is connected to an interactive terminal.
-pub proc isatty(fd: c_int): bool {
-    return c_isatty(fd) != 0;
-}
-
-/// Returns `true` if ANSI color codes should be printed to `fd`.
-///
-/// Delegates to `std.term.has_color`.
-pub proc term_has_color(fd: c_int): bool {
-    return term.has_color(fd);
-}
-
-//// Clock and sleep.
-
-/// Returns monotonic clock time in nanoseconds, or `0` if the clock call fails.
-///
-/// Good for measuring elapsed time because it never jumps backward.
-pub proc now_ns(): u64 {
-    mut ts: timespec = .{};
-    if clock_gettime(CLOCK_MONOTONIC, &raw mut ts) != 0 {
-        return 0;
-    }
-    return @cast(u64, ts.tv_sec) * 1000000000 + @cast(u64, ts.tv_nsec);
-}
-
-/// Returns monotonic clock time in milliseconds, or `0.0` if the clock call fails.
-pub proc now_ms(): f64 {
-    mut ts: timespec = .{};
-    if clock_gettime(CLOCK_MONOTONIC, &raw mut ts) != 0 {
-        return 0.0;
-    }
-    return @cast(f64, ts.tv_sec) * 1000.0 + @cast(f64, ts.tv_nsec) / 1000000.0;
-}
-
-/// Pauses the current thread for `ms` milliseconds, retrying if interrupted by `EINTR`.
-pub proc sleep_ms(ms: u64): void {
-    mut req: timespec = .{
-        .tv_sec = @cast(c_long, ms / 1000),
-        .tv_nsec = @cast(c_long, (ms % 1000) * 1000000),
-    };
-    mut rem: timespec = .{};
-    while nanosleep(&raw req, &raw mut rem) != 0 {
-        if errno != EINTR {
+    mut out: String = String.init();
+    mut chunk: [1024]u8 = [0; 1024];
+    while true {
+        let n: usize = c_fread(@cast(*mut void, &mut chunk[0]), 1, 1024, fp);
+        if n == 0 {
             break;
         }
-        req = rem;
+        out.push_str(@cast(str, chunk[0..n]));
     }
+    let raw_status: i32 = c_pclose(fp);
+    return .{
+        .exit_code = decode_wait_status(raw_status),
+        .stdout = out,
+    };
+}
+
+/// Converts C `argc`/`argv` into a `Vec(str)` of borrowed argument strings.
+pub proc args(argc: i32, argv: [*][*]u8): Vec(str) {
+    mut out: Vec(str) = Vec(str).init();
+    if argc <= 0 or argv == nullptr {
+        return out;
+    }
+    let count: usize = @cast(usize, argc);
+    out.reserve(count);
+    mut i: usize = 0;
+    while i < count {
+        out.push(str_util.from_cstr(argv[i]));
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "os: pid is positive"
+proc test_os_01(): void {
+    @assert(pid() > 0);
+}
+
+#test "os: pid is stable across calls"
+proc test_os_02(): void {
+    @assert_eq(pid(), pid());
+}
+
+#test "os: env missing variable returns none"
+proc test_os_03(): void {
+    @assert(env("TINOC_NONEXISTENT_VAR_999").is_none());
+}
+
+#test "os: has_env false for missing"
+proc test_os_04(): void {
+    @assert(!has_env("TINOC_NONEXISTENT_VAR_999"));
+}
+
+#test "os: env_or returns fallback when unset"
+proc test_os_05(): void {
+    let v: str = env_or("TINOC_NONEXISTENT_VAR_999", "default_val");
+    @assert(str_util.eq(v, "default_val"));
+}
+
+#test "os: set_env and env roundtrip"
+proc test_os_06(): void {
+    set_env("TINOC_TEST_KEY_06", "hello_env") catch { @assert(false); };
+    defer { unset_env("TINOC_TEST_KEY_06") catch {}; }
+    @assert(has_env("TINOC_TEST_KEY_06"));
+    @assert(str_util.eq(env("TINOC_TEST_KEY_06").unwrap(), "hello_env"));
+}
+
+#test "os: set_env overwrites existing value"
+proc test_os_07(): void {
+    set_env("TINOC_TEST_KEY_07", "v1") catch { @assert(false); };
+    defer { unset_env("TINOC_TEST_KEY_07") catch {}; }
+    set_env("TINOC_TEST_KEY_07", "v2") catch { @assert(false); };
+    @assert(str_util.eq(env("TINOC_TEST_KEY_07").unwrap(), "v2"));
+}
+
+#test "os: set_env empty value is allowed"
+proc test_os_08(): void {
+    set_env("TINOC_TEST_KEY_08", "") catch { @assert(false); };
+    defer { unset_env("TINOC_TEST_KEY_08") catch {}; }
+    @assert(has_env("TINOC_TEST_KEY_08"));
+    @assert(str_util.eq(env("TINOC_TEST_KEY_08").unwrap(), ""));
+}
+
+#test "os: set_env empty name returns error"
+proc test_os_09(): void {
+    mut failed: bool = false;
+    set_env("", "x") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "os: unset_env removes variable"
+proc test_os_10(): void {
+    set_env("TINOC_TEST_KEY_10", "temp") catch { @assert(false); };
+    unset_env("TINOC_TEST_KEY_10") catch { @assert(false); };
+    @assert(!has_env("TINOC_TEST_KEY_10"));
+}
+
+#test "os: unset_env empty name returns error"
+proc test_os_11(): void {
+    mut failed: bool = false;
+    unset_env("") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "os: env_or returns real value when set"
+proc test_os_12(): void {
+    set_env("TINOC_TEST_KEY_12", "real") catch { @assert(false); };
+    defer { unset_env("TINOC_TEST_KEY_12") catch {}; }
+    @assert(str_util.eq(env_or("TINOC_TEST_KEY_12", "fallback"), "real"));
+}
+
+#test "os: cwd returns non-empty absolute path"
+proc test_os_13(): void {
+    mut dir: String = cwd() catch String.init();
+    defer dir.deinit();
+    @assert(!dir.is_empty());
+    @assert(dir.starts_with("/"));
+}
+
+#test "os: chdir to /tmp and back"
+proc test_os_14(): void {
+    mut orig: String = cwd() catch String.init();
+    defer orig.deinit();
+    chdir("/tmp") catch { @assert(false); };
+    defer { chdir(orig.as_str()) catch {}; }
+    mut now: String = cwd() catch String.init();
+    defer now.deinit();
+    @assert(now.ends_with("/tmp") or now.eq("/tmp"));
+}
+
+#test "os: chdir missing directory returns error"
+proc test_os_15(): void {
+    mut failed: bool = false;
+    chdir("/definitely_nonexistent_dir_tinoc_99") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "os: temp_dir returns non-empty path"
+proc test_os_16(): void {
+    let t: str = temp_dir();
+    @assert(t.len > 0);
+}
+
+#test "os: temp_dir respects TMPDIR"
+proc test_os_17(): void {
+    let had: bool = has_env("TMPDIR");
+    mut saved: String = String.from_str(env_or("TMPDIR", ""));
+    defer saved.deinit();
+    set_env("TMPDIR", "/var/tmp") catch { @assert(false); };
+    @assert(str_util.eq(temp_dir(), "/var/tmp"));
+    if had {
+        set_env("TMPDIR", saved.as_str()) catch {};
+    } else {
+        unset_env("TMPDIR") catch {};
+    }
+}
+
+#test "os: run true returns 0"
+proc test_os_18(): void {
+    @assert_eq(run("true"), 0);
+}
+
+#test "os: run false returns non-zero"
+proc test_os_19(): void {
+    @assert(run("false") != 0);
+}
+
+#test "os: run explicit exit code"
+proc test_os_20(): void {
+    @assert_eq(run("exit 7"), 7);
+}
+
+#test "os: run_capture captures stdout"
+proc test_os_21(): void {
+    mut res: CmdResult = run_capture("printf 'tinoc-ok'") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(res.ok());
+    @assert_eq(res.exit_code, 0);
+    @assert(res.stdout.eq("tinoc-ok"));
+}
+
+#test "os: run_capture captures multiline stdout"
+proc test_os_22(): void {
+    mut res: CmdResult = run_capture("printf 'a\\nb\\n'") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(res.ok());
+    @assert(res.stdout.eq("a\nb\n"));
+}
+
+#test "os: run_capture captures non-zero exit code"
+proc test_os_23(): void {
+    mut res: CmdResult = run_capture("printf 'err'; exit 3") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(!res.ok());
+    @assert_eq(res.exit_code, 3);
+    @assert(res.stdout.eq("err"));
+}
+
+#test "os: run_capture empty output"
+proc test_os_24(): void {
+    mut res: CmdResult = run_capture("true") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(res.ok());
+    @assert(res.stdout.is_empty());
+}
+
+#test "os: run_capture sees set_env variable"
+proc test_os_25(): void {
+    set_env("TINOC_SUBPROC_TEST", "visible") catch { @assert(false); };
+    defer { unset_env("TINOC_SUBPROC_TEST") catch {}; }
+    mut res: CmdResult = run_capture("printf '%s' \"$TINOC_SUBPROC_TEST\"") catch { @assert(false); return; };
+    defer res.deinit();
+    @assert(res.stdout.eq("visible"));
+}
+
+#test "os: decode_wait_status"
+proc test_os_26(): void {
+    @assert_eq(decode_wait_status(0), 0);
+    @assert_eq(decode_wait_status(256), 1);
+    @assert_eq(decode_wait_status(1792), 7);
+    @assert_eq(decode_wait_status(-1), -1);
+}
+
+#test "os: args converts argv array"
+proc test_os_27(): void {
+    let raw: [3][*]u8 = ["tinoc".ptr, "build".ptr, "main.tnc".ptr];
+    mut list: Vec(str) = args(3, @cast([*][*]u8, &raw[0]));
+    defer list.deinit();
+    @assert_eq(list.len(), 3);
+    @assert(str_util.eq(list.at(0), "tinoc"));
+    @assert(str_util.eq(list.at(1), "build"));
+    @assert(str_util.eq(list.at(2), "main.tnc"));
+}
+
+#test "os: args empty and negative argc"
+proc test_os_28(): void {
+    mut a: Vec(str) = args(0, nullptr);
+    defer a.deinit();
+    mut b: Vec(str) = args(-5, nullptr);
+    defer b.deinit();
+    @assert(a.is_empty());
+    @assert(b.is_empty());
+}
+
+#test "os: PATH environment variable exists on POSIX"
+proc test_os_29(): void {
+    @assert(has_env("PATH"));
+}
+
+#test "os: CmdResult double deinit is safe"
+proc test_os_30(): void {
+    mut res: CmdResult = run_capture("printf 'hi'") catch { @assert(false); return; };
+    res.deinit();
+    res.deinit();
+    @assert(res.stdout.is_empty());
 }

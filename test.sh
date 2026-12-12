@@ -1241,6 +1241,13 @@ else
     passed=$((passed + 1))
 fi
 
+# 6. Standard Library built-in #test suites (all std/*.tnc and std/collections/*.tnc)
+printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+for std_file in std/*.tnc std/collections/*.tnc; do
+    run_cli_expect "std:$std_file" 0 "passed" test --cc "$CC" -std=std "$std_file"
+done
+
 total=$((passed + failed))
 printf "%s\n" "$RULE"
 if [ "$failed" -eq 0 ]; then

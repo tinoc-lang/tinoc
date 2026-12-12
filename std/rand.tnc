@@ -1,0 +1,398 @@
+//! Fast deterministic pseudo-random number generator (`std.rand`).
+//!
+//! Uses the xoshiro256++ algorithm seeded with splitmix64. It is fast,
+//! repeatable for tests and simulations, and has zero heap allocations.
+//! Do not use this module for cryptography or passwords.
+//!
+//! Example:
+//!     import std.rand : Rng;
+//!
+//!     mut rng = Rng.seed(42);
+//!     let roll = rng.range_u64(1, 7); // 1..6
+
+import .hash;
+import .math;
+
+/// Deterministic xoshiro256++ random number generator.
+pub struct Rng {
+    /// Internal 256-bit state.
+    pub s: [4]u64;
+}
+
+/// Creates a new generator from a 64-bit seed.
+pub proc Rng.seed(seed_val: u64): Rng {
+    mut z: u64 = seed_val;
+    let s0: u64 = hash.splitmix64(z);
+    z += 0x9e3779b97f4a7c15;
+    let s1: u64 = hash.splitmix64(z);
+    z += 0x9e3779b97f4a7c15;
+    let s2: u64 = hash.splitmix64(z);
+    z += 0x9e3779b97f4a7c15;
+    let s3: u64 = hash.splitmix64(z);
+    return .{ .s = [s0, s1, s2, s3] };
+}
+
+/// Returns the next 64-bit unsigned random integer.
+pub proc (r: &mut Rng) next_u64(): u64 {
+    let result: u64 = math.rotl_u64(r.&.s[0] + r.&.s[3], 23) + r.&.s[0];
+    let t: u64 = r.&.s[1] << 17;
+    r.&.s[2] ^= r.&.s[0];
+    r.&.s[3] ^= r.&.s[1];
+    r.&.s[1] ^= r.&.s[2];
+    r.&.s[0] ^= r.&.s[3];
+    r.&.s[2] ^= t;
+    r.&.s[3] = math.rotl_u64(r.&.s[3], 45);
+    return result;
+}
+
+/// Returns the next 32-bit unsigned random integer.
+pub proc (r: &mut Rng) next_u32(): u32 {
+    return @cast(u32, r.next_u64() >> 32);
+}
+
+/// Returns a random `bool` (`true` or `false`).
+pub proc (r: &mut Rng) next_bool(): bool {
+    return (r.next_u64() & 1) == 1;
+}
+
+/// Returns a random float in `[0.0, 1.0)`.
+pub proc (r: &mut Rng) next_f64(): f64 {
+    let bits: u64 = r.next_u64() >> 11;
+    return @cast(f64, bits) * (1.0 / 9007199254740992.0);
+}
+
+/// Returns a random `u64` in `[lo, hi)`. Returns `lo` if `hi <= lo`.
+pub proc (r: &mut Rng) range_u64(lo: u64, hi: u64): u64 {
+    if hi <= lo {
+        return lo;
+    }
+    let span: u64 = hi - lo;
+    return lo + (r.next_u64() % span);
+}
+
+/// Returns a random `i64` in `[lo, hi)`. Returns `lo` if `hi <= lo`.
+pub proc (r: &mut Rng) range_i64(lo: i64, hi: i64): i64 {
+    if hi <= lo {
+        return lo;
+    }
+    let span: u64 = @cast(u64, hi - lo);
+    return lo + @cast(i64, r.next_u64() % span);
+}
+
+/// Fills a mutable byte slice with random bytes.
+pub proc (r: &mut Rng) fill_bytes(buf: []mut u8): void {
+    mut i: usize = 0;
+    while i < buf.len {
+        mut v: u64 = r.next_u64();
+        mut k: usize = 0;
+        while k < 8 and i < buf.len {
+            buf[i] = @cast(u8, v & 0xFF);
+            v >>= 8;
+            i += 1;
+            k += 1;
+        }
+    }
+}
+
+/// Shuffles a mutable slice in place using Fisher-Yates.
+pub proc (r: &mut Rng) shuffle($T, items: []mut $T): void {
+    if items.len <= 1 {
+        return;
+    }
+    mut i: usize = items.len - 1;
+    while i > 0 {
+        let j: usize = @cast(usize, r.range_u64(0, @cast(u64, i + 1)));
+        let tmp: $T = items[i];
+        items[i] = items[j];
+        items[j] = tmp;
+        i -= 1;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (30 tests)
+// -----------------------------------------------------------------------------
+
+#test "rand: same seed produces same sequence"
+proc test_rand_01(): void {
+    mut a = Rng.seed(12345);
+    mut b = Rng.seed(12345);
+    for 0..10 -> _ {
+        @assert_eq(a.next_u64(), b.next_u64());
+    }
+}
+
+#test "rand: different seeds diverge"
+proc test_rand_02(): void {
+    mut a = Rng.seed(1);
+    mut b = Rng.seed(2);
+    @assert(a.next_u64() != b.next_u64());
+}
+
+#test "rand: seed 0 works cleanly"
+proc test_rand_03(): void {
+    mut r = Rng.seed(0);
+    let x = r.next_u64();
+    let y = r.next_u64();
+    @assert(x != y);
+}
+
+#test "rand: seed U64_MAX works"
+proc test_rand_04(): void {
+    mut r = Rng.seed(math.U64_MAX);
+    let x = r.next_u64();
+    let y = r.next_u64();
+    @assert(x != y);
+}
+
+#test "rand: consecutive next_u64 values differ"
+proc test_rand_05(): void {
+    mut r = Rng.seed(77);
+    let a = r.next_u64();
+    let b = r.next_u64();
+    let c = r.next_u64();
+    @assert(a != b and b != c);
+}
+
+#test "rand: next_u32 deterministic"
+proc test_rand_06(): void {
+    mut a = Rng.seed(99);
+    mut b = Rng.seed(99);
+    @assert_eq(a.next_u32(), b.next_u32());
+}
+
+#test "rand: next_u32 produces varied values"
+proc test_rand_07(): void {
+    mut r = Rng.seed(555);
+    let a = r.next_u32();
+    let b = r.next_u32();
+    @assert(a != b);
+}
+
+#test "rand: next_bool sees both true and false"
+proc test_rand_08(): void {
+    mut r = Rng.seed(42);
+    mut saw_t: bool = false;
+    mut saw_f: bool = false;
+    for 0..64 -> _ {
+        if r.next_bool() {
+            saw_t = true;
+        } else {
+            saw_f = true;
+        }
+    }
+    @assert(saw_t and saw_f);
+}
+
+#test "rand: next_f64 stays in [0, 1)"
+proc test_rand_09(): void {
+    mut r = Rng.seed(101);
+    for 0..100 -> _ {
+        let f = r.next_f64();
+        @assert(f >= 0.0 and f < 1.0);
+    }
+}
+
+#test "rand: next_f64 deterministic"
+proc test_rand_10(): void {
+    mut a = Rng.seed(888);
+    mut b = Rng.seed(888);
+    @assert_eq(a.next_f64(), b.next_f64());
+}
+
+#test "rand: range_u64 respects bounds"
+proc test_rand_11(): void {
+    mut r = Rng.seed(12);
+    for 0..100 -> _ {
+        let v = r.range_u64(10, 20);
+        @assert(v >= 10 and v < 20);
+    }
+}
+
+#test "rand: range_u64 single value"
+proc test_rand_12(): void {
+    mut r = Rng.seed(12);
+    @assert_eq(r.range_u64(5, 6), 5);
+}
+
+#test "rand: range_u64 inverted bounds returns lo"
+proc test_rand_13(): void {
+    mut r = Rng.seed(12);
+    @assert_eq(r.range_u64(10, 10), 10);
+    @assert_eq(r.range_u64(10, 5), 10);
+}
+
+#test "rand: range_i64 positive bounds"
+proc test_rand_14(): void {
+    mut r = Rng.seed(34);
+    for 0..100 -> _ {
+        let v = r.range_i64(5, 15);
+        @assert(v >= 5 and v < 15);
+    }
+}
+
+#test "rand: range_i64 negative bounds"
+proc test_rand_15(): void {
+    mut r = Rng.seed(35);
+    for 0..100 -> _ {
+        let v = r.range_i64(-20, -10);
+        @assert(v >= -20 and v < -10);
+    }
+}
+
+#test "rand: range_i64 crossing zero"
+proc test_rand_16(): void {
+    mut r = Rng.seed(36);
+    for 0..100 -> _ {
+        let v = r.range_i64(-5, 5);
+        @assert(v >= -5 and v < 5);
+    }
+}
+
+#test "rand: range_i64 inverted returns lo"
+proc test_rand_17(): void {
+    mut r = Rng.seed(37);
+    @assert_eq(r.range_i64(4, 4), 4);
+    @assert_eq(r.range_i64(4, -2), 4);
+}
+
+#test "rand: fill_bytes non-zero output"
+proc test_rand_18(): void {
+    mut r = Rng.seed(50);
+    mut buf: [16]u8 = [0; 16];
+    r.fill_bytes(buf[..]);
+    mut any_nz: bool = false;
+    for 0..16 -> i {
+        if buf[i] != 0 {
+            any_nz = true;
+        }
+    }
+    @assert(any_nz);
+}
+
+#test "rand: fill_bytes empty slice safe"
+proc test_rand_19(): void {
+    mut r = Rng.seed(51);
+    mut buf: [1]u8 = [7];
+    r.fill_bytes(buf[0..0]);
+    @assert_eq(buf[0], 7);
+}
+
+#test "rand: fill_bytes odd length"
+proc test_rand_20(): void {
+    mut a = Rng.seed(52);
+    mut b = Rng.seed(52);
+    mut b1: [11]u8 = [0; 11];
+    mut b2: [11]u8 = [0; 11];
+    a.fill_bytes(b1[..]);
+    b.fill_bytes(b2[..]);
+    for 0..11 -> i {
+        @assert_eq(b1[i], b2[i]);
+    }
+}
+
+#test "rand: shuffle preserves sum"
+proc test_rand_21(): void {
+    mut r = Rng.seed(60);
+    mut arr: [8]i32 = [1, 2, 3, 4, 5, 6, 7, 8];
+    r.shuffle(i32, arr[..]);
+    mut sum: i32 = 0;
+    for 0..8 -> i {
+        sum += arr[i];
+    }
+    @assert_eq(sum, 36);
+}
+
+#test "rand: shuffle changes order"
+proc test_rand_22(): void {
+    mut r = Rng.seed(61);
+    mut arr: [8]i32 = [0, 1, 2, 3, 4, 5, 6, 7];
+    r.shuffle(i32, arr[..]);
+    mut moved: bool = false;
+    for 0..8 -> i {
+        if arr[i] != @cast(i32, i) {
+            moved = true;
+        }
+    }
+    @assert(moved);
+}
+
+#test "rand: shuffle single element safe"
+proc test_rand_23(): void {
+    mut r = Rng.seed(62);
+    mut arr: [1]i32 = [99];
+    r.shuffle(i32, arr[..]);
+    @assert_eq(arr[0], 99);
+}
+
+#test "rand: shuffle empty slice safe"
+proc test_rand_24(): void {
+    mut r = Rng.seed(63);
+    mut arr: [1]i32 = [5];
+    r.shuffle(i32, arr[0..0]);
+    @assert_eq(arr[0], 5);
+}
+
+#test "rand: shuffle str slice"
+proc test_rand_25(): void {
+    mut r = Rng.seed(64);
+    mut arr: [4]str = ["a", "b", "c", "d"];
+    r.shuffle(str, arr[..]);
+    @assert_eq(arr.len, 4);
+}
+
+#test "rand: shuffle deterministic"
+proc test_rand_26(): void {
+    mut r1 = Rng.seed(70);
+    mut r2 = Rng.seed(70);
+    mut a1: [6]i32 = [1, 2, 3, 4, 5, 6];
+    mut a2: [6]i32 = [1, 2, 3, 4, 5, 6];
+    r1.shuffle(i32, a1[..]);
+    r2.shuffle(i32, a2[..]);
+    for 0..6 -> i {
+        @assert_eq(a1[i], a2[i]);
+    }
+}
+
+#test "rand: range_u64 covers dice faces"
+proc test_rand_27(): void {
+    mut r = Rng.seed(2026);
+    mut seen: [6]bool = [false; 6];
+    for 0..200 -> _ {
+        let face: usize = @cast(usize, r.range_u64(0, 6));
+        seen[face] = true;
+    }
+    for 0..6 -> i {
+        @assert(seen[i]);
+    }
+}
+
+#test "rand: next_f64 average near 0.5"
+proc test_rand_28(): void {
+    mut r = Rng.seed(909);
+    mut acc: f64 = 0.0;
+    for 0..1000 -> _ {
+        acc += r.next_f64();
+    }
+    let avg: f64 = acc / 1000.0;
+    @assert(avg > 0.4 and avg < 0.6);
+}
+
+#test "rand: state advances on each call"
+proc test_rand_29(): void {
+    mut r = Rng.seed(111);
+    let s0 = r.s[0];
+    r.next_u64();
+    @assert(r.s[0] != s0);
+}
+
+#test "rand: 1000 draws have no immediate repeat"
+proc test_rand_30(): void {
+    mut r = Rng.seed(314159);
+    mut prev: u64 = r.next_u64();
+    for 0..1000 -> _ {
+        let cur = r.next_u64();
+        @assert(cur != prev);
+        prev = cur;
+    }
+}

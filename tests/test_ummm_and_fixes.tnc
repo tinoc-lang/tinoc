@@ -1,11 +1,10 @@
 // Regression tests for Wave 1 bug fixes, UMMM safety checks, and std/ fixes (-std=std)
 
-import std.fs;
-import std.map;
+import std.path;
 import std.math;
 import std.mem;
 import std.string;
-import std.vec;
+import std.collections : Vec, String, HashMap;
 
 // ── 1. E!void non-block catch ────────────────────────────────────────────
 enum VoidErr : error {
@@ -329,35 +328,35 @@ proc main(): c_int {
     @assert_eq(size_of_type(&i32), @size_of(*i32));
     @assert_eq(slice_len_via_alias(arr4[..]), @cast(usize, 4));
 
-    // 11a. std.fs: path_ext("..") == "", path_stem("..") == ".."
-    @assert_eq(fs.path_ext(".."), "");
-    @assert_eq(fs.path_stem(".."), "..");
+    // 11a. std.path: extension("..") is none, stem("..") == ".."
+    @assert(path.extension("..").is_none());
+    @assert_eq(path.stem(".."), "..");
 
-    // 11b. std.mem: arena_reset + arena_try_realloc_aligned no aliasing
-    mut a = mem.arena_create(mem.kb(4));
-    defer mem.arena_destroy(&mut a);
-    let p0 = mem.arena_try_alloc_aligned(&mut a, 16, 8) catch {
+    // 11b. std.mem: reset + try_realloc_aligned no aliasing
+    mut a = mem.Arena.create(mem.kb(4));
+    defer a.destroy();
+    let p0 = a.try_alloc_aligned(16, 8) catch {
         return 2;
     };
-    let p1 = mem.arena_try_alloc_aligned(&mut a, 16, 8) catch {
+    let p1 = a.try_alloc_aligned(16, 8) catch {
         return 3;
     };
     let b1 = @cast([*]mut u8, p1);
     b1[0] = 0xAA;
-    mem.arena_reset(&mut a);
+    a.reset();
     // After reset, prev_offset is cleared so realloc of old p1 does NOT grow in place at offset 16.
-    let p_re = mem.arena_try_realloc_aligned(&mut a, p1, 16, 32, 8) catch {
+    let p_re = a.try_realloc_aligned(p1, 16, 32, 8) catch {
         return 4;
     };
     @assert(p_re == p0);
-    @assert_eq(mem.arena_used(&a), @cast(usize, 32));
+    @assert_eq(a.used(), @cast(usize, 32));
     // Subsequent realloc of p_re grows in place, while realloc of stale p1 allocates separately without aliasing.
-    let p_next = mem.arena_try_alloc_aligned(&mut a, 16, 8) catch {
+    let p_next = a.try_alloc_aligned(16, 8) catch {
         return 5;
     };
     let b_next = @cast([*]mut u8, p_next);
     b_next[0] = 0xBB;
-    let p_sep = mem.arena_try_realloc_aligned(&mut a, p_re, 32, 48, 8) catch {
+    let p_sep = a.try_realloc_aligned(p_re, 32, 48, 8) catch {
         return 6;
     };
     @assert(p_sep != p_next);
@@ -365,33 +364,27 @@ proc main(): c_int {
     b_sep[0] = 0xCC;
     @assert_eq(b_next[0], @cast(u8, 0xBB));
 
-    // 11c. .arena preserved after *_free on ByteVec / StrMap / StrBuilder
-    mut a_keep = mem.arena_create(mem.kb(4));
-    defer mem.arena_destroy(&mut a_keep);
-    let a_ptr: *mut mem.Arena = &raw mut a_keep;
+    // 11c. Reuse after deinit on Vec / HashMap / String
+    mut bv = Vec(u8).init();
+    defer bv.deinit();
+    bv.push(1);
+    bv.deinit();
+    bv.push(2);
+    @assert_eq(bv.as_slice()[0], @cast(u8, 2));
 
-    mut bv = vec.bytevec_init(a_ptr);
-    vec.bytevec_push(&mut bv, 1);
-    vec.bytevec_free(&mut bv);
-    @assert(bv.arena == a_ptr);
-    vec.bytevec_push(&mut bv, 2);
-    @assert_eq(vec.bytevec_as_slice(&bv)[0], @cast(u8, 2));
+    mut sm = HashMap(str, u64).init();
+    defer sm.deinit();
+    let _ins1 = sm.put("k1", 11);
+    sm.deinit();
+    let _ins2 = sm.put("k2", 22);
+    @assert_eq(sm.get("k2").unwrap(), @cast(u64, 22));
 
-    mut sm = map.strmap_init(a_ptr);
-    let _ins1 = map.strmap_put(&mut sm, "k1", 11);
-    map.strmap_free(&mut sm);
-    @assert(sm.arena == a_ptr);
-    let _ins2 = map.strmap_put(&mut sm, "k2", 22);
-    mut got_v: u64 = 0;
-    @assert(map.strmap_get(&sm, "k2", &raw mut got_v));
-    @assert_eq(got_v, @cast(u64, 22));
-
-    mut sb = string.sb_init(a_ptr);
-    string.sb_push_str(&mut sb, "first");
-    string.sb_free(&mut sb);
-    @assert(sb.arena == a_ptr);
-    string.sb_push_str(&mut sb, "second");
-    @assert_eq(string.sb_as_str(&sb), "second");
+    mut sb = String.init();
+    defer sb.deinit();
+    sb.push_str("first");
+    sb.deinit();
+    sb.push_str("second");
+    @assert_eq(sb.as_str(), "second");
 
     // 11d. std.string: parse_f64 rejects "inf", "nan", "0x1.0p0"
     @assert(expect_parse_f64_err("inf", .InvalidDigit));
@@ -416,7 +409,7 @@ proc main(): c_int {
         return 9;
     };
     @assert_eq(u_sub_ok, @cast(u64, 13));
-    @assert(expect_math_err_u64(math.sub_checked_u64(5, 6), .Overflow));
+    @assert(expect_math_err_u64(math.sub_checked_u64(5, 6), .Underflow));
 
     let u_mul_ok = math.mul_checked_u64(6, 7) catch {
         return 10;

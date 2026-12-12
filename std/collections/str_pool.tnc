@@ -1,0 +1,427 @@
+//! String interner (`std.collections.str_pool`).
+//!
+//! `StrPool` stores each unique string once inside an internal arena and
+//! assigns it a compact `u32` ID. Comparing two interned strings then becomes
+//! a single integer comparison, which is very fast for lexers, ASTs, and
+//! symbol tables.
+//!
+//! Example:
+//!     import std.collections.str_pool : StrPool;
+//!
+//!     mut pool = StrPool.init();
+//!     defer pool.deinit();
+//!     let a = pool.intern("main");
+//!     let b = pool.intern("main");
+//!     @assert_eq(a, b);
+
+import std.option : Option;
+import std.mem : Arena;
+import std.string;
+import std.collections.vec : Vec;
+import std.collections.hash_map : HashMap;
+
+/// Deduplicated string pool mapping unique strings to dense `u32` IDs.
+pub struct StrPool {
+    arena: Arena;
+    index: HashMap(str, u32);
+    strings: Vec(str);
+}
+
+/// Creates a `StrPool` with a default 64 KiB backing arena.
+pub proc StrPool.init(): StrPool {
+    return StrPool.with_arena_bytes(65536);
+}
+
+/// Creates a `StrPool` with an explicit arena size in bytes.
+pub proc StrPool.with_arena_bytes(bytes: usize): StrPool {
+    return .{
+        .arena = Arena.create(bytes),
+        .index = HashMap(str, u32).init(),
+        .strings = Vec(str).init(),
+    };
+}
+
+/// Frees the arena, hash map, and ID table.
+pub proc (p: &mut StrPool) deinit(): void {
+    p.&.strings.deinit();
+    p.&.index.deinit();
+    p.&.arena.destroy();
+}
+
+/// Returns how many unique strings are interned.
+pub proc (p: &StrPool) len(): usize {
+    return p.&.strings.len();
+}
+
+/// Returns true when no strings have been interned yet.
+pub proc (p: &StrPool) is_empty(): bool {
+    return p.&.strings.is_empty();
+}
+
+/// Interns `s` and returns its stable `u32` ID. If `s` is already in the
+/// pool, returns the existing ID without allocating again.
+pub proc (p: &mut StrPool) intern(s: str): u32 {
+    let existing: Option(u32) = p.&.index.get(s);
+    if existing.is_some() {
+        return existing.unwrap();
+    }
+    let copied: str = string.clone(&mut p.&.arena, s);
+    let id: u32 = @cast(u32, p.&.strings.len());
+    p.&.strings.push(copied);
+    p.&.index.put(copied, id);
+    return id;
+}
+
+/// Looks up the ID of `s` without inserting it.
+pub proc (p: &StrPool) lookup(s: str): Option(u32) {
+    return p.&.index.get(s);
+}
+
+/// Returns true when `s` is already interned.
+pub proc (p: &StrPool) contains(s: str): bool {
+    return p.&.index.contains(s);
+}
+
+/// Resolves an interned `id` back to its `str`, or `Option.none()` if invalid.
+pub proc (p: &StrPool) get(id: u32): Option(str) {
+    return p.&.strings.get(@cast(usize, id));
+}
+
+/// Returns how many bytes are currently used inside the backing arena.
+pub proc (p: &StrPool) arena_used(): usize {
+    return p.&.arena.used();
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "StrPool: init empty"
+proc test_pool_01(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert(p.is_empty());
+    @assert_eq(p.len(), 0);
+}
+
+#test "StrPool: intern assigns sequential ids"
+proc test_pool_02(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("alpha");
+    let b: u32 = p.intern("beta");
+    let c: u32 = p.intern("gamma");
+    @assert_eq(a, 0);
+    @assert_eq(b, 1);
+    @assert_eq(c, 2);
+    @assert_eq(p.len(), 3);
+}
+
+#test "StrPool: intern deduplicates identical strings"
+proc test_pool_03(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("proc");
+    let b: u32 = p.intern("proc");
+    @assert_eq(a, b);
+    @assert_eq(p.len(), 1);
+}
+
+#test "StrPool: duplicate intern does not grow arena"
+proc test_pool_04(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    p.intern("identifier");
+    let used1: usize = p.arena_used();
+    p.intern("identifier");
+    @assert_eq(p.arena_used(), used1);
+}
+
+#test "StrPool: get resolves valid id"
+proc test_pool_05(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("tinoc");
+    let s: Option(str) = p.get(id);
+    @assert(s.is_some());
+    @assert(string.eq(s.unwrap(), "tinoc"));
+}
+
+#test "StrPool: get invalid id returns none"
+proc test_pool_06(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert(p.get(0).is_none());
+    p.intern("a");
+    @assert(p.get(1).is_none());
+    @assert(p.get(999).is_none());
+}
+
+#test "StrPool: lookup present and absent"
+proc test_pool_07(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("struct");
+    @assert_eq(p.lookup("struct").unwrap(), id);
+    @assert(p.lookup("enum").is_none());
+    @assert_eq(p.len(), 1);
+}
+
+#test "StrPool: contains"
+proc test_pool_08(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    p.intern("let");
+    @assert(p.contains("let"));
+    @assert(!p.contains("mut"));
+}
+
+#test "StrPool: empty string interning"
+proc test_pool_09(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id1: u32 = p.intern("");
+    let id2: u32 = p.intern("");
+    @assert_eq(id1, id2);
+    @assert(string.eq(p.get(id1).unwrap(), ""));
+}
+
+#test "StrPool: case sensitive"
+proc test_pool_10(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("Foo");
+    let b: u32 = p.intern("foo");
+    @assert(a != b);
+    @assert_eq(p.len(), 2);
+}
+
+#test "StrPool: owns copy independent of source buffer"
+proc test_pool_11(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    mut buf: [4]u8 = [97, 98, 99, 0];
+    let id: u32 = p.intern(@cast(str, buf[0..3]));
+    buf[0] = 122;
+    @assert(string.eq(p.get(id).unwrap(), "abc"));
+}
+
+#test "StrPool: lookup with slice from another buffer"
+proc test_pool_12(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("hello");
+    let full: str = "say hello world";
+    let sub: str = full[4..9];
+    @assert_eq(p.intern(sub), id);
+}
+
+#test "StrPool: with_arena_bytes custom size"
+proc test_pool_13(): void {
+    mut p: StrPool = StrPool.with_arena_bytes(4096);
+    defer p.deinit();
+    let id: u32 = p.intern("small");
+    @assert_eq(id, 0);
+    @assert(string.eq(p.get(0).unwrap(), "small"));
+}
+
+#test "StrPool: many distinct symbols"
+proc test_pool_14(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let words: [10]str = [
+        "if", "else", "while", "for", "return",
+        "proc", "struct", "enum", "import", "defer"
+    ];
+    mut i: usize = 0;
+    while i < 10 {
+        let id: u32 = p.intern(words[i]);
+        @assert_eq(id, @cast(u32, i));
+        i = i + 1;
+    }
+    @assert_eq(p.len(), 10);
+    i = 0;
+    while i < 10 {
+        @assert(string.eq(p.get(@cast(u32, i)).unwrap(), words[i]));
+        i = i + 1;
+    }
+}
+
+#test "StrPool: re-interning keywords returns original ids"
+proc test_pool_15(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let k1: u32 = p.intern("const");
+    let k2: u32 = p.intern("mut");
+    let k3: u32 = p.intern("let");
+    @assert_eq(p.intern("mut"), k2);
+    @assert_eq(p.intern("const"), k1);
+    @assert_eq(p.intern("let"), k3);
+}
+
+#test "StrPool: single byte strings"
+proc test_pool_16(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("a");
+    let b: u32 = p.intern("b");
+    let c: u32 = p.intern("c");
+    @assert(a != b and b != c and a != c);
+}
+
+#test "StrPool: prefix and full string stay distinct"
+proc test_pool_17(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("std");
+    let b: u32 = p.intern("std.mem");
+    @assert(a != b);
+    @assert(string.eq(p.get(a).unwrap(), "std"));
+    @assert(string.eq(p.get(b).unwrap(), "std.mem"));
+}
+
+#test "StrPool: long string interning"
+proc test_pool_18(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let long_s: str = "abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let id: u32 = p.intern(long_s);
+    @assert(string.eq(p.get(id).unwrap(), long_s));
+    @assert_eq(p.intern(long_s), id);
+}
+
+#test "StrPool: punctuation and symbols"
+proc test_pool_19(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern("+=");
+    let b: u32 = p.intern("==");
+    let c: u32 = p.intern("->");
+    @assert(a != b and b != c);
+    @assert(string.eq(p.get(c).unwrap(), "->"));
+}
+
+#test "StrPool: whitespace strings stay distinct"
+proc test_pool_20(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let a: u32 = p.intern(" ");
+    let b: u32 = p.intern("  ");
+    let c: u32 = p.intern("\t");
+    @assert(a != b and b != c);
+}
+
+#test "StrPool: is_empty false after first intern"
+proc test_pool_21(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert(p.is_empty());
+    p.intern("x");
+    @assert(!p.is_empty());
+}
+
+#test "StrPool: arena_used grows on new strings"
+proc test_pool_22(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert_eq(p.arena_used(), 0);
+    p.intern("hello");
+    let u1: usize = p.arena_used();
+    @assert(u1 >= 6);
+    p.intern("world");
+    @assert(p.arena_used() > u1);
+}
+
+#test "StrPool: stored string is NUL terminated"
+proc test_pool_23(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("nul_ok");
+    let s: str = p.get(id).unwrap();
+    @assert_eq(s.ptr[s.len], 0);
+}
+
+#test "StrPool: lookup does not allocate"
+proc test_pool_24(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert(p.lookup("missing").is_none());
+    @assert_eq(p.arena_used(), 0);
+}
+
+#test "StrPool: contains false on empty"
+proc test_pool_25(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    @assert(!p.contains("anything"));
+}
+
+#test "StrPool: two pools are independent"
+proc test_pool_26(): void {
+    mut p1: StrPool = StrPool.init();
+    defer p1.deinit();
+    mut p2: StrPool = StrPool.init();
+    defer p2.deinit();
+    p1.intern("only_in_one");
+    @assert(p1.contains("only_in_one"));
+    @assert(!p2.contains("only_in_one"));
+}
+
+#test "StrPool: intern 50 generated numeric names"
+proc test_pool_27(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    mut buf: [4]u8 = [118, 48, 48, 0];
+    mut i: usize = 0;
+    while i < 50 {
+        buf[1] = @cast(u8, 48 + (i / 10));
+        buf[2] = @cast(u8, 48 + (i % 10));
+        let id: u32 = p.intern(@cast(str, buf[0..3]));
+        @assert_eq(id, @cast(u32, i));
+        i = i + 1;
+    }
+    @assert_eq(p.len(), 50);
+    @assert(string.eq(p.get(0).unwrap(), "v00"));
+    @assert(string.eq(p.get(49).unwrap(), "v49"));
+}
+
+#test "StrPool: lookup after 50 inserts"
+proc test_pool_28(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    mut buf: [4]u8 = [115, 48, 48, 0];
+    mut i: usize = 0;
+    while i < 50 {
+        buf[1] = @cast(u8, 48 + (i / 10));
+        buf[2] = @cast(u8, 48 + (i % 10));
+        p.intern(@cast(str, buf[0..3]));
+        i = i + 1;
+    }
+    @assert_eq(p.lookup("s25").unwrap(), 25);
+    @assert(p.lookup("s99").is_none());
+}
+
+#test "StrPool: get preserves all earlier entries after map rehash"
+proc test_pool_29(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let first_id: u32 = p.intern("first_symbol");
+    mut buf: [4]u8 = [120, 48, 48, 0];
+    mut i: usize = 0;
+    while i < 40 {
+        buf[1] = @cast(u8, 48 + (i / 10));
+        buf[2] = @cast(u8, 48 + (i % 10));
+        p.intern(@cast(str, buf[0..3]));
+        i = i + 1;
+    }
+    @assert_eq(p.lookup("first_symbol").unwrap(), first_id);
+    @assert(string.eq(p.get(first_id).unwrap(), "first_symbol"));
+}
+
+#test "StrPool: deinit resets cleanly"
+proc test_pool_30(): void {
+    mut p: StrPool = StrPool.init();
+    p.intern("bye");
+    p.deinit();
+    @assert(p.is_empty());
+}

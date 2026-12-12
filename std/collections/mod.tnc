@@ -1,0 +1,447 @@
+//! Heap-backed data structures (`std.collections`).
+//!
+//! This module re-exports all standard collections so you can import them
+//! directly from `std.collections` without spelling out each submodule path.
+//!
+//! Available types:
+//! - `Vec($T)`: dynamic growable array.
+//! - `String`: owned, growable, NUL-terminated UTF-8 string.
+//! - `HashMap($K, $V)`: open-addressing hash map with linear probing.
+//! - `HashSet($T)`: hash-based set of unique values.
+//! - `Deque($T)`: ring-buffer double-ended queue.
+//! - `BitSet`: compact dynamic bitset backed by 64-bit words.
+//! - `StrPool`: arena-backed string interner returning compact `u32` IDs.
+//!
+//! Example:
+//!     import std.collections : Vec, String, HashMap;
+//!
+//!     mut items = Vec(i32).init();
+//!     defer items.deinit();
+//!     items.push(10);
+
+pub import .vec : Vec;
+pub import .string : String;
+pub import .hash_map : HashMap, HashMapIter, MapEntry;
+pub import .hash_set : HashSet, HashSetIter;
+pub import .deque : Deque;
+pub import .bitset : BitSet;
+pub import .str_pool : StrPool;
+
+// ---------------------------------------------------------------------------
+// Built-in tests (facade re-exports & cross-collection integration)
+// ---------------------------------------------------------------------------
+
+import std.option : Option;
+import std.string as str_util;
+
+#test "collections: Vec re-export works"
+proc test_col_01(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    @assert_eq(v.len(), 2);
+    @assert_eq(v.at(1), 2);
+}
+
+#test "collections: String re-export works"
+proc test_col_02(): void {
+    mut s: String = String.from_str("hello");
+    defer s.deinit();
+    s.push_str(" world");
+    @assert(s.eq("hello world"));
+}
+
+#test "collections: HashMap re-export works"
+proc test_col_03(): void {
+    mut m: HashMap(str, i32) = HashMap(str, i32).init();
+    defer m.deinit();
+    m.put("a", 10);
+    @assert_eq(m.get("a").unwrap(), 10);
+}
+
+#test "collections: HashSet re-export works"
+proc test_col_04(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    @assert(s.insert(7));
+    @assert(s.contains(7));
+}
+
+#test "collections: Deque re-export works"
+proc test_col_05(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.push_front(0);
+    @assert_eq(d.pop_front().unwrap(), 0);
+    @assert_eq(d.pop_back().unwrap(), 1);
+}
+
+#test "collections: BitSet re-export works"
+proc test_col_06(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(3);
+    b.set(99);
+    @assert_eq(b.count_ones(), 2);
+}
+
+#test "collections: StrPool re-export works"
+proc test_col_07(): void {
+    mut p: StrPool = StrPool.init();
+    defer p.deinit();
+    let id: u32 = p.intern("sym");
+    @assert_eq(p.intern("sym"), id);
+}
+
+#test "collections: StrPool + HashMap symbol table pattern"
+proc test_col_08(): void {
+    mut pool: StrPool = StrPool.init();
+    defer pool.deinit();
+    mut symtab: HashMap(u32, i32) = HashMap(u32, i32).init();
+    defer symtab.deinit();
+
+    let x_id: u32 = pool.intern("x");
+    let y_id: u32 = pool.intern("y");
+    symtab.put(x_id, 100);
+    symtab.put(y_id, 200);
+    @assert_eq(symtab.get(pool.intern("x")).unwrap(), 100);
+    @assert_eq(symtab.get(pool.intern("y")).unwrap(), 200);
+}
+
+#test "collections: Vec + HashSet deduplication pattern"
+proc test_col_09(): void {
+    let raw: [6]i32 = [3, 1, 2, 3, 2, 4];
+    mut seen: HashSet(i32) = HashSet(i32).init();
+    defer seen.deinit();
+    mut unique: Vec(i32) = Vec(i32).init();
+    defer unique.deinit();
+
+    mut i: usize = 0;
+    while i < 6 {
+        if seen.insert(raw[i]) {
+            unique.push(raw[i]);
+        }
+        i = i + 1;
+    }
+    @assert_eq(unique.len(), 4);
+    @assert_eq(unique.at(0), 3);
+    @assert_eq(unique.at(1), 1);
+    @assert_eq(unique.at(2), 2);
+    @assert_eq(unique.at(3), 4);
+}
+
+#test "collections: Deque + BitSet BFS worklist pattern"
+proc test_col_10(): void {
+    mut worklist: Deque(usize) = Deque(usize).init();
+    defer worklist.deinit();
+    mut visited: BitSet = BitSet.with_bits(16);
+    defer visited.deinit();
+
+    worklist.push_back(0);
+    visited.set(0);
+    mut steps: usize = 0;
+    while !worklist.is_empty() {
+        let node: usize = worklist.pop_front().unwrap();
+        steps = steps + 1;
+        let next: usize = node + 1;
+        if next < 5 and !visited.test(next) {
+            visited.set(next);
+            worklist.push_back(next);
+        }
+    }
+    @assert_eq(steps, 5);
+    @assert_eq(visited.count_ones(), 5);
+}
+
+#test "collections: String built from Vec of strs"
+proc test_col_11(): void {
+    mut parts: Vec(str) = Vec(str).init();
+    defer parts.deinit();
+    parts.push("std");
+    parts.push("collections");
+    parts.push("mod");
+
+    mut out: String = String.init();
+    defer out.deinit();
+    mut i: usize = 0;
+    while i < parts.len() {
+        if i > 0 {
+            out.push_byte(46);
+        }
+        out.push_str(parts.at(i));
+        i = i + 1;
+    }
+    @assert(out.eq("std.collections.mod"));
+}
+
+#test "collections: HashMapIter and MapEntry re-export"
+proc test_col_12(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    m.put(1, 10);
+    m.put(2, 20);
+    mut it: HashMapIter(i32, i32) = m.iter();
+    mut total: i32 = 0;
+    while true {
+        let e: Option(MapEntry(i32, i32)) = it.next();
+        if e.is_none() {
+            break;
+        }
+        total = total + e.unwrap().val;
+    }
+    @assert_eq(total, 30);
+}
+
+#test "collections: HashSetIter re-export"
+proc test_col_13(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    s.insert(4);
+    s.insert(6);
+    mut it: HashSetIter(i32) = s.iter();
+    mut total: i32 = 0;
+    while true {
+        let v: Option(i32) = it.next();
+        if v.is_none() {
+            break;
+        }
+        total = total + v.unwrap();
+    }
+    @assert_eq(total, 10);
+}
+
+#test "collections: Vec of Strings ownership cleanup"
+proc test_col_14(): void {
+    mut list: Vec(String) = Vec(String).init();
+    defer list.deinit();
+    list.push(String.from_str("one"));
+    list.push(String.from_str("two"));
+    @assert_eq(list.len(), 2);
+    mut s1: String = list.pop().unwrap();
+    defer s1.deinit();
+    mut s0: String = list.pop().unwrap();
+    defer s0.deinit();
+    @assert(s0.eq("one"));
+    @assert(s1.eq("two"));
+}
+
+#test "collections: HashMap word frequency counter"
+proc test_col_15(): void {
+    let words: [5]str = ["go", "zig", "go", "tinoc", "go"];
+    mut freq: HashMap(str, i32) = HashMap(str, i32).init();
+    defer freq.deinit();
+    mut i: usize = 0;
+    while i < 5 {
+        let cur: i32 = freq.get_or(words[i], 0);
+        freq.put(words[i], cur + 1);
+        i = i + 1;
+    }
+    @assert_eq(freq.get("go").unwrap(), 3);
+    @assert_eq(freq.get("zig").unwrap(), 1);
+    @assert_eq(freq.get("tinoc").unwrap(), 1);
+}
+
+#test "collections: BitSet liveness union fixed point"
+proc test_col_16(): void {
+    mut live_in: BitSet = BitSet.with_bits(64);
+    defer live_in.deinit();
+    mut live_out: BitSet = BitSet.with_bits(64);
+    defer live_out.deinit();
+    live_in.set(1);
+    live_out.set(2);
+    live_out.set(3);
+    live_in.union_in_place(&live_out);
+    @assert_eq(live_in.count_ones(), 3);
+}
+
+#test "collections: Deque reverse via Vec"
+proc test_col_17(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    d.push_back(3);
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    while !d.is_empty() {
+        v.push(d.pop_back().unwrap());
+    }
+    @assert_eq(v.at(0), 3);
+    @assert_eq(v.at(2), 1);
+}
+
+#test "collections: StrPool stores formatted Strings"
+proc test_col_18(): void {
+    mut pool: StrPool = StrPool.init();
+    defer pool.deinit();
+    mut sb: String = String.init();
+    defer sb.deinit();
+    sb.push_str("tmp_");
+    sb.push_i64(42);
+    let id: u32 = pool.intern(sb.as_str());
+    sb.clear();
+    @assert(str_util.eq(pool.get(id).unwrap(), "tmp_42"));
+}
+
+#test "collections: HashSet union and difference"
+proc test_col_19(): void {
+    mut a: HashSet(str) = HashSet(str).init();
+    defer a.deinit();
+    mut b: HashSet(str) = HashSet(str).init();
+    defer b.deinit();
+    a.insert("x");
+    a.insert("y");
+    b.insert("y");
+    b.insert("z");
+    mut diff: HashSet(str) = a.difference(&b);
+    defer diff.deinit();
+    @assert_eq(diff.len(), 1);
+    @assert(diff.contains("x"));
+}
+
+#test "collections: Vec clone and reverse"
+proc test_col_20(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(10);
+    v.push(20);
+    v.push(30);
+    mut rev: Vec(i32) = v.clone();
+    defer rev.deinit();
+    rev.reverse();
+    @assert_eq(v.at(0), 10);
+    @assert_eq(rev.at(0), 30);
+}
+
+#test "collections: String push_hex and push_bool"
+proc test_col_21(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_str("0x");
+    s.push_hex(255);
+    s.push_str("=");
+    s.push_bool(true);
+    @assert(s.eq("0xff=true"));
+}
+
+#test "collections: HashMap get_ptr update"
+proc test_col_22(): void {
+    mut m: HashMap(str, i64) = HashMap(str, i64).init();
+    defer m.deinit();
+    m.put("hits", 5);
+    let p: *mut i64 = m.get_ptr("hits");
+    p.* = p.* * 2;
+    @assert_eq(m.get("hits").unwrap(), 10);
+}
+
+#test "collections: BitSet next_set into Vec"
+proc test_col_23(): void {
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    b.set(1);
+    b.set(4);
+    b.set(9);
+    mut out: Vec(usize) = Vec(usize).init();
+    defer out.deinit();
+    mut cur: Option(usize) = b.first_set();
+    while cur.is_some() {
+        let bit: usize = cur.unwrap();
+        out.push(bit);
+        cur = b.next_set(bit + 1);
+    }
+    @assert_eq(out.len(), 3);
+    @assert_eq(out.at(0), 1);
+    @assert_eq(out.at(1), 4);
+    @assert_eq(out.at(2), 9);
+}
+
+#test "collections: Deque as FIFO queue of interned IDs"
+proc test_col_24(): void {
+    mut pool: StrPool = StrPool.init();
+    defer pool.deinit();
+    mut q: Deque(u32) = Deque(u32).init();
+    defer q.deinit();
+    q.push_back(pool.intern("first"));
+    q.push_back(pool.intern("second"));
+    let first: u32 = q.pop_front().unwrap();
+    @assert(str_util.eq(pool.get(first).unwrap(), "first"));
+}
+
+#test "collections: Vec swap_remove"
+proc test_col_25(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    @assert_eq(v.swap_remove(0).unwrap(), 1);
+    @assert_eq(v.at(0), 3);
+}
+
+#test "collections: HashMap remove and re-add"
+proc test_col_26(): void {
+    mut m: HashMap(i32, str) = HashMap(i32, str).init();
+    defer m.deinit();
+    m.put(1, "one");
+    @assert(str_util.eq(m.remove(1).unwrap(), "one"));
+    @assert(m.put(1, "ONE").is_none());
+    @assert(str_util.eq(m.get(1).unwrap(), "ONE"));
+}
+
+#test "collections: String trim and replace"
+proc test_col_27(): void {
+    mut s: String = String.from_str("  a-b-a  ");
+    defer s.deinit();
+    s.trim_in_place();
+    s.replace_all("-", "/");
+    @assert(s.eq("a/b/a"));
+}
+
+#test "collections: BitSet intersect and diff"
+proc test_col_28(): void {
+    mut a: BitSet = BitSet.init();
+    defer a.deinit();
+    mut b: BitSet = BitSet.init();
+    defer b.deinit();
+    a.set_range(10);
+    b.set_range(5);
+    a.diff_in_place(&b);
+    @assert_eq(a.count_ones(), 5);
+    @assert(!a.test(4));
+    @assert(a.test(5));
+}
+
+#test "collections: HashSet is_subset and equals"
+proc test_col_29(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    b.insert(1);
+    @assert(a.equals(&b));
+    b.insert(2);
+    @assert(a.is_subset(&b));
+}
+
+#test "collections: all empty collections report is_empty"
+proc test_col_30(): void {
+    mut v: Vec(i32) = Vec(i32).init();
+    defer v.deinit();
+    mut s: String = String.init();
+    defer s.deinit();
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).init();
+    defer m.deinit();
+    mut hs: HashSet(i32) = HashSet(i32).init();
+    defer hs.deinit();
+    mut dq: Deque(i32) = Deque(i32).init();
+    defer dq.deinit();
+    mut bs: BitSet = BitSet.init();
+    defer bs.deinit();
+    mut sp: StrPool = StrPool.init();
+    defer sp.deinit();
+    @assert(v.is_empty() and s.is_empty() and m.is_empty() and hs.is_empty());
+    @assert(dq.is_empty() and bs.is_empty() and sp.is_empty());
+}

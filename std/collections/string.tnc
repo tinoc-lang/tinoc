@@ -1,0 +1,661 @@
+//! Owned growable UTF-8 string (`std.collections.string`).
+//!
+//! `String` is a heap-allocated byte buffer that always keeps a trailing NUL
+//! byte so `as_cstr()` works in constant time. Use it when you need to build
+//! text step by step, format numbers, or pass owned strings around.
+//!
+//! Example:
+//!     import std.collections.string : String;
+//!
+//!     mut s = String.from_str("count=");
+//!     defer s.deinit();
+//!     s.push_i64(42);
+
+import std.option : Option;
+import std.string as str_util;
+import std.utf8;
+
+extern <stdlib.h> {
+    #cname "malloc"
+    proc c_malloc(size: usize): *mut void;
+    #cname "realloc"
+    proc c_realloc(ptr: *mut void, size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+extern <stdio.h> {
+    #cname "snprintf"
+    proc c_snprintf_f64(buf: [*]mut u8, size: usize, fmt: [*]u8, val: f64): i32;
+}
+
+/// Owned, growable, NUL-terminated UTF-8 string.
+pub struct String {
+    data: [*]mut u8;
+    count: usize;
+    capacity: usize;
+}
+
+/// Creates an empty `String` without allocating.
+pub proc String.init(): String {
+    return .{ .data = nullptr, .count = 0, .capacity = 0 };
+}
+
+/// Creates an empty `String` with space for at least `cap` bytes plus NUL.
+pub proc String.with_capacity(cap: usize): String {
+    if cap == 0 {
+        return String.init();
+    }
+    let raw: *mut void = c_malloc(cap + 1);
+    @assert(raw != nullptr);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    buf[0] = 0;
+    return .{ .data = buf, .count = 0, .capacity = cap };
+}
+
+/// Creates a new `String` copied from `s`.
+pub proc String.from_str(s: str): String {
+    mut out: String = String.with_capacity(s.len);
+    out.push_str(s);
+    return out;
+}
+
+/// Frees the backing buffer and resets the string to empty.
+pub proc (s: &mut String) deinit(): void {
+    if s.&.data != nullptr {
+        c_free(@cast(*mut void, s.&.data));
+    }
+    s.&.data = nullptr;
+    s.&.count = 0;
+    s.&.capacity = 0;
+}
+
+/// Returns the byte length (excluding the trailing NUL).
+pub proc (s: &String) len(): usize {
+    return s.&.count;
+}
+
+/// Returns the byte capacity (excluding the trailing NUL).
+pub proc (s: &String) cap(): usize {
+    return s.&.capacity;
+}
+
+/// Returns true when the string has zero bytes.
+pub proc (s: &String) is_empty(): bool {
+    return s.&.count == 0;
+}
+
+/// Ensures room for at least `extra` more bytes (plus trailing NUL).
+pub proc (s: &mut String) reserve(extra: usize): void {
+    let needed: usize = s.&.count + extra;
+    if needed <= s.&.capacity {
+        return;
+    }
+    mut new_cap: usize = s.&.capacity * 2;
+    if new_cap < 16 {
+        new_cap = 16;
+    }
+    if new_cap < needed {
+        new_cap = needed;
+    }
+    let raw: *mut void = c_realloc(@cast(*mut void, s.&.data), new_cap + 1);
+    @assert(raw != nullptr);
+    s.&.data = @cast([*]mut u8, raw);
+    s.&.data[s.&.count] = 0;
+    s.&.capacity = new_cap;
+}
+
+/// Clears the string to empty while keeping its allocated capacity.
+pub proc (s: &mut String) clear(): void {
+    s.&.count = 0;
+    if s.&.data != nullptr {
+        s.&.data[0] = 0;
+    }
+}
+
+/// Borrows the contents as a `str` slice.
+pub proc (s: &String) as_str(): str {
+    if s.&.count == 0 {
+        return "";
+    }
+    return @cast(str, s.&.data[0..s.&.count]);
+}
+
+/// Returns a NUL-terminated C string pointer.
+pub proc (s: &String) as_cstr(): [*]u8 {
+    if s.&.data == nullptr {
+        return "".ptr;
+    }
+    return @cast([*]u8, s.&.data);
+}
+
+/// Borrows the contents as a read-only byte slice.
+pub proc (s: &String) as_bytes(): []u8 {
+    if s.&.count == 0 {
+        return [];
+    }
+    return s.&.data[0..s.&.count];
+}
+
+/// Returns the byte at `idx`, or `Option.none()` if out of bounds.
+pub proc (s: &String) byte_at(idx: usize): Option(u8) {
+    if idx >= s.&.count {
+        return Option(u8).none();
+    }
+    return Option(u8).some(s.&.data[idx]);
+}
+
+/// Returns true when the string matches `other`.
+pub proc (s: &String) eq(other: str): bool {
+    return str_util.eq(s.as_str(), other);
+}
+
+/// Returns true when the string starts with `prefix`.
+pub proc (s: &String) starts_with(prefix: str): bool {
+    return str_util.starts_with(s.as_str(), prefix);
+}
+
+/// Returns true when the string ends with `suffix`.
+pub proc (s: &String) ends_with(suffix: str): bool {
+    return str_util.ends_with(s.as_str(), suffix);
+}
+
+/// Returns true when `needle` appears inside the string.
+pub proc (s: &String) contains(needle: str): bool {
+    return str_util.contains(s.as_str(), needle);
+}
+
+/// Appends a single byte.
+pub proc (s: &mut String) push_byte(b: u8): void {
+    s.reserve(1);
+    s.&.data[s.&.count] = b;
+    s.&.count = s.&.count + 1;
+    s.&.data[s.&.count] = 0;
+}
+
+/// Appends a Unicode scalar value encoded as UTF-8.
+pub proc (s: &mut String) push_char(cp: char): void {
+    mut tmp: [4]u8 = [0, 0, 0, 0];
+    let slice: []mut u8 = tmp[0..4];
+    let n: usize = utf8.encode(@cast(u32, cp), slice) catch 0;
+    mut i: usize = 0;
+    while i < n {
+        s.push_byte(tmp[i]);
+        i = i + 1;
+    }
+}
+
+/// Appends all bytes from `text`.
+pub proc (s: &mut String) push_str(text: str): void {
+    if text.len == 0 {
+        return;
+    }
+    s.reserve(text.len);
+    mut i: usize = 0;
+    while i < text.len {
+        s.&.data[s.&.count + i] = text.ptr[i];
+        i = i + 1;
+    }
+    s.&.count = s.&.count + text.len;
+    s.&.data[s.&.count] = 0;
+}
+
+/// Appends `text` repeated `n` times.
+pub proc (s: &mut String) push_repeat(text: str, n: usize): void {
+    if text.len == 0 or n == 0 {
+        return;
+    }
+    s.reserve(text.len * n);
+    mut r: usize = 0;
+    while r < n {
+        s.push_str(text);
+        r = r + 1;
+    }
+}
+
+/// Appends an unsigned 64-bit integer in base 10.
+pub proc (s: &mut String) push_u64(n: u64): void {
+    if n == 0 {
+        s.push_byte(48);
+        return;
+    }
+    mut tmp: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    mut len: usize = 0;
+    mut v: u64 = n;
+    while v > 0 {
+        tmp[len] = @cast(u8, 48 + (v % 10));
+        len = len + 1;
+        v = v / 10;
+    }
+    s.reserve(len);
+    while len > 0 {
+        len = len - 1;
+        s.push_byte(tmp[len]);
+    }
+}
+
+/// Appends a signed 64-bit integer in base 10.
+pub proc (s: &mut String) push_i64(n: i64): void {
+    if n < 0 {
+        s.push_byte(45);
+        if n == -9223372036854775807 - 1 {
+            s.push_str("9223372036854775808");
+            return;
+        }
+        s.push_u64(@cast(u64, -n));
+        return;
+    }
+    s.push_u64(@cast(u64, n));
+}
+
+/// Appends an unsigned 64-bit integer in lowercase hexadecimal (without `0x`).
+pub proc (s: &mut String) push_hex(n: u64): void {
+    let digits: str = "0123456789abcdef";
+    if n == 0 {
+        s.push_byte(48);
+        return;
+    }
+    mut tmp: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    mut len: usize = 0;
+    mut v: u64 = n;
+    while v > 0 {
+        tmp[len] = digits.ptr[@cast(usize, v & 15)];
+        len = len + 1;
+        v = v >> 4;
+    }
+    s.reserve(len);
+    while len > 0 {
+        len = len - 1;
+        s.push_byte(tmp[len]);
+    }
+}
+
+/// Appends a 64-bit floating-point number using `%g` formatting.
+pub proc (s: &mut String) push_f64(n: f64): void {
+    mut buf: [64]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    ];
+    let written: i32 = c_snprintf_f64(@cast([*]mut u8, &mut buf[0]), 64, "%g".ptr, n);
+    if written > 0 {
+        mut count: usize = @cast(usize, written);
+        if count >= 64 {
+            count = 63;
+        }
+        s.push_str(@cast(str, buf[0..count]));
+    }
+}
+
+/// Appends `"true"` or `"false"`.
+pub proc (s: &mut String) push_bool(b: bool): void {
+    if b {
+        s.push_str("true");
+    } else {
+        s.push_str("false");
+    }
+}
+
+/// Removes and returns the last byte, or `Option.none()` if empty.
+pub proc (s: &mut String) pop_byte(): Option(u8) {
+    if s.&.count == 0 {
+        return Option(u8).none();
+    }
+    s.&.count = s.&.count - 1;
+    let b: u8 = s.&.data[s.&.count];
+    s.&.data[s.&.count] = 0;
+    return Option(u8).some(b);
+}
+
+/// Shortens the string to at most `new_len` bytes.
+pub proc (s: &mut String) truncate(new_len: usize): void {
+    if new_len < s.&.count {
+        s.&.count = new_len;
+        if s.&.data != nullptr {
+            s.&.data[new_len] = 0;
+        }
+    }
+}
+
+/// Removes leading and trailing ASCII whitespace in place.
+pub proc (s: &mut String) trim_in_place(): void {
+    if s.&.count == 0 {
+        return;
+    }
+    mut start: usize = 0;
+    while start < s.&.count and utf8.is_space(s.&.data[start]) {
+        start = start + 1;
+    }
+    mut end: usize = s.&.count;
+    while end > start and utf8.is_space(s.&.data[end - 1]) {
+        end = end - 1;
+    }
+    let new_len: usize = end - start;
+    if start > 0 and new_len > 0 {
+        mut i: usize = 0;
+        while i < new_len {
+            s.&.data[i] = s.&.data[start + i];
+            i = i + 1;
+        }
+    }
+    s.&.count = new_len;
+    s.&.data[new_len] = 0;
+}
+
+/// Replaces all occurrences of `old_s` with `new_s`.
+pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
+    let cur: str = s.as_str();
+    if old_s.len == 0 or old_s.len > cur.len {
+        return;
+    }
+    mut rebuilt: String = String.with_capacity(cur.len);
+    mut i: usize = 0;
+    while i < cur.len {
+        if i + old_s.len <= cur.len and str_util.eq(cur[i..(i + old_s.len)], old_s) {
+            rebuilt.push_str(new_s);
+            i = i + old_s.len;
+        } else {
+            rebuilt.push_byte(cur.ptr[i]);
+            i = i + 1;
+        }
+    }
+    s.deinit();
+    s.&.data = rebuilt.data;
+    s.&.count = rebuilt.count;
+    s.&.capacity = rebuilt.capacity;
+}
+
+/// Returns an independent copy of this `String`.
+pub proc (s: &String) clone(): String {
+    return String.from_str(s.as_str());
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "String: init empty"
+proc test_ostring_01(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    @assert(s.is_empty());
+    @assert_eq(s.len(), 0);
+    @assert(s.eq(""));
+}
+
+#test "String: with_capacity"
+proc test_ostring_02(): void {
+    mut s: String = String.with_capacity(32);
+    defer s.deinit();
+    @assert(s.is_empty());
+    @assert_eq(s.cap(), 32);
+    @assert_eq(s.as_cstr()[0], 0);
+}
+
+#test "String: from_str"
+proc test_ostring_03(): void {
+    mut s: String = String.from_str("tinoc");
+    defer s.deinit();
+    @assert_eq(s.len(), 5);
+    @assert(s.eq("tinoc"));
+}
+
+#test "String: push_byte and as_cstr NUL termination"
+proc test_ostring_04(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_byte(65);
+    s.push_byte(66);
+    @assert(s.eq("AB"));
+    @assert_eq(s.as_cstr()[2], 0);
+}
+
+#test "String: push_str multiple times"
+proc test_ostring_05(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_str("hello");
+    s.push_str(", ");
+    s.push_str("world!");
+    @assert(s.eq("hello, world!"));
+}
+
+#test "String: push_str empty is no-op"
+proc test_ostring_06(): void {
+    mut s: String = String.from_str("abc");
+    defer s.deinit();
+    s.push_str("");
+    @assert(s.eq("abc"));
+}
+
+#test "String: push_char ASCII and multi-byte"
+proc test_ostring_07(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_char('A');
+    s.push_char('!');
+    @assert(s.eq("A!"));
+    @assert_eq(s.len(), 2);
+}
+
+#test "String: push_repeat"
+proc test_ostring_08(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_repeat("ab", 4);
+    @assert(s.eq("abababab"));
+    s.push_repeat("x", 0);
+    @assert(s.eq("abababab"));
+}
+
+#test "String: push_u64 zero and large"
+proc test_ostring_09(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_u64(0);
+    s.push_str(":");
+    s.push_u64(1234567890);
+    @assert(s.eq("0:1234567890"));
+}
+
+#test "String: push_i64 positive negative zero"
+proc test_ostring_10(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_i64(-42);
+    s.push_str(",");
+    s.push_i64(0);
+    s.push_str(",");
+    s.push_i64(99);
+    @assert(s.eq("-42,0,99"));
+}
+
+#test "String: push_i64 I64_MIN"
+proc test_ostring_11(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_i64(-9223372036854775807 - 1);
+    @assert(s.eq("-9223372036854775808"));
+}
+
+#test "String: push_hex"
+proc test_ostring_12(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_hex(0);
+    s.push_str(":");
+    s.push_hex(255);
+    s.push_str(":");
+    s.push_hex(4096);
+    @assert(s.eq("0:ff:1000"));
+}
+
+#test "String: push_f64"
+proc test_ostring_13(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_f64(3.5);
+    @assert(s.eq("3.5"));
+}
+
+#test "String: push_bool"
+proc test_ostring_14(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.push_bool(true);
+    s.push_str("/");
+    s.push_bool(false);
+    @assert(s.eq("true/false"));
+}
+
+#test "String: pop_byte"
+proc test_ostring_15(): void {
+    mut s: String = String.from_str("xy");
+    defer s.deinit();
+    @assert_eq(s.pop_byte().unwrap(), 121);
+    @assert_eq(s.pop_byte().unwrap(), 120);
+    @assert(s.pop_byte().is_none());
+    @assert(s.is_empty());
+}
+
+#test "String: truncate"
+proc test_ostring_16(): void {
+    mut s: String = String.from_str("abcdef");
+    defer s.deinit();
+    s.truncate(100);
+    @assert(s.eq("abcdef"));
+    s.truncate(3);
+    @assert(s.eq("abc"));
+    @assert_eq(s.as_cstr()[3], 0);
+}
+
+#test "String: clear keeps capacity"
+proc test_ostring_17(): void {
+    mut s: String = String.from_str("hello world");
+    defer s.deinit();
+    let old_cap: usize = s.cap();
+    s.clear();
+    @assert(s.is_empty());
+    @assert_eq(s.cap(), old_cap);
+    @assert_eq(s.as_cstr()[0], 0);
+}
+
+#test "String: byte_at"
+proc test_ostring_18(): void {
+    mut s: String = String.from_str("hi");
+    defer s.deinit();
+    @assert_eq(s.byte_at(0).unwrap(), 104);
+    @assert_eq(s.byte_at(1).unwrap(), 105);
+    @assert(s.byte_at(2).is_none());
+}
+
+#test "String: as_bytes"
+proc test_ostring_19(): void {
+    mut s: String = String.from_str("abc");
+    defer s.deinit();
+    let b: []u8 = s.as_bytes();
+    @assert_eq(b.len, 3);
+    @assert_eq(b[0], 97);
+    @assert_eq(b[2], 99);
+}
+
+#test "String: starts_with ends_with contains"
+proc test_ostring_20(): void {
+    mut s: String = String.from_str("std.collections.string");
+    defer s.deinit();
+    @assert(s.starts_with("std."));
+    @assert(s.ends_with(".string"));
+    @assert(s.contains("collections"));
+    @assert(!s.contains("hashmap"));
+}
+
+#test "String: trim_in_place"
+proc test_ostring_21(): void {
+    mut s: String = String.from_str("  \t hello \r\n ");
+    defer s.deinit();
+    s.trim_in_place();
+    @assert(s.eq("hello"));
+    @assert_eq(s.as_cstr()[5], 0);
+}
+
+#test "String: trim_in_place all spaces"
+proc test_ostring_22(): void {
+    mut s: String = String.from_str("   \t\n  ");
+    defer s.deinit();
+    s.trim_in_place();
+    @assert(s.is_empty());
+}
+
+#test "String: replace_all basic"
+proc test_ostring_23(): void {
+    mut s: String = String.from_str("one-two-one");
+    defer s.deinit();
+    s.replace_all("one", "1");
+    @assert(s.eq("1-two-1"));
+}
+
+#test "String: replace_all longer replacement"
+proc test_ostring_24(): void {
+    mut s: String = String.from_str("a/b/c");
+    defer s.deinit();
+    s.replace_all("/", "::");
+    @assert(s.eq("a::b::c"));
+}
+
+#test "String: replace_all no match"
+proc test_ostring_25(): void {
+    mut s: String = String.from_str("hello");
+    defer s.deinit();
+    s.replace_all("xyz", "123");
+    @assert(s.eq("hello"));
+}
+
+#test "String: clone independent"
+proc test_ostring_26(): void {
+    mut a: String = String.from_str("orig");
+    defer a.deinit();
+    mut b: String = a.clone();
+    defer b.deinit();
+    b.push_str("!");
+    @assert(a.eq("orig"));
+    @assert(b.eq("orig!"));
+}
+
+#test "String: reserve and large growth"
+proc test_ostring_27(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    s.reserve(256);
+    @assert(s.cap() >= 256);
+    mut i: usize = 0;
+    while i < 100 {
+        s.push_str("ab");
+        i = i + 1;
+    }
+    @assert_eq(s.len(), 200);
+}
+
+#test "String: double deinit safe"
+proc test_ostring_28(): void {
+    mut s: String = String.from_str("temp");
+    s.deinit();
+    s.deinit();
+    @assert(s.is_empty());
+}
+
+#test "String: reuse after clear"
+proc test_ostring_29(): void {
+    mut s: String = String.from_str("first");
+    defer s.deinit();
+    s.clear();
+    s.push_str("second");
+    @assert(s.eq("second"));
+}
+
+#test "String: as_cstr on unallocated empty string"
+proc test_ostring_30(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    @assert_eq(s.as_cstr()[0], 0);
+}

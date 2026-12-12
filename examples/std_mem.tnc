@@ -1,29 +1,11 @@
-// ============================================================================
-// std.mem - Guide and Runnable Example
-// ============================================================================
-// Run with:
-//   ./out/tinoc run -std=std examples/std_mem.tnc
-//
-// What is std.mem?
-//   std.mem gives you low-level memory tools and an Arena allocator.
-//
-// Why use an Arena instead of malloc/free?
-//   Calling malloc and free for every small object is slow and easy to mess
-//   up. An Arena asks the OS for one big block of memory up front, and then
-//   hands out pieces by moving an offset forward.
-//
-//   Because of this, you do not free single objects. You just call
-//   `arena_reset` to reuse the whole block, or `arena_destroy` when you are
-//   completely done with it.
-//
-// Rules to remember:
-//   - All arena allocations are zeroed for you automatically.
-//   - Alignment values must always be a power of two (1, 2, 4, 8, 16, ...).
-//   - Running out of arena space or passing a bad alignment prints an error
-//     to stderr and aborts the program.
-//   - Pointers from an arena become invalid after `arena_reset`,
-//     `arena_destroy`, or `arena_temp_end`.
-// ============================================================================
+//! std.mem - Guide and Runnable Example
+//!
+//! Run with:
+//!   ./out/tinoc run -std=std examples/std_mem.tnc
+//!
+//! std.mem gives you low-level memory helpers and a fast bump Arena allocator
+//! with `Arena.create`, `Arena.from_buf`, typed `alloc_one` / `alloc_slice`,
+//! and temporary checkpoints (`a.temp()` / `tmp.end()`).
 
 import std.mem;
 
@@ -33,13 +15,7 @@ struct Player {
 }
 
 proc main(): c_int {
-    // ------------------------------------------------------------------------
     // 1. Size and alignment helpers
-    // ------------------------------------------------------------------------
-    // `kb`, `mb`, and `gb` convert human-readable sizes into bytes.
-    // `is_power_of_two` checks if a number is 1, 2, 4, 8, 16, and so on.
-    // `align_up` and `align_down` round a byte offset to the nearest multiple
-    // of a power-of-two alignment.
     @assert(mem.kb(4) == 4096);
     @assert(mem.mb(1) == 1048576);
     @assert(mem.gb(1) == 1073741824);
@@ -53,72 +29,37 @@ proc main(): c_int {
     @assert(mem.align_up(16, 8) == 16);
     @assert(mem.align_down(13, 8) == 8);
 
-    // ------------------------------------------------------------------------
-    // 2. Raw C heap helpers (alloc_raw, realloc_raw, free_raw)
-    // ------------------------------------------------------------------------
-    // These wrap C's malloc, realloc, and free directly.
-    // Use them when you need a standalone OS buffer (most of the time you
-    // will prefer an Arena instead).
+    // 2. Raw C heap helpers
     mut raw_buf: *mut void = mem.alloc_raw(16);
     @assert(raw_buf != nullptr);
-
-    // Raw heap memory is uninitialized, so clear it with `zero` if needed.
     mem.zero(raw_buf, 16);
-
-    // Grow the raw buffer to 32 bytes, then free it.
     raw_buf = mem.realloc_raw(raw_buf, 32);
     @assert(raw_buf != nullptr);
     mem.free_raw(raw_buf);
 
-    // ------------------------------------------------------------------------
     // 3. Creating a heap-backed Arena
-    // ------------------------------------------------------------------------
-    // `arena_create` allocates one 4 KB block from the OS.
-    // `arena_remaining` tells you how many free bytes are left.
-    mut arena: mem.Arena = mem.arena_create(mem.kb(4));
-    @assert(mem.arena_remaining(&arena) == 4096);
+    mut arena: mem.Arena = mem.Arena.create(mem.kb(4));
+    @assert(arena.remaining() == 4096);
 
-    // ------------------------------------------------------------------------
-    // 4. Allocating structs and aligned blocks
-    // ------------------------------------------------------------------------
-    // `arena_alloc` uses `DEFAULT_ALIGN` (16 bytes), which is safe for any
-    // standard C23 type.
-    // `arena_alloc_aligned` lets you pick the exact alignment you want, like
-    // `@align_of(Player)`.
-    let block: *mut void = mem.arena_alloc(&mut arena, 32);
+    // 4. Allocating typed structs and aligned blocks
+    let block: *mut void = arena.alloc(32);
     @assert(block != nullptr);
 
-    let raw_p: *mut void = mem.arena_alloc_aligned(
-        &mut arena,
-        @size_of(Player),
-        @align_of(Player)
-    );
-    let p: *mut Player = @cast(*mut Player, raw_p);
-
-    // Arena memory is always zeroed, so `id` and `hp` start at 0.
+    let p: *mut Player = arena.alloc_one(Player);
     @assert(p.*.id == 0 and p.*.hp == 0);
-
     p.*.id = 7;
     p.*.hp = 100;
     @assert(p.*.id == 7 and p.*.hp == 100);
 
-    // ------------------------------------------------------------------------
-    // 5. Byte slices and raw memory operations (set, copy, move_bytes, eql)
-    // ------------------------------------------------------------------------
-    // `arena_alloc_bytes` returns a zeroed `[]mut u8` slice directly.
-    let a: []mut u8 = mem.arena_alloc_bytes(&mut arena, 4);
-    let b: []mut u8 = mem.arena_alloc_bytes(&mut arena, 4);
+    // 5. Byte slices and raw memory operations
+    let a: []mut u8 = arena.alloc_slice(u8, 4);
+    let b: []mut u8 = arena.alloc_slice(u8, 4);
 
-    // `set` fills bytes with one value (65 is ASCII 'A').
-    // `copy` copies bytes when the two regions do not overlap.
-    // `eql` returns true if both regions contain the exact same bytes.
     mem.set(@cast(*mut void, a.ptr), 65, a.len);
     mem.copy(@cast(*mut void, b.ptr), @cast(*void, a.ptr), a.len);
     @assert(mem.eql(@cast(*void, a.ptr), @cast(*void, b.ptr), 4));
 
-    // Use `move_bytes` instead of `copy` when source and destination overlap.
-    // Here we shift bytes [0, 1, 2] one slot to the right inside the same slice.
-    let overlap: []mut u8 = mem.arena_alloc_bytes(&mut arena, 4);
+    let overlap: []mut u8 = arena.alloc_slice(u8, 4);
     overlap[0] = 1;
     overlap[1] = 2;
     overlap[2] = 3;
@@ -130,78 +71,48 @@ proc main(): c_int {
     );
     @assert(overlap[0] == 1 and overlap[1] == 1 and overlap[2] == 2 and overlap[3] == 3);
 
-    // ------------------------------------------------------------------------
-    // 6. Growing an allocation with arena_realloc_aligned
-    // ------------------------------------------------------------------------
-    // If the pointer you pass was the very last allocation in the arena,
-    // `arena_realloc_aligned` grows it in place without copying anything,
-    // and zeroes the newly added tail bytes.
-    // If something else was allocated after it, it allocates a new block and
-    // copies the old bytes over.
-    let tail_slice: []mut u8 = mem.arena_alloc_bytes(&mut arena, 4);
-    mem.set(@cast(*mut void, tail_slice.ptr), 88, 4); // 'X'
+    // 6. Growing the last allocation in place
+    let tail_slice: []mut u8 = arena.try_alloc_bytes(4) catch {
+        return 1;
+    };
+    mem.set(@cast(*mut void, tail_slice.ptr), 88, 4);
     let old_ptr: *mut void = @cast(*mut void, tail_slice.ptr);
-    let grown_ptr: *mut void = mem.arena_realloc_aligned(
-        &mut arena,
-        old_ptr,
-        4,
-        8,
-        1
-    );
-
-    // Because `tail_slice` was the last allocation, the address did not move.
+    let grown_ptr: *mut void = arena.try_realloc_aligned(old_ptr, 4, 8, 1) catch {
+        return 2;
+    };
     @assert(grown_ptr == old_ptr);
-
     let grown: [*]u8 = @cast([*]u8, grown_ptr);
     @assert(grown[0] == 88 and grown[3] == 88);
     @assert(grown[4] == 0 and grown[7] == 0);
 
-    // ------------------------------------------------------------------------
     // 7. Temporary checkpoints (scratch memory)
-    // ------------------------------------------------------------------------
-    // Sometimes you need temporary memory inside a loop or helper function,
-    // and you want to throw it away right after without resetting the whole
-    // arena. Save a checkpoint with `arena_temp_begin` and rewind with
-    // `arena_temp_end`.
-    let before_scratch: usize = mem.arena_remaining(&arena);
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(&mut arena);
+    let before_scratch: usize = arena.remaining();
+    let tmp: mem.ArenaTemp = arena.temp();
 
-    let scratch: []mut u8 = mem.arena_alloc_bytes(&mut arena, 512);
+    let scratch: []mut u8 = arena.alloc_slice(u8, 512);
     scratch[0] = 42;
     scratch[511] = 99;
-    @assert(mem.arena_remaining(&arena) == before_scratch - 512);
+    @assert(arena.remaining() == before_scratch - 512);
 
-    // Rewind the arena. All 512 scratch bytes are free again.
-    mem.arena_temp_end(tmp);
-    @assert(mem.arena_remaining(&arena) == before_scratch);
+    tmp.end();
+    @assert(arena.remaining() == before_scratch);
 
-    // ------------------------------------------------------------------------
     // 8. Resetting and destroying the Arena
-    // ------------------------------------------------------------------------
-    // `arena_reset` sets the offset back to 0 so you can reuse the 4 KB block
-    // without calling malloc/free again.
-    mem.arena_reset(&mut arena);
-    @assert(mem.arena_remaining(&arena) == 4096);
+    arena.reset();
+    @assert(arena.remaining() == 4096);
 
-    // `arena_destroy` frees the OS buffer and zeroes the Arena struct.
-    mem.arena_destroy(&mut arena);
-    @assert(arena.buf == nullptr and arena.cap == 0);
+    arena.destroy();
+    @assert(arena.cap() == 0 and arena.used() == 0);
 
-    // ------------------------------------------------------------------------
     // 9. Stack-backed Arena (zero heap allocations)
-    // ------------------------------------------------------------------------
-    // If you know the max size you need, put a byte array on the stack and
-    // wrap it with `arena_init`.
-    // Important: do NOT call `arena_destroy` on an arena made with `arena_init`
-    // because the buffer lives on the stack, not on the C heap.
     mut stack_buf: [128]u8 = [];
-    mut local_arena: mem.Arena = mem.arena_init(stack_buf[..]);
-
-    let tag: []mut u8 = mem.arena_alloc_bytes(&mut local_arena, 3);
+    mut local_arena: mem.Arena = mem.Arena.from_buf(stack_buf[..]);
+    let tag: []mut u8 = local_arena.alloc_slice(u8, 3);
     tag[0] = 84; // 'T'
     tag[1] = 78; // 'N'
     tag[2] = 67; // 'C'
     @assert(@cast(str, tag) == "TNC");
+    local_arena.destroy(); // safe no-op for non-owned backing buffer
 
     return 0;
 }

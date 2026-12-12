@@ -1,0 +1,690 @@
+//! Generic slice algorithms (`std.slice`).
+//!
+//! This module gives you in-place sorting, binary search, linear search,
+//! copying, reversing, rotation, deduplication, and simple aggregations for
+//! any slice `[]$T` or `[]mut $T`. None of these procedures allocate memory.
+//!
+//! Example:
+//!     import std.slice;
+//!
+//!     mut nums: [4]i32 = [30, 10, 40, 20];
+//!     slice.sort(nums[0..4]);
+//!     let idx = slice.binary_search(nums[0..4], 30);
+
+import std.option : Option;
+
+proc elem_eq(a: $T, b: $T): bool {
+    when $T == str {
+        if a.len != b.len {
+            return false;
+        }
+        mut i: usize = 0;
+        while i < a.len {
+            if a.ptr[i] != b.ptr[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    } else {
+        return a == b;
+    }
+}
+
+/// Returns true when two slices have the same length and equal elements.
+pub proc eq(a: []$T, b: []$T): bool {
+    if a.len != b.len {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < a.len {
+        if !elem_eq(a[i], b[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Sets every element in `s` to `val`.
+pub proc fill(s: []mut $T, val: $T): void {
+    mut i: usize = 0;
+    while i < s.len {
+        s[i] = val;
+        i = i + 1;
+    }
+}
+
+/// Copies up to `min(dst.len, src.len)` elements from `src` into `dst`.
+/// Returns how many elements were copied.
+pub proc copy(dst: []mut $T, src: []$T): usize {
+    mut n: usize = dst.len;
+    if src.len < n {
+        n = src.len;
+    }
+    mut i: usize = 0;
+    while i < n {
+        dst[i] = src[i];
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Swaps the elements at indices `i` and `j`.
+pub proc swap_at(s: []mut $T, i: usize, j: usize): void {
+    if i == j {
+        return;
+    }
+    let tmp: $T = s[i];
+    s[i] = s[j];
+    s[j] = tmp;
+}
+
+/// Reverses the elements of `s` in place.
+pub proc reverse(s: []mut $T): void {
+    if s.len < 2 {
+        return;
+    }
+    mut lo: usize = 0;
+    mut hi: usize = s.len - 1;
+    while lo < hi {
+        swap_at(s, lo, hi);
+        lo = lo + 1;
+        hi = hi - 1;
+    }
+}
+
+/// Rotates `s` left by `k` positions in place.
+pub proc rotate_left(s: []mut $T, k: usize): void {
+    if s.len < 2 {
+        return;
+    }
+    let shift: usize = k % s.len;
+    if shift == 0 {
+        return;
+    }
+    let left: []mut $T = s[0..shift];
+    let right: []mut $T = s[shift..s.len];
+    reverse(left);
+    reverse(right);
+    reverse(s);
+}
+
+/// Returns the first index of `needle` in `s`, or `Option.none()`.
+pub proc index_of(s: []$T, needle: $T): Option(usize) {
+    mut i: usize = 0;
+    while i < s.len {
+        if elem_eq(s[i], needle) {
+            return Option(usize).some(i);
+        }
+        i = i + 1;
+    }
+    return Option(usize).none();
+}
+
+/// Returns the last index of `needle` in `s`, or `Option.none()`.
+pub proc last_index_of(s: []$T, needle: $T): Option(usize) {
+    mut i: usize = s.len;
+    while i > 0 {
+        i = i - 1;
+        if elem_eq(s[i], needle) {
+            return Option(usize).some(i);
+        }
+    }
+    return Option(usize).none();
+}
+
+/// Returns true when `s` contains `needle`.
+pub proc contains(s: []$T, needle: $T): bool {
+    return index_of(s, needle).is_some();
+}
+
+/// Counts how many elements in `s` equal `needle`.
+pub proc count(s: []$T, needle: $T): usize {
+    mut total: usize = 0;
+    mut i: usize = 0;
+    while i < s.len {
+        if elem_eq(s[i], needle) {
+            total = total + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+/// Returns true when `s` starts with `prefix`.
+pub proc starts_with(s: []$T, prefix: []$T): bool {
+    if prefix.len > s.len {
+        return false;
+    }
+    return eq(s[0..prefix.len], prefix);
+}
+
+/// Returns true when `s` ends with `suffix`.
+pub proc ends_with(s: []$T, suffix: []$T): bool {
+    if suffix.len > s.len {
+        return false;
+    }
+    let start: usize = s.len - suffix.len;
+    return eq(s[start..s.len], suffix);
+}
+
+/// Returns true when `s` is sorted in non-decreasing order.
+pub proc is_sorted(s: []$T): bool {
+    if s.len < 2 {
+        return true;
+    }
+    mut i: usize = 1;
+    while i < s.len {
+        if s[i] < s[i - 1] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+proc insertion_sort(s: []mut $T): void {
+    mut i: usize = 1;
+    while i < s.len {
+        let key: $T = s[i];
+        mut j: usize = i;
+        while j > 0 and key < s[j - 1] {
+            s[j] = s[j - 1];
+            j = j - 1;
+        }
+        s[j] = key;
+        i = i + 1;
+    }
+}
+
+/// Sorts `s` in ascending order in place using quicksort with an insertion
+/// sort cutoff for small partitions.
+pub proc sort(s: []mut $T): void {
+    if s.len <= 16 {
+        insertion_sort(s);
+        return;
+    }
+    let mid: usize = s.len / 2;
+    let pivot: $T = s[mid];
+    mut lo: usize = 0;
+    mut hi: usize = s.len - 1;
+    while lo <= hi {
+        while s[lo] < pivot {
+            lo = lo + 1;
+        }
+        while pivot < s[hi] {
+            if hi == 0 {
+                break;
+            }
+            hi = hi - 1;
+        }
+        if lo <= hi {
+            swap_at(s, lo, hi);
+            lo = lo + 1;
+            if hi == 0 {
+                break;
+            }
+            hi = hi - 1;
+        }
+    }
+    if hi > 0 {
+        let left: []mut $T = s[0..(hi + 1)];
+        sort(left);
+    }
+    if lo < s.len {
+        let right: []mut $T = s[lo..s.len];
+        sort(right);
+    }
+}
+
+/// Sorts `s` in place using a custom comparator that returns negative when
+/// `a < b`, zero when equal, and positive when `a > b`.
+pub proc sort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
+    if s.len < 2 {
+        return;
+    }
+    mut i: usize = 1;
+    while i < s.len {
+        let key: $T = s[i];
+        mut j: usize = i;
+        while j > 0 and cmp(key, s[j - 1]) < 0 {
+            s[j] = s[j - 1];
+            j = j - 1;
+        }
+        s[j] = key;
+        i = i + 1;
+    }
+}
+
+/// Searches a sorted slice `s` for `target` in `O(log n)` time.
+pub proc binary_search(s: []$T, target: $T): Option(usize) {
+    mut lo: usize = 0;
+    mut hi: usize = s.len;
+    while lo < hi {
+        let mid: usize = lo + (hi - lo) / 2;
+        if s[mid] < target {
+            lo = mid + 1;
+        } else if target < s[mid] {
+            hi = mid;
+        } else {
+            return Option(usize).some(mid);
+        }
+    }
+    return Option(usize).none();
+}
+
+/// Returns the smallest element in `s`, or `Option.none()` when `s` is empty.
+pub proc min_val(s: []$T): Option($T) {
+    if s.len == 0 {
+        return Option($T).none();
+    }
+    mut best: $T = s[0];
+    mut i: usize = 1;
+    while i < s.len {
+        if s[i] < best {
+            best = s[i];
+        }
+        i = i + 1;
+    }
+    return Option($T).some(best);
+}
+
+/// Returns the largest element in `s`, or `Option.none()` when `s` is empty.
+pub proc max_val(s: []$T): Option($T) {
+    if s.len == 0 {
+        return Option($T).none();
+    }
+    mut best: $T = s[0];
+    mut i: usize = 1;
+    while i < s.len {
+        if best < s[i] {
+            best = s[i];
+        }
+        i = i + 1;
+    }
+    return Option($T).some(best);
+}
+
+/// Returns the sum of all numeric elements in `s`.
+pub proc sum(s: []$T): $T {
+    when @is_float($T) {
+        mut acc: $T = @cast($T, 0.0);
+        mut i: usize = 0;
+        while i < s.len {
+            acc = acc + s[i];
+            i = i + 1;
+        }
+        return acc;
+    } else {
+        mut acc: $T = @cast($T, 0);
+        mut i: usize = 0;
+        while i < s.len {
+            acc = acc + s[i];
+            i = i + 1;
+        }
+        return acc;
+    }
+}
+
+/// Removes consecutive duplicate elements in place and returns the new length.
+pub proc dedup(s: []mut $T): usize {
+    if s.len <= 1 {
+        return s.len;
+    }
+    mut write: usize = 1;
+    mut read: usize = 1;
+    while read < s.len {
+        if !elem_eq(s[read], s[write - 1]) {
+            s[write] = s[read];
+            write = write + 1;
+        }
+        read = read + 1;
+    }
+    return write;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+proc cmp_desc_i32(a: i32, b: i32): i32 {
+    if a > b {
+        return -1;
+    }
+    if a < b {
+        return 1;
+    }
+    return 0;
+}
+
+#test "slice: eq matching and mismatching"
+proc test_slice_01(): void {
+    let a: [3]i32 = [1, 2, 3];
+    let b: [3]i32 = [1, 2, 3];
+    let c: [3]i32 = [1, 2, 4];
+    @assert(eq(a[0..3], b[0..3]));
+    @assert(!eq(a[0..3], c[0..3]));
+}
+
+#test "slice: eq different lengths"
+proc test_slice_02(): void {
+    let a: [3]i32 = [1, 2, 3];
+    @assert(!eq(a[0..2], a[0..3]));
+    @assert(eq(a[0..0], a[0..0]));
+}
+
+#test "slice: eq with str elements"
+proc test_slice_03(): void {
+    let a: [2]str = ["alpha", "beta"];
+    let b: [2]str = ["alpha", "beta"];
+    let c: [2]str = ["alpha", "gamma"];
+    @assert(eq(a[0..2], b[0..2]));
+    @assert(!eq(a[0..2], c[0..2]));
+}
+
+#test "slice: fill sets all elements"
+proc test_slice_04(): void {
+    mut buf: [5]i32 = [0, 0, 0, 0, 0];
+    let s: []mut i32 = buf[0..5];
+    fill(s, 9);
+    mut i: usize = 0;
+    while i < 5 {
+        @assert_eq(buf[i], 9);
+        i = i + 1;
+    }
+}
+
+#test "slice: fill empty slice is safe"
+proc test_slice_05(): void {
+    mut buf: [2]i32 = [1, 2];
+    let s: []mut i32 = buf[0..0];
+    fill(s, 99);
+    @assert_eq(buf[0], 1);
+    @assert_eq(buf[1], 2);
+}
+
+#test "slice: copy equal lengths"
+proc test_slice_06(): void {
+    let src: [4]i32 = [10, 20, 30, 40];
+    mut dst: [4]i32 = [0, 0, 0, 0];
+    let d: []mut i32 = dst[0..4];
+    let n: usize = copy(d, src[0..4]);
+    @assert_eq(n, 4);
+    @assert(eq(dst[0..4], src[0..4]));
+}
+
+#test "slice: copy truncates to shorter slice"
+proc test_slice_07(): void {
+    let src: [4]i32 = [10, 20, 30, 40];
+    mut dst: [2]i32 = [0, 0];
+    let d: []mut i32 = dst[0..2];
+    let n: usize = copy(d, src[0..4]);
+    @assert_eq(n, 2);
+    @assert_eq(dst[0], 10);
+    @assert_eq(dst[1], 20);
+}
+
+#test "slice: swap_at swaps distinct indices"
+proc test_slice_08(): void {
+    mut a: [3]i32 = [1, 2, 3];
+    let s: []mut i32 = a[0..3];
+    swap_at(s, 0, 2);
+    @assert_eq(a[0], 3);
+    @assert_eq(a[2], 1);
+}
+
+#test "slice: swap_at same index is no-op"
+proc test_slice_09(): void {
+    mut a: [2]i32 = [7, 8];
+    let s: []mut i32 = a[0..2];
+    swap_at(s, 1, 1);
+    @assert_eq(a[1], 8);
+}
+
+#test "slice: reverse odd and even lengths"
+proc test_slice_10(): void {
+    mut a: [5]i32 = [1, 2, 3, 4, 5];
+    let s: []mut i32 = a[0..5];
+    reverse(s);
+    let exp: [5]i32 = [5, 4, 3, 2, 1];
+    @assert(eq(a[0..5], exp[0..5]));
+
+    mut b: [4]i32 = [10, 20, 30, 40];
+    let sb: []mut i32 = b[0..4];
+    reverse(sb);
+    let exp2: [4]i32 = [40, 30, 20, 10];
+    @assert(eq(b[0..4], exp2[0..4]));
+}
+
+#test "slice: reverse empty and single element"
+proc test_slice_11(): void {
+    mut a: [1]i32 = [42];
+    let s0: []mut i32 = a[0..0];
+    let s1: []mut i32 = a[0..1];
+    reverse(s0);
+    reverse(s1);
+    @assert_eq(a[0], 42);
+}
+
+#test "slice: rotate_left basic"
+proc test_slice_12(): void {
+    mut a: [5]i32 = [1, 2, 3, 4, 5];
+    let s: []mut i32 = a[0..5];
+    rotate_left(s, 2);
+    let exp: [5]i32 = [3, 4, 5, 1, 2];
+    @assert(eq(a[0..5], exp[0..5]));
+}
+
+#test "slice: rotate_left larger than len and zero"
+proc test_slice_13(): void {
+    mut a: [4]i32 = [1, 2, 3, 4];
+    let s: []mut i32 = a[0..4];
+    rotate_left(s, 5);
+    let exp: [4]i32 = [2, 3, 4, 1];
+    @assert(eq(a[0..4], exp[0..4]));
+    rotate_left(s, 0);
+    @assert(eq(a[0..4], exp[0..4]));
+}
+
+#test "slice: index_of found and not found"
+proc test_slice_14(): void {
+    let a: [5]i32 = [5, 10, 15, 10, 20];
+    let idx: Option(usize) = index_of(a[0..5], 10);
+    @assert(idx.is_some());
+    @assert_eq(idx.unwrap(), 1);
+    @assert(index_of(a[0..5], 99).is_none());
+}
+
+#test "slice: last_index_of found and not found"
+proc test_slice_15(): void {
+    let a: [5]i32 = [5, 10, 15, 10, 20];
+    let idx: Option(usize) = last_index_of(a[0..5], 10);
+    @assert(idx.is_some());
+    @assert_eq(idx.unwrap(), 3);
+    @assert(last_index_of(a[0..5], 99).is_none());
+}
+
+#test "slice: contains and count"
+proc test_slice_16(): void {
+    let a: [6]i32 = [1, 2, 2, 3, 2, 4];
+    @assert(contains(a[0..6], 3));
+    @assert(!contains(a[0..6], 9));
+    @assert_eq(count(a[0..6], 2), 3);
+    @assert_eq(count(a[0..6], 9), 0);
+}
+
+#test "slice: contains with str"
+proc test_slice_17(): void {
+    let words: [3]str = ["cat", "dog", "bird"];
+    @assert(contains(words[0..3], "dog"));
+    @assert(!contains(words[0..3], "fish"));
+}
+
+#test "slice: starts_with"
+proc test_slice_18(): void {
+    let a: [4]i32 = [1, 2, 3, 4];
+    let p: [2]i32 = [1, 2];
+    let bad: [2]i32 = [2, 3];
+    @assert(starts_with(a[0..4], p[0..2]));
+    @assert(!starts_with(a[0..4], bad[0..2]));
+    @assert(starts_with(a[0..4], a[0..0]));
+}
+
+#test "slice: ends_with"
+proc test_slice_19(): void {
+    let a: [4]i32 = [1, 2, 3, 4];
+    let s: [2]i32 = [3, 4];
+    let bad: [2]i32 = [1, 4];
+    @assert(ends_with(a[0..4], s[0..2]));
+    @assert(!ends_with(a[0..4], bad[0..2]));
+    @assert(ends_with(a[0..4], a[0..0]));
+}
+
+#test "slice: is_sorted"
+proc test_slice_20(): void {
+    let a: [4]i32 = [1, 2, 2, 5];
+    let b: [4]i32 = [1, 3, 2, 5];
+    @assert(is_sorted(a[0..4]));
+    @assert(!is_sorted(b[0..4]));
+    @assert(is_sorted(a[0..0]));
+    @assert(is_sorted(a[0..1]));
+}
+
+#test "slice: sort small array"
+proc test_slice_21(): void {
+    mut a: [6]i32 = [5, -2, 9, 0, 5, 1];
+    let s: []mut i32 = a[0..6];
+    sort(s);
+    let exp: [6]i32 = [-2, 0, 1, 5, 5, 9];
+    @assert(eq(a[0..6], exp[0..6]));
+}
+
+#test "slice: sort larger than insertion cutoff"
+proc test_slice_22(): void {
+    mut a: [24]i32 = [
+        24, 3, 19, 7, 1, 15, 22, 8,
+        12, 5, 18, 2, 21, 9, 14, 6,
+        20, 4, 17, 11, 23, 10, 16, 13
+    ];
+    let s: []mut i32 = a[0..24];
+    sort(s);
+    @assert(is_sorted(a[0..24]));
+    @assert_eq(a[0], 1);
+    @assert_eq(a[23], 24);
+}
+
+#test "slice: sort already sorted and reversed"
+proc test_slice_23(): void {
+    mut a: [5]i32 = [5, 4, 3, 2, 1];
+    let s: []mut i32 = a[0..5];
+    sort(s);
+    @assert(is_sorted(a[0..5]));
+    sort(s);
+    @assert(is_sorted(a[0..5]));
+}
+
+#test "slice: sort all duplicates"
+proc test_slice_24(): void {
+    mut a: [20]i32 = [
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+        7, 7, 7, 7, 7, 7, 7, 7, 7, 7
+    ];
+    let s: []mut i32 = a[0..20];
+    sort(s);
+    @assert(is_sorted(a[0..20]));
+    @assert_eq(a[0], 7);
+    @assert_eq(a[19], 7);
+}
+
+#test "slice: sort floats"
+proc test_slice_25(): void {
+    mut a: [4]f64 = [3.5, -1.2, 0.0, 2.1];
+    let s: []mut f64 = a[0..4];
+    sort(s);
+    @assert(is_sorted(a[0..4]));
+    @assert(a[0] < 0.0);
+    @assert(a[3] > 3.0);
+}
+
+#test "slice: sort_by descending"
+proc test_slice_26(): void {
+    mut a: [5]i32 = [3, 1, 5, 2, 4];
+    let s: []mut i32 = a[0..5];
+    sort_by(s, cmp_desc_i32);
+    let exp: [5]i32 = [5, 4, 3, 2, 1];
+    @assert(eq(a[0..5], exp[0..5]));
+}
+
+#test "slice: binary_search found at start middle end"
+proc test_slice_27(): void {
+    let a: [6]i32 = [2, 4, 6, 8, 10, 12];
+    @assert_eq(binary_search(a[0..6], 2).unwrap(), 0);
+    @assert_eq(binary_search(a[0..6], 6).unwrap(), 2);
+    @assert_eq(binary_search(a[0..6], 12).unwrap(), 5);
+}
+
+#test "slice: binary_search missing and empty"
+proc test_slice_28(): void {
+    let a: [5]i32 = [10, 20, 30, 40, 50];
+    @assert(binary_search(a[0..5], 5).is_none());
+    @assert(binary_search(a[0..5], 25).is_none());
+    @assert(binary_search(a[0..5], 99).is_none());
+    @assert(binary_search(a[0..0], 10).is_none());
+}
+
+#test "slice: min_val and max_val"
+proc test_slice_29(): void {
+    let a: [5]i32 = [8, -3, 14, 0, 7];
+    @assert_eq(min_val(a[0..5]).unwrap(), -3);
+    @assert_eq(max_val(a[0..5]).unwrap(), 14);
+}
+
+#test "slice: min_val and max_val empty"
+proc test_slice_30(): void {
+    let a: [1]i32 = [1];
+    @assert(min_val(a[0..0]).is_none());
+    @assert(max_val(a[0..0]).is_none());
+}
+
+#test "slice: sum integers"
+proc test_slice_31(): void {
+    let a: [4]i32 = [10, 20, 30, 40];
+    @assert_eq(sum(a[0..4]), 100);
+    @assert_eq(sum(a[0..0]), 0);
+}
+
+#test "slice: sum floats"
+proc test_slice_32(): void {
+    let a: [3]f64 = [1.5, 2.5, 3.0];
+    let total: f64 = sum(a[0..3]);
+    @assert(total > 6.999 and total < 7.001);
+}
+
+#test "slice: dedup removes consecutive duplicates"
+proc test_slice_33(): void {
+    mut a: [7]i32 = [1, 1, 2, 3, 3, 3, 2];
+    let s: []mut i32 = a[0..7];
+    let n: usize = dedup(s);
+    @assert_eq(n, 4);
+    let exp: [4]i32 = [1, 2, 3, 2];
+    @assert(eq(a[0..4], exp[0..4]));
+}
+
+#test "slice: dedup empty and single"
+proc test_slice_34(): void {
+    mut a: [1]i32 = [5];
+    let s0: []mut i32 = a[0..0];
+    let s1: []mut i32 = a[0..1];
+    @assert_eq(dedup(s0), 0);
+    @assert_eq(dedup(s1), 1);
+}
+
+#test "slice: dedup all same"
+proc test_slice_35(): void {
+    mut a: [4]i32 = [8, 8, 8, 8];
+    let s: []mut i32 = a[0..4];
+    let n: usize = dedup(s);
+    @assert_eq(n, 1);
+    @assert_eq(a[0], 8);
+}

@@ -1,0 +1,367 @@
+//! Optional value type (`Option($T)`).
+//!
+//! Use `Option($T)` when a value might be missing and you do not need an error
+//! code. It stores a boolean flag next to the value, so there is no heap
+//! allocation and no null-pointer guesswork.
+//!
+//! Example:
+//!     import std.option : Option;
+//!
+//!     let a: Option(i32) = Option(i32).some(42);
+//!     let b: Option(i32) = Option(i32).none();
+//!     let v: i32 = b.unwrap_or(10); // 10
+
+/// An optional value that is either present (`has_val = true`) or empty.
+pub struct Option($T) {
+    /// True when `val` holds a valid value.
+    pub has_val: bool;
+    /// The stored value when `has_val` is true.
+    pub val: $T;
+}
+
+/// Wraps a value in a present `Option`.
+pub proc Option($T).some(val: $T): Option($T) {
+    return .{ .has_val = true, .val = val };
+}
+
+/// Creates an empty `Option`.
+pub proc Option($T).none(): Option($T) {
+    return .{ .has_val = false };
+}
+
+/// Converts a nullable pointer into an `Option($T)`.
+pub proc Option($T).from_ptr(p: *$T): Option($T) {
+    if p == nullptr {
+        return Option($T).none();
+    }
+    return Option($T).some(p.*);
+}
+
+/// Returns `true` when the option holds a value.
+pub proc (o: Option($T)) is_some(): bool {
+    return o.has_val;
+}
+
+/// Returns `true` when the option is empty.
+pub proc (o: Option($T)) is_none(): bool {
+    return !o.has_val;
+}
+
+/// Returns the inner value. Aborts if the option is empty.
+pub proc (o: Option($T)) unwrap(): $T {
+    @assert(o.has_val);
+    return o.val;
+}
+
+/// Returns the inner value, or `fallback` when the option is empty.
+pub proc (o: Option($T)) unwrap_or(fallback: $T): $T {
+    if o.has_val {
+        return o.val;
+    }
+    return fallback;
+}
+
+/// Returns `o` if it holds a value, otherwise returns `other`.
+pub proc (o: Option($T)) or_else(other: Option($T)): Option($T) {
+    if o.has_val {
+        return o;
+    }
+    return other;
+}
+
+/// Returns `other` if `o` holds a value, otherwise returns an empty option.
+pub proc (o: Option($T)) and_then(other: Option($U)): Option($U) {
+    if o.has_val {
+        return other;
+    }
+    return Option($U).none();
+}
+
+/// Applies `f` to the inner value when present and returns a new `Option($U)`.
+pub proc (o: Option($T)) map($U, f: proc(x: $T): $U): Option($U) {
+    if o.has_val {
+        return Option($U).some(f(o.val));
+    }
+    return Option($U).none();
+}
+
+/// Keeps the value only when `pred(val)` returns `true`.
+pub proc (o: Option($T)) filter(pred: proc(x: $T): bool): Option($T) {
+    if o.has_val and pred(o.val) {
+        return o;
+    }
+    return Option($T).none();
+}
+
+/// Replaces the stored value with `val` and returns the old option.
+pub proc (o: &mut Option($T)) replace(val: $T): Option($T) {
+    let prev: Option($T) = o.&;
+    o.&.has_val = true;
+    o.&.val = val;
+    return prev;
+}
+
+/// Takes the value out of `o`, leaving `o` empty.
+pub proc (o: &mut Option($T)) take(): Option($T) {
+    let prev: Option($T) = o.&;
+    o.&.has_val = false;
+    return prev;
+}
+
+/// Clears `o` so it becomes empty.
+pub proc (o: &mut Option($T)) clear(): void {
+    o.&.has_val = false;
+}
+
+/// Returns `true` when two options are both empty or hold equal values.
+pub proc (o: Option($T)) eq(other: Option($T)): bool {
+    if o.has_val != other.has_val {
+        return false;
+    }
+    if !o.has_val {
+        return true;
+    }
+    return o.val == other.val;
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (32 tests)
+// -----------------------------------------------------------------------------
+
+proc dbl_i32(x: i32): i32 {
+    return x * 2;
+}
+
+proc is_pos_i32(x: i32): bool {
+    return x > 0;
+}
+
+proc to_u64(x: i32): u64 {
+    return @cast(u64, x);
+}
+
+#test "option: some i32 is_some"
+proc test_opt_01(): void {
+    let o = Option(i32).some(10);
+    @assert(o.is_some());
+    @assert(!o.is_none());
+}
+
+#test "option: none i32 is_none"
+proc test_opt_02(): void {
+    let o = Option(i32).none();
+    @assert(o.is_none());
+    @assert(!o.is_some());
+}
+
+#test "option: unwrap some i32"
+proc test_opt_03(): void {
+    let o = Option(i32).some(42);
+    @assert_eq(o.unwrap(), 42);
+}
+
+#test "option: unwrap_or on some returns inner"
+proc test_opt_04(): void {
+    let o = Option(i32).some(7);
+    @assert_eq(o.unwrap_or(99), 7);
+}
+
+#test "option: unwrap_or on none returns fallback"
+proc test_opt_05(): void {
+    let o = Option(i32).none();
+    @assert_eq(o.unwrap_or(99), 99);
+}
+
+#test "option: some str"
+proc test_opt_06(): void {
+    let o = Option(str).some("tinoc");
+    @assert(o.is_some());
+    @assert_eq(o.unwrap(), "tinoc");
+}
+
+#test "option: none str unwrap_or"
+proc test_opt_07(): void {
+    let o = Option(str).none();
+    @assert(o.is_none());
+    @assert_eq(o.unwrap_or("fallback"), "fallback");
+}
+
+#test "option: some bool false is still some"
+proc test_opt_08(): void {
+    let o = Option(bool).some(false);
+    @assert(o.is_some());
+    @assert_eq(o.unwrap(), false);
+}
+
+#test "option: some zero is still some"
+proc test_opt_09(): void {
+    let o = Option(u64).some(0);
+    @assert(o.is_some());
+    @assert_eq(o.unwrap(), 0);
+}
+
+#test "option: some f64"
+proc test_opt_10(): void {
+    let o = Option(f64).some(3.5);
+    @assert(o.is_some());
+    @assert_eq(o.unwrap(), 3.5);
+}
+
+#test "option: or_else some keeps left"
+proc test_opt_11(): void {
+    let a = Option(i32).some(1);
+    let b = Option(i32).some(2);
+    @assert_eq(a.or_else(b).unwrap(), 1);
+}
+
+#test "option: or_else none picks right"
+proc test_opt_12(): void {
+    let a = Option(i32).none();
+    let b = Option(i32).some(2);
+    @assert_eq(a.or_else(b).unwrap(), 2);
+}
+
+#test "option: or_else both none is none"
+proc test_opt_13(): void {
+    let a = Option(i32).none();
+    let b = Option(i32).none();
+    @assert(a.or_else(b).is_none());
+}
+
+#test "option: and_then some returns other"
+proc test_opt_14(): void {
+    let a = Option(i32).some(5);
+    let b = Option(str).some("ok");
+    let r = a.and_then(b);
+    @assert(r.is_some());
+    @assert_eq(r.unwrap(), "ok");
+}
+
+#test "option: and_then none returns none"
+proc test_opt_15(): void {
+    let a = Option(i32).none();
+    let b = Option(str).some("ok");
+    let r = a.and_then(b);
+    @assert(r.is_none());
+}
+
+#test "option: map some applies fn"
+proc test_opt_16(): void {
+    let a = Option(i32).some(21);
+    let b = a.map(i32, dbl_i32);
+    @assert(b.is_some());
+    @assert_eq(b.unwrap(), 42);
+}
+
+#test "option: map none stays none"
+proc test_opt_17(): void {
+    let a = Option(i32).none();
+    let b = a.map(i32, dbl_i32);
+    @assert(b.is_none());
+}
+
+#test "option: map changes type"
+proc test_opt_18(): void {
+    let a = Option(i32).some(123);
+    let b = a.map(u64, to_u64);
+    @assert_eq(b.unwrap(), 123);
+}
+
+#test "option: filter keeps matching value"
+proc test_opt_19(): void {
+    let a = Option(i32).some(5);
+    let b = a.filter(is_pos_i32);
+    @assert(b.is_some());
+    @assert_eq(b.unwrap(), 5);
+}
+
+#test "option: filter drops non-matching value"
+proc test_opt_20(): void {
+    let a = Option(i32).some(-3);
+    let b = a.filter(is_pos_i32);
+    @assert(b.is_none());
+}
+
+#test "option: filter on none stays none"
+proc test_opt_21(): void {
+    let a = Option(i32).none();
+    let b = a.filter(is_pos_i32);
+    @assert(b.is_none());
+}
+
+#test "option: replace on none sets value and returns none"
+proc test_opt_22(): void {
+    mut a = Option(i32).none();
+    let prev = a.replace(10);
+    @assert(prev.is_none());
+    @assert_eq(a.unwrap(), 10);
+}
+
+#test "option: replace on some swaps value and returns old"
+proc test_opt_23(): void {
+    mut a = Option(i32).some(10);
+    let prev = a.replace(20);
+    @assert_eq(prev.unwrap(), 10);
+    @assert_eq(a.unwrap(), 20);
+}
+
+#test "option: take on some empties option and returns value"
+proc test_opt_24(): void {
+    mut a = Option(i32).some(55);
+    let taken = a.take();
+    @assert(a.is_none());
+    @assert_eq(taken.unwrap(), 55);
+}
+
+#test "option: take on none returns none"
+proc test_opt_25(): void {
+    mut a = Option(i32).none();
+    let taken = a.take();
+    @assert(a.is_none());
+    @assert(taken.is_none());
+}
+
+#test "option: clear makes some empty"
+proc test_opt_26(): void {
+    mut a = Option(i32).some(8);
+    a.clear();
+    @assert(a.is_none());
+}
+
+#test "option: eq both none is true"
+proc test_opt_27(): void {
+    @assert(Option(i32).none().eq(Option(i32).none()));
+}
+
+#test "option: eq some and none is false"
+proc test_opt_28(): void {
+    @assert(!Option(i32).some(1).eq(Option(i32).none()));
+    @assert(!Option(i32).none().eq(Option(i32).some(1)));
+}
+
+#test "option: eq same values is true"
+proc test_opt_29(): void {
+    @assert(Option(i32).some(9).eq(Option(i32).some(9)));
+    @assert(Option(str).some("hi").eq(Option(str).some("hi")));
+}
+
+#test "option: eq different values is false"
+proc test_opt_30(): void {
+    @assert(!Option(i32).some(9).eq(Option(i32).some(10)));
+    @assert(!Option(str).some("a").eq(Option(str).some("b")));
+}
+
+#test "option: nested option"
+proc test_opt_31(): void {
+    let inner = Option(i32).some(77);
+    let outer = Option(Option(i32)).some(inner);
+    @assert(outer.is_some());
+    @assert_eq(outer.unwrap().unwrap(), 77);
+}
+
+#test "option: struct value inside option"
+proc test_opt_32(): void {
+    let o = Option(char).some('Z');
+    @assert(o.is_some());
+    @assert_eq(o.unwrap(), 'Z');
+}

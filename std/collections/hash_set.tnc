@@ -1,0 +1,555 @@
+//! Generic hash set (`std.collections.hash_set`).
+//!
+//! `HashSet($T)` stores unique values backed by `HashMap($T, u8)`. It works
+//! with any key type supported by `std.hash` (`str`, integers, `bool`, `char`,
+//! pointers, and enums) and supports set operations like `union_with`,
+//! `intersect`, `difference`, and `is_subset`.
+//!
+//! Example:
+//!     import std.collections.hash_set : HashSet;
+//!
+//!     mut seen = HashSet(str).init();
+//!     defer seen.deinit();
+//!     seen.insert("main");
+
+import std.option : Option;
+import std.collections.hash_map : HashMap, HashMapIter, MapEntry;
+
+/// Generic unordered set of unique values of type `$T`.
+pub struct HashSet($T) {
+    inner: HashMap($T, u8);
+}
+
+/// Forward iterator over values in a `HashSet($T)`.
+pub struct HashSetIter($T) {
+    inner: HashMapIter($T, u8);
+}
+
+/// Creates an empty `HashSet($T)` without allocating.
+pub proc HashSet($T).init(): HashSet($T) {
+    return .{ .inner = HashMap($T, u8).init() };
+}
+
+/// Creates an empty `HashSet($T)` pre-sized for `expected` items.
+pub proc HashSet($T).with_capacity(expected: usize): HashSet($T) {
+    return .{ .inner = HashMap($T, u8).with_capacity(expected) };
+}
+
+/// Frees the backing storage and resets the set to empty.
+pub proc (s: &mut HashSet($T)) deinit(): void {
+    s.&.inner.deinit();
+}
+
+/// Returns how many unique elements are stored.
+pub proc (s: &HashSet($T)) len(): usize {
+    return s.&.inner.len();
+}
+
+/// Returns the current table capacity.
+pub proc (s: &HashSet($T)) cap(): usize {
+    return s.&.inner.cap();
+}
+
+/// Returns true when the set has zero elements.
+pub proc (s: &HashSet($T)) is_empty(): bool {
+    return s.&.inner.is_empty();
+}
+
+/// Removes all elements while keeping the allocated capacity.
+pub proc (s: &mut HashSet($T)) clear(): void {
+    s.&.inner.clear();
+}
+
+/// Ensures space for at least `additional` new items.
+pub proc (s: &mut HashSet($T)) reserve(additional: usize): void {
+    s.&.inner.reserve(additional);
+}
+
+/// Inserts `val` into the set. Returns true if it was newly added, or false
+/// if it was already present.
+pub proc (s: &mut HashSet($T)) insert(val: $T): bool {
+    return s.&.inner.put_if_absent(val, 1);
+}
+
+/// Returns true when `val` is in the set.
+pub proc (s: &HashSet($T)) contains(val: $T): bool {
+    return s.&.inner.contains(val);
+}
+
+/// Removes `val` from the set. Returns true if it was present.
+pub proc (s: &mut HashSet($T)) remove(val: $T): bool {
+    return s.&.inner.remove(val).is_some();
+}
+
+/// Returns an iterator over all elements in the set.
+pub proc (s: &HashSet($T)) iter(): HashSetIter($T) {
+    return .{ .inner = s.&.inner.iter() };
+}
+
+/// Advances the iterator and returns the next element, or `Option.none()`.
+pub proc (it: &mut HashSetIter($T)) next(): Option($T) {
+    let e: Option(MapEntry($T, u8)) = it.&.inner.next();
+    if e.is_none() {
+        return Option($T).none();
+    }
+    return Option($T).some(e.unwrap().key);
+}
+
+/// Returns true when every element of `s` is also in `other`.
+pub proc (s: &HashSet($T)) is_subset(other: &HashSet($T)): bool {
+    if s.len() > other.len() {
+        return false;
+    }
+    mut it: HashSetIter($T) = s.iter();
+    while true {
+        let item: Option($T) = it.next();
+        if item.is_none() {
+            break;
+        }
+        if !other.contains(item.unwrap()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Returns true when `s` and `other` contain the exact same elements.
+pub proc (s: &HashSet($T)) equals(other: &HashSet($T)): bool {
+    return s.len() == other.len() and s.is_subset(other);
+}
+
+/// Returns a new set containing all elements from `s` and `other`.
+pub proc (s: &HashSet($T)) union_with(other: &HashSet($T)): HashSet($T) {
+    mut out: HashSet($T) = HashSet($T).with_capacity(s.len() + other.len());
+    mut it1: HashSetIter($T) = s.iter();
+    while true {
+        let item: Option($T) = it1.next();
+        if item.is_none() {
+            break;
+        }
+        out.insert(item.unwrap());
+    }
+    mut it2: HashSetIter($T) = other.iter();
+    while true {
+        let item: Option($T) = it2.next();
+        if item.is_none() {
+            break;
+        }
+        out.insert(item.unwrap());
+    }
+    return out;
+}
+
+/// Returns a new set containing elements present in both `s` and `other`.
+pub proc (s: &HashSet($T)) intersect(other: &HashSet($T)): HashSet($T) {
+    mut out: HashSet($T) = HashSet($T).init();
+    mut it: HashSetIter($T) = s.iter();
+    while true {
+        let item: Option($T) = it.next();
+        if item.is_none() {
+            break;
+        }
+        let v: $T = item.unwrap();
+        if other.contains(v) {
+            out.insert(v);
+        }
+    }
+    return out;
+}
+
+/// Returns a new set containing elements in `s` that are not in `other`.
+pub proc (s: &HashSet($T)) difference(other: &HashSet($T)): HashSet($T) {
+    mut out: HashSet($T) = HashSet($T).init();
+    mut it: HashSetIter($T) = s.iter();
+    while true {
+        let item: Option($T) = it.next();
+        if item.is_none() {
+            break;
+        }
+        let v: $T = item.unwrap();
+        if !other.contains(v) {
+            out.insert(v);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+enum ColorTag {
+    Red,
+    Green,
+    Blue,
+}
+
+#test "HashSet: init empty"
+proc test_hset_01(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    @assert(s.is_empty());
+    @assert_eq(s.len(), 0);
+}
+
+#test "HashSet: with_capacity"
+proc test_hset_02(): void {
+    mut s: HashSet(i32) = HashSet(i32).with_capacity(20);
+    defer s.deinit();
+    @assert(s.is_empty());
+    @assert(s.cap() >= 32);
+}
+
+#test "HashSet: insert new and duplicate"
+proc test_hset_03(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    @assert(s.insert(10));
+    @assert(!s.insert(10));
+    @assert_eq(s.len(), 1);
+}
+
+#test "HashSet: contains"
+proc test_hset_04(): void {
+    mut s: HashSet(str) = HashSet(str).init();
+    defer s.deinit();
+    s.insert("alpha");
+    s.insert("beta");
+    @assert(s.contains("alpha"));
+    @assert(s.contains("beta"));
+    @assert(!s.contains("gamma"));
+}
+
+#test "HashSet: remove present and absent"
+proc test_hset_05(): void {
+    mut s: HashSet(str) = HashSet(str).init();
+    defer s.deinit();
+    s.insert("a");
+    s.insert("b");
+    @assert(s.remove("a"));
+    @assert(!s.remove("a"));
+    @assert(!s.contains("a"));
+    @assert(s.contains("b"));
+    @assert_eq(s.len(), 1);
+}
+
+#test "HashSet: remove from empty"
+proc test_hset_06(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    @assert(!s.remove(1));
+}
+
+#test "HashSet: clear keeps capacity"
+proc test_hset_07(): void {
+    mut s: HashSet(i32) = HashSet(i32).with_capacity(16);
+    defer s.deinit();
+    s.insert(1);
+    s.insert(2);
+    let cap: usize = s.cap();
+    s.clear();
+    @assert(s.is_empty());
+    @assert_eq(s.cap(), cap);
+    @assert(!s.contains(1));
+}
+
+#test "HashSet: reserve"
+proc test_hset_08(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    s.reserve(50);
+    @assert(s.cap() >= 64);
+}
+
+#test "HashSet: many integers trigger rehash"
+proc test_hset_09(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    mut i: i32 = 0;
+    while i < 150 {
+        @assert(s.insert(i));
+        i = i + 1;
+    }
+    @assert_eq(s.len(), 150);
+    i = 0;
+    while i < 150 {
+        @assert(s.contains(i));
+        i = i + 1;
+    }
+}
+
+#test "HashSet: iter sums all items"
+proc test_hset_10(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    s.insert(5);
+    s.insert(10);
+    s.insert(15);
+    mut it: HashSetIter(i32) = s.iter();
+    mut sum: i32 = 0;
+    while true {
+        let v: Option(i32) = it.next();
+        if v.is_none() {
+            break;
+        }
+        sum = sum + v.unwrap();
+    }
+    @assert_eq(sum, 30);
+}
+
+#test "HashSet: iter on empty"
+proc test_hset_11(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    mut it: HashSetIter(i32) = s.iter();
+    @assert(it.next().is_none());
+}
+
+#test "HashSet: is_subset true"
+proc test_hset_12(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    a.insert(2);
+    b.insert(1);
+    b.insert(2);
+    b.insert(3);
+    @assert(a.is_subset(&b));
+    @assert(!b.is_subset(&a));
+}
+
+#test "HashSet: empty is subset of any"
+proc test_hset_13(): void {
+    mut empty: HashSet(i32) = HashSet(i32).init();
+    defer empty.deinit();
+    mut non_empty: HashSet(i32) = HashSet(i32).init();
+    defer non_empty.deinit();
+    non_empty.insert(7);
+    @assert(empty.is_subset(&non_empty));
+    @assert(empty.is_subset(&empty));
+}
+
+#test "HashSet: equals"
+proc test_hset_14(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    a.insert(2);
+    b.insert(2);
+    b.insert(1);
+    @assert(a.equals(&b));
+    b.insert(3);
+    @assert(!a.equals(&b));
+}
+
+#test "HashSet: union_with"
+proc test_hset_15(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    a.insert(2);
+    b.insert(2);
+    b.insert(3);
+    mut u: HashSet(i32) = a.union_with(&b);
+    defer u.deinit();
+    @assert_eq(u.len(), 3);
+    @assert(u.contains(1) and u.contains(2) and u.contains(3));
+}
+
+#test "HashSet: intersect"
+proc test_hset_16(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    a.insert(2);
+    a.insert(3);
+    b.insert(2);
+    b.insert(3);
+    b.insert(4);
+    mut inter: HashSet(i32) = a.intersect(&b);
+    defer inter.deinit();
+    @assert_eq(inter.len(), 2);
+    @assert(inter.contains(2) and inter.contains(3));
+    @assert(!inter.contains(1) and !inter.contains(4));
+}
+
+#test "HashSet: intersect disjoint"
+proc test_hset_17(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    b.insert(2);
+    mut inter: HashSet(i32) = a.intersect(&b);
+    defer inter.deinit();
+    @assert(inter.is_empty());
+}
+
+#test "HashSet: difference"
+proc test_hset_18(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    mut b: HashSet(i32) = HashSet(i32).init();
+    defer b.deinit();
+    a.insert(1);
+    a.insert(2);
+    a.insert(3);
+    b.insert(2);
+    mut diff: HashSet(i32) = a.difference(&b);
+    defer diff.deinit();
+    @assert_eq(diff.len(), 2);
+    @assert(diff.contains(1) and diff.contains(3));
+    @assert(!diff.contains(2));
+}
+
+#test "HashSet: difference identical sets is empty"
+proc test_hset_19(): void {
+    mut a: HashSet(i32) = HashSet(i32).init();
+    defer a.deinit();
+    a.insert(10);
+    a.insert(20);
+    mut diff: HashSet(i32) = a.difference(&a);
+    defer diff.deinit();
+    @assert(diff.is_empty());
+}
+
+#test "HashSet: enum elements"
+proc test_hset_20(): void {
+    mut s: HashSet(ColorTag) = HashSet(ColorTag).init();
+    defer s.deinit();
+    @assert(s.insert(ColorTag.Red));
+    @assert(s.insert(ColorTag.Blue));
+    @assert(!s.insert(ColorTag.Red));
+    @assert(s.contains(ColorTag.Red));
+    @assert(!s.contains(ColorTag.Green));
+}
+
+#test "HashSet: char elements"
+proc test_hset_21(): void {
+    mut s: HashSet(char) = HashSet(char).init();
+    defer s.deinit();
+    s.insert('x');
+    s.insert('y');
+    @assert(s.contains('x'));
+    @assert(!s.contains('z'));
+}
+
+#test "HashSet: bool elements"
+proc test_hset_22(): void {
+    mut s: HashSet(bool) = HashSet(bool).init();
+    defer s.deinit();
+    s.insert(true);
+    @assert(s.contains(true));
+    @assert(!s.contains(false));
+    s.insert(false);
+    @assert_eq(s.len(), 2);
+}
+
+#test "HashSet: empty string element"
+proc test_hset_23(): void {
+    mut s: HashSet(str) = HashSet(str).init();
+    defer s.deinit();
+    @assert(s.insert(""));
+    @assert(!s.insert(""));
+    @assert(s.contains(""));
+}
+
+#test "HashSet: reinsert after remove"
+proc test_hset_24(): void {
+    mut s: HashSet(str) = HashSet(str).init();
+    defer s.deinit();
+    s.insert("tok");
+    @assert(s.remove("tok"));
+    @assert(s.insert("tok"));
+    @assert(s.contains("tok"));
+    @assert_eq(s.len(), 1);
+}
+
+#test "HashSet: double deinit safe"
+proc test_hset_25(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    s.insert(1);
+    s.deinit();
+    s.deinit();
+    @assert(s.is_empty());
+}
+
+#test "HashSet: reuse after clear"
+proc test_hset_26(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    s.insert(1);
+    s.clear();
+    @assert(s.insert(1));
+    @assert_eq(s.len(), 1);
+}
+
+#test "HashSet: str union and intersect"
+proc test_hset_27(): void {
+    mut a: HashSet(str) = HashSet(str).init();
+    defer a.deinit();
+    mut b: HashSet(str) = HashSet(str).init();
+    defer b.deinit();
+    a.insert("a");
+    a.insert("b");
+    b.insert("b");
+    b.insert("c");
+    mut u: HashSet(str) = a.union_with(&b);
+    defer u.deinit();
+    mut i: HashSet(str) = a.intersect(&b);
+    defer i.deinit();
+    @assert_eq(u.len(), 3);
+    @assert_eq(i.len(), 1);
+    @assert(i.contains("b"));
+}
+
+#test "HashSet: u64 elements"
+proc test_hset_28(): void {
+    mut s: HashSet(u64) = HashSet(u64).init();
+    defer s.deinit();
+    s.insert(0);
+    s.insert(18446744073709551615);
+    @assert_eq(s.len(), 2);
+    @assert(s.contains(0));
+    @assert(s.contains(18446744073709551615));
+}
+
+#test "HashSet: negative i64 elements"
+proc test_hset_29(): void {
+    mut s: HashSet(i64) = HashSet(i64).init();
+    defer s.deinit();
+    s.insert(-100);
+    s.insert(-200);
+    @assert(s.contains(-100));
+    @assert(s.remove(-100));
+    @assert(!s.contains(-100));
+    @assert(s.contains(-200));
+}
+
+#test "HashSet: churn removes half cleanly"
+proc test_hset_30(): void {
+    mut s: HashSet(i32) = HashSet(i32).init();
+    defer s.deinit();
+    mut i: i32 = 0;
+    while i < 80 {
+        s.insert(i);
+        i = i + 1;
+    }
+    i = 0;
+    while i < 80 {
+        if i % 2 == 0 {
+            @assert(s.remove(i));
+        }
+        i = i + 1;
+    }
+    @assert_eq(s.len(), 40);
+}

@@ -1,0 +1,479 @@
+//! POSIX path helpers (`std.path`).
+//!
+//! Inspection helpers like `dirname`, `basename`, `stem`, and `extension`
+//! return borrowed slices without allocating. Path builders like `join`,
+//! `with_ext`, and `normalize` allocate the resulting string in a
+//! `std.mem.Arena`.
+//!
+//! Example:
+//!     import std.path;
+//!     import std.mem;
+//!
+//!     mut arena = mem.Arena.create(4096);
+//!     defer arena.destroy();
+//!     let full = path.join(&mut arena, "src/std", "math.tnc");
+
+import std.mem : Arena;
+import std.option : Option;
+import std.string;
+
+/// POSIX path separator byte (`'/'`).
+pub const SEP: u8 = 47;
+
+/// Result of splitting a path into its stem and extension.
+pub struct PathExtSplit {
+    pub stem: str;
+    pub ext: str;
+}
+
+/// Returns true when `p` starts with `'/'`.
+pub proc is_abs(p: str): bool {
+    return p.len > 0 and p.ptr[0] == SEP;
+}
+
+/// Returns true when `p` is a relative path.
+pub proc is_rel(p: str): bool {
+    return !is_abs(p);
+}
+
+proc trim_trailing_slashes(p: str): str {
+    mut end: usize = p.len;
+    while end > 1 and p.ptr[end - 1] == SEP {
+        end = end - 1;
+    }
+    return p[0..end];
+}
+
+/// Returns the parent directory of `p` (`"."` when there is no directory part).
+pub proc dirname(p: str): str {
+    if p.len == 0 {
+        return ".";
+    }
+    let clean: str = trim_trailing_slashes(p);
+    if clean.len == 1 and clean.ptr[0] == SEP {
+        return "/";
+    }
+    let slash: Option(usize) = string.last_index_of_byte(clean, SEP);
+    if slash.is_none() {
+        return ".";
+    }
+    let idx: usize = slash.unwrap();
+    if idx == 0 {
+        return "/";
+    }
+    return trim_trailing_slashes(clean[0..idx]);
+}
+
+/// Returns the final component of `p` (file or folder name).
+pub proc basename(p: str): str {
+    if p.len == 0 {
+        return "";
+    }
+    let clean: str = trim_trailing_slashes(p);
+    if clean.len == 1 and clean.ptr[0] == SEP {
+        return "/";
+    }
+    let slash: Option(usize) = string.last_index_of_byte(clean, SEP);
+    if slash.is_none() {
+        return clean;
+    }
+    return clean[(slash.unwrap() + 1)..clean.len];
+}
+
+/// Returns the file extension without the leading dot, or `Option.none()`.
+/// Leading dotfiles like `.gitignore` have no extension.
+pub proc extension(p: str): Option(str) {
+    let base: str = basename(p);
+    if base.len == 0 or string.eq(base, "/") or string.eq(base, ".") or string.eq(base, "..") {
+        return Option(str).none();
+    }
+    let dot: Option(usize) = string.last_index_of_byte(base, 46);
+    if dot.is_none() {
+        return Option(str).none();
+    }
+    let idx: usize = dot.unwrap();
+    if idx == 0 or idx + 1 >= base.len {
+        return Option(str).none();
+    }
+    return Option(str).some(base[(idx + 1)..base.len]);
+}
+
+/// Returns the final component of `p` without its last extension.
+pub proc stem(p: str): str {
+    let base: str = basename(p);
+    let ext: Option(str) = extension(p);
+    if ext.is_none() {
+        return base;
+    }
+    let ext_s: str = ext.unwrap();
+    return base[0..(base.len - ext_s.len - 1)];
+}
+
+/// Returns true when `p` has extension `ext` (with or without a leading dot).
+pub proc has_ext(p: str, ext: str): bool {
+    let got: Option(str) = extension(p);
+    if got.is_none() {
+        return false;
+    }
+    mut want: str = ext;
+    if want.len > 0 and want.ptr[0] == 46 {
+        want = want[1..want.len];
+    }
+    return string.eq(got.unwrap(), want);
+}
+
+/// Splits `p` into its path-without-extension and its extension (empty if none).
+pub proc split_ext(p: str): PathExtSplit {
+    let ext: Option(str) = extension(p);
+    if ext.is_none() {
+        return .{ .stem = p, .ext = "" };
+    }
+    let ext_s: str = ext.unwrap();
+    let clean: str = trim_trailing_slashes(p);
+    return .{
+        .stem = clean[0..(clean.len - ext_s.len - 1)],
+        .ext = ext_s,
+    };
+}
+
+/// Joins two path segments in `arena`. If `right` is absolute, returns a copy
+/// of `right`.
+pub proc join(a: &mut Arena, left: str, right: str): str {
+    if right.len == 0 {
+        return string.clone(a, left);
+    }
+    if left.len == 0 or is_abs(right) {
+        return string.clone(a, right);
+    }
+    let need_sep: bool = left.ptr[left.len - 1] != SEP;
+    mut extra: usize = 0;
+    if need_sep {
+        extra = 1;
+    }
+    let total: usize = left.len + extra + right.len;
+    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    mut pos: usize = 0;
+    mut i: usize = 0;
+    while i < left.len {
+        buf[pos] = left.ptr[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    if need_sep {
+        buf[pos] = SEP;
+        pos = pos + 1;
+    }
+    i = 0;
+    while i < right.len {
+        buf[pos] = right.ptr[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    buf[total] = 0;
+    return @cast(str, buf[0..total]);
+}
+
+/// Joins a slice of path segments from left to right in `arena`.
+pub proc join_many(a: &mut Arena, parts: []str): str {
+    if parts.len == 0 {
+        return "";
+    }
+    mut acc: str = string.clone(a, parts[0]);
+    mut i: usize = 1;
+    while i < parts.len {
+        acc = join(a, acc, parts[i]);
+        i = i + 1;
+    }
+    return acc;
+}
+
+/// Returns a copy of `p` in `arena` with its extension replaced by `ext`.
+/// Pass an empty `ext` to strip the extension.
+pub proc with_ext(a: &mut Arena, p: str, ext: str): str {
+    let sp: PathExtSplit = split_ext(p);
+    mut clean_ext: str = ext;
+    if clean_ext.len > 0 and clean_ext.ptr[0] == 46 {
+        clean_ext = clean_ext[1..clean_ext.len];
+    }
+    if clean_ext.len == 0 {
+        return string.clone(a, sp.stem);
+    }
+    let with_dot: str = string.concat(a, sp.stem, ".");
+    return string.concat(a, with_dot, clean_ext);
+}
+
+/// Normalizes redundant slashes, `.`, and `..` segments in `p`.
+pub proc normalize(a: &mut Arena, p: str): str {
+    if p.len == 0 {
+        return ".";
+    }
+    let abs: bool = is_abs(p);
+    let max_segs: usize = p.len + 1;
+    let segs: []mut str = a.alloc_slice(str, max_segs);
+    mut seg_count: usize = 0;
+
+    mut i: usize = 0;
+    while i < p.len {
+        while i < p.len and p.ptr[i] == SEP {
+            i = i + 1;
+        }
+        if i >= p.len {
+            break;
+        }
+        let start: usize = i;
+        while i < p.len and p.ptr[i] != SEP {
+            i = i + 1;
+        }
+        let seg: str = p[start..i];
+        if string.eq(seg, ".") {
+            // Skip current-directory markers.
+        } else if string.eq(seg, "..") {
+            if seg_count > 0 and !string.eq(segs[seg_count - 1], "..") {
+                seg_count = seg_count - 1;
+            } else if !abs {
+                segs[seg_count] = seg;
+                seg_count = seg_count + 1;
+            }
+        } else {
+            segs[seg_count] = seg;
+            seg_count = seg_count + 1;
+        }
+    }
+
+    if seg_count == 0 {
+        if abs {
+            return "/";
+        }
+        return ".";
+    }
+
+    let joined: str = string.join(a, segs[0..seg_count], "/");
+    if abs {
+        return string.concat(a, "/", joined);
+    }
+    return joined;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "path: is_abs and is_rel"
+proc test_path_01(): void {
+    @assert(is_abs("/usr/bin"));
+    @assert(is_abs("/"));
+    @assert(!is_abs("src/main.tnc"));
+    @assert(!is_abs(""));
+    @assert(is_rel("src/main.tnc"));
+    @assert(is_rel(""));
+}
+
+#test "path: dirname nested path"
+proc test_path_02(): void {
+    @assert(string.eq(dirname("/a/b/c.tnc"), "/a/b"));
+    @assert(string.eq(dirname("src/std/math.tnc"), "src/std"));
+}
+
+#test "path: dirname single component"
+proc test_path_03(): void {
+    @assert(string.eq(dirname("main.tnc"), "."));
+    @assert(string.eq(dirname(""), "."));
+}
+
+#test "path: dirname root and top-level"
+proc test_path_04(): void {
+    @assert(string.eq(dirname("/"), "/"));
+    @assert(string.eq(dirname("/etc"), "/"));
+}
+
+#test "path: dirname trailing slashes"
+proc test_path_05(): void {
+    @assert(string.eq(dirname("/a/b/"), "/a"));
+    @assert(string.eq(dirname("a/b///"), "a"));
+}
+
+#test "path: basename nested path"
+proc test_path_06(): void {
+    @assert(string.eq(basename("/a/b/c.tnc"), "c.tnc"));
+    @assert(string.eq(basename("main.tnc"), "main.tnc"));
+}
+
+#test "path: basename trailing slashes and root"
+proc test_path_07(): void {
+    @assert(string.eq(basename("/a/b/"), "b"));
+    @assert(string.eq(basename("/"), "/"));
+    @assert(string.eq(basename(""), ""));
+}
+
+#test "path: extension standard"
+proc test_path_08(): void {
+    @assert(string.eq(extension("main.tnc").unwrap(), "tnc"));
+    @assert(string.eq(extension("/dir/archive.tar.gz").unwrap(), "gz"));
+}
+
+#test "path: extension none for bare name"
+proc test_path_09(): void {
+    @assert(extension("Makefile").is_none());
+    @assert(extension("/usr/bin/tinoc").is_none());
+}
+
+#test "path: extension none for dotfiles and trailing dot"
+proc test_path_10(): void {
+    @assert(extension(".gitignore").is_none());
+    @assert(extension("file.").is_none());
+    @assert(extension(".").is_none());
+    @assert(extension("..").is_none());
+}
+
+#test "path: extension dotfile with second dot"
+proc test_path_11(): void {
+    @assert(string.eq(extension(".env.local").unwrap(), "local"));
+}
+
+#test "path: stem basic"
+proc test_path_12(): void {
+    @assert(string.eq(stem("src/main.tnc"), "main"));
+    @assert(string.eq(stem("archive.tar.gz"), "archive.tar"));
+    @assert(string.eq(stem("Makefile"), "Makefile"));
+    @assert(string.eq(stem(".gitignore"), ".gitignore"));
+}
+
+#test "path: has_ext with and without dot"
+proc test_path_13(): void {
+    @assert(has_ext("src/math.tnc", "tnc"));
+    @assert(has_ext("src/math.tnc", ".tnc"));
+    @assert(!has_ext("src/math.tnc", "c"));
+    @assert(!has_ext("Makefile", "tnc"));
+}
+
+#test "path: split_ext with extension"
+proc test_path_14(): void {
+    let sp: PathExtSplit = split_ext("/a/b/file.tnc");
+    @assert(string.eq(sp.stem, "/a/b/file"));
+    @assert(string.eq(sp.ext, "tnc"));
+}
+
+#test "path: split_ext without extension"
+proc test_path_15(): void {
+    let sp: PathExtSplit = split_ext("/a/b/Makefile");
+    @assert(string.eq(sp.stem, "/a/b/Makefile"));
+    @assert(string.eq(sp.ext, ""));
+}
+
+#test "path: join relative paths"
+proc test_path_16(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(join(&mut a, "src", "main.tnc"), "src/main.tnc"));
+    @assert(string.eq(join(&mut a, "src/", "main.tnc"), "src/main.tnc"));
+}
+
+#test "path: join with empty side"
+proc test_path_17(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(join(&mut a, "", "main.tnc"), "main.tnc"));
+    @assert(string.eq(join(&mut a, "src", ""), "src"));
+}
+
+#test "path: join absolute right overrides left"
+proc test_path_18(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(join(&mut a, "/usr/local", "/etc/hosts"), "/etc/hosts"));
+}
+
+#test "path: join_many"
+proc test_path_19(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let parts: [4]str = ["std", "collections", "vec", "mod.tnc"];
+    @assert(string.eq(join_many(&mut a, parts[0..4]), "std/collections/vec/mod.tnc"));
+    @assert(string.eq(join_many(&mut a, parts[0..0]), ""));
+}
+
+#test "path: with_ext replace extension"
+proc test_path_20(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(with_ext(&mut a, "src/main.tnc", "c"), "src/main.c"));
+    @assert(string.eq(with_ext(&mut a, "src/main.tnc", ".o"), "src/main.o"));
+}
+
+#test "path: with_ext add and remove"
+proc test_path_21(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(with_ext(&mut a, "src/app", "exe"), "src/app.exe"));
+    @assert(string.eq(with_ext(&mut a, "src/main.tnc", ""), "src/main"));
+}
+
+#test "path: normalize collapses double slashes"
+proc test_path_22(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "a//b///c"), "a/b/c"));
+    @assert(string.eq(normalize(&mut a, "///a//b/"), "/a/b"));
+}
+
+#test "path: normalize resolves single dot"
+proc test_path_23(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "./a/./b/."), "a/b"));
+    @assert(string.eq(normalize(&mut a, "."), "."));
+}
+
+#test "path: normalize resolves parent dotdot"
+proc test_path_24(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "a/b/../c"), "a/c"));
+    @assert(string.eq(normalize(&mut a, "/a/b/../../c"), "/c"));
+}
+
+#test "path: normalize preserves leading relative dotdot"
+proc test_path_25(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "../a/../b"), "../b"));
+    @assert(string.eq(normalize(&mut a, "../../x"), "../../x"));
+}
+
+#test "path: normalize clamps dotdot at root"
+proc test_path_26(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "/../../a"), "/a"));
+    @assert(string.eq(normalize(&mut a, "/.."), "/"));
+}
+
+#test "path: normalize empty path returns dot"
+proc test_path_27(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, ""), "."));
+}
+
+#test "path: normalize cancelling relative path returns dot"
+proc test_path_28(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    @assert(string.eq(normalize(&mut a, "a/.."), "."));
+}
+
+#test "path: SEP constant is slash"
+proc test_path_29(): void {
+    @assert_eq(SEP, 47);
+}
+
+#test "path: dirname and basename roundtrip"
+proc test_path_30(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let p: str = "/home/user/project/main.tnc";
+    let d: str = dirname(p);
+    let b: str = basename(p);
+    @assert(string.eq(join(&mut a, d, b), p));
+}

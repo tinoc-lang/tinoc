@@ -1,0 +1,567 @@
+//! Generic ring-buffer double-ended queue (`std.collections.deque`).
+//!
+//! `Deque($T)` supports `O(1)` amortized pushes and pops at both the front
+//! and the back, plus `O(1)` indexed access. It is useful for BFS queues,
+//! worklists, and sliding windows.
+//!
+//! Example:
+//!     import std.collections.deque : Deque;
+//!
+//!     mut q = Deque(i32).init();
+//!     defer q.deinit();
+//!     q.push_back(1);
+//!     q.push_front(0);
+
+import std.option : Option;
+
+extern <stdlib.h> {
+    #cname "malloc"
+    proc c_malloc(size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+/// Heap-allocated ring buffer supporting `O(1)` front and back operations.
+pub struct Deque($T) {
+    data: [*]mut $T;
+    head: usize;
+    count: usize;
+    capacity: usize;
+}
+
+proc elem_eq(a: $T, b: $T): bool {
+    when $T == str {
+        if a.len != b.len {
+            return false;
+        }
+        mut i: usize = 0;
+        while i < a.len {
+            if a.ptr[i] != b.ptr[i] {
+                return false;
+            }
+            i = i + 1;
+        }
+        return true;
+    } else {
+        return a == b;
+    }
+}
+
+/// Creates an empty `Deque($T)` without allocating.
+pub proc Deque($T).init(): Deque($T) {
+    return .{ .data = nullptr, .head = 0, .count = 0, .capacity = 0 };
+}
+
+/// Creates an empty `Deque($T)` with room for at least `cap` elements.
+pub proc Deque($T).with_capacity(cap: usize): Deque($T) {
+    if cap == 0 {
+        return Deque($T).init();
+    }
+    let raw: *mut void = c_malloc(cap * @size_of($T));
+    @assert(raw != nullptr);
+    return .{
+        .data = @cast([*]mut $T, raw),
+        .head = 0,
+        .count = 0,
+        .capacity = cap,
+    };
+}
+
+/// Frees the backing ring buffer and resets the deque to empty.
+pub proc (d: &mut Deque($T)) deinit(): void {
+    if d.&.data != nullptr {
+        c_free(@cast(*mut void, d.&.data));
+    }
+    d.&.data = nullptr;
+    d.&.head = 0;
+    d.&.count = 0;
+    d.&.capacity = 0;
+}
+
+/// Returns how many elements are in the deque.
+pub proc (d: &Deque($T)) len(): usize {
+    return d.&.count;
+}
+
+/// Returns the current buffer capacity.
+pub proc (d: &Deque($T)) cap(): usize {
+    return d.&.capacity;
+}
+
+/// Returns true when the deque has zero elements.
+pub proc (d: &Deque($T)) is_empty(): bool {
+    return d.&.count == 0;
+}
+
+/// Removes all elements while keeping the allocated buffer.
+pub proc (d: &mut Deque($T)) clear(): void {
+    d.&.head = 0;
+    d.&.count = 0;
+}
+
+proc (d: &mut Deque($T)) grow(): void {
+    mut new_cap: usize = d.&.capacity * 2;
+    if new_cap < 8 {
+        new_cap = 8;
+    }
+    let raw: *mut void = c_malloc(new_cap * @size_of($T));
+    @assert(raw != nullptr);
+    let next: [*]mut $T = @cast([*]mut $T, raw);
+    mut i: usize = 0;
+    while i < d.&.count {
+        let src_idx: usize = (d.&.head + i) % d.&.capacity;
+        next[i] = d.&.data[src_idx];
+        i = i + 1;
+    }
+    if d.&.data != nullptr {
+        c_free(@cast(*mut void, d.&.data));
+    }
+    d.&.data = next;
+    d.&.head = 0;
+    d.&.capacity = new_cap;
+}
+
+/// Appends `val` to the back of the deque.
+pub proc (d: &mut Deque($T)) push_back(val: $T): void {
+    if d.&.count == d.&.capacity {
+        d.grow();
+    }
+    let tail: usize = (d.&.head + d.&.count) % d.&.capacity;
+    d.&.data[tail] = val;
+    d.&.count = d.&.count + 1;
+}
+
+/// Prepends `val` to the front of the deque.
+pub proc (d: &mut Deque($T)) push_front(val: $T): void {
+    if d.&.count == d.&.capacity {
+        d.grow();
+    }
+    if d.&.head == 0 {
+        d.&.head = d.&.capacity - 1;
+    } else {
+        d.&.head = d.&.head - 1;
+    }
+    d.&.data[d.&.head] = val;
+    d.&.count = d.&.count + 1;
+}
+
+/// Removes and returns the front element, or `Option.none()` when empty.
+pub proc (d: &mut Deque($T)) pop_front(): Option($T) {
+    if d.&.count == 0 {
+        return Option($T).none();
+    }
+    let val: $T = d.&.data[d.&.head];
+    d.&.head = (d.&.head + 1) % d.&.capacity;
+    d.&.count = d.&.count - 1;
+    return Option($T).some(val);
+}
+
+/// Removes and returns the back element, or `Option.none()` when empty.
+pub proc (d: &mut Deque($T)) pop_back(): Option($T) {
+    if d.&.count == 0 {
+        return Option($T).none();
+    }
+    let idx: usize = (d.&.head + d.&.count - 1) % d.&.capacity;
+    let val: $T = d.&.data[idx];
+    d.&.count = d.&.count - 1;
+    return Option($T).some(val);
+}
+
+/// Returns the front element without removing it.
+pub proc (d: &Deque($T)) front(): Option($T) {
+    if d.&.count == 0 {
+        return Option($T).none();
+    }
+    return Option($T).some(d.&.data[d.&.head]);
+}
+
+/// Returns the back element without removing it.
+pub proc (d: &Deque($T)) back(): Option($T) {
+    if d.&.count == 0 {
+        return Option($T).none();
+    }
+    let idx: usize = (d.&.head + d.&.count - 1) % d.&.capacity;
+    return Option($T).some(d.&.data[idx]);
+}
+
+/// Returns the element at logical index `idx`, or `Option.none()` if out of bounds.
+pub proc (d: &Deque($T)) get(idx: usize): Option($T) {
+    if idx >= d.&.count {
+        return Option($T).none();
+    }
+    let phys: usize = (d.&.head + idx) % d.&.capacity;
+    return Option($T).some(d.&.data[phys]);
+}
+
+/// Replaces the element at logical index `idx`, asserting `idx < len()`.
+pub proc (d: &mut Deque($T)) set(idx: usize, val: $T): void {
+    @assert(idx < d.&.count);
+    let phys: usize = (d.&.head + idx) % d.&.capacity;
+    d.&.data[phys] = val;
+}
+
+/// Returns true when `needle` appears anywhere in the deque.
+pub proc (d: &Deque($T)) contains(needle: $T): bool {
+    mut i: usize = 0;
+    while i < d.&.count {
+        let phys: usize = (d.&.head + i) % d.&.capacity;
+        if elem_eq(d.&.data[phys], needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "Deque: init empty"
+proc test_deque_01(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    @assert(d.is_empty());
+    @assert_eq(d.len(), 0);
+    @assert_eq(d.cap(), 0);
+}
+
+#test "Deque: with_capacity"
+proc test_deque_02(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(12);
+    defer d.deinit();
+    @assert(d.is_empty());
+    @assert_eq(d.cap(), 12);
+}
+
+#test "Deque: push_back and pop_front FIFO"
+proc test_deque_03(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    d.push_back(3);
+    @assert_eq(d.pop_front().unwrap(), 1);
+    @assert_eq(d.pop_front().unwrap(), 2);
+    @assert_eq(d.pop_front().unwrap(), 3);
+    @assert(d.pop_front().is_none());
+}
+
+#test "Deque: push_front and pop_back"
+proc test_deque_04(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_front(1);
+    d.push_front(2);
+    d.push_front(3);
+    @assert_eq(d.pop_back().unwrap(), 1);
+    @assert_eq(d.pop_back().unwrap(), 2);
+    @assert_eq(d.pop_back().unwrap(), 3);
+    @assert(d.pop_back().is_none());
+}
+
+#test "Deque: push_front and pop_front stack order"
+proc test_deque_05(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_front(10);
+    d.push_front(20);
+    @assert_eq(d.pop_front().unwrap(), 20);
+    @assert_eq(d.pop_front().unwrap(), 10);
+}
+
+#test "Deque: push_back and pop_back stack order"
+proc test_deque_06(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(10);
+    d.push_back(20);
+    @assert_eq(d.pop_back().unwrap(), 20);
+    @assert_eq(d.pop_back().unwrap(), 10);
+}
+
+#test "Deque: front and back peek"
+proc test_deque_07(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    @assert(d.front().is_none());
+    @assert(d.back().is_none());
+    d.push_back(5);
+    @assert_eq(d.front().unwrap(), 5);
+    @assert_eq(d.back().unwrap(), 5);
+    d.push_front(1);
+    d.push_back(9);
+    @assert_eq(d.front().unwrap(), 1);
+    @assert_eq(d.back().unwrap(), 9);
+}
+
+#test "Deque: get logical indexing after wrap"
+proc test_deque_08(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(4);
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    d.push_back(3);
+    d.pop_front();
+    d.pop_front();
+    d.push_back(4);
+    d.push_back(5);
+    @assert_eq(d.len(), 3);
+    @assert_eq(d.get(0).unwrap(), 3);
+    @assert_eq(d.get(1).unwrap(), 4);
+    @assert_eq(d.get(2).unwrap(), 5);
+    @assert(d.get(3).is_none());
+}
+
+#test "Deque: set updates wrapped slot"
+proc test_deque_09(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(4);
+    defer d.deinit();
+    d.push_front(10);
+    d.push_front(20);
+    d.set(0, 99);
+    d.set(1, 88);
+    @assert_eq(d.get(0).unwrap(), 99);
+    @assert_eq(d.get(1).unwrap(), 88);
+}
+
+#test "Deque: grow preserves wrapped order"
+proc test_deque_10(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(4);
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    d.pop_front();
+    d.push_back(3);
+    d.push_back(4);
+    d.push_back(5);
+    d.push_back(6);
+    @assert_eq(d.len(), 5);
+    @assert_eq(d.get(0).unwrap(), 2);
+    @assert_eq(d.get(1).unwrap(), 3);
+    @assert_eq(d.get(2).unwrap(), 4);
+    @assert_eq(d.get(3).unwrap(), 5);
+    @assert_eq(d.get(4).unwrap(), 6);
+}
+
+#test "Deque: many push_back triggers multiple growths"
+proc test_deque_11(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    mut i: i32 = 0;
+    while i < 150 {
+        d.push_back(i);
+        i = i + 1;
+    }
+    @assert_eq(d.len(), 150);
+    i = 0;
+    while i < 150 {
+        @assert_eq(d.pop_front().unwrap(), i);
+        i = i + 1;
+    }
+    @assert(d.is_empty());
+}
+
+#test "Deque: many push_front triggers multiple growths"
+proc test_deque_12(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    mut i: i32 = 0;
+    while i < 100 {
+        d.push_front(i);
+        i = i + 1;
+    }
+    @assert_eq(d.len(), 100);
+    @assert_eq(d.front().unwrap(), 99);
+    @assert_eq(d.back().unwrap(), 0);
+}
+
+#test "Deque: alternating push_front and push_back"
+proc test_deque_13(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(2);
+    d.push_front(1);
+    d.push_back(3);
+    d.push_front(0);
+    @assert_eq(d.get(0).unwrap(), 0);
+    @assert_eq(d.get(1).unwrap(), 1);
+    @assert_eq(d.get(2).unwrap(), 2);
+    @assert_eq(d.get(3).unwrap(), 3);
+}
+
+#test "Deque: clear keeps capacity"
+proc test_deque_14(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(16);
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    d.clear();
+    @assert(d.is_empty());
+    @assert_eq(d.cap(), 16);
+    @assert(d.front().is_none());
+}
+
+#test "Deque: reuse after clear"
+proc test_deque_15(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.clear();
+    d.push_front(42);
+    @assert_eq(d.len(), 1);
+    @assert_eq(d.front().unwrap(), 42);
+}
+
+#test "Deque: contains int"
+proc test_deque_16(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(5);
+    d.push_front(3);
+    @assert(d.contains(5));
+    @assert(d.contains(3));
+    @assert(!d.contains(9));
+}
+
+#test "Deque: contains str"
+proc test_deque_17(): void {
+    mut d: Deque(str) = Deque(str).init();
+    defer d.deinit();
+    d.push_back("first");
+    d.push_back("second");
+    @assert(d.contains("second"));
+    @assert(!d.contains("third"));
+}
+
+#test "Deque: sliding window simulation"
+proc test_deque_18(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(4);
+    defer d.deinit();
+    mut i: i32 = 0;
+    while i < 50 {
+        d.push_back(i);
+        if d.len() > 4 {
+            d.pop_front();
+        }
+        i = i + 1;
+    }
+    @assert_eq(d.len(), 4);
+    @assert_eq(d.front().unwrap(), 46);
+    @assert_eq(d.back().unwrap(), 49);
+}
+
+#test "Deque: double deinit safe"
+proc test_deque_19(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    d.push_back(1);
+    d.deinit();
+    d.deinit();
+    @assert(d.is_empty());
+}
+
+#test "Deque: with_capacity zero"
+proc test_deque_20(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(0);
+    defer d.deinit();
+    @assert_eq(d.cap(), 0);
+    d.push_back(7);
+    @assert_eq(d.front().unwrap(), 7);
+}
+
+#test "Deque: pop_front and pop_back on empty"
+proc test_deque_21(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    @assert(d.pop_front().is_none());
+    @assert(d.pop_back().is_none());
+}
+
+#test "Deque: single element pop_front leaves empty"
+proc test_deque_22(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_front(77);
+    @assert_eq(d.pop_front().unwrap(), 77);
+    @assert(d.is_empty());
+}
+
+#test "Deque: single element pop_back leaves empty"
+proc test_deque_23(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_front(77);
+    @assert_eq(d.pop_back().unwrap(), 77);
+    @assert(d.is_empty());
+}
+
+#test "Deque: empty get returns none"
+proc test_deque_24(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    @assert(d.get(0).is_none());
+}
+
+#test "Deque: wraparound with push_front only"
+proc test_deque_25(): void {
+    mut d: Deque(i32) = Deque(i32).with_capacity(4);
+    defer d.deinit();
+    d.push_front(1);
+    d.push_front(2);
+    d.push_front(3);
+    d.push_front(4);
+    @assert_eq(d.get(0).unwrap(), 4);
+    @assert_eq(d.get(3).unwrap(), 1);
+}
+
+#test "Deque: interleaved push and pop preserves order"
+proc test_deque_26(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    d.push_back(1);
+    d.push_back(2);
+    @assert_eq(d.pop_front().unwrap(), 1);
+    d.push_back(3);
+    @assert_eq(d.pop_front().unwrap(), 2);
+    d.push_back(4);
+    @assert_eq(d.pop_front().unwrap(), 3);
+    @assert_eq(d.pop_front().unwrap(), 4);
+}
+
+#test "Deque: u64 elements"
+proc test_deque_27(): void {
+    mut d: Deque(u64) = Deque(u64).init();
+    defer d.deinit();
+    d.push_back(1000000000000);
+    @assert_eq(d.front().unwrap(), 1000000000000);
+}
+
+#test "Deque: bool elements"
+proc test_deque_28(): void {
+    mut d: Deque(bool) = Deque(bool).init();
+    defer d.deinit();
+    d.push_back(true);
+    d.push_front(false);
+    @assert(!d.front().unwrap());
+    @assert(d.back().unwrap());
+}
+
+#test "Deque: str elements wrap and grow"
+proc test_deque_29(): void {
+    mut d: Deque(str) = Deque(str).with_capacity(2);
+    defer d.deinit();
+    d.push_back("a");
+    d.push_back("b");
+    d.pop_front();
+    d.push_back("c");
+    d.push_back("d");
+    @assert_eq(d.len(), 3);
+    @assert(d.contains("b") and d.contains("c") and d.contains("d"));
+}
+
+#test "Deque: contains false on empty"
+proc test_deque_30(): void {
+    mut d: Deque(i32) = Deque(i32).init();
+    defer d.deinit();
+    @assert(!d.contains(0));
+}

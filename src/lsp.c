@@ -16262,7 +16262,7 @@ static bool lsp_dispatch_message(
             "\"tokenModifiers\":[\"declaration\",\"readonly\",\"static\"]},"
             "\"full\":{\"delta\":true},\"range\":true}"
             "},\"serverInfo\":{\"name\":\"tinoc-lsp\",\"version\":\"0.3."
-            "0\"}}}"
+            "5-p1\"}}}"
         );
         lsp_send(sb_as_str(&sb));
         return false;

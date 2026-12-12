@@ -121,7 +121,7 @@ pub proc make_person(first: $ T, second: $ U): Person($ T, $ U) {
 
 /// Explicit type parameter (bare `$T`, no `name:`) - no turbofish needed.
 pub proc arena_push(a: &mut mem.Arena, $ T): *mut $ T {
-    let raw: *mut void = mem.arena_alloc_aligned(a, @size_of($ T), @align_of($ T));
+    let raw: *mut void = a.alloc_aligned(@size_of($ T), @align_of($ T));
     return @cast(*mut $ T, raw);
 }
 
@@ -268,8 +268,8 @@ proc main(): i32 {
     mut ring: RingBuf(u8, 1024) = make_ring(u8, 1024);
 
     // Explicit type argument in normal parameter position
-    mut arena: mem.Arena = mem.arena_create(mem.kb(64));
-    defer mem.arena_destroy(&mut arena);
+    mut arena: mem.Arena = mem.Arena.create(mem.kb(64));
+    defer arena.destroy();
     let node: *mut Node = arena_push(&mut arena, Node);
     node.*.id = 1;
     node.*.value = x;

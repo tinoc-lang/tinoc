@@ -1,11 +1,11 @@
 // Comprehensive stdlib edge cases & regression tests (-std=std)
 
-import std.vec;
+import std.collections : Vec, String, HashMap;
 import std.string;
 import std.mem;
+import std.path;
 import std.fs;
 import std.math;
-import std.map;
 
 proc expect_parse_f64_err(s: str, expected: string.ParseErr): bool {
     let _val = string.parse_f64(s) catch -> e {
@@ -15,52 +15,52 @@ proc expect_parse_f64_err(s: str, expected: string.ParseErr): bool {
 }
 
 proc main(): c_int {
-    // 1. std.vec: empty *_as_slice safety + push/pop/extend
-    mut iv = vec.i32vec_init(nullptr);
-    defer vec.i32vec_free(&mut iv);
-    let iv_empty = vec.i32vec_as_slice(&iv);
-    @assert_eq(iv_empty.len, 0);
-    vec.i32vec_push(&mut iv, 10);
-    vec.i32vec_push(&mut iv, 20);
-    vec.i32vec_push(&mut iv, 30);
-    @assert_eq(vec.i32vec_as_slice(&iv).len, 3);
-    @assert_eq(vec.i32vec_pop(&mut iv), 30);
-    @assert_eq(vec.i32vec_as_slice(&iv).len, 2);
+    // 1. Vec: empty as_slice safety + push/pop/append_slice
+    mut iv = Vec(i32).init();
+    defer iv.deinit();
+    let iv_empty = iv.as_slice();
+    @assert_eq(iv_empty.len, @cast(usize, 0));
+    iv.push(10);
+    iv.push(20);
+    iv.push(30);
+    @assert_eq(iv.as_slice().len, @cast(usize, 3));
+    @assert_eq(iv.pop().unwrap(), 30);
+    @assert_eq(iv.as_slice().len, @cast(usize, 2));
 
-    mut uv = vec.u32vec_init(nullptr);
-    defer vec.u32vec_free(&mut uv);
-    @assert_eq(vec.u32vec_as_slice(&uv).len, 0);
-    vec.u32vec_push(&mut uv, 7);
-    vec.u32vec_push(&mut uv, 9);
-    @assert_eq(vec.u32vec_pop(&mut uv), 9);
-    @assert_eq(vec.u32vec_as_slice(&uv)[0], 7);
+    mut uv = Vec(u32).init();
+    defer uv.deinit();
+    @assert_eq(uv.as_slice().len, @cast(usize, 0));
+    uv.push(7);
+    uv.push(9);
+    @assert_eq(uv.pop().unwrap(), @cast(u32, 9));
+    @assert_eq(uv.as_slice()[0], @cast(u32, 7));
 
-    mut zv = vec.usizevec_init(nullptr);
-    defer vec.usizevec_free(&mut zv);
-    @assert_eq(vec.usizevec_as_slice(&zv).len, 0);
-    vec.usizevec_push(&mut zv, 100);
-    vec.usizevec_push(&mut zv, 200);
-    @assert_eq(vec.usizevec_pop(&mut zv), 200);
-    @assert_eq(vec.usizevec_as_slice(&zv)[0], 100);
+    mut zv = Vec(usize).init();
+    defer zv.deinit();
+    @assert_eq(zv.as_slice().len, @cast(usize, 0));
+    zv.push(100);
+    zv.push(200);
+    @assert_eq(zv.pop().unwrap(), @cast(usize, 200));
+    @assert_eq(zv.as_slice()[0], @cast(usize, 100));
 
-    mut sv = vec.strvec_init(nullptr);
-    defer vec.strvec_free(&mut sv);
-    @assert_eq(vec.strvec_as_slice(&sv).len, 0);
-    vec.strvec_push(&mut sv, "alpha");
-    vec.strvec_push(&mut sv, "beta");
-    @assert_eq(vec.strvec_pop(&mut sv), "beta");
-    @assert_eq(vec.strvec_as_slice(&sv)[0], "alpha");
+    mut sv = Vec(str).init();
+    defer sv.deinit();
+    @assert_eq(sv.as_slice().len, @cast(usize, 0));
+    sv.push("alpha");
+    sv.push("beta");
+    @assert_eq(sv.pop().unwrap(), "beta");
+    @assert_eq(sv.as_slice()[0], "alpha");
 
-    mut bv = vec.bytevec_init(nullptr);
-    defer vec.bytevec_free(&mut bv);
-    @assert_eq(vec.bytevec_as_slice(&bv).len, 0);
+    mut bv = Vec(u8).init();
+    defer bv.deinit();
+    @assert_eq(bv.as_slice().len, @cast(usize, 0));
     let extra: [4]u8 = [1, 2, 3, 4];
-    vec.bytevec_extend(&mut bv, extra[..]);
-    vec.bytevec_push(&mut bv, 5);
-    @assert_eq(vec.bytevec_as_slice(&bv).len, 5);
-    @assert_eq(vec.bytevec_pop(&mut bv), 5);
+    bv.append_slice(extra[..]);
+    bv.push(5);
+    @assert_eq(bv.as_slice().len, @cast(usize, 5));
+    @assert_eq(bv.pop().unwrap(), @cast(u8, 5));
 
-    // 2. std.string: parse_f64 edge cases & StrBuilder
+    // 2. std.string: parse_f64 edge cases & String
     let f_ok = string.parse_f64("3.25") catch {
         return 1;
     };
@@ -68,32 +68,32 @@ proc main(): c_int {
     @assert(expect_parse_f64_err(" 1.5", .InvalidDigit));
     @assert(expect_parse_f64_err("1e9999", .Overflow));
 
-    mut sb = string.sb_init(nullptr);
-    defer string.sb_free(&mut sb);
-    string.sb_push_str(&mut sb, "hi:");
-    string.sb_push_repeat(&mut sb, @cast(u8, '-'), 3);
-    string.sb_push_fmt(&mut sb, "%d", @cast(c_int, 42));
-    @assert_eq(string.sb_as_str(&sb), "hi:---42");
+    mut sb = String.init();
+    defer sb.deinit();
+    sb.push_str("hi:");
+    sb.push_repeat("-", 3);
+    sb.push_i64(42);
+    @assert_eq(sb.as_str(), "hi:---42");
 
-    // 3. std.mem: align_up/align_down with 0 + stack-backed arena_init/arena_destroy
-    @assert_eq(mem.align_up(13, 0), 13);
-    @assert_eq(mem.align_down(13, 0), 13);
-    @assert_eq(mem.align_up(13, 8), 16);
-    @assert_eq(mem.align_down(13, 8), 8);
+    // 3. std.mem: align_up/align_down with 0 + stack-backed Arena.from_buf/destroy
+    @assert_eq(mem.align_up(13, 0), @cast(usize, 13));
+    @assert_eq(mem.align_down(13, 0), @cast(usize, 13));
+    @assert_eq(mem.align_up(13, 8), @cast(usize, 16));
+    @assert_eq(mem.align_down(13, 8), @cast(usize, 8));
 
     mut stack_buf: [256]u8 = [];
-    mut stack_arena = mem.arena_init(stack_buf[..]);
-    let s_copy = mem.arena_push_str(&mut stack_arena, "stack-arena-ok");
+    mut stack_arena = mem.Arena.from_buf(stack_buf[..]);
+    let s_copy = string.clone(&mut stack_arena, "stack-arena-ok");
     @assert_eq(s_copy, "stack-arena-ok");
-    // Must NOT free stack_buf (verified under ASan)
-    mem.arena_destroy(&mut stack_arena);
+    // Must NOT free stack_buf
+    stack_arena.destroy();
 
-    // 4. std.fs: path_dir/path_base trailing slash & root, self-copy, write_bytes + read_file
-    @assert_eq(fs.path_dir("/foo/bar/"), "/foo");
-    @assert_eq(fs.path_base("/foo/bar/"), "bar");
-    @assert_eq(fs.path_dir("/"), "/");
+    // 4. std.path & std.fs: dirname/basename trailing slash & root, self-copy, write_bytes + read_file
+    @assert_eq(path.dirname("/foo/bar/"), "/foo");
+    @assert_eq(path.basename("/foo/bar/"), "bar");
+    @assert_eq(path.dirname("/"), "/");
 
-    let tmp_path: c_str = "tinoc_std_edge_case_test.txt";
+    let tmp_path: str = "tinoc_std_edge_case_test.txt";
     let payload: [11]u8 = [
         @cast(u8, 'h'),
         @cast(u8, 'e'),
@@ -111,7 +111,7 @@ proc main(): c_int {
         return 2;
     };
     defer {
-        fs.remove_file(tmp_path) catch {};
+        fs.remove(tmp_path) catch {};
     }
 
     // Self-copy must NOT truncate the source file
@@ -119,28 +119,27 @@ proc main(): c_int {
         return 3;
     };
 
-    mut fs_arena = mem.arena_create(4096);
-    defer mem.arena_destroy(&mut fs_arena);
+    mut fs_arena = mem.Arena.create(4096);
+    defer fs_arena.destroy();
     let read_back = fs.read_file(&mut fs_arena, tmp_path) catch {
         return 4;
     };
     @assert_eq(read_back, "hello tinoc");
 
     // 5. std.math: next_pow2 & lcm overflow guard
-    @assert_eq(math.next_pow2(0), 1);
-    @assert_eq(math.next_pow2(1), 1);
-    @assert_eq(math.next_pow2(100), 128);
-    @assert_eq(math.next_pow2(0x8000000000000000), 0x8000000000000000);
-    @assert_eq(math.next_pow2(0x8000000000000001), 0);
+    @assert_eq(math.next_pow2(0), @cast(u64, 1));
+    @assert_eq(math.next_pow2(1), @cast(u64, 1));
+    @assert_eq(math.next_pow2(100), @cast(u64, 128));
+    @assert_eq(math.next_pow2(0x8000000000000000), @cast(u64, 0x8000000000000000));
+    @assert_eq(math.next_pow2(0x8000000000000001), @cast(u64, 0));
 
-    @assert_eq(math.lcm(12, 18), 36);
-    @assert_eq(math.lcm(0, 5), 0);
-    // Large coprime values whose product exceeds U64_MAX must return 0 instead of wrapping
-    @assert_eq(math.lcm(18446744073709551615, 2), 0);
+    @assert_eq(math.lcm(12, 18), @cast(u64, 36));
+    @assert_eq(math.lcm(0, 5), @cast(u64, 0));
+    @assert_eq(math.lcm(18446744073709551615, 2), @cast(u64, 0));
 
-    // 6. std.map: StrMap & U64Map put/get/remove/grow
-    mut sm = map.strmap_init(nullptr);
-    defer map.strmap_free(&mut sm);
+    // 6. HashMap(str, u64) & HashMap(u64, u64) put/get/remove/grow
+    mut sm = HashMap(str, u64).init();
+    defer sm.deinit();
     mut keys: [20]str = [
         "k00", "k01", "k02", "k03", "k04",
         "k05", "k06", "k07", "k08", "k09",
@@ -148,36 +147,27 @@ proc main(): c_int {
         "k15", "k16", "k17", "k18", "k19",
     ];
     for 0..20 -> i {
-        let inserted = map.strmap_put(&mut sm, keys[i], @cast(u64, i * 10));
-        @assert(inserted);
+        @assert(sm.put(keys[i], @cast(u64, i * 10)).is_none());
     }
-    // Update existing key
-    let re_inserted = map.strmap_put(&mut sm, "k05", 999);
-    @assert(!re_inserted);
-    mut out_u64: u64 = 0;
-    @assert(map.strmap_get(&sm, "k05", &raw mut out_u64));
-    @assert_eq(out_u64, 999);
-    @assert(map.strmap_remove(&mut sm, "k05"));
-    @assert(!map.strmap_has(&sm, "k05"));
-    @assert(!map.strmap_remove(&mut sm, "k05"));
-    @assert(map.strmap_get(&sm, "k19", &raw mut out_u64));
-    @assert_eq(out_u64, 190);
+    @assert_eq(sm.put("k05", 999).unwrap(), @cast(u64, 50));
+    @assert_eq(sm.get("k05").unwrap(), @cast(u64, 999));
+    @assert_eq(sm.remove("k05").unwrap(), @cast(u64, 999));
+    @assert(!sm.contains("k05"));
+    @assert(sm.remove("k05").is_none());
+    @assert_eq(sm.get("k19").unwrap(), @cast(u64, 190));
 
-    mut um = map.u64map_init(nullptr);
-    defer map.u64map_free(&mut um);
+    mut um = HashMap(u64, u64).init();
+    defer um.deinit();
     for 1..25 -> i {
         let k: u64 = @cast(u64, i) * 1000003;
-        let ok = map.u64map_put(&mut um, k, @cast(u64, i * 7));
-        @assert(ok);
+        @assert(um.put(k, @cast(u64, i * 7)).is_none());
     }
     let k12: u64 = 12000036;
     let k24: u64 = 24000072;
-    @assert(map.u64map_get(&um, k12, &raw mut out_u64));
-    @assert_eq(out_u64, 84);
-    @assert(map.u64map_remove(&mut um, k12));
-    @assert(!map.u64map_has(&um, k12));
-    @assert(map.u64map_get(&um, k24, &raw mut out_u64));
-    @assert_eq(out_u64, 168);
+    @assert_eq(um.get(k12).unwrap(), @cast(u64, 84));
+    @assert_eq(um.remove(k12).unwrap(), @cast(u64, 84));
+    @assert(!um.contains(k12));
+    @assert_eq(um.get(k24).unwrap(), @cast(u64, 168));
 
     return 0;
 }

@@ -1,799 +1,656 @@
-//! File reading and writing, directory walking, and POSIX path helpers.
+//! Filesystem operations (`std.fs`).
 //!
-//! File reads (`read_bytes`, `read_file`, `read_file_limit`) stream data into
-//! the `mem.Arena` you pass in, so they work on normal files as well as
-//! `/proc/*` files and pipes. On failure, `errdefer` automatically rolls back
-//! the arena and returns a typed `FsErr`.
-//!
-//! Path helpers (`path_dir`, `path_base`, `path_stem`, `path_ext`) slice your
-//! input string directly with zero allocation. Only `path_join` allocates in an
-//! arena.
+//! This module gives you both a `File` handle for streaming reads and writes
+//! and one-shot helpers like `read_to_string`, `read_file` (into an `Arena`),
+//! `read_bytes`, `write_file`, `append_file`, `copy_file`, `exists`,
+//! `is_file`, `is_dir`, `file_size`, `mkdir`, `rmdir`, `remove`, and `rename`.
 //!
 //! Example:
-//!     import std.mem;
 //!     import std.fs;
 //!
-//!     mut arena: mem.Arena = mem.arena_create(mem.kb(64));
-//!     defer mem.arena_destroy(&mut arena);
-//!
-//!     let text: str = fs.read_file(&mut arena, "README.md") catch "";
+//!     try fs.write_file("/tmp/hello.txt", "hi");
+//!     mut text = try fs.read_to_string("/tmp/hello.txt");
+//!     defer text.deinit();
 
-import .mem;
-import .string;
+import std.mem : Arena;
+import std.string as str_util;
+import std.collections.string : String;
+import std.collections.vec : Vec;
 
-#link "c"
 extern <stdio.h> {
-    struct FILE;
-    const SEEK_SET: c_int;
-    const SEEK_END: c_int;
-
-    proc fopen(path: c_str, mode: c_str): *mut FILE;
-    proc fclose(stream: *mut FILE): c_int;
-    proc fflush(stream: *mut FILE): c_int;
-    proc ferror(stream: *mut FILE): c_int;
-    proc fileno(stream: *mut FILE): c_int;
-    proc fseek(stream: *mut FILE, offset: c_long, whence: c_int): c_int;
-    proc ftell(stream: *mut FILE): c_long;
-    proc fread(ptr: *mut void, size: usize, nmemb: usize, stream: *mut FILE): usize;
-    proc fwrite(ptr: *void, size: usize, nmemb: usize, stream: *mut FILE): usize;
-    proc remove(path: c_str): c_int;
-    proc rename(oldpath: c_str, newpath: c_str): c_int;
+    #cname "fopen"
+    proc c_fopen(path: [*]u8, mode: [*]u8): *mut void;
+    #cname "fclose"
+    proc c_fclose(fp: *mut void): i32;
+    #cname "fread"
+    proc c_fread(ptr: *mut void, size: usize, nmemb: usize, fp: *mut void): usize;
+    #cname "fwrite"
+    proc c_fwrite(ptr: *void, size: usize, nmemb: usize, fp: *mut void): usize;
+    #cname "fseek"
+    proc c_fseek(fp: *mut void, offset: i64, whence: i32): i32;
+    #cname "ftell"
+    proc c_ftell(fp: *mut void): i64;
+    #cname "fflush"
+    proc c_fflush(fp: *mut void): i32;
+    #cname "remove"
+    proc c_remove(path: [*]u8): i32;
+    #cname "rename"
+    proc c_rename(old_p: [*]u8, new_p: [*]u8): i32;
 }
 
-#link "c"
 extern <unistd.h> {
-    proc access(path: c_str, mode: c_int): c_int;
-    proc rmdir(path: c_str): c_int;
+    #cname "access"
+    proc c_access(path: [*]u8, mode: i32): i32;
+    #cname "rmdir"
+    proc c_rmdir(path: [*]u8): i32;
 }
 
-#link "c"
-extern <errno.h> {
-    mut errno: c_int;
-    const ENOENT: c_int;
-}
+#cname "mkdir"
+extern proc c_mkdir(path: c_str, mode: u32): i32;
+#cname "opendir"
+extern proc c_opendir(path: c_str): *mut void;
+#cname "closedir"
+extern proc c_closedir(dirp: *mut void): i32;
 
-#link "c"
-extern <sys/stat.h> {
-    #c_struct
-    struct stat {
-        st_dev: c_ulong;
-        st_ino: c_ulong;
-        st_mode: c_uint;
-        st_size: c_long;
-    }
+const SEEK_SET: i32 = 0;
+const SEEK_END: i32 = 2;
+const F_OK: i32     = 0;
 
-    proc mkdir(path: c_str, mode: c_uint): c_int;
-
-    #cname "stat"
-    proc c_stat(path: c_str, buf: *mut stat): c_int;
-
-    #cname "fstat"
-    proc c_fstat(fd: c_int, buf: *mut stat): c_int;
-
-    #cname "lstat"
-    proc c_lstat(path: c_str, buf: *mut stat): c_int;
-}
-
-#link "c"
-extern <dirent.h> {
-    struct DIR;
-
-    #c_struct
-    struct dirent {
-        d_name: c_str;
-    }
-
-    proc opendir(name: c_str): *mut DIR;
-    proc readdir(dirp: *mut DIR): *mut dirent;
-    proc closedir(dirp: *mut DIR): c_int;
-}
-
-/// Errors returned by filesystem operations.
+/// Error values returned by filesystem procedures.
 pub enum FsErr : error {
-    /// Path was null, empty, or longer than allowed.
-    InvalidPath,
-    /// Target file or directory does not exist.
-    NotFound,
-    /// Expected a file, but the path points to a directory.
-    IsDirectory,
-    /// OS failed to open the file or directory.
     OpenFailed,
-    /// `fseek` or `ftell` failed on the file stream.
-    SeekFailed,
-    /// Reading bytes from the file failed.
     ReadFailed,
-    /// Writing, flushing, or closing the output file failed.
     WriteFailed,
-    /// File exceeded the allowed `max_bytes` limit.
-    TooLarge,
-    /// Arena or heap ran out of memory during the operation.
-    OutOfMemory,
-    /// Deleting a file or directory failed.
+    SeekFailed,
     RemoveFailed,
-    /// Creating a directory failed.
-    MkdirFailed,
-    /// Renaming or moving a path failed.
     RenameFailed,
+    MkdirFailed,
+    RmdirFailed,
+    StatFailed,
+    Closed,
 }
 
-//// Existence and metadata.
-
-/// Returns `true` if `path` exists (file, directory, or symlink).
-pub proc exists(path: c_str): bool {
-    if path == nullptr {
-        return false;
-    }
-    return access(path, 0) == 0;
+/// An open file handle backed by C `FILE*`. Always call `close()` when done.
+pub struct File {
+    handle: *mut void;
 }
 
-/// Returns `true` if `path` exists and can be opened as a directory.
-pub proc dir_exists(path: c_str): bool {
-    if path == nullptr {
-        return false;
+proc open_with_mode(path: str, mode: str): FsErr!File {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    mut m: String = String.from_str(mode);
+    defer m.deinit();
+    let fp: *mut void = c_fopen(p.as_cstr(), m.as_cstr());
+    if fp == nullptr {
+        return FsErr.OpenFailed;
     }
-    let d: *mut DIR = opendir(path);
-    if d == nullptr {
-        return false;
-    }
-    closedir(d);
-    return true;
+    return .{ .handle = fp };
 }
 
-/// Returns `true` if `path` exists and is not a directory.
-pub proc file_exists(path: c_str): bool {
-    return exists(path) and !dir_exists(path);
+/// Opens an existing file for reading.
+pub proc File.open_read(path: str): FsErr!File {
+    return open_with_mode(path, "rb");
 }
 
-/// Returns the size of a regular file in bytes.
-///
-/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
-/// `FsErr.OpenFailed`, or `FsErr.SeekFailed` on error.
-pub proc file_size(path: c_str): FsErr!usize {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    if dir_exists(path) {
-        return .IsDirectory;
-    }
-
-    let f: *mut FILE = fopen(path, "rb");
-    if f == nullptr {
-        if !exists(path) {
-            return .NotFound;
-        }
-        return .OpenFailed;
-    }
-    defer fclose(f);
-
-    if fseek(f, 0, SEEK_END) != 0 {
-        return .SeekFailed;
-    }
-
-    let sz: c_long = ftell(f);
-    if sz < 0 {
-        return .SeekFailed;
-    }
-
-    return @cast(usize, sz);
+/// Creates or truncates a file for writing.
+pub proc File.create(path: str): FsErr!File {
+    return open_with_mode(path, "wb");
 }
 
-// Streams all bytes from an open `FILE` into `a`, using `fstat` only as an
-// initial capacity hint so `/proc/*` files and pipes read cleanly.
-proc read_stream_into_arena(
-    a: &mut mem.Arena,
-    f: *mut FILE,
-    max_bytes: usize,
-    has_limit: bool,
-    add_nul: bool
-): FsErr![]mut u8 {
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-    errdefer mem.arena_temp_end(tmp);
-
-    let max_usize: usize = @cast(usize, -@cast(isize, 1));
-    mut extra: usize = 0;
-    if add_nul {
-        extra = 1;
-    }
-
-    mut hint: usize = 0;
-    let fd: c_int = fileno(f);
-    mut st: stat = .{};
-    if fd >= 0 and c_fstat(fd, &raw mut st) == 0 and st.st_size > 0 {
-        let sz: usize = @cast(usize, st.st_size);
-        if has_limit and (st.st_mode & 0xF000) == 0x8000 and sz > max_bytes {
-            return .TooLarge;
-        }
-        hint = sz;
-    }
-
-    mut raw_buf: *mut void = nullptr;
-    mut len: usize = 0;
-    mut cap: usize = 0;
-
-    if hint > 0 {
-        if hint > max_usize - extra {
-            return .OutOfMemory;
-        }
-        let init_cap: usize = hint + extra;
-        raw_buf = mem.arena_try_alloc_uninit(a, init_cap, 1) catch {
-            return .OutOfMemory;
-        };
-        cap = init_cap;
-
-        while len < hint {
-            let dst: *mut void = @cast(*mut void, @cast(usize, raw_buf) + len);
-            let n: usize = fread(dst, 1, hint - len, f);
-            if n == 0 {
-                if ferror(f) != 0 {
-                    return .ReadFailed;
-                }
-                break;
-            }
-            len += n;
-        }
-    }
-
-    mut chunk: [4096]u8 = [];
-    loop {
-        let n: usize = fread(@cast(*mut void, chunk.ptr), 1, chunk.len, f);
-        if n == 0 {
-            if ferror(f) != 0 {
-                return .ReadFailed;
-            }
-            break;
-        }
-        if has_limit and (n > max_bytes or len > max_bytes - n) {
-            return .TooLarge;
-        }
-        if n > max_usize - len or len + n > max_usize - extra {
-            return .OutOfMemory;
-        }
-        let needed: usize = len + n + extra;
-        if needed > cap {
-            mut new_cap: usize = needed;
-            if cap > 0 and cap <= max_usize / 2 {
-                let doubled: usize = cap * 2;
-                if doubled > new_cap and doubled <= cap + mem.arena_remaining(a) {
-                    new_cap = doubled;
-                }
-            }
-            raw_buf = mem.arena_try_realloc_aligned(a, raw_buf, cap, new_cap, 1) catch {
-                return .OutOfMemory;
-            };
-            cap = new_cap;
-        }
-        let dst: *mut void = @cast(*mut void, @cast(usize, raw_buf) + len);
-        mem.copy(dst, @cast(*void, chunk.ptr), n);
-        len += n;
-    }
-
-    if add_nul {
-        if raw_buf == nullptr {
-            raw_buf = mem.arena_try_alloc_uninit(a, 1, 1) catch {
-                return .OutOfMemory;
-            };
-        }
-        let bytes: [*]mut u8 = @cast([*]mut u8, raw_buf);
-        bytes[len] = 0;
-        return bytes[0..len];
-    }
-
-    if len == 0 {
-        let empty_slice: []mut u8 = mem.arena_try_alloc_bytes_uninit(a, 0) catch {
-            return .OutOfMemory;
-        };
-        return empty_slice;
-    }
-
-    let bytes: [*]mut u8 = @cast([*]mut u8, raw_buf);
-    return bytes[0..len];
+/// Opens a file for appending (creating it if it does not exist).
+pub proc File.open_append(path: str): FsErr!File {
+    return open_with_mode(path, "ab");
 }
 
-//// Reading and writing files.
-
-/// Reads an entire file (including `/proc/*` files and pipes) into `a` as a
-/// mutable byte slice.
-///
-/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
-/// `FsErr.OpenFailed`, `FsErr.ReadFailed`, or `FsErr.OutOfMemory` on error,
-/// rolling back `a`. The returned slice is owned by `a`.
-pub proc read_bytes(a: &mut mem.Arena, path: c_str): FsErr![]mut u8 {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    if dir_exists(path) {
-        return .IsDirectory;
-    }
-
-    let f: *mut FILE = fopen(path, "rb");
-    if f == nullptr {
-        if !exists(path) {
-            return .NotFound;
-        }
-        return .OpenFailed;
-    }
-    defer fclose(f);
-
-    return read_stream_into_arena(a, f, 0, false, false);
+/// Returns true while the file handle is open.
+pub proc (f: &File) is_open(): bool {
+    return f.&.handle != nullptr;
 }
 
-/// Reads a file into `a` as a NUL-terminated `str`, stopping if it exceeds `max_bytes`.
-///
-/// Works on regular files, `/proc/*` files, and pipes. Returns `FsErr.TooLarge`,
-/// `FsErr.OutOfMemory`, `FsErr.NotFound`, `FsErr.IsDirectory`, `FsErr.OpenFailed`,
-/// `FsErr.ReadFailed`, or `FsErr.InvalidPath` on error, rolling back `a`.
-/// The returned `str` is owned by `a`.
-pub proc read_file_limit(a: &mut mem.Arena, path: c_str, max_bytes: usize): FsErr!str {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    if dir_exists(path) {
-        return .IsDirectory;
-    }
-
-    let f: *mut FILE = fopen(path, "rb");
-    if f == nullptr {
-        if !exists(path) {
-            return .NotFound;
-        }
-        return .OpenFailed;
-    }
-    defer fclose(f);
-
-    let bytes: []mut u8 = try read_stream_into_arena(a, f, max_bytes, true, true);
-    return @cast(str, bytes);
-}
-
-/// Reads an entire file into `a` as a NUL-terminated `str` (up to 4 GiB on 64-bit,
-/// 1 GiB on 32-bit).
-///
-/// Returns the same `FsErr` errors as `read_file_limit`. The returned `str` is
-/// owned by `a`.
-pub proc read_file(a: &mut mem.Arena, path: c_str): FsErr!str {
-    if @size_of(usize) <= 4 {
-        return read_file_limit(a, path, mem.gb(1));
-    }
-    return read_file_limit(a, path, mem.gb(4));
-}
-
-/// Writes `data` to `path`, creating or replacing the file.
-///
-/// Flushes and checks `fclose` so delayed write errors are reported.
-/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
-pub proc write_bytes(path: c_str, data: []u8): FsErr!void {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-
-    mut f: *mut FILE = fopen(path, "wb");
-    if f == nullptr {
-        return .OpenFailed;
-    }
-    defer {
-        if f != nullptr {
-            fclose(f);
-        }
-    }
-
-    if data.len > 0 {
-        let wrote: usize = fwrite(@cast(*void, data.ptr), 1, data.len, f);
-        if wrote != data.len {
-            return .WriteFailed;
-        }
-    }
-    if fflush(f) != 0 {
-        return .WriteFailed;
-    }
-    let close_res: c_int = fclose(f);
-    f = nullptr;
-    if close_res != 0 {
-        return .WriteFailed;
+/// Closes the file handle. Calling `close()` more than once is safe.
+pub proc (f: &mut File) close(): void {
+    if f.&.handle != nullptr {
+        c_fclose(f.&.handle);
+        f.&.handle = nullptr;
     }
 }
 
-/// Writes string `data` to `path`, creating or replacing the file.
-///
-/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
-pub proc write_file(path: c_str, data: str): FsErr!void {
-    return write_bytes(path, @cast([]u8, data));
+/// Flushes buffered writes to the operating system.
+pub proc (f: &mut File) flush(): FsErr!void {
+    if f.&.handle == nullptr {
+        return FsErr.Closed;
+    }
+    if c_fflush(f.&.handle) != 0 {
+        return FsErr.WriteFailed;
+    }
+    return;
 }
 
-/// Appends string `data` to the end of `path`, creating the file if needed.
-///
-/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
-pub proc append_file(path: c_str, data: str): FsErr!void {
-    if path == nullptr {
-        return .InvalidPath;
+/// Reads up to `buf.len` bytes into `buf` and returns how many were read.
+pub proc (f: &mut File) read(buf: []mut u8): FsErr!usize {
+    if f.&.handle == nullptr {
+        return FsErr.Closed;
     }
-
-    mut f: *mut FILE = fopen(path, "ab");
-    if f == nullptr {
-        return .OpenFailed;
+    if buf.len == 0 {
+        return 0;
     }
-    defer {
-        if f != nullptr {
-            fclose(f);
-        }
-    }
-
-    if data.len > 0 {
-        let wrote: usize = fwrite(@cast(*void, data.ptr), 1, data.len, f);
-        if wrote != data.len {
-            return .WriteFailed;
-        }
-    }
-    if fflush(f) != 0 {
-        return .WriteFailed;
-    }
-    let close_res: c_int = fclose(f);
-    f = nullptr;
-    if close_res != 0 {
-        return .WriteFailed;
-    }
+    let n: usize = c_fread(@cast(*mut void, &mut buf[0]), 1, buf.len, f.&.handle);
+    return n;
 }
 
-/// Copies `src` to `dst` in 4 KiB chunks with zero heap or arena allocation.
-///
-/// Does nothing if `src` and `dst` point to the same file (same device and inode).
-/// If reading or writing fails mid-copy, the partial `dst` file is removed.
-/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
-/// `FsErr.OpenFailed`, `FsErr.ReadFailed`, or `FsErr.WriteFailed`.
-pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
-    if src == nullptr or dst == nullptr {
-        return .InvalidPath;
+/// Writes all bytes of `data` to the file.
+pub proc (f: &mut File) write(data: []u8): FsErr!void {
+    if f.&.handle == nullptr {
+        return FsErr.Closed;
     }
-    if dir_exists(src) {
-        return .IsDirectory;
+    if data.len == 0 {
+        return;
     }
-
-    mut src_st: stat = .{};
-    mut dst_st: stat = .{};
-    if c_stat(src, &raw mut src_st) == 0 and c_stat(dst, &raw mut dst_st) == 0 {
-        if src_st.st_dev == dst_st.st_dev and src_st.st_ino == dst_st.st_ino {
-            return;
-        }
+    let n: usize = c_fwrite(@cast(*void, &data[0]), 1, data.len, f.&.handle);
+    if n != data.len {
+        return FsErr.WriteFailed;
     }
-
-    let in_f: *mut FILE = fopen(src, "rb");
-    if in_f == nullptr {
-        if !exists(src) {
-            return .NotFound;
-        }
-        return .OpenFailed;
-    }
-    defer fclose(in_f);
-
-    mut out_f: *mut FILE = fopen(dst, "wb");
-    if out_f == nullptr {
-        return .OpenFailed;
-    }
-    errdefer {
-        if out_f != nullptr {
-            fclose(out_f);
-            out_f = nullptr;
-        }
-        remove(dst);
-    }
-    defer {
-        if out_f != nullptr {
-            fclose(out_f);
-            out_f = nullptr;
-        }
-    }
-
-    mut buf: [4096]u8 = [];
-    loop {
-        let n: usize = fread(@cast(*mut void, buf.ptr), 1, buf.len, in_f);
-        if n == 0 {
-            if ferror(in_f) != 0 {
-                return .ReadFailed;
-            }
-            break;
-        }
-        let wrote: usize = fwrite(@cast(*void, buf.ptr), 1, n, out_f);
-        if wrote != n {
-            return .WriteFailed;
-        }
-    }
-    if fflush(out_f) != 0 {
-        return .WriteFailed;
-    }
-    let close_res: c_int = fclose(out_f);
-    out_f = nullptr;
-    if close_res != 0 {
-        return .WriteFailed;
-    }
+    return;
 }
 
-//// Directories, renaming, and deletion.
-
-/// Creates a directory and any missing parent directories (like `mkdir -p`).
-///
-/// Uses a stack buffer for paths under 1024 bytes and falls back to a temporary
-/// heap buffer for paths up to 4095 bytes. Returns `FsErr.InvalidPath`,
-/// `FsErr.OutOfMemory`, or `FsErr.MkdirFailed`.
-pub proc mkdir_p(path: c_str): FsErr!void {
-    let len: usize = string.cstr_len(path);
-    if len == 0 or len >= 4096 {
-        return .InvalidPath;
-    }
-
-    mut stack_buf: [1024]u8 = [];
-    mut heap_buf: *mut void = nullptr;
-    defer mem.free_raw(heap_buf);
-
-    mut buf: [*]mut u8 = stack_buf.ptr;
-    if len >= 1024 {
-        heap_buf = mem.alloc_raw(len + 1);
-        if heap_buf == nullptr {
-            return .OutOfMemory;
-        }
-        buf = @cast([*]mut u8, heap_buf);
-    }
-
-    mem.copy(@cast(*mut void, buf), @cast(*void, path), len);
-    buf[len] = 0;
-
-    mut i: usize = 1;
-    while i < len {
-        if buf[i] == 47 {
-            // '/'
-            buf[i] = 0;
-            mkdir(@cast(c_str, buf), 493); // 0755
-            buf[i] = 47;
-        }
-        i += 1;
-    }
-
-    mkdir(@cast(c_str, buf), 493);
-    if !dir_exists(path) {
-        return .MkdirFailed;
-    }
-}
-
-/// Deletes a single file or symlink at `path`.
-///
-/// Returns `FsErr.InvalidPath` or `FsErr.RemoveFailed`.
-pub proc remove_file(path: c_str): FsErr!void {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    if remove(path) != 0 {
-        return .RemoveFailed;
-    }
-}
-
-/// Deletes an empty directory at `path`.
-///
-/// Returns `FsErr.InvalidPath` or `FsErr.RemoveFailed`.
-pub proc remove_dir(path: c_str): FsErr!void {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    if rmdir(path) != 0 {
-        return .RemoveFailed;
-    }
-}
-
-/// Renames or moves `old_path` to `new_path`.
-///
-/// Returns `FsErr.InvalidPath` or `FsErr.RenameFailed`.
-pub proc rename_path(old_path: c_str, new_path: c_str): FsErr!void {
-    if old_path == nullptr or new_path == nullptr {
-        return .InvalidPath;
-    }
-    if rename(old_path, new_path) != 0 {
-        return .RenameFailed;
-    }
-}
-
-/// Returns `true` if `path` is a symbolic link (checked via `lstat`).
-pub proc is_symlink(path: c_str): bool {
-    if path == nullptr {
-        return false;
-    }
-    mut st: stat = .{};
-    if c_lstat(path, &raw mut st) != 0 {
-        return false;
-    }
-    return (st.st_mode & 0xF000) == 0xA000;
-}
-
-/// Directory entry iterator that skips `"."` and `".."`.
-///
-/// Always close an open `DirIter` with `defer fs.dir_close(&mut it);`.
-pub struct DirIter {
-    /// Underlying POSIX `DIR*` handle, or `nullptr` once closed.
-    pub dir: *mut DIR;
-}
-
-/// Opens `path` for directory iteration.
-///
-/// Returns `FsErr.InvalidPath`, `FsErr.NotFound`, or `FsErr.OpenFailed`.
-/// The caller owns the returned `DirIter` and must close it with `dir_close`.
-pub proc dir_open(path: c_str): FsErr!DirIter {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    let d: *mut DIR = opendir(path);
-    if d == nullptr {
-        if !exists(path) {
-            return .NotFound;
-        }
-        return .OpenFailed;
-    }
-    return .{ .dir = d };
-}
-
-/// Closes an open `DirIter` and clears its handle. Safe to call more than once.
-pub proc dir_close(it: &mut DirIter): void {
-    if it.&.dir != nullptr {
-        closedir(it.&.dir);
-        it.&.dir = nullptr;
-    }
-}
-
-/// Reads the next entry name into `out` and returns `true`, or `false` when done.
-///
-/// Skips `"."` and `".."`. The `str` written to `out` borrows libc's internal
-/// `dirent` buffer until the next `dir_next` or `dir_close` call, so clone it
-/// if you need to keep it.
-pub proc dir_next(it: &mut DirIter, out: &mut str): bool {
-    if it.&.dir == nullptr {
-        return false;
-    }
-    loop {
-        let ent: *mut dirent = readdir(it.&.dir);
-        if ent == nullptr {
-            return false;
-        }
-        let name: str = string.from_cstr(ent.*.d_name);
-        if name == "." or name == ".." {
-            continue;
-        }
-        out.& = name;
-        return true;
-    }
-}
-
-/// Recursively deletes a file, symlink, or directory tree without following symlinks.
-///
-/// Succeeds silently if `path` does not exist. Uses `a` for temporary child
-/// path strings and rewinds it after each entry.
-/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.RemoveFailed`.
-pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
-    if path == nullptr {
-        return .InvalidPath;
-    }
-    mut st: stat = .{};
-    errno = 0;
-    if c_lstat(path, &raw mut st) != 0 {
-        if errno == ENOENT {
-            return;
-        }
-        return .RemoveFailed;
-    }
-    if (st.st_mode & 0xF000) != 0x4000 {
-        if remove(path) != 0 {
-            return .RemoveFailed;
+/// Writes `s` to the file.
+pub proc (f: &mut File) write_str(s: str): FsErr!void {
+    if s.len == 0 {
+        if f.&.handle == nullptr {
+            return FsErr.Closed;
         }
         return;
     }
-
-    mut it: DirIter = try dir_open(path);
-    defer dir_close(&mut it);
-
-    let base_str: str = string.from_cstr(path);
-    mut entry_name: str = "";
-    while dir_next(&mut it, &mut entry_name) {
-        let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-        defer mem.arena_temp_end(tmp);
-
-        let child_str: str = path_join(a, base_str, entry_name);
-        let child_cstr: c_str = string.to_cstr(a, child_str);
-        try remove_tree(a, child_cstr);
-    }
-
-    if rmdir(path) != 0 {
-        return .RemoveFailed;
-    }
+    return f.write(s.ptr[0..s.len]);
 }
 
-//// Path helpers.
-
-proc strip_trailing_slashes(path: str): str {
-    mut end: usize = path.len;
-    while end > 1 and path[end - 1] == 47 {
-        end -= 1;
+/// Returns the total size in bytes of this open file without losing the cursor.
+pub proc (f: &mut File) size(): FsErr!usize {
+    if f.&.handle == nullptr {
+        return FsErr.Closed;
     }
-    return path[0..end];
+    let saved: i64 = c_ftell(f.&.handle);
+    if saved < 0 {
+        return FsErr.SeekFailed;
+    }
+    if c_fseek(f.&.handle, 0, SEEK_END) != 0 {
+        return FsErr.SeekFailed;
+    }
+    let end: i64 = c_ftell(f.&.handle);
+    c_fseek(f.&.handle, saved, SEEK_SET);
+    if end < 0 {
+        return FsErr.SeekFailed;
+    }
+    return @cast(usize, end);
 }
 
-/// Returns `true` if `path` starts with `'/'`.
-pub proc path_is_abs(path: str): bool {
-    return path.len > 0 and path[0] == 47; // '/'
+/// Reads an entire file into an owned `String`.
+pub proc read_to_string(path: str): FsErr!String {
+    mut f: File = try File.open_read(path);
+    defer f.close();
+    mut out: String = String.init();
+    errdefer out.deinit();
+    mut chunk: [4096]u8 = [0; 4096];
+    let slice: []mut u8 = chunk[0..4096];
+    while true {
+        let n: usize = try f.read(slice);
+        if n == 0 {
+            break;
+        }
+        out.push_str(@cast(str, chunk[0..n]));
+    }
+    return out;
 }
 
-/// Returns the parent directory part of `path` (or `"."` if there is no `'/'`,
-/// or `"/"` for root paths). Borrows `path` with zero allocation.
-pub proc path_dir(path: str): str {
-    let trimmed: str = strip_trailing_slashes(path);
-    let slash: isize = string.find_last_byte(trimmed, 47); // '/'
-    if slash < 0 {
-        return ".";
-    }
-    if slash == 0 {
-        return "/";
-    }
-    return strip_trailing_slashes(trimmed[0..@cast(usize, slash)]);
+/// Reads an entire file into a `str` allocated in `arena`.
+pub proc read_file(a: &mut Arena, path: str): FsErr!str {
+    mut s: String = try read_to_string(path);
+    defer s.deinit();
+    return str_util.clone(a, s.as_str());
 }
 
-/// Returns the final file or directory name of `path` (ignoring trailing `'/'`).
-///
-/// Borrows `path` with zero allocation.
-pub proc path_base(path: str): str {
-    let trimmed: str = strip_trailing_slashes(path);
-    if trimmed == "/" {
-        return "/";
+/// Reads an entire file into a heap-allocated `Vec(u8)`.
+pub proc read_bytes(path: str): FsErr!Vec(u8) {
+    mut f: File = try File.open_read(path);
+    defer f.close();
+    mut out: Vec(u8) = Vec(u8).init();
+    errdefer out.deinit();
+    mut chunk: [4096]u8 = [0; 4096];
+    let slice: []mut u8 = chunk[0..4096];
+    while true {
+        let n: usize = try f.read(slice);
+        if n == 0 {
+            break;
+        }
+        out.append_slice(chunk[0..n]);
     }
-    let slash: isize = string.find_last_byte(trimmed, 47); // '/'
-    if slash < 0 {
-        return trimmed;
-    }
-    let start: usize = @cast(usize, slash) + 1;
-    return trimmed[start..trimmed.len];
+    return out;
 }
 
-/// Returns the file extension including the leading dot (like `".tnc"`), or `""`.
-///
-/// Returns `""` for dotfiles like `".gitignore"` and for `"."` and `".."`.
-/// Borrows `path` with zero allocation.
-pub proc path_ext(path: str): str {
-    let base: str = path_base(path);
-    if base == "." or base == ".." {
-        return "";
-    }
-    let dot: isize = string.find_last_byte(base, 46); // '.'
-    if dot <= 0 {
-        return "";
-    }
-    return base[@cast(usize, dot)..base.len];
+/// Writes `content` to `path`, creating or truncating the file.
+pub proc write_file(path: str, content: str): FsErr!void {
+    mut f: File = try File.create(path);
+    defer f.close();
+    try f.write_str(content);
+    return;
 }
 
-/// Returns the file name without its final extension.
-///
-/// Keeps dotfiles like `".gitignore"` and `"."` / `".."` intact.
-/// Borrows `path` with zero allocation.
-pub proc path_stem(path: str): str {
-    let base: str = path_base(path);
-    if base == "." or base == ".." {
-        return base;
-    }
-    let dot: isize = string.find_last_byte(base, 46); // '.'
-    if dot <= 0 {
-        return base;
-    }
-    return base[0..@cast(usize, dot)];
+/// Writes raw `data` bytes to `path`, creating or truncating the file.
+pub proc write_bytes(path: str, data: []u8): FsErr!void {
+    mut f: File = try File.create(path);
+    defer f.close();
+    try f.write(data);
+    return;
 }
 
-/// Joins `dir` and `child` with a single `'/'` inside arena `a`.
-///
-/// If `child` is absolute or `dir` is empty, returns a copy of `child`.
-/// The returned `str` is owned by `a`.
-pub proc path_join(a: &mut mem.Arena, dir: str, child: str): str {
-    if dir.len == 0 or path_is_abs(child) {
-        return string.clone(a, child);
-    }
-    if child.len == 0 {
-        return string.clone(a, dir);
-    }
+/// Appends `content` to `path`, creating the file if needed.
+pub proc append_file(path: str, content: str): FsErr!void {
+    mut f: File = try File.open_append(path);
+    defer f.close();
+    try f.write_str(content);
+    return;
+}
 
-    mut sb: string.StrBuilder = string.sb_init(&raw mut a.&);
-    string.sb_push_str(&mut sb, dir);
-    if dir[dir.len - 1] != 47 {
-        // '/'
-        string.sb_push_byte(&mut sb, 47);
+/// Returns true when `path` exists (as a file, directory, or symlink).
+pub proc exists(path: str): bool {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    return c_access(p.as_cstr(), F_OK) == 0;
+}
+
+/// Returns true when `path` exists and can be opened as a directory.
+pub proc is_dir(path: str): bool {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    let d: *mut void = c_opendir(@cast(c_str, p.as_cstr()));
+    if d == nullptr {
+        return false;
     }
-    string.sb_push_str(&mut sb, child);
-    return string.sb_as_str(&sb);
+    c_closedir(d);
+    return true;
+}
+
+/// Returns true when `path` exists and is not a directory.
+pub proc is_file(path: str): bool {
+    return exists(path) and !is_dir(path);
+}
+
+/// Returns the size of `path` in bytes.
+pub proc file_size(path: str): FsErr!usize {
+    mut f: File = try File.open_read(path);
+    defer f.close();
+    return try f.size();
+}
+
+/// Deletes a file at `path`.
+pub proc remove(path: str): FsErr!void {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    if c_remove(p.as_cstr()) != 0 {
+        return FsErr.RemoveFailed;
+    }
+    return;
+}
+
+/// Renames or moves `old_path` to `new_path`.
+pub proc rename(old_path: str, new_path: str): FsErr!void {
+    mut o: String = String.from_str(old_path);
+    defer o.deinit();
+    mut n: String = String.from_str(new_path);
+    defer n.deinit();
+    if c_rename(o.as_cstr(), n.as_cstr()) != 0 {
+        return FsErr.RenameFailed;
+    }
+    return;
+}
+
+/// Copies the contents of `src` into `dst`.
+pub proc copy_file(src: str, dst: str): FsErr!void {
+    mut data: Vec(u8) = try read_bytes(src);
+    defer data.deinit();
+    try write_bytes(dst, data.as_slice());
+    return;
+}
+
+/// Creates a directory at `path` with mode `0755`.
+pub proc mkdir(path: str): FsErr!void {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    if c_mkdir(@cast(c_str, p.as_cstr()), 493) != 0 {
+        return FsErr.MkdirFailed;
+    }
+    return;
+}
+
+/// Removes an empty directory at `path`.
+pub proc rmdir(path: str): FsErr!void {
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    if c_rmdir(p.as_cstr()) != 0 {
+        return FsErr.RmdirFailed;
+    }
+    return;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in tests
+// ---------------------------------------------------------------------------
+
+#test "fs: write_file and read_to_string"
+proc test_fs_01(): void {
+    let p: str = "/tmp/tinoc_fs_test_01.txt";
+    write_file(p, "hello tinoc") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("hello tinoc"));
+}
+
+#test "fs: read_file into Arena"
+proc test_fs_02(): void {
+    let p: str = "/tmp/tinoc_fs_test_02.txt";
+    write_file(p, "arena text") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let got: str = read_file(&mut a, p) catch "";
+    @assert(str_util.eq(got, "arena text"));
+}
+
+#test "fs: write_bytes and read_bytes"
+proc test_fs_03(): void {
+    let p: str = "/tmp/tinoc_fs_test_03.bin";
+    let raw: [5]u8 = [0, 1, 127, 200, 255];
+    write_bytes(p, raw[0..5]) catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut got: Vec(u8) = read_bytes(p) catch Vec(u8).init();
+    defer got.deinit();
+    @assert_eq(got.len(), 5);
+    @assert_eq(got.at(0), 0);
+    @assert_eq(got.at(2), 127);
+    @assert_eq(got.at(4), 255);
+}
+
+#test "fs: empty file write and read"
+proc test_fs_04(): void {
+    let p: str = "/tmp/tinoc_fs_test_04.txt";
+    write_file(p, "") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.is_empty());
+    let sz: usize = file_size(p) catch 99;
+    @assert_eq(sz, 0);
+}
+
+#test "fs: overwrite truncates previous content"
+proc test_fs_05(): void {
+    let p: str = "/tmp/tinoc_fs_test_05.txt";
+    write_file(p, "long initial string") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    write_file(p, "short") catch { @assert(false); };
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("short"));
+}
+
+#test "fs: append_file appends to existing"
+proc test_fs_06(): void {
+    let p: str = "/tmp/tinoc_fs_test_06.txt";
+    write_file(p, "part1-") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    append_file(p, "part2") catch { @assert(false); };
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("part1-part2"));
+}
+
+#test "fs: append_file creates new file"
+proc test_fs_07(): void {
+    let p: str = "/tmp/tinoc_fs_test_07.txt";
+    remove(p) catch {};
+    append_file(p, "fresh") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("fresh"));
+}
+
+#test "fs: exists true and false"
+proc test_fs_08(): void {
+    let p: str = "/tmp/tinoc_fs_test_08.txt";
+    remove(p) catch {};
+    @assert(!exists(p));
+    write_file(p, "x") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    @assert(exists(p));
+}
+
+#test "fs: is_file and is_dir"
+proc test_fs_09(): void {
+    let p: str = "/tmp/tinoc_fs_test_09.txt";
+    write_file(p, "x") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    @assert(is_file(p));
+    @assert(!is_dir(p));
+    @assert(is_dir("/tmp"));
+    @assert(!is_file("/tmp"));
+}
+
+#test "fs: is_file and is_dir on nonexistent path"
+proc test_fs_10(): void {
+    let missing: str = "/tmp/tinoc_fs_definitely_missing_99999";
+    @assert(!exists(missing));
+    @assert(!is_file(missing));
+    @assert(!is_dir(missing));
+}
+
+#test "fs: file_size matches content length"
+proc test_fs_11(): void {
+    let p: str = "/tmp/tinoc_fs_test_11.txt";
+    write_file(p, "1234567890") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    let sz: usize = file_size(p) catch 0;
+    @assert_eq(sz, 10);
+}
+
+#test "fs: file_size missing returns error"
+proc test_fs_12(): void {
+    file_size("/tmp/tinoc_fs_missing_12") catch { return; };
+    @assert(false);
+}
+
+#test "fs: remove deletes file"
+proc test_fs_13(): void {
+    let p: str = "/tmp/tinoc_fs_test_13.txt";
+    write_file(p, "bye") catch { @assert(false); };
+    @assert(exists(p));
+    remove(p) catch { @assert(false); };
+    @assert(!exists(p));
+}
+
+#test "fs: remove missing returns error"
+proc test_fs_14(): void {
+    mut failed: bool = false;
+    remove("/tmp/tinoc_fs_missing_14") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "fs: rename moves file"
+proc test_fs_15(): void {
+    let a: str = "/tmp/tinoc_fs_test_15_a.txt";
+    let b: str = "/tmp/tinoc_fs_test_15_b.txt";
+    write_file(a, "moved") catch { @assert(false); };
+    defer { remove(a) catch {}; remove(b) catch {}; }
+    rename(a, b) catch { @assert(false); };
+    @assert(!exists(a));
+    @assert(exists(b));
+    mut got: String = read_to_string(b) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("moved"));
+}
+
+#test "fs: rename missing source errors"
+proc test_fs_16(): void {
+    mut failed: bool = false;
+    rename("/tmp/tinoc_fs_missing_16a", "/tmp/tinoc_fs_missing_16b") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "fs: copy_file duplicates contents"
+proc test_fs_17(): void {
+    let src: str = "/tmp/tinoc_fs_test_17_src.txt";
+    let dst: str = "/tmp/tinoc_fs_test_17_dst.txt";
+    write_file(src, "copy me!") catch { @assert(false); };
+    defer { remove(src) catch {}; remove(dst) catch {}; }
+    copy_file(src, dst) catch { @assert(false); };
+    @assert(exists(src));
+    @assert(exists(dst));
+    mut got: String = read_to_string(dst) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("copy me!"));
+}
+
+#test "fs: copy_file missing source errors"
+proc test_fs_18(): void {
+    mut failed: bool = false;
+    copy_file("/tmp/tinoc_fs_missing_18", "/tmp/tinoc_fs_dst_18") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "fs: mkdir and rmdir"
+proc test_fs_19(): void {
+    let d: str = "/tmp/tinoc_fs_dir_19";
+    rmdir(d) catch {};
+    mkdir(d) catch { @assert(false); };
+    @assert(is_dir(d));
+    rmdir(d) catch { @assert(false); };
+    @assert(!exists(d));
+}
+
+#test "fs: mkdir existing directory errors"
+proc test_fs_20(): void {
+    let d: str = "/tmp/tinoc_fs_dir_20";
+    rmdir(d) catch {};
+    mkdir(d) catch { @assert(false); };
+    defer { rmdir(d) catch {}; }
+    mut failed: bool = false;
+    mkdir(d) catch { failed = true; };
+    @assert(failed);
+}
+
+#test "fs: rmdir missing directory errors"
+proc test_fs_21(): void {
+    mut failed: bool = false;
+    rmdir("/tmp/tinoc_fs_missing_dir_21") catch { failed = true; };
+    @assert(failed);
+}
+
+#test "fs: File create write flush close"
+proc test_fs_22(): void {
+    let p: str = "/tmp/tinoc_fs_test_22.txt";
+    defer { remove(p) catch {}; }
+    mut f: File = File.create(p) catch { @assert(false); return; };
+    @assert(f.is_open());
+    f.write_str("line1\n") catch { @assert(false); };
+    f.write_str("line2") catch { @assert(false); };
+    f.flush() catch { @assert(false); };
+    f.close();
+    @assert(!f.is_open());
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("line1\nline2"));
+}
+
+#test "fs: File double close is safe"
+proc test_fs_23(): void {
+    let p: str = "/tmp/tinoc_fs_test_23.txt";
+    defer { remove(p) catch {}; }
+    mut f: File = File.create(p) catch { @assert(false); return; };
+    f.close();
+    f.close();
+    @assert(!f.is_open());
+}
+
+#test "fs: File operations on closed handle return error"
+proc test_fs_24(): void {
+    mut f: File = .{ .handle = nullptr };
+    mut w_fail: bool = false;
+    f.write_str("x") catch { w_fail = true; };
+    mut fl_fail: bool = false;
+    f.flush() catch { fl_fail = true; };
+    @assert(w_fail and fl_fail);
+}
+
+#test "fs: File open_read and chunked read"
+proc test_fs_25(): void {
+    let p: str = "/tmp/tinoc_fs_test_25.txt";
+    write_file(p, "abcdef") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut f: File = File.open_read(p) catch { @assert(false); return; };
+    defer f.close();
+    mut buf: [4]u8 = [0; 4];
+    let s: []mut u8 = buf[0..4];
+    let n1: usize = f.read(s) catch 0;
+    let n2: usize = f.read(s) catch 0;
+    let n3: usize = f.read(s) catch 99;
+    @assert_eq(n1, 4);
+    @assert_eq(n2, 2);
+    @assert_eq(n3, 0);
+}
+
+#test "fs: File size preserves read position"
+proc test_fs_26(): void {
+    let p: str = "/tmp/tinoc_fs_test_26.txt";
+    write_file(p, "0123456789") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut f: File = File.open_read(p) catch { @assert(false); return; };
+    defer f.close();
+    mut buf: [3]u8 = [0; 3];
+    let s: []mut u8 = buf[0..3];
+    f.read(s) catch 0;
+    let sz: usize = f.size() catch 0;
+    @assert_eq(sz, 10);
+    let n2: usize = f.read(s) catch 0;
+    @assert_eq(n2, 3);
+    @assert_eq(buf[0], 51);
+}
+
+#test "fs: open_read missing file returns error"
+proc test_fs_27(): void {
+    File.open_read("/tmp/tinoc_fs_missing_27") catch { return; };
+    @assert(false);
+}
+
+#test "fs: read_to_string missing file returns error"
+proc test_fs_28(): void {
+    read_to_string("/tmp/tinoc_fs_missing_28") catch { return; };
+    @assert(false);
+}
+
+#test "fs: large multi-chunk file roundtrip"
+proc test_fs_29(): void {
+    let p: str = "/tmp/tinoc_fs_test_29.txt";
+    defer { remove(p) catch {}; }
+    mut big: String = String.init();
+    defer big.deinit();
+    big.push_repeat("0123456789abcdef", 600);
+    write_file(p, big.as_str()) catch { @assert(false); };
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert_eq(got.len(), 9600);
+    @assert(got.eq(big.as_str()));
+}
+
+#test "fs: File open_append writes at end"
+proc test_fs_30(): void {
+    let p: str = "/tmp/tinoc_fs_test_30.txt";
+    write_file(p, "A") catch { @assert(false); };
+    defer { remove(p) catch {}; }
+    mut f: File = File.open_append(p) catch { @assert(false); return; };
+    f.write_str("B") catch { @assert(false); };
+    f.close();
+    mut got: String = read_to_string(p) catch String.init();
+    defer got.deinit();
+    @assert(got.eq("AB"));
 }
