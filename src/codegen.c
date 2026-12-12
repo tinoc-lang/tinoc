@@ -1624,7 +1624,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 {
                     sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
                     gen_expr(sb, node->lhs);
-                    sb_append_cstr(sb, ", SIZE_MAX, ");
+                    sb_append_cstr(sb, ", ((size_t)-1), ");
                     if (node->init != nullptr)
                     {
                         sb_append_cstr(
@@ -4074,7 +4074,7 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
         {
             const char *ut_str  = "uint32_t";
             const char *wu_str  = "uint32_t";
-            const char *min_str = "INT32_MIN";
+            const char *min_str = "((int32_t)(-2147483647 - 1))";
             const char *w_str   = "32U";
             bool        is_sig  = ty_is_signed(ty);
             switch ((TypeKind)k)
@@ -4087,31 +4087,31 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                 case TY_I8:
                     ut_str  = "uint8_t";
                     wu_str  = "uint32_t";
-                    min_str = "INT8_MIN";
+                    min_str = "((int8_t)-128)";
                     w_str   = "8U";
                     break;
                 case TY_I16:
                     ut_str  = "uint16_t";
                     wu_str  = "uint32_t";
-                    min_str = "INT16_MIN";
+                    min_str = "((int16_t)-32768)";
                     w_str   = "16U";
                     break;
                 case TY_I32:
                     ut_str  = "uint32_t";
                     wu_str  = "uint32_t";
-                    min_str = "INT32_MIN";
+                    min_str = "((int32_t)(-2147483647 - 1))";
                     w_str   = "32U";
                     break;
                 case TY_I64:
                     ut_str  = "uint64_t";
                     wu_str  = "uint64_t";
-                    min_str = "INT64_MIN";
+                    min_str = "((int64_t)(-9223372036854775807LL - 1))";
                     w_str   = "64U";
                     break;
                 case TY_ISIZE:
                     ut_str  = "size_t";
                     wu_str  = "size_t";
-                    min_str = "PTRDIFF_MIN";
+                    min_str = "(-(ptrdiff_t)(((size_t)-1) >> 1) - 1)";
                     w_str   = "(sizeof(ptrdiff_t) * 8U)";
                     break;
                 case TY_U8:
