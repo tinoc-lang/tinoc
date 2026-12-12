@@ -73,6 +73,8 @@ struct LspImport
 {
     LspImport *next;
     ImportKind kind;
+    bool       is_pub;
+    bool       is_pkg;
     Str        alias;     // Namespace alias or selective local alias
     Str        orig_name; // Original symbol name (IMP_SELECTIVE)
     Str        importer_path;

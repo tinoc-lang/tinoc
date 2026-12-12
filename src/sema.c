@@ -706,6 +706,7 @@ static inline LspEntry *lsp_mark_pkg(LspEntry *e, Visibility vis)
     if (e != nullptr && vis == VIS_PKG)
     {
         e->is_pkg = true;
+        e->is_pub = false;
     }
     return e;
 }
@@ -959,6 +960,7 @@ static void lsp_record_array_idx(Span elem_span, u32 index)
 
 static void lsp_record_import_ext(
     ImportKind kind,
+    Visibility vis,
     Str        alias,
     Str        orig_name,
     Str        importer_path,
@@ -976,6 +978,8 @@ static void lsp_record_import_ext(
     *imp           = (LspImport){
                   .next          = nullptr,
                   .kind          = kind,
+                  .is_pub        = (vis == VIS_PUB),
+                  .is_pkg        = (vis == VIS_PKG),
                   .alias         = lsp_intern(g_lsp_index, alias),
                   .orig_name     = lsp_intern(g_lsp_index, orig_name),
                   .importer_path = lsp_intern(g_lsp_index, importer_path),
@@ -995,11 +999,17 @@ static void lsp_record_import_ext(
     }
 }
 
-static void
-lsp_record_import(Str alias, Str importer_path, Str target_path, Str doc)
+static void lsp_record_import(
+    Visibility vis,
+    Str        alias,
+    Str        importer_path,
+    Str        target_path,
+    Str        doc
+)
 {
     lsp_record_import_ext(
         IMP_NAMESPACE,
+        vis,
         alias,
         STR_EMPTY,
         importer_path,
@@ -1822,8 +1832,10 @@ lsp_index_find_at(const LspIndex *idx, Str path, u32 line, u32 col)
         }
     }
 
-    const LspEntry *best     = nullptr;
-    u32             best_len = UINT32_MAX;
+    const LspEntry *best          = nullptr;
+    u64             best_score    = UINT64_MAX;
+    const LspEntry *end_hit       = nullptr;
+    u64             end_hit_score = UINT64_MAX;
 
     for (usize i = lo; i > 0; i--)
     {
@@ -1840,22 +1852,34 @@ lsp_index_find_at(const LspIndex *idx, Str path, u32 line, u32 col)
         {
             continue;
         }
-        if (line == e->end_line && col >= e->end_col)
+        u32 dlines = (e->end_line >= e->line) ? (e->end_line - e->line) : 0;
+        u32 dcols  = (e->end_line == e->line && e->end_col >= e->col)
+                         ? (e->end_col - e->col)
+                         : e->end_col;
+        u64 score  = ((u64)dlines << 32) | (u64)dcols;
+
+        if (line == e->end_line && col == e->end_col)
+        {
+            if (end_hit == nullptr || score < end_hit_score)
+            {
+                end_hit       = e;
+                end_hit_score = score;
+            }
+            continue;
+        }
+        if (line == e->end_line && col > e->end_col)
         {
             continue;
         }
 
-        u32 span_len = (e->end_line == e->line && e->end_col >= e->col)
-                           ? (e->end_col - e->col)
-                           : UINT32_MAX;
-        if (best == nullptr || span_len < best_len)
+        if (best == nullptr || score < best_score)
         {
-            best     = e;
-            best_len = span_len;
+            best       = e;
+            best_score = score;
         }
     }
 
-    return best;
+    return best != nullptr ? best : end_hit;
 }
 
 static Str lsp_fmt_proc_hover(Arena *a, const Proc *fn)
@@ -15788,6 +15812,7 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                     if (g_lsp_index != nullptr)
                     {
                         lsp_record_import(
+                            imp->vis,
                             imp->alias,
                             mi->mod->canon_path,
                             target->mod->canon_path,
@@ -15836,6 +15861,7 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                         {
                             lsp_record_import_ext(
                                 IMP_SELECTIVE,
+                                imp->vis,
                                 it->alias,
                                 it->name,
                                 mi->mod->canon_path,
@@ -15971,6 +15997,7 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                     {
                         lsp_record_import_ext(
                             IMP_GLOB,
+                            imp->vis,
                             STR_EMPTY,
                             STR_EMPTY,
                             mi->mod->canon_path,
