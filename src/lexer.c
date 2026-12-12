@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -344,7 +345,7 @@ static double read_float_literal(const char **rest, const char *start)
     {
         error_at(start, "invalid floating-point literal");
     }
-    if (errno == ERANGE)
+    if (errno == ERANGE && (val == HUGE_VAL || val == -HUGE_VAL))
     {
         error_at(start, "floating-point literal out of range");
     }
@@ -693,11 +694,25 @@ Token *lexme(Arena *arena, const char *p)
         {
             const char *start = p;
             p += 2;
-            while (*p != '\0' && !(p[0] == '*' && p[1] == '/'))
+            u32 depth = 1;
+            while (*p != '\0' && depth > 0)
             {
-                p++;
+                if (p[0] == '/' && p[1] == '*')
+                {
+                    depth++;
+                    p += 2;
+                }
+                else if (p[0] == '*' && p[1] == '/')
+                {
+                    depth--;
+                    p += 2;
+                }
+                else
+                {
+                    p++;
+                }
             }
-            if (*p == '\0')
+            if (depth > 0)
             {
                 Diag d = {
                     .stage       = DIAG_LEX,
@@ -707,7 +722,6 @@ Token *lexme(Arena *arena, const char *p)
                 };
                 diag_emit(&d);
             }
-            p += 2;
             if (has_doc)
             {
                 lex_doc_error(
@@ -763,7 +777,7 @@ Token *lexme(Arena *arena, const char *p)
         if (*p == '\'')
         {
             const char *start = p++;
-            if (*p == '\0' || *p == '\n')
+            if (*p == '\0' || *p == '\n' || *p == '\r')
             {
                 error_at(start, "unclosed character literal");
             }
@@ -806,6 +820,13 @@ Token *lexme(Arena *arena, const char *p)
                 if (*p == '\n')
                 {
                     error_at(start, "unclosed string literal");
+                }
+                if (*p == '\r')
+                {
+                    error_at(
+                        p,
+                        "unescaped carriage return '\\r' in string literal"
+                    );
                 }
                 if (*p == '\\')
                 {

@@ -50,6 +50,114 @@ static bool checked_align_up(usize value, usize align, usize *out)
 }
 
 static usize ty_align_impl(const Type *ty, u32 depth);
+static usize ty_size_impl(const Type *ty, u32 depth);
+
+static bool ty_compute_record_layout(
+    const Type *ty,
+    u32         depth,
+    usize      *out_size,
+    usize      *out_align
+)
+{
+    if (ty == nullptr || ty->is_opaque || depth >= TY_MAX_DEPTH)
+    {
+        return false;
+    }
+    if (ty->layout_cached)
+    {
+        *out_size  = ty->cached_size;
+        *out_align = ty->cached_align;
+        return true;
+    }
+
+    usize max_a = 1;
+    for (const StructField *sf = ty->fields; sf != nullptr; sf = sf->next)
+    {
+        usize fa = ty_align_impl(sf->ty, depth + 1);
+        if (fa == 0)
+        {
+            return false;
+        }
+        if (fa > max_a)
+        {
+            max_a = fa;
+        }
+    }
+    if (ty->align_override > max_a)
+    {
+        max_a = ty->align_override;
+    }
+
+    usize res = 0;
+    if (ty->kind == TY_STRUCT)
+    {
+        if (ty->fields == nullptr)
+        {
+            if (!checked_align_up(1, max_a, &res))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            usize offset = 0;
+            for (const StructField *sf = ty->fields; sf != nullptr;
+                 sf                    = sf->next)
+            {
+                usize fa = ty_align_impl(sf->ty, depth + 1);
+                usize fs = ty_size_impl(sf->ty, depth + 1);
+                if (fa == 0 || fs == 0)
+                {
+                    return false;
+                }
+                usize aligned = 0;
+                if (!checked_align_up(offset, fa, &aligned) ||
+                    aligned > USIZE_MAX_VAL - fs)
+                {
+                    return false;
+                }
+                offset = aligned + fs;
+            }
+            if (!checked_align_up(offset, max_a, &res))
+            {
+                return false;
+            }
+        }
+    }
+    else
+    {
+        usize max_sz = 1;
+        for (const StructField *sf = ty->fields; sf != nullptr; sf = sf->next)
+        {
+            usize fs = ty_size_impl(sf->ty, depth + 1);
+            if (fs == 0)
+            {
+                return false;
+            }
+            if (fs > max_sz)
+            {
+                max_sz = fs;
+            }
+        }
+        if (!checked_align_up(max_sz, max_a, &res))
+        {
+            return false;
+        }
+    }
+
+    if (res == 0 || max_a == 0)
+    {
+        return false;
+    }
+
+    Type *mut_ty          = (Type *)(uptr)ty;
+    mut_ty->cached_size   = res;
+    mut_ty->cached_align  = max_a;
+    mut_ty->layout_cached = true;
+    *out_size             = res;
+    *out_align            = max_a;
+    return true;
+}
 
 static usize ty_size_impl(const Type *ty, u32 depth)
 {
@@ -140,69 +248,11 @@ static usize ty_size_impl(const Type *ty, u32 depth)
         case TY_VA_LIST:
             return sizeof(va_list);
         case TY_STRUCT:
-            {
-                if (ty->is_opaque)
-                {
-                    return 0;
-                }
-                usize struct_align = ty_align_impl(ty, depth + 1);
-                if (struct_align == 0)
-                {
-                    return 0;
-                }
-                if (ty->fields == nullptr)
-                {
-                    usize res = 0;
-                    return checked_align_up(1, struct_align, &res) ? res : 0;
-                }
-                usize offset = 0;
-                for (const StructField *sf = ty->fields; sf != nullptr;
-                     sf                    = sf->next)
-                {
-                    usize fa = ty_align_impl(sf->ty, depth + 1);
-                    usize fs = ty_size_impl(sf->ty, depth + 1);
-                    if (fa == 0 || fs == 0)
-                    {
-                        return 0;
-                    }
-                    usize aligned = 0;
-                    if (!checked_align_up(offset, fa, &aligned) ||
-                        aligned > USIZE_MAX_VAL - fs)
-                    {
-                        return 0;
-                    }
-                    offset = aligned + fs;
-                }
-                usize res = 0;
-                return checked_align_up(offset, struct_align, &res) ? res : 0;
-            }
         case TY_UNION:
             {
-                if (ty->is_opaque)
-                {
-                    return 0;
-                }
-                usize ualign = ty_align_impl(ty, depth + 1);
-                if (ualign == 0)
-                {
-                    return 0;
-                }
-                usize max_sz = 1;
-                for (const StructField *sf = ty->fields; sf != nullptr;
-                     sf                    = sf->next)
-                {
-                    usize fs = ty_size_impl(sf->ty, depth + 1);
-                    if (fs == 0)
-                    {
-                        return 0;
-                    }
-                    if (fs > max_sz)
-                    {
-                        max_sz = fs;
-                    }
-                }
-                usize res = 0;
-                return checked_align_up(max_sz, ualign, &res) ? res : 0;
+                usize sz = 0;
+                usize al = 0;
+                return ty_compute_record_layout(ty, depth, &sz, &al) ? sz : 0;
             }
         default:
             return 0;
@@ -274,29 +324,9 @@ static usize ty_align_impl(const Type *ty, u32 depth)
         case TY_STRUCT:
         case TY_UNION:
             {
-                if (ty->is_opaque)
-                {
-                    return 0;
-                }
-                usize max_a = 1;
-                for (const StructField *sf = ty->fields; sf != nullptr;
-                     sf                    = sf->next)
-                {
-                    usize fa = ty_align_impl(sf->ty, depth + 1);
-                    if (fa == 0)
-                    {
-                        return 0;
-                    }
-                    if (fa > max_a)
-                    {
-                        max_a = fa;
-                    }
-                }
-                if (ty->align_override > max_a)
-                {
-                    max_a = ty->align_override;
-                }
-                return max_a;
+                usize sz = 0;
+                usize al = 0;
+                return ty_compute_record_layout(ty, depth, &sz, &al) ? al : 0;
             }
         default:
             return 0;

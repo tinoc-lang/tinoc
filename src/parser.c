@@ -260,7 +260,9 @@ static bool is_const_binop_tok(const Token *tok)
     return equal(tok, "+") || equal(tok, "-") || equal(tok, "*") ||
            equal(tok, "/") || equal(tok, "%") || equal(tok, "<<") ||
            equal(tok, ">>") || equal(tok, "&") || equal(tok, "|") ||
-           equal(tok, "^");
+           equal(tok, "^") || equal(tok, "==") || equal(tok, "!=") ||
+           equal(tok, "<") || equal(tok, "<=") || equal(tok, ">") ||
+           equal(tok, ">=") || equal(tok, "and") || equal(tok, "or");
 }
 
 static bool looks_like_const_type_arg(const Token *tok)
@@ -1154,6 +1156,7 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
 // if_stmt = "if" expr compound_stmt ("else" (if_stmt | compound_stmt))?
 static Node *if_stmt(Arena *arena, Token **rest, Token *tok)
 {
+    parse_depth_enter(tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "if");
 
@@ -1176,12 +1179,14 @@ static Node *if_stmt(Arena *arena, Token **rest, Token *tok)
     }
 
     *rest = tok;
+    parse_depth_leave();
     return node;
 }
 
 // when_stmt = "when" expr compound_stmt ("else" (when_stmt | compound_stmt))?
 static Node *when_stmt(Arena *arena, Token **rest, Token *tok)
 {
+    parse_depth_enter(tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "when");
 
@@ -1204,6 +1209,7 @@ static Node *when_stmt(Arena *arena, Token **rest, Token *tok)
     }
 
     *rest = tok;
+    parse_depth_leave();
     return node;
 }
 
@@ -1681,7 +1687,9 @@ static Node *catch_expr(Arena *arena, Token **rest, Token *tok)
         }
         else
         {
+            parse_depth_enter(tok);
             rhs = catch_expr(arena, &tok, tok);
+            parse_depth_leave();
         }
 
         Node *c       = new_binary(arena, ND_CATCH, node, rhs);
@@ -2102,6 +2110,96 @@ static Node *unary(Arena *arena, Token **rest, Token *tok)
 }
 
 // postfix = primary (".*" | ".&" | "." ident | "(" (expr ("," expr)*)? ")")*
+static bool looks_like_type_only_arg(const Token *tok)
+{
+    if (tok == nullptr || tok->kind == TK_EOF)
+    {
+        return false;
+    }
+    if (equal(tok, "*") || equal(tok, "proc") || equal(tok, "&&"))
+    {
+        return true;
+    }
+    if (equal(tok, "&"))
+    {
+        const Token *next = tok->next;
+        if (equal(next, "mut"))
+        {
+            next = next->next;
+        }
+        return looks_like_type_only_arg(next);
+    }
+    if (equal(tok, "["))
+    {
+        if (equal(tok->next, "*"))
+        {
+            return true;
+        }
+        if (equal(tok->next, "]"))
+        {
+            const Token *after = tok->next->next;
+            return !equal(after, ",") && !equal(after, ")");
+        }
+        // Check for fixed-size array type `[N]T`: balanced `[...]` with no
+        // top-level `,` or `;`, followed by a type start.
+        const Token *p     = tok->next;
+        u32          depth = 1;
+        while (p != nullptr && p->kind != TK_EOF && depth > 0)
+        {
+            if (equal(p, "[") || equal(p, "("))
+            {
+                depth++;
+            }
+            else if (equal(p, "]") || equal(p, ")"))
+            {
+                depth--;
+                if (depth == 0)
+                {
+                    if (!equal(p, "]"))
+                    {
+                        return false;
+                    }
+                    p = p->next;
+                    break;
+                }
+            }
+            else if (depth == 1 && (equal(p, ",") || equal(p, ";")))
+            {
+                return false;
+            }
+            p = p->next;
+        }
+        if (depth != 0 || p == nullptr || p->kind == TK_EOF)
+        {
+            return false;
+        }
+        if (p->kind == TK_IDENT || equal(p, "$") || equal(p, "*") ||
+            equal(p, "&") || equal(p, "&&") || equal(p, "proc"))
+        {
+            return true;
+        }
+        if (equal(p, "["))
+        {
+            return looks_like_type_only_arg(p);
+        }
+        return false;
+    }
+    // Check for error union type `E!T` (where `!` is never binary in Tinoc).
+    if (tok->kind == TK_IDENT)
+    {
+        const Token *p = tok->next;
+        while (equal(p, ".") && p->next != nullptr && p->next->kind == TK_IDENT)
+        {
+            p = p->next->next;
+        }
+        if (equal(p, "!"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static Node *postfix(Arena *arena, Token **rest, Token *tok)
 {
     Node *node = primary(arena, &tok, tok);
@@ -2155,12 +2253,7 @@ static Node *postfix(Arena *arena, Token **rest, Token *tok)
             {
                 for (;;)
                 {
-                    bool is_type_only =
-                        equal(tok, "*") || equal(tok, "proc") ||
-                        (equal(tok, "[") && equal(tok->next, "*")) ||
-                        (equal(tok, "[") && equal(tok->next, "]") &&
-                         !equal(tok->next->next, ",") &&
-                         !equal(tok->next->next, ")"));
+                    bool is_type_only = looks_like_type_only_arg(tok);
 
                     if (is_type_only)
                     {
@@ -2893,28 +2986,8 @@ static Proc *proc_def_ext(
         return fn;
     }
 
-    if (str_eq_cstr(fn->name, "main"))
-    {
-        bool main_ret_ok = fn->ret_type_expr != nullptr &&
-                           fn->ret_type_expr->kind == TYE_NAME &&
-                           (str_eq_cstr(fn->ret_type_expr->name, "c_int") ||
-                            str_eq_cstr(fn->ret_type_expr->name, "i32"));
-
-        if (!main_ret_ok)
-        {
-            Diag d = {
-                .stage         = DIAG_PARSE,
-                .primary       = ret_sp,
-                .primary_msg   = "invalid return type for 'main' in p1",
-                .secondary     = proc_sp,
-                .secondary_msg = "in entry point procedure 'main'",
-                .expected      = "'c_int' or 'i32'",
-                .fix_text      = "proc main(): c_int",
-            };
-            diag_emit(&d);
-        }
-    }
-
+    (void)ret_sp;
+    (void)proc_sp;
     fn->body = compound_stmt(arena, &tok, tok);
     *rest    = tok;
     return fn;
@@ -3369,6 +3442,51 @@ static Token *parse_import_stmt(
     return tok;
 }
 
+static Str parse_system_header_path(Token **rest, Token *tok, Span open_sp)
+{
+    tok           = tok->next;
+    const char *s = tok->loc;
+    const char *e = s;
+    while (!equal(tok, ">") && tok->kind != TK_EOF)
+    {
+        e   = tok->loc + tok->len;
+        tok = tok->next;
+    }
+    if (!equal(tok, ">"))
+    {
+        diag_error(
+            DIAG_PARSE,
+            open_sp,
+            "unterminated system header path '<...>' (expected '>')"
+        );
+    }
+    Span path_sp = span_join(open_sp, tok_span(tok));
+    *rest        = tok->next;
+
+    usize len = (usize)(e - s);
+    if (len == 0)
+    {
+        diag_error(
+            DIAG_PARSE,
+            path_sp,
+            "system header path '<>' cannot be empty"
+        );
+    }
+    for (usize i = 0; i < len; i++)
+    {
+        char c = s[i];
+        if (c == '\n' || c == '\r' || c == '"' || c == '>' || c == '#')
+        {
+            diag_error(
+                DIAG_PARSE,
+                path_sp,
+                "invalid character in system header path '<...>'"
+            );
+        }
+    }
+    return str_from_parts(s, len);
+}
+
 Program parse(Arena *arena, Token *tok)
 {
     g_no_struct_lit = false;
@@ -3578,16 +3696,8 @@ Program parse(Arena *arena, Token *tok)
                     if (equal(tok, "<"))
                     {
                         eh->is_system = true;
-                        tok           = tok->next;
-                        const char *s = tok->loc;
-                        const char *e = s;
-                        while (!equal(tok, ">") && tok->kind != TK_EOF)
-                        {
-                            e   = tok->loc + tok->len;
-                            tok = tok->next;
-                        }
-                        tok      = expect_punct(tok, ">");
-                        eh->path = str_from_parts(s, (usize)(e - s));
+                        eh->path =
+                            parse_system_header_path(&tok, tok, tok_span(tok));
                     }
                     else if (tok->kind == TK_STR)
                     {
@@ -3633,16 +3743,8 @@ Program parse(Arena *arena, Token *tok)
                 if (equal(tok, "<"))
                 {
                     eh->is_system = true;
-                    tok           = tok->next;
-                    const char *s = tok->loc;
-                    const char *e = s;
-                    while (!equal(tok, ">") && tok->kind != TK_EOF)
-                    {
-                        e   = tok->loc + tok->len;
-                        tok = tok->next;
-                    }
-                    tok      = expect_punct(tok, ">");
-                    eh->path = str_from_parts(s, (usize)(e - s));
+                    eh->path =
+                        parse_system_header_path(&tok, tok, tok_span(tok));
                 }
                 else
                 {

@@ -1,6 +1,19 @@
-//
-// std.term - ANSI terminal colors, styles, and TTY detection
-//
+//! ANSI terminal styles, colors, and color support detection.
+//!
+//! Use this module when you want colored CLI output that still behaves well
+//! when piped to a file or when the user sets `NO_COLOR`.
+//!
+//! None of the functions here allocate memory. Every color constant is a
+//! static `str` slice.
+//!
+//! Example:
+//!     import std.io;
+//!     import std.term;
+//!
+//!     let use_color: bool = term.has_color(io.STDOUT_FD);
+//!     io.print(term.code(use_color, term.GREEN));
+//!     io.print("ok");
+//!     io.println(term.code(use_color, term.RESET));
 
 import .string;
 
@@ -16,28 +29,48 @@ extern <unistd.h> {
     proc c_isatty(fd: c_int): c_int;
 }
 
-// Standard ANSI styles and colors.
+//// Standard ANSI styles and colors.
+
+/// Resets all active text styles and colors back to the terminal default.
 pub const RESET: str = "\x1b[0m";
+/// Turns on bold text.
 pub const BOLD: str = "\x1b[1m";
+/// Turns on dim (faint) text.
 pub const DIM: str = "\x1b[2m";
+/// Turns on italic text.
 pub const ITALIC: str = "\x1b[3m";
+/// Turns on underlined text.
 pub const UNDERLINE: str = "\x1b[4m";
 
+/// Sets foreground text color to red.
 pub const RED: str = "\x1b[31m";
+/// Sets foreground text color to green.
 pub const GREEN: str = "\x1b[32m";
+/// Sets foreground text color to yellow.
 pub const YELLOW: str = "\x1b[33m";
+/// Sets foreground text color to blue.
 pub const BLUE: str = "\x1b[34m";
+/// Sets foreground text color to magenta.
 pub const MAGENTA: str = "\x1b[35m";
+/// Sets foreground text color to cyan.
 pub const CYAN: str = "\x1b[36m";
+/// Sets foreground text color to white.
 pub const WHITE: str = "\x1b[37m";
 
+/// Sets foreground text color to bright red.
 pub const BRIGHT_RED: str = "\x1b[91m";
+/// Sets foreground text color to bright green.
 pub const BRIGHT_GREEN: str = "\x1b[92m";
+/// Sets foreground text color to bright yellow.
 pub const BRIGHT_YELLOW: str = "\x1b[93m";
+/// Sets foreground text color to bright cyan.
 pub const BRIGHT_CYAN: str = "\x1b[96m";
 
-// Returns true if ANSI color codes should be emitted to `fd`.
-// Respects NO_COLOR, FORCE_COLOR, isatty(fd), and TERM=dumb.
+/// Checks whether you should print ANSI color codes to `fd`.
+///
+/// It returns `false` if `NO_COLOR` is set and non-empty, `true` if
+/// `FORCE_COLOR` is set and non-empty, and otherwise checks `isatty(fd)`
+/// and makes sure `TERM` is not `"dumb"`.
 pub proc has_color(fd: c_int): bool {
     let no_color: c_str = c_getenv("NO_COLOR");
     if no_color != nullptr and string.cstr_len(no_color) > 0 {
@@ -61,7 +94,9 @@ pub proc has_color(fd: c_int): bool {
     return true;
 }
 
-// Returns `seq` when `enabled` is true, or "" otherwise.
+/// Returns `seq` when `enabled` is true, or an empty string `""` when false.
+///
+/// The returned `str` borrows `seq` directly and does not allocate memory.
 pub proc code(enabled: bool, seq: str): str {
     if enabled {
         return seq;

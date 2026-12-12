@@ -278,7 +278,59 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         };
                         diag_emit(&err);
                     }
-                    if (cp >= 0xD800 && cp <= 0xDFFF)
+                    if (cp >= 0xD800 && cp <= 0xDBFF)
+                    {
+                        bool paired = false;
+                        if (tp->end - tp->p >= 6 && tp->p[0] == '\\' &&
+                            tp->p[1] == 'u')
+                        {
+                            u32  lo     = 0;
+                            bool hex_ok = true;
+                            for (int i = 0; i < 4; i++)
+                            {
+                                char h = tp->p[2 + i];
+                                u32  d = 0;
+                                if (h >= '0' && h <= '9')
+                                {
+                                    d = (u32)(h - '0');
+                                }
+                                else if (h >= 'a' && h <= 'f')
+                                {
+                                    d = (u32)(h - 'a' + 10);
+                                }
+                                else if (h >= 'A' && h <= 'F')
+                                {
+                                    d = (u32)(h - 'A' + 10);
+                                }
+                                else
+                                {
+                                    hex_ok = false;
+                                    break;
+                                }
+                                lo = (lo << 4) | d;
+                            }
+                            if (hex_ok && lo >= 0xDC00 && lo <= 0xDFFF)
+                            {
+                                tp->p += 6;
+                                cp = 0x10000U + ((cp - 0xD800U) << 10) +
+                                     (lo - 0xDC00U);
+                                paired = true;
+                            }
+                        }
+                        if (!paired)
+                        {
+                            Diag err = {
+                                .stage = DIAG_PARSE,
+                                .title =
+                                    "invalid unicode surrogate in tinoc.tncc",
+                                .primary     = span_make(esc_start, 6),
+                                .primary_msg = "unpaired UTF-16 surrogate code "
+                                               "point is not allowed",
+                            };
+                            diag_emit(&err);
+                        }
+                    }
+                    else if (cp >= 0xDC00 && cp <= 0xDFFF)
                     {
                         Diag err = {
                             .stage = DIAG_PARSE,
@@ -295,14 +347,30 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                     }
                     else if (cp <= 0x7FF)
                     {
-                        sb_append_char(&sb, (char)(0xC0 | (cp >> 6)));
-                        sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                        sb_append_char(&sb, (char)(0xC0U | (cp >> 6)));
+                        sb_append_char(&sb, (char)(0x80U | (cp & 0x3FU)));
+                    }
+                    else if (cp <= 0xFFFF)
+                    {
+                        sb_append_char(&sb, (char)(0xE0U | (cp >> 12)));
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 6) & 0x3FU))
+                        );
+                        sb_append_char(&sb, (char)(0x80U | (cp & 0x3FU)));
                     }
                     else
                     {
-                        sb_append_char(&sb, (char)(0xE0 | (cp >> 12)));
-                        sb_append_char(&sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
-                        sb_append_char(&sb, (char)(0x80 | (cp & 0x3F)));
+                        sb_append_char(&sb, (char)(0xF0U | (cp >> 18)));
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 12) & 0x3FU))
+                        );
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 6) & 0x3FU))
+                        );
+                        sb_append_char(&sb, (char)(0x80U | (cp & 0x3FU)));
                     }
                     break;
                 }
@@ -1458,9 +1526,39 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
         .end   = buf + sz,
     };
 
-    TnccVal *root = tncc_parse_val_depth(&tp, 0);
+    jmp_buf       renv   = {};
+    volatile bool pushed = false;
+    TnccVal      *root   = nullptr;
+
+    diag_suppress_begin();
+    pushed = diag_recover_push(&renv);
+    if (pushed && setjmp(renv) != 0)
+    {
+        diag_suppress_end();
+        (void)fprintf(
+            stderr,
+            "warning: ignoring corrupt lockfile '%s' (run 'tinoc pkg sync' to "
+            "regenerate)\n",
+            path
+        );
+        return nullptr;
+    }
+
+    root = tncc_parse_val_depth(&tp, 0);
+    if (pushed)
+    {
+        diag_recover_pop();
+    }
+    diag_suppress_end();
+
     if (root == nullptr || root->kind != TNCC_V_OBJ)
     {
+        (void)fprintf(
+            stderr,
+            "warning: ignoring corrupt lockfile '%s' (run 'tinoc pkg sync' to "
+            "regenerate)\n",
+            path
+        );
         return nullptr;
     }
 

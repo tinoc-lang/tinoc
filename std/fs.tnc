@@ -1,8 +1,22 @@
-//
-// std.fs - File reading, writing, directories, and path helpers
-//
-// Uses typed `FsErr!T` error unions with `defer` file cleanup and `errdefer`
-// arena rollback on failed reads.
+//! File reading and writing, directory walking, and POSIX path helpers.
+//!
+//! File reads (`read_bytes`, `read_file`, `read_file_limit`) stream data into
+//! the `mem.Arena` you pass in, so they work on normal files as well as
+//! `/proc/*` files and pipes. On failure, `errdefer` automatically rolls back
+//! the arena and returns a typed `FsErr`.
+//!
+//! Path helpers (`path_dir`, `path_base`, `path_stem`, `path_ext`) slice your
+//! input string directly with zero allocation. Only `path_join` allocates in an
+//! arena.
+//!
+//! Example:
+//!     import std.mem;
+//!     import std.fs;
+//!
+//!     mut arena: mem.Arena = mem.arena_create(mem.kb(64));
+//!     defer mem.arena_destroy(&mut arena);
+//!
+//!     let text: str = fs.read_file(&mut arena, "README.md") catch "";
 
 import .mem;
 import .string;
@@ -17,6 +31,7 @@ extern <stdio.h> {
     proc fclose(stream: *mut FILE): c_int;
     proc fflush(stream: *mut FILE): c_int;
     proc ferror(stream: *mut FILE): c_int;
+    proc fileno(stream: *mut FILE): c_int;
     proc fseek(stream: *mut FILE, offset: c_long, whence: c_int): c_int;
     proc ftell(stream: *mut FILE): c_long;
     proc fread(ptr: *mut void, size: usize, nmemb: usize, stream: *mut FILE): usize;
@@ -52,6 +67,9 @@ extern <sys/stat.h> {
     #cname "stat"
     proc c_stat(path: c_str, buf: *mut stat): c_int;
 
+    #cname "fstat"
+    proc c_fstat(fd: c_int, buf: *mut stat): c_int;
+
     #cname "lstat"
     proc c_lstat(path: c_str, buf: *mut stat): c_int;
 }
@@ -70,23 +88,37 @@ extern <dirent.h> {
     proc closedir(dirp: *mut DIR): c_int;
 }
 
-// Error set for filesystem operations.
+/// Errors returned by filesystem operations.
 pub enum FsErr : error {
+    /// Path was null, empty, or longer than allowed.
     InvalidPath,
+    /// Target file or directory does not exist.
     NotFound,
+    /// Expected a file, but the path points to a directory.
     IsDirectory,
+    /// OS failed to open the file or directory.
     OpenFailed,
+    /// `fseek` or `ftell` failed on the file stream.
     SeekFailed,
+    /// Reading bytes from the file failed.
     ReadFailed,
+    /// Writing, flushing, or closing the output file failed.
     WriteFailed,
+    /// File exceeded the allowed `max_bytes` limit.
     TooLarge,
+    /// Arena or heap ran out of memory during the operation.
+    OutOfMemory,
+    /// Deleting a file or directory failed.
     RemoveFailed,
+    /// Creating a directory failed.
     MkdirFailed,
+    /// Renaming or moving a path failed.
     RenameFailed,
 }
 
-// === Existence and metadata ===
+//// Existence and metadata.
 
+/// Returns `true` if `path` exists (file, directory, or symlink).
 pub proc exists(path: c_str): bool {
     if path == nullptr {
         return false;
@@ -94,6 +126,7 @@ pub proc exists(path: c_str): bool {
     return access(path, 0) == 0;
 }
 
+/// Returns `true` if `path` exists and can be opened as a directory.
 pub proc dir_exists(path: c_str): bool {
     if path == nullptr {
         return false;
@@ -106,11 +139,15 @@ pub proc dir_exists(path: c_str): bool {
     return true;
 }
 
+/// Returns `true` if `path` exists and is not a directory.
 pub proc file_exists(path: c_str): bool {
     return exists(path) and !dir_exists(path);
 }
 
-// Returns the size of a regular file in bytes.
+/// Returns the size of a regular file in bytes.
+///
+/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
+/// `FsErr.OpenFailed`, or `FsErr.SeekFailed` on error.
 pub proc file_size(path: c_str): FsErr!usize {
     if path == nullptr {
         return .InvalidPath;
@@ -140,9 +177,126 @@ pub proc file_size(path: c_str): FsErr!usize {
     return @cast(usize, sz);
 }
 
-// === Reading and writing files ===
+// Streams all bytes from an open `FILE` into `a`, using `fstat` only as an
+// initial capacity hint so `/proc/*` files and pipes read cleanly.
+proc read_stream_into_arena(
+    a: &mut mem.Arena,
+    f: *mut FILE,
+    max_bytes: usize,
+    has_limit: bool,
+    add_nul: bool
+): FsErr![]mut u8 {
+    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
+    errdefer mem.arena_temp_end(tmp);
 
-// Reads an entire file into `a` as a mutable byte slice.
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    mut extra: usize = 0;
+    if add_nul {
+        extra = 1;
+    }
+
+    mut hint: usize = 0;
+    let fd: c_int = fileno(f);
+    mut st: stat = .{};
+    if fd >= 0 and c_fstat(fd, &raw mut st) == 0 and st.st_size > 0 {
+        let sz: usize = @cast(usize, st.st_size);
+        if has_limit and (st.st_mode & 0xF000) == 0x8000 and sz > max_bytes {
+            return .TooLarge;
+        }
+        hint = sz;
+    }
+
+    mut raw_buf: *mut void = nullptr;
+    mut len: usize = 0;
+    mut cap: usize = 0;
+
+    if hint > 0 {
+        if hint > max_usize - extra {
+            return .OutOfMemory;
+        }
+        let init_cap: usize = hint + extra;
+        raw_buf = mem.arena_try_alloc_uninit(a, init_cap, 1) catch {
+            return .OutOfMemory;
+        };
+        cap = init_cap;
+
+        while len < hint {
+            let dst: *mut void = @cast(*mut void, @cast(usize, raw_buf) + len);
+            let n: usize = fread(dst, 1, hint - len, f);
+            if n == 0 {
+                if ferror(f) != 0 {
+                    return .ReadFailed;
+                }
+                break;
+            }
+            len += n;
+        }
+    }
+
+    mut chunk: [4096]u8 = [];
+    loop {
+        let n: usize = fread(@cast(*mut void, chunk.ptr), 1, chunk.len, f);
+        if n == 0 {
+            if ferror(f) != 0 {
+                return .ReadFailed;
+            }
+            break;
+        }
+        if has_limit and (n > max_bytes or len > max_bytes - n) {
+            return .TooLarge;
+        }
+        if n > max_usize - len or len + n > max_usize - extra {
+            return .OutOfMemory;
+        }
+        let needed: usize = len + n + extra;
+        if needed > cap {
+            mut new_cap: usize = needed;
+            if cap > 0 and cap <= max_usize / 2 {
+                let doubled: usize = cap * 2;
+                if doubled > new_cap and doubled <= cap + mem.arena_remaining(a) {
+                    new_cap = doubled;
+                }
+            }
+            raw_buf = mem.arena_try_realloc_aligned(a, raw_buf, cap, new_cap, 1) catch {
+                return .OutOfMemory;
+            };
+            cap = new_cap;
+        }
+        let dst: *mut void = @cast(*mut void, @cast(usize, raw_buf) + len);
+        mem.copy(dst, @cast(*void, chunk.ptr), n);
+        len += n;
+    }
+
+    if add_nul {
+        if raw_buf == nullptr {
+            raw_buf = mem.arena_try_alloc_uninit(a, 1, 1) catch {
+                return .OutOfMemory;
+            };
+        }
+        let bytes: [*]mut u8 = @cast([*]mut u8, raw_buf);
+        bytes[len] = 0;
+        return bytes[0..len];
+    }
+
+    if len == 0 {
+        let empty_slice: []mut u8 = mem.arena_try_alloc_bytes_uninit(a, 0) catch {
+            return .OutOfMemory;
+        };
+        return empty_slice;
+    }
+
+    let bytes: [*]mut u8 = @cast([*]mut u8, raw_buf);
+    return bytes[0..len];
+}
+
+//// Reading and writing files.
+
+/// Reads an entire file (including `/proc/*` files and pipes) into `a` as a
+/// mutable byte slice.
+///
+/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
+/// `FsErr.OpenFailed`, `FsErr.ReadFailed`, or `FsErr.OutOfMemory` on error,
+/// rolling back `a`. The returned slice is owned by `a`.
 pub proc read_bytes(a: &mut mem.Arena, path: c_str): FsErr![]mut u8 {
     if path == nullptr {
         return .InvalidPath;
@@ -160,33 +314,15 @@ pub proc read_bytes(a: &mut mem.Arena, path: c_str): FsErr![]mut u8 {
     }
     defer fclose(f);
 
-    if fseek(f, 0, SEEK_END) != 0 {
-        return .SeekFailed;
-    }
-    let sz: c_long = ftell(f);
-    if sz < 0 {
-        return .SeekFailed;
-    }
-    if fseek(f, 0, SEEK_SET) != 0 {
-        return .SeekFailed;
-    }
-
-    let len: usize = @cast(usize, sz);
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-    errdefer mem.arena_temp_end(tmp);
-
-    let buf: []mut u8 = mem.arena_alloc_bytes_uninit(a, len);
-    if len > 0 {
-        let got: usize = fread(@cast(*mut void, buf.ptr), 1, len, f);
-        if got != len {
-            return .ReadFailed;
-        }
-    }
-
-    return buf;
+    return read_stream_into_arena(a, f, 0, false, false);
 }
 
-// Reads a file into `a` as a NUL-terminated `str`, enforcing `max_bytes`.
+/// Reads a file into `a` as a NUL-terminated `str`, stopping if it exceeds `max_bytes`.
+///
+/// Works on regular files, `/proc/*` files, and pipes. Returns `FsErr.TooLarge`,
+/// `FsErr.OutOfMemory`, `FsErr.NotFound`, `FsErr.IsDirectory`, `FsErr.OpenFailed`,
+/// `FsErr.ReadFailed`, or `FsErr.InvalidPath` on error, rolling back `a`.
+/// The returned `str` is owned by `a`.
 pub proc read_file_limit(a: &mut mem.Arena, path: c_str, max_bytes: usize): FsErr!str {
     if path == nullptr {
         return .InvalidPath;
@@ -204,37 +340,15 @@ pub proc read_file_limit(a: &mut mem.Arena, path: c_str, max_bytes: usize): FsEr
     }
     defer fclose(f);
 
-    if fseek(f, 0, SEEK_END) != 0 {
-        return .SeekFailed;
-    }
-    let sz: c_long = ftell(f);
-    if sz < 0 {
-        return .SeekFailed;
-    }
-    let len: usize = @cast(usize, sz);
-    if len > max_bytes {
-        return .TooLarge;
-    }
-    if fseek(f, 0, SEEK_SET) != 0 {
-        return .SeekFailed;
-    }
-
-    let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
-    errdefer mem.arena_temp_end(tmp);
-
-    let buf: []mut u8 = mem.arena_alloc_bytes_uninit(a, len + 1);
-    if len > 0 {
-        let got: usize = fread(@cast(*mut void, buf.ptr), 1, len, f);
-        if got != len {
-            return .ReadFailed;
-        }
-    }
-    buf[len] = 0;
-
-    return @cast(str, buf[0..len]);
+    let bytes: []mut u8 = try read_stream_into_arena(a, f, max_bytes, true, true);
+    return @cast(str, bytes);
 }
 
-// Reads an entire file into `a` as a NUL-terminated `str`.
+/// Reads an entire file into `a` as a NUL-terminated `str` (up to 4 GiB on 64-bit,
+/// 1 GiB on 32-bit).
+///
+/// Returns the same `FsErr` errors as `read_file_limit`. The returned `str` is
+/// owned by `a`.
 pub proc read_file(a: &mut mem.Arena, path: c_str): FsErr!str {
     if @size_of(usize) <= 4 {
         return read_file_limit(a, path, mem.gb(1));
@@ -242,7 +356,10 @@ pub proc read_file(a: &mut mem.Arena, path: c_str): FsErr!str {
     return read_file_limit(a, path, mem.gb(4));
 }
 
-// Writes raw bytes to `path`, creating or replacing the file.
+/// Writes `data` to `path`, creating or replacing the file.
+///
+/// Flushes and checks `fclose` so delayed write errors are reported.
+/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
 pub proc write_bytes(path: c_str, data: []u8): FsErr!void {
     if path == nullptr {
         return .InvalidPath;
@@ -274,12 +391,16 @@ pub proc write_bytes(path: c_str, data: []u8): FsErr!void {
     }
 }
 
-// Writes `data` to `path`, creating or replacing the file.
+/// Writes string `data` to `path`, creating or replacing the file.
+///
+/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
 pub proc write_file(path: c_str, data: str): FsErr!void {
     return write_bytes(path, @cast([]u8, data));
 }
 
-// Appends `data` to the end of `path`, creating the file if it does not exist.
+/// Appends string `data` to the end of `path`, creating the file if needed.
+///
+/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.WriteFailed`.
 pub proc append_file(path: c_str, data: str): FsErr!void {
     if path == nullptr {
         return .InvalidPath;
@@ -311,7 +432,12 @@ pub proc append_file(path: c_str, data: str): FsErr!void {
     }
 }
 
-// Streams a file copy from `src` to `dst` in 4 KiB chunks (zero heap/arena alloc).
+/// Copies `src` to `dst` in 4 KiB chunks with zero heap or arena allocation.
+///
+/// Does nothing if `src` and `dst` point to the same file (same device and inode).
+/// If reading or writing fails mid-copy, the partial `dst` file is removed.
+/// Returns `FsErr.InvalidPath`, `FsErr.IsDirectory`, `FsErr.NotFound`,
+/// `FsErr.OpenFailed`, `FsErr.ReadFailed`, or `FsErr.WriteFailed`.
 pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
     if src == nullptr or dst == nullptr {
         return .InvalidPath;
@@ -341,9 +467,17 @@ pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
     if out_f == nullptr {
         return .OpenFailed;
     }
+    errdefer {
+        if out_f != nullptr {
+            fclose(out_f);
+            out_f = nullptr;
+        }
+        remove(dst);
+    }
     defer {
         if out_f != nullptr {
             fclose(out_f);
+            out_f = nullptr;
         }
     }
 
@@ -371,17 +505,33 @@ pub proc copy_file(src: c_str, dst: c_str): FsErr!void {
     }
 }
 
-// === Directories, renaming, and deletion ===
+//// Directories, renaming, and deletion.
 
-// Creates a directory and any missing parent directories (like `mkdir -p`).
+/// Creates a directory and any missing parent directories (like `mkdir -p`).
+///
+/// Uses a stack buffer for paths under 1024 bytes and falls back to a temporary
+/// heap buffer for paths up to 4095 bytes. Returns `FsErr.InvalidPath`,
+/// `FsErr.OutOfMemory`, or `FsErr.MkdirFailed`.
 pub proc mkdir_p(path: c_str): FsErr!void {
     let len: usize = string.cstr_len(path);
-    if len == 0 or len >= 1024 {
+    if len == 0 or len >= 4096 {
         return .InvalidPath;
     }
 
-    mut buf: [1024]u8 = [];
-    mem.copy(@cast(*mut void, buf.ptr), @cast(*void, path), len);
+    mut stack_buf: [1024]u8 = [];
+    mut heap_buf: *mut void = nullptr;
+    defer mem.free_raw(heap_buf);
+
+    mut buf: [*]mut u8 = stack_buf.ptr;
+    if len >= 1024 {
+        heap_buf = mem.alloc_raw(len + 1);
+        if heap_buf == nullptr {
+            return .OutOfMemory;
+        }
+        buf = @cast([*]mut u8, heap_buf);
+    }
+
+    mem.copy(@cast(*mut void, buf), @cast(*void, path), len);
     buf[len] = 0;
 
     mut i: usize = 1;
@@ -389,18 +539,21 @@ pub proc mkdir_p(path: c_str): FsErr!void {
         if buf[i] == 47 {
             // '/'
             buf[i] = 0;
-            mkdir(@cast(c_str, buf.ptr), 493); // 0755
+            mkdir(@cast(c_str, buf), 493); // 0755
             buf[i] = 47;
         }
         i += 1;
     }
 
-    mkdir(@cast(c_str, buf.ptr), 493);
+    mkdir(@cast(c_str, buf), 493);
     if !dir_exists(path) {
         return .MkdirFailed;
     }
 }
 
+/// Deletes a single file or symlink at `path`.
+///
+/// Returns `FsErr.InvalidPath` or `FsErr.RemoveFailed`.
 pub proc remove_file(path: c_str): FsErr!void {
     if path == nullptr {
         return .InvalidPath;
@@ -410,6 +563,9 @@ pub proc remove_file(path: c_str): FsErr!void {
     }
 }
 
+/// Deletes an empty directory at `path`.
+///
+/// Returns `FsErr.InvalidPath` or `FsErr.RemoveFailed`.
 pub proc remove_dir(path: c_str): FsErr!void {
     if path == nullptr {
         return .InvalidPath;
@@ -419,6 +575,9 @@ pub proc remove_dir(path: c_str): FsErr!void {
     }
 }
 
+/// Renames or moves `old_path` to `new_path`.
+///
+/// Returns `FsErr.InvalidPath` or `FsErr.RenameFailed`.
 pub proc rename_path(old_path: c_str, new_path: c_str): FsErr!void {
     if old_path == nullptr or new_path == nullptr {
         return .InvalidPath;
@@ -428,6 +587,7 @@ pub proc rename_path(old_path: c_str, new_path: c_str): FsErr!void {
     }
 }
 
+/// Returns `true` if `path` is a symbolic link (checked via `lstat`).
 pub proc is_symlink(path: c_str): bool {
     if path == nullptr {
         return false;
@@ -439,11 +599,18 @@ pub proc is_symlink(path: c_str): bool {
     return (st.st_mode & 0xF000) == 0xA000;
 }
 
-// Directory entry cursor (skipping "." and "..").
+/// Directory entry iterator that skips `"."` and `".."`.
+///
+/// Always close an open `DirIter` with `defer fs.dir_close(&mut it);`.
 pub struct DirIter {
+    /// Underlying POSIX `DIR*` handle, or `nullptr` once closed.
     pub dir: *mut DIR;
 }
 
+/// Opens `path` for directory iteration.
+///
+/// Returns `FsErr.InvalidPath`, `FsErr.NotFound`, or `FsErr.OpenFailed`.
+/// The caller owns the returned `DirIter` and must close it with `dir_close`.
 pub proc dir_open(path: c_str): FsErr!DirIter {
     if path == nullptr {
         return .InvalidPath;
@@ -458,6 +625,7 @@ pub proc dir_open(path: c_str): FsErr!DirIter {
     return .{ .dir = d };
 }
 
+/// Closes an open `DirIter` and clears its handle. Safe to call more than once.
 pub proc dir_close(it: &mut DirIter): void {
     if it.&.dir != nullptr {
         closedir(it.&.dir);
@@ -465,8 +633,11 @@ pub proc dir_close(it: &mut DirIter): void {
     }
 }
 
-// Writes the next entry name into `out` (borrowing libc's dirent buffer until
-// the next call). Returns false when iteration finishes.
+/// Reads the next entry name into `out` and returns `true`, or `false` when done.
+///
+/// Skips `"."` and `".."`. The `str` written to `out` borrows libc's internal
+/// `dirent` buffer until the next `dir_next` or `dir_close` call, so clone it
+/// if you need to keep it.
 pub proc dir_next(it: &mut DirIter, out: &mut str): bool {
     if it.&.dir == nullptr {
         return false;
@@ -485,7 +656,11 @@ pub proc dir_next(it: &mut DirIter, out: &mut str): bool {
     }
 }
 
-// Recursively removes a file, symlink, or directory tree (without following symlinks).
+/// Recursively deletes a file, symlink, or directory tree without following symlinks.
+///
+/// Succeeds silently if `path` does not exist. Uses `a` for temporary child
+/// path strings and rewinds it after each entry.
+/// Returns `FsErr.InvalidPath`, `FsErr.OpenFailed`, or `FsErr.RemoveFailed`.
 pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
     if path == nullptr {
         return .InvalidPath;
@@ -524,7 +699,7 @@ pub proc remove_tree(a: &mut mem.Arena, path: c_str): FsErr!void {
     }
 }
 
-// === Path helpers ===
+//// Path helpers.
 
 proc strip_trailing_slashes(path: str): str {
     mut end: usize = path.len;
@@ -534,10 +709,13 @@ proc strip_trailing_slashes(path: str): str {
     return path[0..end];
 }
 
+/// Returns `true` if `path` starts with `'/'`.
 pub proc path_is_abs(path: str): bool {
     return path.len > 0 and path[0] == 47; // '/'
 }
 
+/// Returns the parent directory part of `path` (or `"."` if there is no `'/'`,
+/// or `"/"` for root paths). Borrows `path` with zero allocation.
 pub proc path_dir(path: str): str {
     let trimmed: str = strip_trailing_slashes(path);
     let slash: isize = string.find_last_byte(trimmed, 47); // '/'
@@ -550,6 +728,9 @@ pub proc path_dir(path: str): str {
     return strip_trailing_slashes(trimmed[0..@cast(usize, slash)]);
 }
 
+/// Returns the final file or directory name of `path` (ignoring trailing `'/'`).
+///
+/// Borrows `path` with zero allocation.
 pub proc path_base(path: str): str {
     let trimmed: str = strip_trailing_slashes(path);
     if trimmed == "/" {
@@ -563,8 +744,15 @@ pub proc path_base(path: str): str {
     return trimmed[start..trimmed.len];
 }
 
+/// Returns the file extension including the leading dot (like `".tnc"`), or `""`.
+///
+/// Returns `""` for dotfiles like `".gitignore"` and for `"."` and `".."`.
+/// Borrows `path` with zero allocation.
 pub proc path_ext(path: str): str {
     let base: str = path_base(path);
+    if base == "." or base == ".." {
+        return "";
+    }
     let dot: isize = string.find_last_byte(base, 46); // '.'
     if dot <= 0 {
         return "";
@@ -572,8 +760,15 @@ pub proc path_ext(path: str): str {
     return base[@cast(usize, dot)..base.len];
 }
 
+/// Returns the file name without its final extension.
+///
+/// Keeps dotfiles like `".gitignore"` and `"."` / `".."` intact.
+/// Borrows `path` with zero allocation.
 pub proc path_stem(path: str): str {
     let base: str = path_base(path);
+    if base == "." or base == ".." {
+        return base;
+    }
     let dot: isize = string.find_last_byte(base, 46); // '.'
     if dot <= 0 {
         return base;
@@ -581,7 +776,10 @@ pub proc path_stem(path: str): str {
     return base[0..@cast(usize, dot)];
 }
 
-// Joins `dir` and `child` with a single '/' inside `a`.
+/// Joins `dir` and `child` with a single `'/'` inside arena `a`.
+///
+/// If `child` is absolute or `dir` is empty, returns a copy of `child`.
+/// The returned `str` is owned by `a`.
 pub proc path_join(a: &mut mem.Arena, dir: str, child: str): str {
     if dir.len == 0 or path_is_abs(child) {
         return string.clone(a, child);

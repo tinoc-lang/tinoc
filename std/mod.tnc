@@ -1,7 +1,18 @@
-// Standard library root module.
-// Import directly with `import std.mem;`, `import std.string;`, `import std.io;`,
-// `import std.fs;`, `import std.os;`, `import std.map;`, `import std.vec;`,
-// `import std.term;`, or `import std.math;`.
+//! Root module for the Tinoc standard library (`std`).
+//!
+//! It re-exports every built-in module so you can import them directly:
+//!     import std.mem;
+//!     import std.string;
+//!     import std.io;
+//!     import std.fs;
+//!     import std.os;
+//!     import std.map;
+//!     import std.vec;
+//!     import std.term;
+//!     import std.math;
+//!
+//! You can also import `std` as a group when you only need a few items.
+//! See `std/README.md` for memory rules, error handling, and full examples.
 
 pub import .mem;
 pub import .string;

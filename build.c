@@ -18,16 +18,21 @@
 #define PATH_MAX 4096
 #endif
 
-constexpr size_t         MAX_CMD_ARGS  = 1024;
-constexpr size_t         MAX_SRC_FILES = 256;
-constexpr size_t         MAX_PATH_LEN  = PATH_MAX;
-static const char *const BUILD_DIR     = "out";
-static const char *const OUT_BIN       = "out/tinoc";
-static const char *const TEST_BIN      = "out/test_core";
-static const char *const MODE_FILE     = "out/.last_mode";
-static const char *const UNITY_FILE    = "src/unity.c";
-static const char *const TEST_FILE     = "tests/test_core.c";
-static const char *const COMPDB_OUT    = "compile_commands.json";
+enum
+{
+    MAX_CMD_ARGS  = 1024,
+    MAX_SRC_FILES = 256,
+    MAX_PATH_LEN  = PATH_MAX,
+};
+
+static const char *const BUILD_DIR  = "out";
+static const char *const OUT_BIN    = "out/tinoc";
+static const char *const TEST_BIN   = "out/test_core";
+static const char *const MODE_FILE  = "out/.last_mode";
+static const char *const STAMP_FILE = "out/.build_stamp";
+static const char *const UNITY_FILE = "src/unity.c";
+static const char *const TEST_FILE  = "tests/test_core.c";
+static const char *const COMPDB_OUT = "compile_commands.json";
 
 static const char *const LINK_LIBS[] = {
     "-lm",
@@ -293,18 +298,42 @@ static void cmd_push_common_flags(Cmd *cmd)
             cmd_push(cmd, sys_inc);
         }
 
-        static char arch_inc[MAX_PATH_LEN] = {};
-        int         awritten               = snprintf(
-            arch_inc,
-            sizeof(arch_inc),
-            "%s/include/aarch64-linux-android",
-            prefix
-        );
-        if (awritten > 0 && (size_t)awritten < sizeof(arch_inc) &&
-            file_exists(arch_inc))
+        static char       arch_inc[MAX_PATH_LEN] = {};
+        const char *const triplets[]             = {
+#if defined(__aarch64__)
+            "aarch64-linux-android",
+            "aarch64-linux-gnu",
+#elif defined(__arm__)
+            "arm-linux-androideabi",
+            "arm-linux-gnueabihf",
+#elif defined(__x86_64__)
+            "x86_64-linux-android",
+            "x86_64-linux-gnu",
+#elif defined(__i386__)
+            "i686-linux-android",
+            "i386-linux-gnu",
+#elif defined(__riscv)
+            "riscv64-linux-android",
+            "riscv64-linux-gnu",
+#endif
+            "aarch64-linux-android",
+        };
+        for (size_t ti = 0; ti < sizeof(triplets) / sizeof(triplets[0]); ti++)
         {
-            cmd_push(cmd, "-isystem");
-            cmd_push(cmd, arch_inc);
+            int awritten = snprintf(
+                arch_inc,
+                sizeof(arch_inc),
+                "%s/include/%s",
+                prefix,
+                triplets[ti]
+            );
+            if (awritten > 0 && (size_t)awritten < sizeof(arch_inc) &&
+                file_exists(arch_inc))
+            {
+                cmd_push(cmd, "-isystem");
+                cmd_push(cmd, arch_inc);
+                break;
+            }
         }
     }
 
@@ -324,6 +353,7 @@ typedef struct
 {
     bool enabled;
     char inc_dir[MAX_PATH_LEN];
+    char lib_dir[MAX_PATH_LEN];
     char lib_arg[MAX_PATH_LEN];
     bool is_path_arg;
 } LibTccInfo;
@@ -391,15 +421,52 @@ static LibTccInfo detect_libtcc(void)
         }
     }
 
-    // 3. Standard Linux / macOS locations
+    // 3. Homebrew on Apple Silicon (/opt/homebrew)
+    if (file_exists("/opt/homebrew/include/libtcc.h") &&
+        (file_exists("/opt/homebrew/lib/libtcc.a") ||
+         file_exists("/opt/homebrew/lib/libtcc.dylib") ||
+         file_exists("/opt/homebrew/lib/libtcc.so")))
+    {
+        info.enabled = true;
+        (
+            void
+        )snprintf(info.inc_dir, sizeof(info.inc_dir), "/opt/homebrew/include");
+        if (file_exists("/opt/homebrew/lib/libtcc.a"))
+        {
+            info.is_path_arg = true;
+            (void)snprintf(
+                info.lib_arg,
+                sizeof(info.lib_arg),
+                "/opt/homebrew/lib/libtcc.a"
+            );
+        }
+        else
+        {
+            (void)snprintf(
+                info.lib_dir,
+                sizeof(info.lib_dir),
+                "-L/opt/homebrew/lib"
+            );
+            (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
+        }
+        return info;
+    }
+
+    // 4. Standard Linux / macOS locations
     if ((file_exists("/usr/include/libtcc.h") ||
          file_exists("/usr/local/include/libtcc.h")) &&
         (file_exists("/usr/lib/libtcc.a") ||
          file_exists("/usr/lib/libtcc.so") ||
+         file_exists("/usr/lib/libtcc.dylib") ||
+         file_exists("/usr/lib64/libtcc.a") ||
+         file_exists("/usr/lib64/libtcc.so") ||
          file_exists("/usr/lib/aarch64-linux-gnu/libtcc.a") ||
+         file_exists("/usr/lib/aarch64-linux-gnu/libtcc.so") ||
          file_exists("/usr/lib/x86_64-linux-gnu/libtcc.a") ||
+         file_exists("/usr/lib/x86_64-linux-gnu/libtcc.so") ||
          file_exists("/usr/local/lib/libtcc.a") ||
-         file_exists("/usr/local/lib/libtcc.so")))
+         file_exists("/usr/local/lib/libtcc.so") ||
+         file_exists("/usr/local/lib/libtcc.dylib")))
     {
         info.enabled = true;
         (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
@@ -428,6 +495,10 @@ static void cmd_push_tcc_link_flags(Cmd *cmd, const LibTccInfo *tcc)
     if (!tcc->enabled)
     {
         return;
+    }
+    if (tcc->lib_dir[0] != '\0')
+    {
+        cmd_push(cmd, tcc->lib_dir);
     }
     cmd_push(cmd, tcc->lib_arg);
     cmd_push(cmd, "-ldl");
@@ -841,7 +912,81 @@ static void write_last_mode(BuildMode mode)
     }
 }
 
-static bool is_build_up_to_date(BuildMode mode)
+static void format_build_stamp(
+    BuildMode         mode,
+    const LibTccInfo *tcc,
+    char             *out,
+    size_t            out_cap
+)
+{
+    const char *cc        = resolve_cc();
+    const char *ldflags   = getenv("LDFLAGS");
+    const char *no_libtcc = getenv("TINOC_NO_LIBTCC");
+    long long   tcc_mtime = 0;
+    long long   tcc_size  = 0;
+
+    if (tcc->enabled && tcc->is_path_arg && tcc->lib_arg[0] != '\0')
+    {
+        struct stat st = {};
+        if (stat(tcc->lib_arg, &st) == 0)
+        {
+            tcc_mtime = (long long)st.st_mtime;
+            tcc_size  = (long long)st.st_size;
+        }
+    }
+
+    (void)snprintf(
+        out,
+        out_cap,
+        "mode=%s\ncc=%s\nldflags=%s\nno_libtcc=%s\ntcc=%d|%s|%lld|%lld\n",
+        mode_name(mode),
+        cc != nullptr ? cc : "",
+        ldflags != nullptr ? ldflags : "",
+        no_libtcc != nullptr ? no_libtcc : "",
+        tcc->enabled ? 1 : 0,
+        tcc->enabled ? tcc->lib_arg : "",
+        tcc_mtime,
+        tcc_size
+    );
+}
+
+static bool matches_build_stamp(BuildMode mode, const LibTccInfo *tcc)
+{
+    FILE *fp = fopen(STAMP_FILE, "r");
+    if (fp == nullptr)
+    {
+        return false;
+    }
+
+    char   stored[4096] = {};
+    size_t n            = fread(stored, 1, sizeof(stored) - 1, fp);
+    (void)fclose(fp);
+    stored[n] = '\0';
+
+    char expected[4096] = {};
+    format_build_stamp(mode, tcc, expected, sizeof(expected));
+    return strcmp(stored, expected) == 0;
+}
+
+static void write_build_stamp(BuildMode mode, const LibTccInfo *tcc)
+{
+    char stamp[4096] = {};
+    format_build_stamp(mode, tcc, stamp, sizeof(stamp));
+
+    FILE *fp = fopen(STAMP_FILE, "w");
+    if (fp == nullptr)
+    {
+        die("failed to write '%s': %s", STAMP_FILE, strerror(errno));
+    }
+
+    (void)fputs(stamp, fp);
+    if (ferror(fp) != 0 || fclose(fp) != 0)
+    {
+        die("failed to write '%s': %s", STAMP_FILE, strerror(errno));
+    }
+}
+
+static bool is_build_up_to_date(BuildMode mode, const LibTccInfo *tcc)
 {
     if (!file_exists(OUT_BIN))
     {
@@ -849,6 +994,11 @@ static bool is_build_up_to_date(BuildMode mode)
     }
 
     if (!matches_last_mode(mode))
+    {
+        return false;
+    }
+
+    if (!matches_build_stamp(mode, tcc))
     {
         return false;
     }
@@ -931,7 +1081,9 @@ static bool build_unity(BuildMode mode, bool force)
 
     ensure_dir(BUILD_DIR);
 
-    if (!force && is_build_up_to_date(mode))
+    LibTccInfo tcc = detect_libtcc();
+
+    if (!force && is_build_up_to_date(mode, &tcc))
     {
         if (!file_exists(COMPDB_OUT))
         {
@@ -952,8 +1104,6 @@ static bool build_unity(BuildMode mode, bool force)
 
     generate_compdb(mode);
 
-    LibTccInfo tcc = detect_libtcc();
-
     Cmd cmd = {};
     cmd_push(&cmd, resolve_cc());
     cmd_push_common_flags(&cmd);
@@ -971,6 +1121,7 @@ static bool build_unity(BuildMode mode, bool force)
     }
 
     write_last_mode(mode);
+    write_build_stamp(mode, &tcc);
     return true;
 }
 
@@ -1205,6 +1356,11 @@ static int cmd_clean(int argc, char **argv)
     if (file_exists(MODE_FILE) && unlink(MODE_FILE) == 0)
     {
         (void)printf("[build] removed %s\n", MODE_FILE);
+    }
+
+    if (file_exists(STAMP_FILE) && unlink(STAMP_FILE) == 0)
+    {
+        (void)printf("[build] removed %s\n", STAMP_FILE);
     }
 
     if (file_exists(COMPDB_OUT) && unlink(COMPDB_OUT) == 0)

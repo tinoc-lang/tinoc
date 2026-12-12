@@ -250,6 +250,7 @@ struct Node
     bool is_raw;           // true for `&raw` / `&raw mut` in ND_ADDR
     bool is_inclusive;     // true for `..=` in ND_FOR_RANGE
     bool is_default;       // true for `else =>` arm in ND_CASE
+    bool is_exhaustive; // true if ND_SWITCH covers all cases (filled by sema)
     bool has_break; // true if any `break;` targets this loop (filled by sema)
 
     u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`

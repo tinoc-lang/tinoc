@@ -562,6 +562,130 @@ else
     assert_contains "$WORK_DIR/dir_as_file.log" "is a directory" "reports directory passed where file expected"
 fi
 
+# ---------------------------------------------------------------------------
+# 9. Wave 1 regressions: UTF-16 surrogates, corrupt lockfile, deps: insert,
+#    fd:: git protocol rejection, git URL change & git->path lock cleanup
+# ---------------------------------------------------------------------------
+
+# 9a. UTF-16 surrogate pair in tinoc.tncc accepted; lone surrogate rejected
+mkdir -p "$WORK_DIR/tncc_utf16/src"
+printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/tncc_utf16/src/main.tnc"
+printf '{ package: { name: "utf16_ok", description: "\\uD83D\\uDE00", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/tncc_utf16/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_utf16"
+    "$BIN" check > "$WORK_DIR/tncc_surr_ok.log" 2>&1
+); then
+    pass
+else
+    fail "tinoc.tncc should accept valid UTF-16 surrogate pair" "$WORK_DIR/tncc_surr_ok.log"
+fi
+
+printf '{ package: { name: "utf16_bad", description: "\\uD83D", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/tncc_utf16/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_utf16"
+    "$BIN" check > "$WORK_DIR/tncc_surr_bad.log" 2>&1
+); then
+    fail "tinoc.tncc should reject lone UTF-16 high surrogate"
+else
+    pass
+fi
+
+printf '{ package: { name: "utf16_bad2", description: "\\uDE00", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/tncc_utf16/tinoc.tncc"
+if (
+    cd "$WORK_DIR/tncc_utf16"
+    "$BIN" check > "$WORK_DIR/tncc_surr_bad2.log" 2>&1
+); then
+    fail "tinoc.tncc should reject lone UTF-16 low surrogate"
+else
+    pass
+fi
+
+# 9b. Corrupt tinoc.lock warns softly without crashing
+"$BIN" new "$WORK_DIR/corrupt_lock" > /dev/null 2>&1
+printf '{{{{ not valid tncc lockfile @@@\n' > "$WORK_DIR/corrupt_lock/tinoc.lock"
+if (
+    cd "$WORK_DIR/corrupt_lock"
+    "$BIN" pkg sync > "$WORK_DIR/corrupt_lock.log" 2>&1
+); then
+    assert_contains "$WORK_DIR/corrupt_lock.log" "ignoring corrupt lockfile" "corrupt tinoc.lock warns softly"
+else
+    fail "corrupt tinoc.lock should warn softly without crashing" "$WORK_DIR/corrupt_lock.log"
+fi
+
+# 9c. pkg add when deps: is absent and last field has no trailing comma produces valid tinoc.tncc
+mkdir -p "$WORK_DIR/no_deps_comma/src"
+printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/no_deps_comma/src/main.tnc"
+printf '{\n    package: { name: "no_deps_comma", kind: "bin", entry: "src/main.tnc" }\n}\n' \
+    > "$WORK_DIR/no_deps_comma/tinoc.tncc"
+(
+    cd "$WORK_DIR/no_deps_comma"
+    "$BIN" pkg add vec_lib --path ../pkg_local/vec_lib > "$WORK_DIR/no_deps_add.log" 2>&1
+    "$BIN" check > "$WORK_DIR/no_deps_check.log" 2>&1
+)
+assert_contains "$WORK_DIR/no_deps_comma/tinoc.tncc" "vec_lib" "pkg add inserts deps block when absent without trailing comma"
+assert_contains "$WORK_DIR/no_deps_check.log" "ok" "tinoc.tncc remains valid after deps insertion"
+
+# 9d. pkg add --git fd::evil rejected
+if (
+    cd "$WORK_DIR/sec_pkg"
+    "$BIN" pkg add evil_fd --git "fd::evil" > "$WORK_DIR/git_inj_fd.log" 2>&1
+); then
+    fail "pkg add --git should reject fd:: protocol"
+else
+    pass
+fi
+
+# 9e. Git dep URL change re-clones cleanly & git->--path switch cleans up tinoc.lock
+if command -v git > /dev/null 2>&1; then
+    "$BIN" new "$WORK_DIR/git_remote_b" --lib > /dev/null 2>&1
+    (
+        cd "$WORK_DIR/git_remote_b"
+        printf '\npub proc magic(): i32 { return 99; }\n' >> src/mod.tnc
+        git init -q
+        git config user.email "test@tinoc.local"
+        git config user.name "Tinoc Test"
+        git add .
+        git commit -q -m "remote-b"
+    )
+    REV_B=$(git -C "$WORK_DIR/git_remote_b" rev-parse HEAD)
+
+    "$BIN" new "$WORK_DIR/git_switch" > /dev/null 2>&1
+    (
+        cd "$WORK_DIR/git_switch"
+        "$BIN" pkg add dep_a --git "$WORK_DIR/git_remote" > "$WORK_DIR/git_sw1.log" 2>&1
+    )
+    assert_file_exists "$WORK_DIR/git_switch/tinoc.lock" "initial git add creates tinoc.lock"
+
+    # Change git dep URL to git_remote_b: must re-clone cleanly and update lockfile
+    (
+        cd "$WORK_DIR/git_switch"
+        "$BIN" pkg add dep_a --git "$WORK_DIR/git_remote_b" > "$WORK_DIR/git_sw2.log" 2>&1
+    )
+    assert_contains "$WORK_DIR/git_switch/tinoc.lock" "$REV_B" "git URL change re-clones and updates tinoc.lock"
+    printf '%s\n' \
+        'import dep_a;' \
+        'extern <stdio.h> { proc printf(fmt: c_str, ...): c_int; }' \
+        'proc main(): c_int {' \
+        '    printf("sw_magic=%d\n", dep_a.magic());' \
+        '    return 0;' \
+        '}' > "$WORK_DIR/git_switch/src/main.tnc"
+    (
+        cd "$WORK_DIR/git_switch"
+        "$BIN" run > "$WORK_DIR/git_sw_run.log" 2>&1
+    )
+    assert_contains "$WORK_DIR/git_sw_run.log" "sw_magic=99" "re-cloned git URL provides new repo code"
+
+    # Switch same dep from --git to --path: must clean up tinoc.lock
+    (
+        cd "$WORK_DIR/git_switch"
+        "$BIN" pkg add dep_a --path ../pkg_local/vec_lib > "$WORK_DIR/git_sw_path.log" 2>&1
+    )
+    assert_file_missing "$WORK_DIR/git_switch/tinoc.lock" "switching last git dep to --path removes tinoc.lock"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

@@ -5005,6 +5005,78 @@ def test_doc_comment_diagnostics_and_recovery(bin_path: str):
             c.close()
 
 
+def test_real_std_module_doc_hover(bin_path: str):
+    repo_std = Path(__file__).resolve().parent.parent / "std"
+    assert repo_std.is_dir(), f"missing std dir: {repo_std}"
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        main_f = root / "main.tnc"
+        main_src = (
+            "import std.mem;\n"
+            "import std.fs;\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    let _sz = mem.kb(1);\n"
+            "    let _ext = fs.path_ext(\"a.txt\");\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path, extra_args=[f"-std={repo_std}"])
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            diags = c.wait_for_diag(main_uri)
+            assert [
+                x for x in diags["params"]["diagnostics"] if x.get("severity", 1) == 1
+            ] == [], f"unexpected error diags: {diags}"
+
+            # Hover on `mem` in `let sz = mem.kb(1);` (line 4, col 14)
+            hov_mem = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 4, "character": 14},
+                },
+            )
+            mem_md = hov_mem["result"]["contents"]["value"]
+            assert "Low-level memory helpers" in mem_md, f"missing std.mem //! doc: {mem_md!r}"
+            assert "Arena" in mem_md, f"missing Arena doc in std.mem hover: {mem_md!r}"
+
+            # Hover on `fs` in `let _ext = fs.path_ext("a.txt");` (line 5, col 15)
+            hov_fs = c.request(
+                "textDocument/hover",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": 5, "character": 15},
+                },
+            )
+            fs_md = hov_fs["result"]["contents"]["value"]
+            assert "File reading and writing" in fs_md, f"missing std.fs //! doc: {fs_md!r}"
+            assert "POSIX path helpers" in fs_md, f"missing path helpers doc in std.fs hover: {fs_md!r}"
+        finally:
+            c.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -5199,6 +5271,10 @@ def main():
         (
             "doc comment diagnostics & recovery",
             lambda: test_doc_comment_diagnostics_and_recovery(args.bin),
+        ),
+        (
+            "real std.mem/std.fs //! hover docs",
+            lambda: test_real_std_module_doc_hover(args.bin),
         ),
     ]
 

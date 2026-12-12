@@ -1,8 +1,22 @@
-//
-// std.mem - Memory helpers, raw heap calls, and Arena allocator
-//
-// Provides low-level memory primitives and a linear bump allocator (Arena).
-// Supports both panicking convenience procs and fallible `MemErr!T` procs.
+//! Low-level memory helpers, raw C heap calls, and the `Arena` bump allocator.
+//!
+//! An `Arena` grabs one block of memory up front and hands out pieces by moving
+//! an offset forward. You do not free single allocations; instead, you call
+//! `arena_reset` to reuse the block, `arena_temp_end` to rewind a checkpoint,
+//! or `arena_destroy` when you are done with a heap-backed arena.
+//!
+//! Most allocation functions come in two styles:
+//! - Fallible `arena_try_*` procs that return `MemErr!T`.
+//! - Panicking `arena_*` procs that print to stderr and abort on failure.
+//!
+//! Example:
+//!     import std.mem;
+//!
+//!     mut arena: mem.Arena = mem.arena_create(mem.kb(16));
+//!     defer mem.arena_destroy(&mut arena);
+//!
+//!     let buf: []mut u8 = mem.arena_alloc_bytes(&mut arena, 64);
+//!     let name: str = mem.arena_push_str(&mut arena, "tinoc");
 
 #link "c"
 extern <stdlib.h> {
@@ -25,31 +39,51 @@ extern <unistd.h> {
     proc write(fd: c_int, buf: *void, count: usize): isize;
 }
 
-// Default alignment in bytes. 16 bytes is safe for all standard C23 types.
+/// Default byte alignment used by `arena_alloc` and `arena_try_alloc`.
+///
+/// 16 bytes is safe for all standard C23 types.
 pub const DEFAULT_ALIGN: usize = 16;
 
-// Error set for fallible memory operations.
+/// Errors returned by fallible memory and arena operations.
 pub enum MemErr : error {
+    /// Not enough space left in the arena, or `malloc` returned null.
     OutOfMemory,
+    /// Alignment was zero or not a power of two.
     InvalidAlign,
+    /// Address or size math overflowed `usize`.
     Overflow,
 }
 
-// A linear bump allocator.
-// Allocations move `offset` forward inside one fixed buffer.
+/// Linear bump allocator over one fixed byte buffer.
+///
+/// Memory allocated from an `Arena` stays valid until `arena_reset`,
+/// `arena_destroy`, or an enclosing `arena_temp_end`.
 pub struct Arena {
+    /// Pointer to the backing byte buffer.
     pub buf: [*]mut u8;
+    /// Total capacity of `buf` in bytes.
     pub cap: usize;
+    /// Current bump offset in bytes (how much memory is in use).
     pub offset: usize;
+    /// Start offset of the last allocation, or `USIZE_MAX` when none is active.
     pub prev_offset: usize;
+    /// `true` if `arena_destroy` should free `buf` with `free`.
     pub owns_buf: bool;
 }
 
-// A saved position inside an Arena for temporary scratch allocations.
+/// Saved position inside an `Arena` for temporary scratch work.
 pub struct ArenaTemp {
+    /// Pointer to the arena this checkpoint belongs to.
     pub arena: *mut Arena;
+    /// Saved `offset` to restore on `arena_temp_end`.
     pub offset: usize;
+    /// Saved `prev_offset` to restore on `arena_temp_end`.
     pub prev_offset: usize;
+}
+
+// Sentinel value meaning there is no active last allocation for in-place grow.
+proc no_prev_offset(): usize {
+    return @cast(usize, -@cast(isize, 1));
 }
 
 // Writes a fatal error message to stderr (fd 2) and aborts.
@@ -68,28 +102,37 @@ proc mem_panic_arena(msg: str): Arena {
     return .{};
 }
 
-// === Size and alignment helpers ===
+//// Size and alignment helpers.
 
+/// Converts `n` kibibytes into bytes (`n * 1024`).
 pub proc kb(n: usize): usize {
     return n * 1024;
 }
 
+/// Converts `n` mebibytes into bytes (`n * 1024 * 1024`).
 pub proc mb(n: usize): usize {
     return n * 1024 * 1024;
 }
 
+/// Converts `n` gibibytes into bytes (`n * 1024 * 1024 * 1024`).
 pub proc gb(n: usize): usize {
     return n * 1024 * 1024 * 1024;
 }
 
+/// Returns `true` if `x` is a non-zero power of two (1, 2, 4, 8, ...).
 pub proc is_power_of_two(x: usize): bool {
     return x != 0 and (x & (x - 1)) == 0;
 }
 
+/// Rounds `value` up to the nearest multiple of `align`.
+///
+/// Returns `value` unchanged when `align == 0`. For any non-zero `align`,
+/// asserts that `align` is a power of two. Returns `0` on `usize` overflow.
 pub proc align_up(value: usize, align: usize): usize {
     if align == 0 {
         return value;
     }
+    @assert(is_power_of_two(align));
     let mask: usize = align - 1;
     let max_usize: usize = @cast(usize, -@cast(isize, 1));
     if value > max_usize - mask {
@@ -98,39 +141,53 @@ pub proc align_up(value: usize, align: usize): usize {
     return (value + mask) & ~mask;
 }
 
+/// Rounds `value` down to the nearest multiple of `align`.
+///
+/// Returns `value` unchanged when `align == 0`. For any non-zero `align`,
+/// asserts that `align` is a power of two.
 pub proc align_down(value: usize, align: usize): usize {
     if align == 0 {
         return value;
     }
+    @assert(is_power_of_two(align));
     return value & ~(align - 1);
 }
 
-// === Raw memory and heap helpers ===
+//// Raw memory and heap helpers.
 
+/// Copies `len` bytes from `src` to `dst` when the two regions do not overlap.
+///
+/// Does nothing when `len == 0`. Use `move_bytes` if the regions can overlap.
 pub proc copy(dst: *mut void, src: *void, len: usize): void {
     if len > 0 {
         memcpy(dst, src, len);
     }
 }
 
+/// Copies `len` bytes from `src` to `dst`, even if the two regions overlap.
+///
+/// Does nothing when `len == 0`.
 pub proc move_bytes(dst: *mut void, src: *void, len: usize): void {
     if len > 0 {
         memmove(dst, src, len);
     }
 }
 
+/// Fills `len` bytes at `dst` with `0`. Does nothing when `len == 0`.
 pub proc zero(dst: *mut void, len: usize): void {
     if len > 0 {
         memset(dst, 0, len);
     }
 }
 
+/// Fills `len` bytes at `dst` with byte `val`. Does nothing when `len == 0`.
 pub proc set(dst: *mut void, val: u8, len: usize): void {
     if len > 0 {
         memset(dst, @cast(c_int, val), len);
     }
 }
 
+/// Returns `true` if the `len` bytes at `a` and `b` are identical.
 pub proc eql(a: *void, b: *void, len: usize): bool {
     if len == 0 {
         return true;
@@ -138,7 +195,7 @@ pub proc eql(a: *void, b: *void, len: usize): bool {
     return memcmp(a, b, len) == 0;
 }
 
-// Swaps `len` bytes between `a` and `b` in place.
+/// Swaps `len` bytes between `a` and `b` in place.
 pub proc swap_bytes(a: *mut void, b: *mut void, len: usize): void {
     if a == b or len == 0 {
         return;
@@ -152,7 +209,7 @@ pub proc swap_bytes(a: *mut void, b: *mut void, len: usize): void {
     }
 }
 
-// Finds the first index of byte `needle` in `data`, or -1 if not found.
+/// Finds the first index of byte `needle` in `data`, or returns `-1` if missing.
 pub proc index_of_byte(data: []u8, needle: u8): isize {
     for 0..data.len -> i {
         if data[i] == needle {
@@ -162,6 +219,10 @@ pub proc index_of_byte(data: []u8, needle: u8): isize {
     return -1;
 }
 
+/// Allocates `size` uninitialized bytes from the C heap (`malloc`).
+///
+/// Returns `nullptr` if `size == 0` or if allocation fails. The caller owns
+/// the returned pointer and must release it with `free_raw`.
 pub proc alloc_raw(size: usize): *mut void {
     if size == 0 {
         return nullptr;
@@ -169,6 +230,10 @@ pub proc alloc_raw(size: usize): *mut void {
     return malloc(size);
 }
 
+/// Resizes a C heap allocation (`realloc`).
+///
+/// If `size == 0`, frees `ptr` (when non-null) and returns `nullptr`.
+/// The caller owns the returned pointer and must release it with `free_raw`.
 pub proc realloc_raw(ptr: *mut void, size: usize): *mut void {
     if size == 0 {
         if ptr != nullptr {
@@ -179,15 +244,21 @@ pub proc realloc_raw(ptr: *mut void, size: usize): *mut void {
     return realloc(ptr, size);
 }
 
+/// Frees a pointer returned by `alloc_raw` or `realloc_raw`.
+///
+/// Safe to call with `nullptr`.
 pub proc free_raw(ptr: *mut void): void {
     if ptr != nullptr {
         free(ptr);
     }
 }
 
-// === Arena lifecycle ===
+//// Arena lifecycle.
 
-// Fallible heap-backed Arena creation.
+/// Creates a heap-backed `Arena` with `cap` bytes of capacity.
+///
+/// Returns `MemErr.OutOfMemory` if `malloc` fails. The caller owns the arena
+/// and should free its backing buffer with `arena_destroy`.
 pub proc arena_try_create(cap: usize): MemErr!Arena {
     mut buf: [*]mut u8 = nullptr;
     if cap > 0 {
@@ -202,28 +273,36 @@ pub proc arena_try_create(cap: usize): MemErr!Arena {
         .buf = buf,
         .cap = cap,
         .offset = 0,
-        .prev_offset = 0,
+        .prev_offset = no_prev_offset(),
         .owns_buf = true,
     };
 }
 
-// Creates a new heap-backed Arena with `cap` bytes of space (panics on OOM).
+/// Creates a heap-backed `Arena` with `cap` bytes of capacity.
+///
+/// Panics and aborts if `malloc` fails. Free the backing buffer later with
+/// `arena_destroy`.
 pub proc arena_create(cap: usize): Arena {
     return arena_try_create(cap) catch mem_panic_arena("std.mem: arena_create out of memory\n");
 }
 
-// Wraps an existing mutable byte slice in an Arena without calling `malloc`.
+/// Wraps an existing mutable byte slice in an `Arena` without calling `malloc`.
+///
+/// The caller still owns `backing`. Calling `arena_destroy` on this arena only
+/// clears the struct fields and will not call `free` on `backing`.
 pub proc arena_init(backing: []mut u8): Arena {
     return .{
         .buf = backing.ptr,
         .cap = backing.len,
         .offset = 0,
-        .prev_offset = 0,
+        .prev_offset = no_prev_offset(),
         .owns_buf = false,
     };
 }
 
-// Frees the backing buffer of a heap-backed Arena and clears its fields.
+/// Frees the backing buffer if the arena owns it, and clears all fields.
+///
+/// All pointers and slices taken from `a` become invalid after this call.
 pub proc arena_destroy(a: &mut Arena): void {
     if a.&.owns_buf and a.&.buf != nullptr {
         free(@cast(*mut void, a.&.buf));
@@ -231,27 +310,37 @@ pub proc arena_destroy(a: &mut Arena): void {
     a.& = .{};
 }
 
-// Resets the arena so all its memory can be reused from the start.
+/// Resets the arena offset back to `0` so the buffer can be reused.
+///
+/// Also clears the last-allocation marker so old pointers cannot alias and grow
+/// in place after a reset. All existing pointers into `a` become invalid.
 pub proc arena_reset(a: &mut Arena): void {
     a.&.offset = 0;
-    a.&.prev_offset = 0;
+    a.&.prev_offset = no_prev_offset();
 }
 
+/// Returns how many bytes are currently used in `a`.
 pub proc arena_used(a: &Arena): usize {
     return a.&.offset;
 }
 
+/// Returns the total capacity of `a` in bytes.
 pub proc arena_cap(a: &Arena): usize {
     return a.&.cap;
 }
 
+/// Returns how many free bytes are left in `a`.
 pub proc arena_remaining(a: &Arena): usize {
     return a.&.cap - a.&.offset;
 }
 
-// === Fallible Arena allocation ===
+//// Fallible Arena allocation.
 
-// Allocates `size` uninitialized bytes aligned to `align`.
+/// Allocates `size` uninitialized bytes aligned to `align` inside `a`.
+///
+/// Returns `MemErr.InvalidAlign` if `align` is not a power of two,
+/// `MemErr.Overflow` on address overflow, or `MemErr.OutOfMemory` if the
+/// arena does not have enough space. The returned pointer is owned by `a`.
 pub proc arena_try_alloc_uninit(a: &mut Arena, size: usize, align: usize): MemErr!*mut void {
     if !is_power_of_two(align) {
         return .InvalidAlign;
@@ -286,7 +375,10 @@ pub proc arena_try_alloc_uninit(a: &mut Arena, size: usize, align: usize): MemEr
     return ptr;
 }
 
-// Allocates `size` zeroed bytes aligned to `align`.
+/// Allocates `size` zeroed bytes aligned to `align` inside `a`.
+///
+/// Returns `MemErr.InvalidAlign`, `MemErr.Overflow`, or `MemErr.OutOfMemory`
+/// on failure. The returned pointer is owned by `a`.
 pub proc arena_try_alloc_aligned(a: &mut Arena, size: usize, align: usize): MemErr!*mut void {
     let ptr: *mut void = try arena_try_alloc_uninit(a, size, align);
     if size > 0 {
@@ -295,12 +387,21 @@ pub proc arena_try_alloc_aligned(a: &mut Arena, size: usize, align: usize): MemE
     return ptr;
 }
 
-// Allocates `size` zeroed bytes with `DEFAULT_ALIGN` (16 bytes).
+/// Allocates `size` zeroed bytes with `DEFAULT_ALIGN` (16 bytes) inside `a`.
+///
+/// Returns `MemErr.Overflow` or `MemErr.OutOfMemory` on failure.
+/// The returned pointer is owned by `a`.
 pub proc arena_try_alloc(a: &mut Arena, size: usize): MemErr!*mut void {
     return arena_try_alloc_aligned(a, size, DEFAULT_ALIGN);
 }
 
-// Fallible in-place-or-copy arena realloc.
+/// Grows or shrinks an arena allocation, growing in place if `old_ptr` was the
+/// most recent allocation in `a`.
+///
+/// Any newly added bytes are zeroed. If `old_ptr` is not the latest allocation
+/// (or the arena was reset), this allocates a new block and copies the old data.
+/// Returns `MemErr.InvalidAlign`, `MemErr.Overflow`, or `MemErr.OutOfMemory`.
+/// The returned pointer is owned by `a`.
 pub proc arena_try_realloc_aligned(
     a: &mut Arena,
     old_ptr: *mut void,
@@ -316,22 +417,25 @@ pub proc arena_try_realloc_aligned(
         return .InvalidAlign;
     }
 
-    let old_addr: usize = @cast(usize, old_ptr);
-    let prev_addr: usize = @cast(usize, a.&.buf) + a.&.prev_offset;
+    let max_usize: usize = no_prev_offset();
+    if a.&.buf != nullptr and a.&.prev_offset != max_usize {
+        let old_addr: usize = @cast(usize, old_ptr);
+        let prev_addr: usize = @cast(usize, a.&.buf) + a.&.prev_offset;
 
-    if old_addr == prev_addr and (old_addr & (align - 1)) == 0 {
-        let base: usize = a.&.prev_offset;
-        if new_size > a.&.cap or base > a.&.cap - new_size {
-            return .OutOfMemory;
+        if old_addr == prev_addr and (old_addr & (align - 1)) == 0 {
+            let base: usize = a.&.prev_offset;
+            if new_size > a.&.cap or base > a.&.cap - new_size {
+                return .OutOfMemory;
+            }
+
+            if new_size > old_size {
+                let tail: *mut void = @cast(*mut void, old_addr + old_size);
+                zero(tail, new_size - old_size);
+            }
+
+            a.&.offset = base + new_size;
+            return old_ptr;
         }
-
-        if new_size > old_size {
-            let tail: *mut void = @cast(*mut void, old_addr + old_size);
-            zero(tail, new_size - old_size);
-        }
-
-        a.&.offset = base + new_size;
-        return old_ptr;
     }
 
     let new_ptr: *mut void = try arena_try_alloc_aligned(a, new_size, align);
@@ -342,34 +446,52 @@ pub proc arena_try_realloc_aligned(
     return new_ptr;
 }
 
-// Allocates a zeroed mutable byte slice of length `len` (fallible).
+/// Allocates a zeroed mutable byte slice of length `len` inside `a`.
+///
+/// Returns `MemErr.Overflow` or `MemErr.OutOfMemory` on failure.
+/// The returned slice is owned by `a`.
 pub proc arena_try_alloc_bytes(a: &mut Arena, len: usize): MemErr![]mut u8 {
     let ptr: *mut void = try arena_try_alloc_aligned(a, len, 1);
     let base: [*]mut u8 = @cast([*]mut u8, ptr);
     return base[0..len];
 }
 
-// Allocates an uninitialized mutable byte slice of length `len` (fallible).
+/// Allocates an uninitialized mutable byte slice of length `len` inside `a`.
+///
+/// Returns `MemErr.Overflow` or `MemErr.OutOfMemory` on failure.
+/// The returned slice is owned by `a`.
 pub proc arena_try_alloc_bytes_uninit(a: &mut Arena, len: usize): MemErr![]mut u8 {
     let ptr: *mut void = try arena_try_alloc_uninit(a, len, 1);
     let base: [*]mut u8 = @cast([*]mut u8, ptr);
     return base[0..len];
 }
 
-// === Panicking Arena allocation (convenience) ===
+//// Panicking Arena allocation (convenience).
 
+/// Allocates `size` uninitialized bytes aligned to `align` inside `a`.
+///
+/// Panics and aborts on failure. The returned pointer is owned by `a`.
 pub proc arena_alloc_uninit(a: &mut Arena, size: usize, align: usize): *mut void {
     return arena_try_alloc_uninit(a, size, align) catch mem_panic_ptr("std.mem: arena_alloc_uninit failed\n");
 }
 
+/// Allocates `size` zeroed bytes aligned to `align` inside `a`.
+///
+/// Panics and aborts on failure. The returned pointer is owned by `a`.
 pub proc arena_alloc_aligned(a: &mut Arena, size: usize, align: usize): *mut void {
     return arena_try_alloc_aligned(a, size, align) catch mem_panic_ptr("std.mem: arena_alloc_aligned failed\n");
 }
 
+/// Allocates `size` zeroed bytes with `DEFAULT_ALIGN` (16 bytes) inside `a`.
+///
+/// Panics and aborts on failure. The returned pointer is owned by `a`.
 pub proc arena_alloc(a: &mut Arena, size: usize): *mut void {
     return arena_alloc_aligned(a, size, DEFAULT_ALIGN);
 }
 
+/// Grows or shrinks an arena allocation, panicking on failure.
+///
+/// Newly added bytes are zeroed. The returned pointer is owned by `a`.
 pub proc arena_realloc_aligned(
     a: &mut Arena,
     old_ptr: *mut void,
@@ -380,20 +502,30 @@ pub proc arena_realloc_aligned(
     return arena_try_realloc_aligned(a, old_ptr, old_size, new_size, align) catch mem_panic_ptr("std.mem: arena_realloc_aligned failed\n");
 }
 
+/// Allocates a zeroed mutable byte slice of length `len` inside `a`.
+///
+/// Panics and aborts on failure. The returned slice is owned by `a`.
 pub proc arena_alloc_bytes(a: &mut Arena, len: usize): []mut u8 {
     let ptr: *mut void = arena_alloc_aligned(a, len, 1);
     let base: [*]mut u8 = @cast([*]mut u8, ptr);
     return base[0..len];
 }
 
+/// Allocates an uninitialized mutable byte slice of length `len` inside `a`.
+///
+/// Panics and aborts on failure. The returned slice is owned by `a`.
 pub proc arena_alloc_bytes_uninit(a: &mut Arena, len: usize): []mut u8 {
     let ptr: *mut void = arena_alloc_uninit(a, len, 1);
     let base: [*]mut u8 = @cast([*]mut u8, ptr);
     return base[0..len];
 }
 
-// === Arena string push helpers (matching arena.h) ===
+//// Arena string push helpers.
 
+/// Copies `s` into `a` and returns the new `str` slice.
+///
+/// Returns `""` without allocating when `s.len == 0`. Panics if `a` is out of
+/// memory. The returned slice is owned by `a`.
 pub proc arena_push_str(a: &mut Arena, s: str): str {
     if s.len == 0 {
         return "";
@@ -403,6 +535,10 @@ pub proc arena_push_str(a: &mut Arena, s: str): str {
     return @cast(str, buf);
 }
 
+/// Copies `s` into `a` with a trailing `'\0'` byte and returns a `c_str`.
+///
+/// Panics if `s.len` overflows or if `a` is out of memory. The returned C
+/// string is owned by `a`.
 pub proc arena_push_cstr(a: &mut Arena, s: str): c_str {
     let max_usize: usize = @cast(usize, -@cast(isize, 1));
     if s.len == max_usize {
@@ -416,8 +552,11 @@ pub proc arena_push_cstr(a: &mut Arena, s: str): c_str {
     return @cast(c_str, buf.ptr);
 }
 
-// === Temporary arena checkpoints ===
+//// Temporary arena checkpoints.
 
+/// Saves the current position of `a` so you can rewind temporary allocations.
+///
+/// Pair this with `defer mem.arena_temp_end(tmp);` or `errdefer`.
 pub proc arena_temp_begin(a: &mut Arena): ArenaTemp {
     return .{
         .arena = @cast(*mut Arena, a),
@@ -426,6 +565,9 @@ pub proc arena_temp_begin(a: &mut Arena): ArenaTemp {
     };
 }
 
+/// Rewinds the arena back to the checkpoint saved in `t`.
+///
+/// Any memory allocated after `arena_temp_begin` becomes invalid.
 pub proc arena_temp_end(t: ArenaTemp): void {
     t.arena.*.offset = t.offset;
     t.arena.*.prev_offset = t.prev_offset;

@@ -175,6 +175,32 @@ static void fmt_emit_line_comment(Fmt *f, const char *p, const char *trim)
     fmt_emit_raw(f, p, len);
 }
 
+// Scans a block comment starting at `start` (`/*`), tracking nested `/* ... */`
+// comments so inner `*/` tokens do not prematurely terminate the outer comment.
+static const char *scan_block_comment_end(const char *start, const char *end)
+{
+    const char *c_end = start + 2;
+    u32         depth = 1;
+    while (c_end < end && depth > 0)
+    {
+        if (c_end + 1 < end && c_end[0] == '/' && c_end[1] == '*')
+        {
+            depth++;
+            c_end += 2;
+        }
+        else if (c_end + 1 < end && c_end[0] == '*' && c_end[1] == '/')
+        {
+            depth--;
+            c_end += 2;
+        }
+        else
+        {
+            c_end++;
+        }
+    }
+    return c_end;
+}
+
 // Emits comments and preserves at most 1 intentional blank line in [start,
 // end). Returns true if at least one newline was present in the gap.
 static bool fmt_emit_gap(
@@ -219,15 +245,7 @@ static bool fmt_emit_gap(
         }
         else if (q + 1 < end && q[0] == '/' && q[1] == '*')
         {
-            const char *c_end = q + 2;
-            while (c_end + 1 < end && !(c_end[0] == '*' && c_end[1] == '/'))
-            {
-                c_end++;
-            }
-            if (c_end + 1 < end)
-            {
-                c_end += 2;
-            }
+            const char *c_end = scan_block_comment_end(q, end);
             sb_append_char(&f->sb, ' ');
             fmt_emit_raw(f, q, (usize)(c_end - q));
             p                 = c_end;
@@ -300,14 +318,30 @@ static bool fmt_emit_gap(
         }
         if (p + 1 < end && p[0] == '/' && p[1] == '*')
         {
-            const char *c_end = p + 2;
-            while (c_end + 1 < end && !(c_end[0] == '*' && c_end[1] == '/'))
+            const char *c_end = scan_block_comment_end(p, end);
+            if (!saw_newline && !f->at_line_start)
             {
-                c_end++;
-            }
-            if (c_end + 1 < end)
-            {
-                c_end += 2;
+                f->pending_space = false;
+                sb_append_char(&f->sb, ' ');
+                fmt_emit_raw(f, p, (usize)(c_end - p));
+                p                 = c_end;
+                const char *after = p;
+                while (after < end &&
+                       (*after == ' ' || *after == '\t' || *after == '\r'))
+                {
+                    after++;
+                }
+                if (after < end && *after == '\n')
+                {
+                    fmt_newline(f);
+                    p           = after + 1;
+                    saw_newline = true;
+                }
+                else
+                {
+                    f->pending_space = true;
+                }
+                continue;
             }
             if (!f->at_line_start)
             {
@@ -399,8 +433,76 @@ static bool is_binary_op(const Token *t)
            equal(t, "<<") || equal(t, ">>") || equal(t, "=>") || equal(t, "->");
 }
 
+static bool is_struct_lit_expr_prefix(const Token *t)
+{
+    return t != nullptr &&
+           (equal(t, "=") || equal(t, "(") || equal(t, ",") || equal(t, "[") ||
+            equal(t, "return") || equal(t, "=>") || equal(t, "catch"));
+}
+
 static bool
-is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
+is_generic_type_rparen_prefix(const Token *stream_start, const Token *rparen)
+{
+    if (stream_start == nullptr || rparen == nullptr)
+    {
+        return false;
+    }
+
+    const Token *before_lparen_stack[64] = {};
+    const Token *before_chain_stack[64]  = {};
+    usize        depth                   = 0;
+    const Token *t_prev                  = nullptr;
+    const Token *chain_before            = nullptr;
+
+    for (const Token *cur = stream_start; cur != nullptr && cur->kind != TK_EOF;
+         t_prev = cur, cur = cur->next)
+    {
+        if (cur == rparen)
+        {
+            if (depth == 0 || depth > 64)
+            {
+                return false;
+            }
+            const Token *blp = before_lparen_stack[depth - 1];
+            const Token *bch = before_chain_stack[depth - 1];
+            return blp != nullptr && blp->kind == TK_IDENT &&
+                   is_struct_lit_expr_prefix(bch);
+        }
+
+        if (cur->kind == TK_IDENT)
+        {
+            if (!tok_is(t_prev, "."))
+            {
+                chain_before = t_prev;
+            }
+        }
+        else if (!equal(cur, "."))
+        {
+            if (equal(cur, "("))
+            {
+                if (depth < 64)
+                {
+                    before_lparen_stack[depth] = t_prev;
+                    before_chain_stack[depth]  = chain_before;
+                }
+                depth++;
+            }
+            else if (equal(cur, ")") && depth > 0)
+            {
+                depth--;
+            }
+            chain_before = nullptr;
+        }
+    }
+    return false;
+}
+
+static bool is_struct_lit_lbrace(
+    const Token *stream_start,
+    const Token *prev,
+    const Token *prev2,
+    const Token *tok
+)
 {
     if (tok_is(prev, "."))
     {
@@ -416,12 +518,17 @@ is_struct_lit_lbrace(const Token *prev, const Token *prev2, const Token *tok)
     {
         return true;
     }
-    if (tok_is(n1, "}") && prev->kind == TK_IDENT && prev2 != nullptr &&
-        (equal(prev2, "=") || equal(prev2, "(") || equal(prev2, ",") ||
-         equal(prev2, "[") || equal(prev2, "return") || equal(prev2, "=>") ||
-         equal(prev2, "catch")))
+    if (tok_is(n1, "}"))
     {
-        return true;
+        if (prev->kind == TK_IDENT && is_struct_lit_expr_prefix(prev2))
+        {
+            return true;
+        }
+        if (equal(prev, ")") &&
+            is_generic_type_rparen_prefix(stream_start, prev))
+        {
+            return true;
+        }
     }
 
     return false;
@@ -473,7 +580,7 @@ static bool for_is_three_clause(const Token *for_tok)
         else if (equal(cur, "{"))
         {
             if (paren == 0 && brace == 0 &&
-                !is_struct_lit_lbrace(prev, prev2, cur))
+                !is_struct_lit_lbrace(for_tok, prev, prev2, cur))
             {
                 return false;
             }
@@ -640,6 +747,7 @@ static bool need_space_between(
           !f->last_closed_bracket_is_index)))
     {
         if ((equal(prev, "+") && equal(tok, "+")) ||
+            (equal(prev, "-") && equal(tok, "-")) ||
             (equal(prev, "&") && equal(tok, "&")))
         {
             return true;
@@ -655,6 +763,7 @@ static bool need_space_between(
             is_unary_prev(prev))
         {
             if ((equal(prev, "+") && equal(tok, "+")) ||
+                (equal(prev, "-") && equal(tok, "-")) ||
                 (equal(prev, "&") && equal(tok, "&")))
             {
                 return true;
@@ -874,7 +983,7 @@ Str tinoc_format_source(
             {
                 bk = BRACE_ENUM;
             }
-            else if (is_struct_lit_lbrace(prev, prev2, tok))
+            else if (is_struct_lit_lbrace(tokens, prev, prev2, tok))
             {
                 bk = brace_pair_has_newline(tok) ? BRACE_STRUCT_LIT_MULTI
                                                  : BRACE_STRUCT_LIT_INLINE;

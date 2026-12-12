@@ -1,8 +1,16 @@
-//
-// std.io - Console I/O and raw file descriptor reading/writing
-//
-// Provides zero-allocation stdout/stderr helpers alongside fallible
-// `IoErr!T` read/write procs for files, pipes, and stdin.
+//! Console output and raw file descriptor reading and writing.
+//!
+//! The `print*` and `eprint*` helpers write directly to stdout (fd 1) and
+//! stderr (fd 2) with OS `write` calls, so they do not allocate heap memory.
+//! For reading streams or checking write errors, use the fallible `IoErr!T`
+//! procs (`write_all`, `write_str`, `read_fd`, `read_all_fd`, `read_line`).
+//!
+//! Example:
+//!     import std.io;
+//!
+//!     io.println("hello from tinoc");
+//!     io.print("count = ");
+//!     io.println_i64(42);
 
 import .mem;
 import .string;
@@ -29,19 +37,25 @@ extern <stdio.h> {
     proc snprintf(buf: [*]mut char, n: usize, fmt: c_str, ...): c_int;
 }
 
-// Standard POSIX file descriptors.
+/// POSIX file descriptor for standard input (`0`).
 pub const STDIN_FD: c_int = 0;
+/// POSIX file descriptor for standard output (`1`).
 pub const STDOUT_FD: c_int = 1;
+/// POSIX file descriptor for standard error (`2`).
 pub const STDERR_FD: c_int = 2;
 
-// Safety cap for `read_line` to prevent unbounded growth on streams without '\n'.
+/// Maximum bytes `read_line` will read before returning `IoErr.TooLarge` (64 MiB).
 pub const READ_LINE_MAX_BYTES: usize = 67108864;
 
-// Error set for fallible I/O operations.
+/// Errors returned by fallible I/O operations.
 pub enum IoErr : error {
+    /// Writing to the file descriptor failed or stopped short.
     WriteFailed,
+    /// Reading from the file descriptor returned an OS error.
     ReadFailed,
+    /// Reached end-of-file before reading any bytes.
     UnexpectedEof,
+    /// Input went past the caller's `max_bytes` or `READ_LINE_MAX_BYTES` cap.
     TooLarge,
 }
 
@@ -67,6 +81,21 @@ proc write_all_raw(fd: c_int, ptr: *void, len: usize): usize {
         total += @cast(usize, n);
     }
     return total;
+}
+
+// Writes `s` plus a trailing '\n' in one write call when `s.len <= 1024`.
+proc write_line_fd(fd: c_int, s: str): void {
+    if s.len <= 1024 {
+        mut buf: [1025]u8 = [];
+        if s.len > 0 {
+            mem.copy(@cast(*mut void, buf.ptr), @cast(*void, s.ptr), s.len);
+        }
+        buf[s.len] = 10; // '\n'
+        write_all_raw(fd, @cast(*void, buf.ptr), s.len + 1);
+        return;
+    }
+    write_str_fd(fd, s);
+    write_str_fd(fd, "\n");
 }
 
 proc write_u64_fd(fd: c_int, v: u64): void {
@@ -150,9 +179,11 @@ proc write_bool_fd(fd: c_int, v: bool): void {
     }
 }
 
-// === Fallible fd reading and writing ===
+//// Fallible fd reading and writing.
 
-// Writes all bytes of `data` to `fd`, failing if the OS stops short.
+/// Writes all bytes of `data` to `fd`, retrying on `EINTR`.
+///
+/// Returns `IoErr.WriteFailed` if the OS cannot write the full slice.
 pub proc write_all(fd: c_int, data: []u8): IoErr!void {
     let n: usize = write_all_raw(fd, @cast(*void, data.ptr), data.len);
     if n != data.len {
@@ -160,12 +191,17 @@ pub proc write_all(fd: c_int, data: []u8): IoErr!void {
     }
 }
 
-// Writes all bytes of `s` to `fd`, failing on short write or broken pipe.
+/// Writes all bytes of `s` to `fd`, retrying on `EINTR`.
+///
+/// Returns `IoErr.WriteFailed` on a short write or broken pipe.
 pub proc write_str(fd: c_int, s: str): IoErr!void {
     return write_all(fd, @cast([]u8, s));
 }
 
-// Reads up to `buf.len` bytes from `fd`. Returns 0 on EOF.
+/// Reads up to `buf.len` bytes from `fd` into `buf` and returns the byte count.
+///
+/// Returns `0` on end-of-file (or when `buf.len == 0`), and `IoErr.ReadFailed`
+/// on an OS read error. Retries automatically on `EINTR`.
 pub proc read_fd(fd: c_int, buf: []mut u8): IoErr!usize {
     if buf.len == 0 {
         return 0;
@@ -182,8 +218,11 @@ pub proc read_fd(fd: c_int, buf: []mut u8): IoErr!usize {
     }
 }
 
-// Reads from `fd` until EOF into `a`, capped at `max_bytes`.
-// Rolls back arena memory automatically on error.
+/// Reads from `fd` until EOF into `a`, stopping if the input exceeds `max_bytes`.
+///
+/// Returns `IoErr.ReadFailed` on OS errors or `IoErr.TooLarge` if the stream
+/// goes over `max_bytes`. On error, arena memory is rolled back via `errdefer`.
+/// The returned byte slice is owned by `a`.
 pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mut u8 {
     let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
     errdefer mem.arena_temp_end(tmp);
@@ -215,14 +254,20 @@ pub proc read_all_fd(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr![]mu
     return sb.items[0..sb.len];
 }
 
-// Reads from `fd` until EOF into `a` as a `str`, capped at `max_bytes`.
+/// Reads from `fd` until EOF into `a` and returns the result as a `str`.
+///
+/// Returns `IoErr.ReadFailed` or `IoErr.TooLarge` on failure, rolling back
+/// arena memory. The returned `str` is owned by `a`.
 pub proc read_all_fd_str(a: &mut mem.Arena, fd: c_int, max_bytes: usize): IoErr!str {
     let bytes: []mut u8 = try read_all_fd(a, fd, max_bytes);
     return @cast(str, bytes);
 }
 
-// Reads a single line from `fd` into `a` (stripping trailing \n or \r\n).
-// Returns `.UnexpectedEof` if EOF is reached before any byte is read.
+/// Reads one line from `fd` into `a` and strips any trailing `\n` or `\r\n`.
+///
+/// Returns `IoErr.UnexpectedEof` if EOF happens before any byte is read,
+/// `IoErr.ReadFailed` on OS error, or `IoErr.TooLarge` if the line exceeds
+/// `READ_LINE_MAX_BYTES`. Rolls back `a` on error. The returned `str` is owned by `a`.
 pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
     let tmp: mem.ArenaTemp = mem.arena_temp_begin(a);
     errdefer mem.arena_temp_end(tmp);
@@ -265,117 +310,148 @@ pub proc read_line(a: &mut mem.Arena, fd: c_int): IoErr!str {
     return out;
 }
 
-// === Raw descriptor and byte slice writing ===
+//// Raw descriptor and byte slice writing.
 
+/// Writes `data` to `fd` and returns the number of bytes written.
 pub proc write_fd(fd: c_int, data: []u8): usize {
     return write_all_raw(fd, @cast(*void, data.ptr), data.len);
 }
 
+/// Writes `s` to `fd` and returns the number of bytes written.
 pub proc write_str_fd(fd: c_int, s: str): usize {
     return write_all_raw(fd, @cast(*void, s.ptr), s.len);
 }
 
+/// Writes `data` to stdout (`STDOUT_FD`) and returns the number of bytes written.
 pub proc write_stdout(data: []u8): usize {
     return write_fd(STDOUT_FD, data);
 }
 
+/// Writes `data` to stderr (`STDERR_FD`) and returns the number of bytes written.
 pub proc write_stderr(data: []u8): usize {
     return write_fd(STDERR_FD, data);
 }
 
-// === Standard output (stdout) ===
+//// Standard output (stdout).
 
+/// Prints `s` to stdout without a trailing newline.
 pub proc print(s: str): void {
     write_str_fd(STDOUT_FD, s);
 }
 
+/// Prints `s` followed by `'\n'` to stdout.
+///
+/// Strings up to 1024 bytes are combined with the newline into one `write`
+/// call so concurrent output does not split the line.
 pub proc println(s: str): void {
-    write_str_fd(STDOUT_FD, s);
-    write_str_fd(STDOUT_FD, "\n");
+    write_line_fd(STDOUT_FD, s);
 }
 
+/// Prints a single byte character `ch` to stdout.
 pub proc print_char(ch: char): void {
     mut b: [1]u8 = [@cast(u8, ch)];
     write_all_raw(STDOUT_FD, @cast(*void, b.ptr), 1);
 }
 
+/// Prints a signed 64-bit integer to stdout in base 10.
 pub proc print_i64(v: i64): void {
     write_i64_fd(STDOUT_FD, v);
 }
 
+/// Prints a signed 64-bit integer followed by `'\n'` to stdout.
 pub proc println_i64(v: i64): void {
     write_i64_fd(STDOUT_FD, v);
     write_str_fd(STDOUT_FD, "\n");
 }
 
+/// Prints an unsigned 64-bit integer to stdout in base 10.
 pub proc print_u64(v: u64): void {
     write_u64_fd(STDOUT_FD, v);
 }
 
+/// Prints an unsigned 64-bit integer followed by `'\n'` to stdout.
 pub proc println_u64(v: u64): void {
     write_u64_fd(STDOUT_FD, v);
     write_str_fd(STDOUT_FD, "\n");
 }
 
+/// Prints an unsigned 64-bit integer to stdout in lowercase hex with a `0x` prefix.
 pub proc print_hex(v: u64): void {
     write_hex_fd(STDOUT_FD, v);
 }
 
+/// Prints an unsigned 64-bit integer in `0x` hex followed by `'\n'` to stdout.
 pub proc println_hex(v: u64): void {
     write_hex_fd(STDOUT_FD, v);
     write_str_fd(STDOUT_FD, "\n");
 }
 
+/// Prints a 64-bit floating-point number to stdout using `%g` formatting.
 pub proc print_f64(v: f64): void {
     write_f64_fd(STDOUT_FD, v);
 }
 
+/// Prints `"true"` or `"false"` to stdout.
 pub proc print_bool(v: bool): void {
     write_bool_fd(STDOUT_FD, v);
 }
 
-// === Standard error (stderr) ===
+//// Standard error (stderr).
 
+/// Prints `s` to stderr without a trailing newline.
 pub proc eprint(s: str): void {
     write_str_fd(STDERR_FD, s);
 }
 
+/// Prints `s` followed by `'\n'` to stderr.
+///
+/// Strings up to 1024 bytes are combined with the newline into one `write`
+/// call so concurrent output does not split the line.
 pub proc eprintln(s: str): void {
-    write_str_fd(STDERR_FD, s);
-    write_str_fd(STDERR_FD, "\n");
+    write_line_fd(STDERR_FD, s);
 }
 
+/// Prints a single byte character `ch` to stderr.
 pub proc eprint_char(ch: char): void {
     mut b: [1]u8 = [@cast(u8, ch)];
     write_all_raw(STDERR_FD, @cast(*void, b.ptr), 1);
 }
 
+/// Prints a signed 64-bit integer to stderr in base 10.
 pub proc eprint_i64(v: i64): void {
     write_i64_fd(STDERR_FD, v);
 }
 
+/// Prints an unsigned 64-bit integer to stderr in base 10.
 pub proc eprint_u64(v: u64): void {
     write_u64_fd(STDERR_FD, v);
 }
 
+/// Prints an unsigned 64-bit integer to stderr in lowercase hex with a `0x` prefix.
 pub proc eprint_hex(v: u64): void {
     write_hex_fd(STDERR_FD, v);
 }
 
+/// Prints a 64-bit floating-point number to stderr using `%g` formatting.
 pub proc eprint_f64(v: f64): void {
     write_f64_fd(STDERR_FD, v);
 }
 
+/// Prints `"true"` or `"false"` to stderr.
 pub proc eprint_bool(v: bool): void {
     write_bool_fd(STDERR_FD, v);
 }
 
-// === Stream flushing ===
+//// Stream flushing.
 
+/// Flushes C's buffered `stdout` stream.
+///
+/// Useful if your program mixes `std.io` with C `printf` calls.
 pub proc flush_stdout(): void {
     fflush(stdout);
 }
 
+/// Flushes C's buffered `stderr` stream.
 pub proc flush_stderr(): void {
     fflush(stderr);
 }

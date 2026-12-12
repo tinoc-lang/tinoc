@@ -1,11 +1,25 @@
-//
-// std.vec - Dynamic arrays (ByteVec, I32Vec, U32Vec, UsizeVec, StrVec)
-//
-// Arena-or-heap backed growable arrays matching `vec.h`.
-// Pass `&raw mut arena` for arena memory, or `nullptr` for C heap memory.
+//! Growable typed dynamic arrays (`ByteVec`, `I32Vec`, `U32Vec`, `UsizeVec`, `StrVec`).
+//!
+//! Every vector works in two memory modes based on what you pass to `*_init`:
+//! - Pass `&raw mut arena` to allocate inside a `mem.Arena` (fast, freed with the arena).
+//! - Pass `nullptr` to use the C heap (`realloc`/`free`). Call `*_free` when done.
+//!
+//! Calling `*_free` releases heap memory (when `arena == nullptr`) and resets
+//! `items`, `len`, and `cap`, but keeps `.arena` intact so reusing an
+//! arena-backed vector does not silently switch to `malloc`.
+//!
+//! Example:
+//!     import std.vec;
+//!
+//!     mut nums: vec.I32Vec = vec.i32vec_init(nullptr);
+//!     defer vec.i32vec_free(&mut nums);
+//!     vec.i32vec_push(&mut nums, 10);
+//!     vec.i32vec_push(&mut nums, 20);
+//!     let s: []i32 = vec.i32vec_as_slice(&nums);
 
 import .mem;
 
+/// Initial element capacity allocated on the first grow of an empty vector.
 pub const VEC_INITIAL_CAP: usize = 8;
 
 proc vec_grow_raw(
@@ -49,19 +63,26 @@ proc next_cap(cur: usize, min_cap: usize): usize {
     return cap;
 }
 
-// === ByteVec ===
+//// ByteVec.
 
+/// Growable array of `u8` bytes.
 pub struct ByteVec {
+    /// Backing arena pointer, or `nullptr` for C heap allocation.
     pub arena: *mut mem.Arena;
+    /// Pointer to the element buffer (may be `nullptr` when `cap == 0`).
     pub items: [*]mut u8;
+    /// Number of bytes currently stored.
     pub len: usize;
+    /// Allocated capacity in bytes.
     pub cap: usize;
 }
 
+/// Creates an empty `ByteVec` backed by arena `a` (or C heap if `a == nullptr`).
 pub proc bytevec_init(a: *mut mem.Arena): ByteVec {
     return .{ .arena = a };
 }
 
+/// Ensures `v` can hold at least `min_cap` bytes without reallocating.
 pub proc bytevec_reserve(v: &mut ByteVec, min_cap: usize): void {
     if min_cap <= v.&.cap {
         return;
@@ -72,12 +93,16 @@ pub proc bytevec_reserve(v: &mut ByteVec, min_cap: usize): void {
     v.&.cap = nc;
 }
 
+/// Appends one byte `val` to the end of `v`.
 pub proc bytevec_push(v: &mut ByteVec, val: u8): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(v.&.len < max_usize);
     bytevec_reserve(v, v.&.len + 1);
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
+/// Appends all bytes from `data` to the end of `v`.
 pub proc bytevec_extend(v: &mut ByteVec, data: []u8): void {
     if data.len == 0 {
         return;
@@ -90,12 +115,16 @@ pub proc bytevec_extend(v: &mut ByteVec, data: []u8): void {
     v.&.len += data.len;
 }
 
+/// Removes and returns the last byte in `v`. Asserts that `v.len > 0`.
 pub proc bytevec_pop(v: &mut ByteVec): u8 {
     @assert(v.&.len > 0);
     v.&.len -= 1;
     return v.&.items[v.&.len];
 }
 
+/// Removes the byte at `idx` in O(1) by moving the last byte into its spot.
+///
+/// Does not keep element order. Asserts that `idx < v.len`.
 pub proc bytevec_swap_remove(v: &mut ByteVec, idx: usize): void {
     @assert(idx < v.&.len);
     v.&.len -= 1;
@@ -104,6 +133,9 @@ pub proc bytevec_swap_remove(v: &mut ByteVec, idx: usize): void {
     }
 }
 
+/// Removes the byte at `idx` and shifts later bytes left to keep order.
+///
+/// Runs in O(n). Asserts that `idx < v.len`.
 pub proc bytevec_ordered_remove(v: &mut ByteVec, idx: usize): void {
     @assert(idx < v.&.len);
     let rem: usize = v.&.len - idx - 1;
@@ -115,17 +147,26 @@ pub proc bytevec_ordered_remove(v: &mut ByteVec, idx: usize): void {
     v.&.len -= 1;
 }
 
+/// Sets `v.len` to `0` while keeping the allocated buffer for reuse.
 pub proc bytevec_clear(v: &mut ByteVec): void {
     v.&.len = 0;
 }
 
+/// Frees the buffer if heap-backed and resets `items`, `len`, and `cap` to empty.
+///
+/// Keeps `v.arena` intact so pushing again still uses the same allocator mode.
 pub proc bytevec_free(v: &mut ByteVec): void {
     if v.&.arena == nullptr and v.&.items != nullptr {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
-    v.& = .{};
+    v.&.items = nullptr;
+    v.&.len = 0;
+    v.&.cap = 0;
 }
 
+/// Returns a read-only `[]u8` slice borrowing `v`'s bytes.
+///
+/// The slice becomes invalid if `v` grows or is freed.
 pub proc bytevec_as_slice(v: &ByteVec): []u8 {
     if v.&.len == 0 or v.&.items == nullptr {
         return @cast([]u8, "");
@@ -133,19 +174,26 @@ pub proc bytevec_as_slice(v: &ByteVec): []u8 {
     return v.&.items[0..v.&.len];
 }
 
-// === I32Vec ===
+//// I32Vec.
 
+/// Growable array of `i32` values.
 pub struct I32Vec {
+    /// Backing arena pointer, or `nullptr` for C heap allocation.
     pub arena: *mut mem.Arena;
+    /// Pointer to the element buffer (may be `nullptr` when `cap == 0`).
     pub items: [*]mut i32;
+    /// Number of items currently stored.
     pub len: usize;
+    /// Allocated capacity in elements.
     pub cap: usize;
 }
 
+/// Creates an empty `I32Vec` backed by arena `a` (or C heap if `a == nullptr`).
 pub proc i32vec_init(a: *mut mem.Arena): I32Vec {
     return .{ .arena = a };
 }
 
+/// Ensures `v` can hold at least `min_cap` elements without reallocating.
 pub proc i32vec_reserve(v: &mut I32Vec, min_cap: usize): void {
     if min_cap <= v.&.cap {
         return;
@@ -156,18 +204,25 @@ pub proc i32vec_reserve(v: &mut I32Vec, min_cap: usize): void {
     v.&.cap = nc;
 }
 
+/// Appends `val` to the end of `v`.
 pub proc i32vec_push(v: &mut I32Vec, val: i32): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(v.&.len < max_usize);
     i32vec_reserve(v, v.&.len + 1);
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
+/// Removes and returns the last element in `v`. Asserts that `v.len > 0`.
 pub proc i32vec_pop(v: &mut I32Vec): i32 {
     @assert(v.&.len > 0);
     v.&.len -= 1;
     return v.&.items[v.&.len];
 }
 
+/// Removes the element at `idx` in O(1) by moving the last element into its spot.
+///
+/// Does not keep element order. Asserts that `idx < v.len`.
 pub proc i32vec_swap_remove(v: &mut I32Vec, idx: usize): void {
     @assert(idx < v.&.len);
     v.&.len -= 1;
@@ -176,6 +231,9 @@ pub proc i32vec_swap_remove(v: &mut I32Vec, idx: usize): void {
     }
 }
 
+/// Removes the element at `idx` and shifts later elements left to keep order.
+///
+/// Runs in O(n). Asserts that `idx < v.len`.
 pub proc i32vec_ordered_remove(v: &mut I32Vec, idx: usize): void {
     @assert(idx < v.&.len);
     let rem: usize = v.&.len - idx - 1;
@@ -188,17 +246,26 @@ pub proc i32vec_ordered_remove(v: &mut I32Vec, idx: usize): void {
     v.&.len -= 1;
 }
 
+/// Sets `v.len` to `0` while keeping the allocated buffer for reuse.
 pub proc i32vec_clear(v: &mut I32Vec): void {
     v.&.len = 0;
 }
 
+/// Frees the buffer if heap-backed and resets `items`, `len`, and `cap` to empty.
+///
+/// Keeps `v.arena` intact so reusing `v` keeps the original allocator mode.
 pub proc i32vec_free(v: &mut I32Vec): void {
     if v.&.arena == nullptr and v.&.items != nullptr {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
-    v.& = .{};
+    v.&.items = nullptr;
+    v.&.len = 0;
+    v.&.cap = 0;
 }
 
+/// Returns a read-only `[]i32` slice borrowing `v`'s elements.
+///
+/// The slice becomes invalid if `v` grows or is freed.
 pub proc i32vec_as_slice(v: &I32Vec): []i32 {
     if v.&.len == 0 or v.&.items == nullptr {
         return [];
@@ -206,19 +273,26 @@ pub proc i32vec_as_slice(v: &I32Vec): []i32 {
     return v.&.items[0..v.&.len];
 }
 
-// === U32Vec ===
+//// U32Vec.
 
+/// Growable array of `u32` values.
 pub struct U32Vec {
+    /// Backing arena pointer, or `nullptr` for C heap allocation.
     pub arena: *mut mem.Arena;
+    /// Pointer to the element buffer (may be `nullptr` when `cap == 0`).
     pub items: [*]mut u32;
+    /// Number of items currently stored.
     pub len: usize;
+    /// Allocated capacity in elements.
     pub cap: usize;
 }
 
+/// Creates an empty `U32Vec` backed by arena `a` (or C heap if `a == nullptr`).
 pub proc u32vec_init(a: *mut mem.Arena): U32Vec {
     return .{ .arena = a };
 }
 
+/// Ensures `v` can hold at least `min_cap` elements without reallocating.
 pub proc u32vec_reserve(v: &mut U32Vec, min_cap: usize): void {
     if min_cap <= v.&.cap {
         return;
@@ -229,18 +303,25 @@ pub proc u32vec_reserve(v: &mut U32Vec, min_cap: usize): void {
     v.&.cap = nc;
 }
 
+/// Appends `val` to the end of `v`.
 pub proc u32vec_push(v: &mut U32Vec, val: u32): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(v.&.len < max_usize);
     u32vec_reserve(v, v.&.len + 1);
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
+/// Removes and returns the last element in `v`. Asserts that `v.len > 0`.
 pub proc u32vec_pop(v: &mut U32Vec): u32 {
     @assert(v.&.len > 0);
     v.&.len -= 1;
     return v.&.items[v.&.len];
 }
 
+/// Removes the element at `idx` in O(1) by moving the last element into its spot.
+///
+/// Does not keep element order. Asserts that `idx < v.len`.
 pub proc u32vec_swap_remove(v: &mut U32Vec, idx: usize): void {
     @assert(idx < v.&.len);
     v.&.len -= 1;
@@ -249,17 +330,26 @@ pub proc u32vec_swap_remove(v: &mut U32Vec, idx: usize): void {
     }
 }
 
+/// Sets `v.len` to `0` while keeping the allocated buffer for reuse.
 pub proc u32vec_clear(v: &mut U32Vec): void {
     v.&.len = 0;
 }
 
+/// Frees the buffer if heap-backed and resets `items`, `len`, and `cap` to empty.
+///
+/// Keeps `v.arena` intact so reusing `v` keeps the original allocator mode.
 pub proc u32vec_free(v: &mut U32Vec): void {
     if v.&.arena == nullptr and v.&.items != nullptr {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
-    v.& = .{};
+    v.&.items = nullptr;
+    v.&.len = 0;
+    v.&.cap = 0;
 }
 
+/// Returns a read-only `[]u32` slice borrowing `v`'s elements.
+///
+/// The slice becomes invalid if `v` grows or is freed.
 pub proc u32vec_as_slice(v: &U32Vec): []u32 {
     if v.&.len == 0 or v.&.items == nullptr {
         return [];
@@ -267,19 +357,26 @@ pub proc u32vec_as_slice(v: &U32Vec): []u32 {
     return v.&.items[0..v.&.len];
 }
 
-// === UsizeVec ===
+//// UsizeVec.
 
+/// Growable array of `usize` values.
 pub struct UsizeVec {
+    /// Backing arena pointer, or `nullptr` for C heap allocation.
     pub arena: *mut mem.Arena;
+    /// Pointer to the element buffer (may be `nullptr` when `cap == 0`).
     pub items: [*]mut usize;
+    /// Number of items currently stored.
     pub len: usize;
+    /// Allocated capacity in elements.
     pub cap: usize;
 }
 
+/// Creates an empty `UsizeVec` backed by arena `a` (or C heap if `a == nullptr`).
 pub proc usizevec_init(a: *mut mem.Arena): UsizeVec {
     return .{ .arena = a };
 }
 
+/// Ensures `v` can hold at least `min_cap` elements without reallocating.
 pub proc usizevec_reserve(v: &mut UsizeVec, min_cap: usize): void {
     if min_cap <= v.&.cap {
         return;
@@ -290,29 +387,42 @@ pub proc usizevec_reserve(v: &mut UsizeVec, min_cap: usize): void {
     v.&.cap = nc;
 }
 
+/// Appends `val` to the end of `v`.
 pub proc usizevec_push(v: &mut UsizeVec, val: usize): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(v.&.len < max_usize);
     usizevec_reserve(v, v.&.len + 1);
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
+/// Removes and returns the last element in `v`. Asserts that `v.len > 0`.
 pub proc usizevec_pop(v: &mut UsizeVec): usize {
     @assert(v.&.len > 0);
     v.&.len -= 1;
     return v.&.items[v.&.len];
 }
 
+/// Sets `v.len` to `0` while keeping the allocated buffer for reuse.
 pub proc usizevec_clear(v: &mut UsizeVec): void {
     v.&.len = 0;
 }
 
+/// Frees the buffer if heap-backed and resets `items`, `len`, and `cap` to empty.
+///
+/// Keeps `v.arena` intact so reusing `v` keeps the original allocator mode.
 pub proc usizevec_free(v: &mut UsizeVec): void {
     if v.&.arena == nullptr and v.&.items != nullptr {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
-    v.& = .{};
+    v.&.items = nullptr;
+    v.&.len = 0;
+    v.&.cap = 0;
 }
 
+/// Returns a read-only `[]usize` slice borrowing `v`'s elements.
+///
+/// The slice becomes invalid if `v` grows or is freed.
 pub proc usizevec_as_slice(v: &UsizeVec): []usize {
     if v.&.len == 0 or v.&.items == nullptr {
         return [];
@@ -320,19 +430,29 @@ pub proc usizevec_as_slice(v: &UsizeVec): []usize {
     return v.&.items[0..v.&.len];
 }
 
-// === StrVec ===
+//// StrVec.
 
+/// Growable array of `str` slices.
+///
+/// Note: `StrVec` only stores the `str` headers (pointer + length), not copies
+/// of the string bytes. Make sure the strings live as long as the vector.
 pub struct StrVec {
+    /// Backing arena pointer, or `nullptr` for C heap allocation.
     pub arena: *mut mem.Arena;
+    /// Pointer to the element buffer (may be `nullptr` when `cap == 0`).
     pub items: [*]mut str;
+    /// Number of strings currently stored.
     pub len: usize;
+    /// Allocated capacity in elements.
     pub cap: usize;
 }
 
+/// Creates an empty `StrVec` backed by arena `a` (or C heap if `a == nullptr`).
 pub proc strvec_init(a: *mut mem.Arena): StrVec {
     return .{ .arena = a };
 }
 
+/// Ensures `v` can hold at least `min_cap` elements without reallocating.
 pub proc strvec_reserve(v: &mut StrVec, min_cap: usize): void {
     if min_cap <= v.&.cap {
         return;
@@ -343,18 +463,25 @@ pub proc strvec_reserve(v: &mut StrVec, min_cap: usize): void {
     v.&.cap = nc;
 }
 
+/// Appends `val` to the end of `v`.
 pub proc strvec_push(v: &mut StrVec, val: str): void {
+    let max_usize: usize = @cast(usize, -@cast(isize, 1));
+    @assert(v.&.len < max_usize);
     strvec_reserve(v, v.&.len + 1);
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
+/// Removes and returns the last string in `v`. Asserts that `v.len > 0`.
 pub proc strvec_pop(v: &mut StrVec): str {
     @assert(v.&.len > 0);
     v.&.len -= 1;
     return v.&.items[v.&.len];
 }
 
+/// Removes the string at `idx` in O(1) by moving the last string into its spot.
+///
+/// Does not keep element order. Asserts that `idx < v.len`.
 pub proc strvec_swap_remove(v: &mut StrVec, idx: usize): void {
     @assert(idx < v.&.len);
     v.&.len -= 1;
@@ -363,17 +490,26 @@ pub proc strvec_swap_remove(v: &mut StrVec, idx: usize): void {
     }
 }
 
+/// Sets `v.len` to `0` while keeping the allocated buffer for reuse.
 pub proc strvec_clear(v: &mut StrVec): void {
     v.&.len = 0;
 }
 
+/// Frees the buffer if heap-backed and resets `items`, `len`, and `cap` to empty.
+///
+/// Keeps `v.arena` intact so reusing `v` keeps the original allocator mode.
 pub proc strvec_free(v: &mut StrVec): void {
     if v.&.arena == nullptr and v.&.items != nullptr {
         mem.free_raw(@cast(*mut void, v.&.items));
     }
-    v.& = .{};
+    v.&.items = nullptr;
+    v.&.len = 0;
+    v.&.cap = 0;
 }
 
+/// Returns a read-only `[]str` slice borrowing `v`'s elements.
+///
+/// The slice becomes invalid if `v` grows or is freed.
 pub proc strvec_as_slice(v: &StrVec): []str {
     if v.&.len == 0 or v.&.items == nullptr {
         return [];

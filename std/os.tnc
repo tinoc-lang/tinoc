@@ -1,6 +1,17 @@
-//
-// std.os - CLI args, environment variables, processes, cwd, sleep, and clock
-//
+//! Operating system tools for CLI arguments, environment variables, processes,
+//! working directories, sleep, and monotonic timing.
+//!
+//! Functions that return new strings (`cwd`, `realpath_str`) copy their result
+//! into the `mem.Arena` you pass in. Functions like `args_get` and `getenv`
+//! borrow OS memory directly and do not allocate.
+//!
+//! Example:
+//!     import std.io;
+//!     import std.os;
+//!
+//!     let start: f64 = os.now_ms();
+//!     let home: str = os.getenv("HOME") catch "";
+//!     io.println(home);
 
 import .mem;
 import .string;
@@ -71,18 +82,25 @@ extern <time.h> {
     proc nanosleep(req: *timespec, rem: *mut timespec): c_int;
 }
 
-// Error set for OS operations.
+/// Errors returned by operating system calls.
 pub enum OsErr : error {
+    /// Environment variable or path does not exist.
     NotFound,
+    /// A null or empty required argument was passed.
     InvalidArg,
+    /// `fork` failed to start a child process.
     SpawnFailed,
+    /// `waitpid` failed while waiting for a child process.
     WaitFailed,
+    /// The underlying OS call returned a general error.
     Failed,
 }
 
-// Wraps the `argc` and `argv` values passed into `main`.
+/// Wrapper around the `argc` and `argv` values passed into `main`.
 pub struct Args {
+    /// Number of command-line arguments (including program name at index 0).
     pub count: usize;
+    /// Raw pointer to the OS argument array.
     pub raw: [*]c_str;
 }
 
@@ -90,8 +108,11 @@ proc null_cstr(): c_str {
     return @cast(c_str, @cast(*void, nullptr));
 }
 
-// === Command-line arguments ===
+//// Command-line arguments.
 
+/// Wraps `argc` and `argv` from `main` into an `Args` view.
+///
+/// Negative `argc` values are treated as `0`. Does not allocate memory.
 pub proc args_init(argc: c_int, argv: [*]c_str): Args {
     mut count: usize = 0;
     if argc > 0 {
@@ -103,6 +124,9 @@ pub proc args_init(argc: c_int, argv: [*]c_str): Args {
     };
 }
 
+/// Returns argument `idx` as a `str`, or `""` if `idx` is out of bounds.
+///
+/// The returned `str` borrows `argv` directly and does not allocate.
 pub proc args_get(args: &Args, idx: usize): str {
     if idx >= args.&.count or args.&.raw == nullptr {
         return "";
@@ -110,6 +134,9 @@ pub proc args_get(args: &Args, idx: usize): str {
     return string.from_cstr(args.&.raw[idx]);
 }
 
+/// Returns argument `idx` as a `c_str`, or `nullptr` if `idx` is out of bounds.
+///
+/// Borrows `argv` directly and does not allocate.
 pub proc args_get_cstr(args: &Args, idx: usize): c_str {
     if idx >= args.&.count or args.&.raw == nullptr {
         return null_cstr();
@@ -117,8 +144,13 @@ pub proc args_get_cstr(args: &Args, idx: usize): c_str {
     return args.&.raw[idx];
 }
 
-// === Environment variables ===
+//// Environment variables.
 
+/// Looks up environment variable `name` and returns its value as a `str`.
+///
+/// Returns `OsErr.InvalidArg` if `name` is null, or `OsErr.NotFound` if the
+/// variable is not set. The returned `str` borrows OS environment memory, so
+/// clone it if you plan to call `setenv` or `unsetenv` later.
 pub proc getenv(name: c_str): OsErr!str {
     if name == nullptr {
         return .InvalidArg;
@@ -132,6 +164,10 @@ pub proc getenv(name: c_str): OsErr!str {
     return string.from_cstr(raw);
 }
 
+/// Sets or overwrites environment variable `name` to `value`.
+///
+/// Returns `OsErr.InvalidArg` if either pointer is null, or `OsErr.Failed`
+/// if `setenv` fails.
 pub proc setenv(name: c_str, value: c_str): OsErr!void {
     if name == nullptr or value == nullptr {
         return .InvalidArg;
@@ -141,6 +177,9 @@ pub proc setenv(name: c_str, value: c_str): OsErr!void {
     }
 }
 
+/// Removes environment variable `name`.
+///
+/// Returns `OsErr.InvalidArg` if `name` is null, or `OsErr.Failed` if `unsetenv` fails.
 pub proc unsetenv(name: c_str): OsErr!void {
     if name == nullptr {
         return .InvalidArg;
@@ -150,21 +189,28 @@ pub proc unsetenv(name: c_str): OsErr!void {
     }
 }
 
-// === Process control ===
+//// Process control.
 
+/// Ends the current process right away with exit status `code`.
 pub proc exit(code: c_int): void {
     c_exit(code);
 }
 
+/// Aborts the current process immediately (raises `SIGABRT`).
 pub proc abort(): void {
     c_abort();
 }
 
+/// Returns the current process ID (PID).
 pub proc getpid(): i32 {
     return @cast(i32, c_getpid());
 }
 
-// Runs an external program and returns its exit code (or `128 + signal`).
+/// Runs an external program (`argv` must end with a null `c_str`) and waits for it.
+///
+/// Returns the child's exit code, or `128 + signal` if it was stopped by a
+/// signal. If `execvp` cannot find or run the program, the child exits with `127`.
+/// Returns `OsErr.InvalidArg`, `OsErr.SpawnFailed`, or `OsErr.WaitFailed` on error.
 pub proc run_process(argv: [*]c_str): OsErr!i32 {
     if argv == nullptr or argv[0] == nullptr {
         return .InvalidArg;
@@ -176,7 +222,7 @@ pub proc run_process(argv: [*]c_str): OsErr!i32 {
     }
 
     if pid == 0 {
-        execvp(argv[0], @cast(*mut void, argv));
+        execvp(argv[0], @cast(*mut void, @cast(usize, argv)));
         _exit(127);
     }
 
@@ -199,8 +245,12 @@ pub proc run_process(argv: [*]c_str): OsErr!i32 {
     return 128 + sig;
 }
 
-// === Working directory & paths ===
+//// Working directory and paths.
 
+/// Returns the current working directory copied into `a`.
+///
+/// Returns `OsErr.Failed` if `getcwd` fails (for example, if the path exceeds
+/// 4096 bytes). The returned `str` is owned by `a`.
 pub proc cwd(a: &mut mem.Arena): OsErr!str {
     mut buf: [4096]char = [];
     let res: [*]mut char = c_getcwd(buf.ptr, buf.len);
@@ -210,6 +260,9 @@ pub proc cwd(a: &mut mem.Arena): OsErr!str {
     return string.clone(a, string.from_cstr(@cast(c_str, buf.ptr)));
 }
 
+/// Changes the current working directory to `path`.
+///
+/// Returns `OsErr.InvalidArg` if `path` is null, or `OsErr.Failed` on OS error.
 pub proc chdir(path: c_str): OsErr!void {
     if path == nullptr {
         return .InvalidArg;
@@ -219,6 +272,10 @@ pub proc chdir(path: c_str): OsErr!void {
     }
 }
 
+/// Resolves `path` (following symlinks and `.` / `..`) into an absolute path in `a`.
+///
+/// Returns `OsErr.InvalidArg` if `path` is null, or `OsErr.NotFound` if the path
+/// cannot be resolved. The returned `str` is owned by `a`.
 pub proc realpath_str(a: &mut mem.Arena, path: c_str): OsErr!str {
     if path == nullptr {
         return .InvalidArg;
@@ -233,18 +290,25 @@ pub proc realpath_str(a: &mut mem.Arena, path: c_str): OsErr!str {
     return string.clone(a, string.from_cstr(@cast(c_str, raw)));
 }
 
-// === Terminal detection ===
+//// Terminal detection.
 
+/// Returns `true` if file descriptor `fd` is connected to an interactive terminal.
 pub proc isatty(fd: c_int): bool {
     return c_isatty(fd) != 0;
 }
 
+/// Returns `true` if ANSI color codes should be printed to `fd`.
+///
+/// Delegates to `std.term.has_color`.
 pub proc term_has_color(fd: c_int): bool {
     return term.has_color(fd);
 }
 
-// === Clock and sleep ===
+//// Clock and sleep.
 
+/// Returns monotonic clock time in nanoseconds, or `0` if the clock call fails.
+///
+/// Good for measuring elapsed time because it never jumps backward.
 pub proc now_ns(): u64 {
     mut ts: timespec = .{};
     if clock_gettime(CLOCK_MONOTONIC, &raw mut ts) != 0 {
@@ -253,6 +317,7 @@ pub proc now_ns(): u64 {
     return @cast(u64, ts.tv_sec) * 1000000000 + @cast(u64, ts.tv_nsec);
 }
 
+/// Returns monotonic clock time in milliseconds, or `0.0` if the clock call fails.
 pub proc now_ms(): f64 {
     mut ts: timespec = .{};
     if clock_gettime(CLOCK_MONOTONIC, &raw mut ts) != 0 {
@@ -261,6 +326,7 @@ pub proc now_ms(): f64 {
     return @cast(f64, ts.tv_sec) * 1000.0 + @cast(f64, ts.tv_nsec) / 1000000.0;
 }
 
+/// Pauses the current thread for `ms` milliseconds, retrying if interrupted by `EINTR`.
 pub proc sleep_ms(ms: u64): void {
     mut req: timespec = .{
         .tv_sec = @cast(c_long, ms / 1000),

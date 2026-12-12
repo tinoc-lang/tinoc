@@ -31,13 +31,20 @@ enum
     MAX_RECOVER_DEPTH = 64,
 };
 
-static jmp_buf     *diag_trap_env                         = nullptr;
-static DiagCapture *diag_trap_out                         = nullptr;
-static DiagList    *diag_collect_out                      = nullptr;
-static usize        diag_err_count                        = 0;
-static u32          diag_suppress_depth                   = 0;
-static jmp_buf     *diag_recover_stack[MAX_RECOVER_DEPTH] = {};
-static usize        diag_recover_depth                    = 0;
+static jmp_buf     *diag_trap_env    = nullptr;
+static DiagCapture *diag_trap_out    = nullptr;
+static DiagList    *diag_collect_out = nullptr;
+static usize        diag_err_count   = 0;
+
+typedef struct
+{
+    jmp_buf *env;
+    u32      suppress_depth;
+} DiagRecoverFrame;
+
+static u32              diag_suppress_depth                   = 0;
+static DiagRecoverFrame diag_recover_stack[MAX_RECOVER_DEPTH] = {};
+static usize            diag_recover_depth                    = 0;
 
 void diag_list_free(DiagList *list)
 {
@@ -208,7 +215,10 @@ bool diag_recover_push(jmp_buf *env)
     {
         return false;
     }
-    diag_recover_stack[diag_recover_depth++] = env;
+    diag_recover_stack[diag_recover_depth++] = (DiagRecoverFrame){
+        .env            = env,
+        .suppress_depth = diag_suppress_depth,
+    };
     return true;
 }
 
@@ -455,6 +465,13 @@ Span span_join(Span start, Span end)
         return end;
     }
     if (end.loc == nullptr || (uptr)end.loc < (uptr)start.loc)
+    {
+        return start;
+    }
+
+    DiagFile *start_df = find_span_file(start);
+    DiagFile *end_df   = find_span_file(end);
+    if (start_df != end_df)
     {
         return start;
     }
@@ -1512,8 +1529,9 @@ NORETURN void diag_emit(const Diag *diag)
     {
         if (diag_recover_depth > 0)
         {
-            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
-            longjmp(*renv, 1);
+            DiagRecoverFrame frame = diag_recover_stack[--diag_recover_depth];
+            diag_suppress_depth    = frame.suppress_depth;
+            longjmp(*frame.env, 1);
         }
         if (diag_trap_env != nullptr)
         {
@@ -1534,8 +1552,9 @@ NORETURN void diag_emit(const Diag *diag)
         diag_record_in_list(diag);
         if (diag_recover_depth > 0)
         {
-            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
-            longjmp(*renv, 1);
+            DiagRecoverFrame frame = diag_recover_stack[--diag_recover_depth];
+            diag_suppress_depth    = frame.suppress_depth;
+            longjmp(*frame.env, 1);
         }
         if (diag_trap_env != nullptr)
         {
@@ -1623,8 +1642,9 @@ NORETURN void diag_emit(const Diag *diag)
         render_footer(diag, 1, 1, bold, red, green, yellow, cyan, dim, reset);
         if (diag_recover_depth > 0)
         {
-            jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
-            longjmp(*renv, 1);
+            DiagRecoverFrame frame = diag_recover_stack[--diag_recover_depth];
+            diag_suppress_depth    = frame.suppress_depth;
+            longjmp(*frame.env, 1);
         }
         exit(1);
     }
@@ -1763,8 +1783,9 @@ NORETURN void diag_emit(const Diag *diag)
     );
     if (diag_recover_depth > 0)
     {
-        jmp_buf *renv = diag_recover_stack[--diag_recover_depth];
-        longjmp(*renv, 1);
+        DiagRecoverFrame frame = diag_recover_stack[--diag_recover_depth];
+        diag_suppress_depth    = frame.suppress_depth;
+        longjmp(*frame.env, 1);
     }
     exit(1);
 }
@@ -1802,7 +1823,11 @@ NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
 
 u32 diag_edit_distance(Str a, Str b, u32 max_dist)
 {
-    constexpr usize MAX_WORD = 64;
+    enum
+    {
+        MAX_WORD = 64
+    };
+
     u32 fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
     if (a.ptr == nullptr || b.ptr == nullptr || a.len == 0 || b.len == 0 ||
         a.len > MAX_WORD || b.len > MAX_WORD)

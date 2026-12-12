@@ -1042,6 +1042,96 @@ else
     failed=$((failed + 1))
 fi
 
+# ── Wave 1 Fixes, UMMM Safety, Runtime Debug-Traps & Formatter Regression Suite ──
+printf "\n%stinoc%s %s▸%s Wave 1 fixes, UMMM safety & runtime debug-trap suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+# 1. Positive integration, C11 pedantic, build, JIT, check, and formatter idempotency
+run_pass_test "tests/test_ummm_and_fixes.tnc" 0 -std=std
+run_c11_pedantic_test "tests/test_ummm_and_fixes.tnc" -std=std
+run_build_test "tests/test_ummm_and_fixes.tnc" 0 -std=std
+run_build_test "tests/test_ummm_and_fixes.tnc" 0 --release -std=std
+run_cli_expect "jit:ummm_and_fixes" 0 "" run -q -std=std tests/test_ummm_and_fixes.tnc
+run_cli_expect "check:ummm_and_fixes" 0 "ok" check -std=std tests/test_ummm_and_fixes.tnc
+run_fmt_test "ummm_and_fixes_modern" "tests/test_ummm_and_fixes.tnc" "modern"
+run_fmt_test "ummm_and_fixes_classic" "tests/test_ummm_and_fixes.tnc" "classic"
+
+# 2. Negative compile-time diagnostic tests (Wave 1 + UMMM)
+run_fail_test "extern_angle_nl_inject" 'extern <stdio.h
+#include "x"> { proc foo(): void; } proc main(): c_int { return 0; }'
+run_fail_test "cast_strip_immut_ref" 'proc main(): c_int { let imm: i32 = 1; let p = @cast(*mut i32, &imm); return p.*; }'
+run_fail_test "cast_nullptr_to_ref" 'proc main(): c_int { let r = @cast(&i32, nullptr); return r.&; }'
+run_fail_test "cast_int_to_err_enum" 'enum ErrEnum : error { Fail } proc main(): c_int { let e = @cast(ErrEnum, 1); return 0; }'
+run_fail_test "union_multi_field_init" 'union U { a: i32; b: f32; } proc main(): c_int { let u = U { .a = 1, .b = 2.0 }; return 0; }'
+run_fail_test "union_with_ref_field" 'union U { r: &i32; a: i32; } proc main(): c_int { return 0; }'
+run_fail_test "aggregate_struct_eq" 'struct S { x: i32; } proc main(): c_int { let a = S { .x = 1 }; let b = S { .x = 1 }; if a == b { return 1; } return 0; }'
+run_fail_test "array_of_opaque" 'extern <stdio.h> { struct Opaque; } proc f(a: [4]Opaque): void {} proc main(): c_int { return 0; }'
+run_fail_test "err_union_of_opaque" 'extern <stdio.h> { struct Opaque; } enum Err : error { Fail } proc f(): Err!Opaque { return .Fail; } proc main(): c_int { return 0; }'
+run_fail_test "array_of_void" 'proc main(): c_int { let a: [4]void = []; return 0; }'
+run_fail_test "array_len_overflow" 'proc main(): c_int { let a: [9223372036854775807]i32 = []; return 0; }'
+run_fail_test "err_union_same_type" 'enum E : error { Fail } proc f(): E!E { return .Fail; } proc main(): c_int { return 0; }'
+
+# UMMM stack escape rejection
+run_fail_test "ummm_return_local_ref" 'proc bad(): &i32 { let x: i32 = 5; return &x; } proc main(): c_int { let _r = bad(); return 0; }'
+run_fail_test "ummm_return_local_slice" 'proc bad(): []i32 { let local_arr: [3]i32 = [1, 2, 3]; return local_arr[..]; } proc main(): c_int { let _s = bad(); return 0; }'
+run_fail_test "ummm_out_param_local_ref" 'proc bad(out: *mut &i32): void { let local: i32 = 1; out.* = &local; } proc main(): c_int { return 0; }'
+run_fail_test "ummm_global_local_ref" 'mut global_p: *i32 = nullptr; proc bad(): void { let local: i32 = 1; global_p = &raw local; } proc main(): c_int { bad(); return 0; }'
+run_fail_test "ummm_global_local_ref_direct" 'mut global_p: *i32 = nullptr; proc bad(): void { let local: i32 = 1; global_p = &local; } proc main(): c_int { bad(); return 0; }'
+
+# UMMM comptime bounds & UB rejection
+run_fail_test "ummm_oob_const_idx" 'proc main(): c_int { let arr: [4]i32 = [1, 2, 3, 4]; return arr[100]; }'
+run_fail_test "ummm_neg_const_idx" 'proc main(): c_int { let arr: [4]i32 = [1, 2, 3, 4]; return arr[-1]; }'
+run_fail_test "ummm_inverted_const_slice" 'proc main(): c_int { let arr: [4]i32 = [1, 2, 3, 4]; let s = arr[3..1]; return @cast(c_int, s.len); }'
+run_fail_test "ummm_const_div_zero" 'proc main(): c_int { const Z: i32 = 0; let r: i32 = 10 / Z; return r; }'
+run_fail_test "ummm_const_shift_oob" 'proc main(): c_int { const S: i32 = 64; let r: i32 = 1 << S; return r; }'
+run_fail_test "ummm_deref_nullptr" 'proc main(): c_int { let p: *i32 = nullptr; let _x = nullptr.*; return 0; }'
+
+# UMMM exhaustive switch rejection
+run_fail_test "ummm_switch_missing_enum" 'enum Color { Red, Green, Blue } proc f(c: Color): i32 { switch c { .Red => return 1; .Green => return 2; } } proc main(): c_int { return f(.Red); }'
+run_fail_test "ummm_switch_missing_bool" 'proc f(b: bool): i32 { switch b { true => return 1; } } proc main(): c_int { return f(true); }'
+
+# 3. Runtime debug-trap tests (compile in debug mode, run, assert non-zero / abort exit)
+run_trap_test() {
+    name="$1"
+    code="$2"
+    src_file="$TMP_DIR/trap_${name}.tnc"
+    bin_out="$TMP_DIR/trap_${name}"
+    err_log="$TMP_DIR/trap_${name}.err"
+    printf '%s\n' "$code" > "$src_file"
+
+    if ! "$TINOC" build --no-cache -q "$src_file" -o "$bin_out" 2> "$err_log"; then
+        printf "  %s✗%s %-34s %s(failed to build debug trap binary)%s\n" "$C_RED" "$C_RESET" "trap:$name" "$C_DIM" "$C_RESET"
+        cat "$err_log" >&2
+        failed=$((failed + 1))
+        return
+    fi
+
+    set +e
+    "$bin_out" > /dev/null 2> "$TMP_DIR/trap_${name}.run.err"
+    actual_code=$?
+    set -e
+
+    if [ "$actual_code" -ne 0 ]; then
+        printf "  %s✓%s %-34s %strapped (exit %d)%s\n" "$C_GREEN" "$C_RESET" "trap:$name" "$C_DIM" "$actual_code" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(did not trap, exited 0)%s\n" "$C_RED" "$C_RESET" "trap:$name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+}
+
+run_trap_test "runtime_div_zero" 'proc get_zero(): i32 { return 0; } proc main(): c_int { let d = get_zero(); let r = 10 / d; return r; }'
+run_trap_test "runtime_int32_min_div_neg1" 'proc get_min(): i32 { return -2147483647 - 1; } proc get_neg1(): i32 { return -1; } proc main(): c_int { let a = get_min(); let b = get_neg1(); let r = a / b; return r; }'
+run_trap_test "runtime_neg_shift" 'proc get_neg(): i32 { return -1; } proc main(): c_int { let s = get_neg(); let r = 1 << s; return r; }'
+run_trap_test "runtime_oob_array_idx" 'proc get_oob(): usize { return 10; } proc main(): c_int { let a: [4]i32 = [1, 2, 3, 4]; let i = get_oob(); let v = a[i]; return v; }'
+run_trap_test "runtime_neg_slice_bound" 'proc get_neg(): i32 { return -1; } proc main(): c_int { let a: [4]i32 = [1, 2, 3, 4]; let neg = get_neg(); let s = a[0..neg]; return @cast(c_int, s.len); }'
+
+# 4. Formatter regression tests (nested block comments, - -x, Box(i32) {}, multiple inline comments)
+run_fmt_expect "nested_block_comment" 'proc main(): c_int { /* outer /* inner */ tail */ return 0; }' '/* outer /* inner */ tail */' ''
+run_fmt_expect "unary_minus_no_fuse" 'proc main(): c_int { let x: i32 = 1; let a = - -x; return a; }' '- -x' '--x'
+run_fmt_expect "generic_empty_struct_oneline" 'struct Box($T) { v: $T; } proc main(): c_int { let b = Box(i32) {}; return 0; }' 'Box(i32) {}' ''
+run_fmt_expect "multi_inline_block_comments" 'proc main(): c_int { let x: i32 = /* a */ /* b */ 1; return x; }' '/* a */ /* b */' ''
+
 total=$((passed + failed))
 printf "%s\n" "$RULE"
 if [ "$failed" -eq 0 ]; then

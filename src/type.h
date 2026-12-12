@@ -95,6 +95,9 @@ struct Type
     bool        is_error;       // true for `enum E : error`
     usize       array_len;      // Element count for TY_ARRAY
     usize       align_override; // Explicit #align N for TY_STRUCT/TY_UNION
+    usize       cached_size;    // Memoized ty_size() for TY_STRUCT/TY_UNION
+    usize       cached_align;   // Memoized ty_align() for TY_STRUCT/TY_UNION
+    bool        layout_cached;  // true once cached_size/cached_align are valid
     u32         type_id;        // Canonical ID for interned array/slice/fn
     u32         owner_mod_id;   // Defining module ID for nominal types
     PackageKind owner_pkg;      // Defining package for nominal types
