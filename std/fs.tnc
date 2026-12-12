@@ -38,6 +38,11 @@ extern <stdio.h> {
     proc c_rename(old_p: [*]u8, new_p: [*]u8): i32;
 }
 
+extern <stdlib.h> {
+    #cname "getenv"
+    proc c_fs_getenv(name: c_str): c_str;
+}
+
 extern <unistd.h> {
     #cname "access"
     proc c_access(path: [*]u8, mode: i32): i32;
@@ -336,9 +341,34 @@ pub proc rmdir(path: str): FsErr!void {
 // Built-in tests
 // ---------------------------------------------------------------------------
 
+proc test_tmp_dir(): str {
+    let p: c_str = c_fs_getenv("TMPDIR");
+    if p != nullptr {
+        let s: str = str_util.from_cstr(@cast([*]u8, p));
+        if s.len > 0 and is_dir(s) {
+            return s;
+        }
+    }
+    if is_dir("/tmp") {
+        return "/tmp";
+    }
+    return ".";
+}
+
+proc test_tmp_path(name: str): String {
+    mut out: String = String.from_str(test_tmp_dir());
+    if !out.ends_with("/") {
+        out.push_byte(47);
+    }
+    out.push_str(name);
+    return out;
+}
+
 #test "fs: write_file and read_to_string"
 proc test_fs_01(): void {
-    let p: str = "/tmp/tinoc_fs_test_01.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_01.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "hello tinoc") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut got: String = read_to_string(p) catch String.init();
@@ -348,7 +378,9 @@ proc test_fs_01(): void {
 
 #test "fs: read_file into Arena"
 proc test_fs_02(): void {
-    let p: str = "/tmp/tinoc_fs_test_02.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_02.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "arena text") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut a: Arena = Arena.create(4096);
@@ -359,7 +391,9 @@ proc test_fs_02(): void {
 
 #test "fs: write_bytes and read_bytes"
 proc test_fs_03(): void {
-    let p: str = "/tmp/tinoc_fs_test_03.bin";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_03.bin");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     let raw: [5]u8 = [0, 1, 127, 200, 255];
     write_bytes(p, raw[0..5]) catch { @assert(false); };
     defer { remove(p) catch {}; }
@@ -373,7 +407,9 @@ proc test_fs_03(): void {
 
 #test "fs: empty file write and read"
 proc test_fs_04(): void {
-    let p: str = "/tmp/tinoc_fs_test_04.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_04.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut got: String = read_to_string(p) catch String.init();
@@ -385,7 +421,9 @@ proc test_fs_04(): void {
 
 #test "fs: overwrite truncates previous content"
 proc test_fs_05(): void {
-    let p: str = "/tmp/tinoc_fs_test_05.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_05.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "long initial string") catch { @assert(false); };
     defer { remove(p) catch {}; }
     write_file(p, "short") catch { @assert(false); };
@@ -396,7 +434,9 @@ proc test_fs_05(): void {
 
 #test "fs: append_file appends to existing"
 proc test_fs_06(): void {
-    let p: str = "/tmp/tinoc_fs_test_06.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_06.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "part1-") catch { @assert(false); };
     defer { remove(p) catch {}; }
     append_file(p, "part2") catch { @assert(false); };
@@ -407,7 +447,9 @@ proc test_fs_06(): void {
 
 #test "fs: append_file creates new file"
 proc test_fs_07(): void {
-    let p: str = "/tmp/tinoc_fs_test_07.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_07.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     remove(p) catch {};
     append_file(p, "fresh") catch { @assert(false); };
     defer { remove(p) catch {}; }
@@ -418,7 +460,9 @@ proc test_fs_07(): void {
 
 #test "fs: exists true and false"
 proc test_fs_08(): void {
-    let p: str = "/tmp/tinoc_fs_test_08.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_08.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     remove(p) catch {};
     @assert(!exists(p));
     write_file(p, "x") catch { @assert(false); };
@@ -428,18 +472,22 @@ proc test_fs_08(): void {
 
 #test "fs: is_file and is_dir"
 proc test_fs_09(): void {
-    let p: str = "/tmp/tinoc_fs_test_09.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_09.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "x") catch { @assert(false); };
     defer { remove(p) catch {}; }
     @assert(is_file(p));
     @assert(!is_dir(p));
-    @assert(is_dir("/tmp"));
-    @assert(!is_file("/tmp"));
+    @assert(is_dir(test_tmp_dir()));
+    @assert(!is_file(test_tmp_dir()));
 }
 
 #test "fs: is_file and is_dir on nonexistent path"
 proc test_fs_10(): void {
-    let missing: str = "/tmp/tinoc_fs_definitely_missing_99999";
+    mut missing_s: String = test_tmp_path("tinoc_fs_definitely_missing_99999");
+    defer missing_s.deinit();
+    let missing: str = missing_s.as_str();
     @assert(!exists(missing));
     @assert(!is_file(missing));
     @assert(!is_dir(missing));
@@ -447,7 +495,9 @@ proc test_fs_10(): void {
 
 #test "fs: file_size matches content length"
 proc test_fs_11(): void {
-    let p: str = "/tmp/tinoc_fs_test_11.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_11.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "1234567890") catch { @assert(false); };
     defer { remove(p) catch {}; }
     let sz: usize = file_size(p) catch 0;
@@ -456,13 +506,15 @@ proc test_fs_11(): void {
 
 #test "fs: file_size missing returns error"
 proc test_fs_12(): void {
-    file_size("/tmp/tinoc_fs_missing_12") catch { return; };
+    mut m12: String = test_tmp_path("tinoc_fs_missing_12"); defer m12.deinit(); file_size(m12.as_str()) catch { return; };
     @assert(false);
 }
 
 #test "fs: remove deletes file"
 proc test_fs_13(): void {
-    let p: str = "/tmp/tinoc_fs_test_13.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_13.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "bye") catch { @assert(false); };
     @assert(exists(p));
     remove(p) catch { @assert(false); };
@@ -472,14 +524,18 @@ proc test_fs_13(): void {
 #test "fs: remove missing returns error"
 proc test_fs_14(): void {
     mut failed: bool = false;
-    remove("/tmp/tinoc_fs_missing_14") catch { failed = true; };
+    mut m14: String = test_tmp_path("tinoc_fs_missing_14"); defer m14.deinit(); remove(m14.as_str()) catch { failed = true; };
     @assert(failed);
 }
 
 #test "fs: rename moves file"
 proc test_fs_15(): void {
-    let a: str = "/tmp/tinoc_fs_test_15_a.txt";
-    let b: str = "/tmp/tinoc_fs_test_15_b.txt";
+    mut a_s: String = test_tmp_path("tinoc_fs_test_15_a.txt");
+    defer a_s.deinit();
+    let a: str = a_s.as_str();
+    mut b_s: String = test_tmp_path("tinoc_fs_test_15_b.txt");
+    defer b_s.deinit();
+    let b: str = b_s.as_str();
     write_file(a, "moved") catch { @assert(false); };
     defer { remove(a) catch {}; remove(b) catch {}; }
     rename(a, b) catch { @assert(false); };
@@ -493,14 +549,18 @@ proc test_fs_15(): void {
 #test "fs: rename missing source errors"
 proc test_fs_16(): void {
     mut failed: bool = false;
-    rename("/tmp/tinoc_fs_missing_16a", "/tmp/tinoc_fs_missing_16b") catch { failed = true; };
+    mut m16a: String = test_tmp_path("tinoc_fs_missing_16a"); defer m16a.deinit(); mut m16b: String = test_tmp_path("tinoc_fs_missing_16b"); defer m16b.deinit(); rename(m16a.as_str(), m16b.as_str()) catch { failed = true; };
     @assert(failed);
 }
 
 #test "fs: copy_file duplicates contents"
 proc test_fs_17(): void {
-    let src: str = "/tmp/tinoc_fs_test_17_src.txt";
-    let dst: str = "/tmp/tinoc_fs_test_17_dst.txt";
+    mut src_s: String = test_tmp_path("tinoc_fs_test_17_src.txt");
+    defer src_s.deinit();
+    let src: str = src_s.as_str();
+    mut dst_s: String = test_tmp_path("tinoc_fs_test_17_dst.txt");
+    defer dst_s.deinit();
+    let dst: str = dst_s.as_str();
     write_file(src, "copy me!") catch { @assert(false); };
     defer { remove(src) catch {}; remove(dst) catch {}; }
     copy_file(src, dst) catch { @assert(false); };
@@ -514,13 +574,15 @@ proc test_fs_17(): void {
 #test "fs: copy_file missing source errors"
 proc test_fs_18(): void {
     mut failed: bool = false;
-    copy_file("/tmp/tinoc_fs_missing_18", "/tmp/tinoc_fs_dst_18") catch { failed = true; };
+    mut m18a: String = test_tmp_path("tinoc_fs_missing_18"); defer m18a.deinit(); mut m18b: String = test_tmp_path("tinoc_fs_dst_18"); defer m18b.deinit(); copy_file(m18a.as_str(), m18b.as_str()) catch { failed = true; };
     @assert(failed);
 }
 
 #test "fs: mkdir and rmdir"
 proc test_fs_19(): void {
-    let d: str = "/tmp/tinoc_fs_dir_19";
+    mut d_s: String = test_tmp_path("tinoc_fs_dir_19");
+    defer d_s.deinit();
+    let d: str = d_s.as_str();
     rmdir(d) catch {};
     mkdir(d) catch { @assert(false); };
     @assert(is_dir(d));
@@ -530,7 +592,9 @@ proc test_fs_19(): void {
 
 #test "fs: mkdir existing directory errors"
 proc test_fs_20(): void {
-    let d: str = "/tmp/tinoc_fs_dir_20";
+    mut d_s: String = test_tmp_path("tinoc_fs_dir_20");
+    defer d_s.deinit();
+    let d: str = d_s.as_str();
     rmdir(d) catch {};
     mkdir(d) catch { @assert(false); };
     defer { rmdir(d) catch {}; }
@@ -542,13 +606,15 @@ proc test_fs_20(): void {
 #test "fs: rmdir missing directory errors"
 proc test_fs_21(): void {
     mut failed: bool = false;
-    rmdir("/tmp/tinoc_fs_missing_dir_21") catch { failed = true; };
+    mut m21: String = test_tmp_path("tinoc_fs_missing_dir_21"); defer m21.deinit(); rmdir(m21.as_str()) catch { failed = true; };
     @assert(failed);
 }
 
 #test "fs: File create write flush close"
 proc test_fs_22(): void {
-    let p: str = "/tmp/tinoc_fs_test_22.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_22.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     defer { remove(p) catch {}; }
     mut f: File = File.create(p) catch { @assert(false); return; };
     @assert(f.is_open());
@@ -564,7 +630,9 @@ proc test_fs_22(): void {
 
 #test "fs: File double close is safe"
 proc test_fs_23(): void {
-    let p: str = "/tmp/tinoc_fs_test_23.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_23.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     defer { remove(p) catch {}; }
     mut f: File = File.create(p) catch { @assert(false); return; };
     f.close();
@@ -584,7 +652,9 @@ proc test_fs_24(): void {
 
 #test "fs: File open_read and chunked read"
 proc test_fs_25(): void {
-    let p: str = "/tmp/tinoc_fs_test_25.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_25.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "abcdef") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut f: File = File.open_read(p) catch { @assert(false); return; };
@@ -601,7 +671,9 @@ proc test_fs_25(): void {
 
 #test "fs: File size preserves read position"
 proc test_fs_26(): void {
-    let p: str = "/tmp/tinoc_fs_test_26.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_26.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "0123456789") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut f: File = File.open_read(p) catch { @assert(false); return; };
@@ -618,19 +690,21 @@ proc test_fs_26(): void {
 
 #test "fs: open_read missing file returns error"
 proc test_fs_27(): void {
-    File.open_read("/tmp/tinoc_fs_missing_27") catch { return; };
+    mut m27: String = test_tmp_path("tinoc_fs_missing_27"); defer m27.deinit(); File.open_read(m27.as_str()) catch { return; };
     @assert(false);
 }
 
 #test "fs: read_to_string missing file returns error"
 proc test_fs_28(): void {
-    read_to_string("/tmp/tinoc_fs_missing_28") catch { return; };
+    mut m28: String = test_tmp_path("tinoc_fs_missing_28"); defer m28.deinit(); read_to_string(m28.as_str()) catch { return; };
     @assert(false);
 }
 
 #test "fs: large multi-chunk file roundtrip"
 proc test_fs_29(): void {
-    let p: str = "/tmp/tinoc_fs_test_29.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_29.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     defer { remove(p) catch {}; }
     mut big: String = String.init();
     defer big.deinit();
@@ -644,7 +718,9 @@ proc test_fs_29(): void {
 
 #test "fs: File open_append writes at end"
 proc test_fs_30(): void {
-    let p: str = "/tmp/tinoc_fs_test_30.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_test_30.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "A") catch { @assert(false); };
     defer { remove(p) catch {}; }
     mut f: File = File.open_append(p) catch { @assert(false); return; };

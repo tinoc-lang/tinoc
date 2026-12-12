@@ -11,10 +11,18 @@
 //!     time.sleep_ms(5);
 //!     let dt = start.elapsed();
 
+extern <time.h> {
+    #c_struct
+    struct timespec {
+        tv_sec: i64;
+        tv_nsec: i64;
+    }
+}
+
 #cname "clock_gettime"
-extern proc c_clock_gettime(clk_id: i32, tp: *void): i32;
+extern proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
 #cname "nanosleep"
-extern proc c_nanosleep(req: *void, rem: *void): i32;
+extern proc c_nanosleep(req: *timespec, rem: *mut timespec): i32;
 
 /// Nanoseconds in one microsecond.
 pub const NS_PER_US: i64 = 1000;
@@ -25,11 +33,6 @@ pub const NS_PER_SEC: i64 = 1000000000;
 
 const CLOCK_REALTIME: i32  = 0;
 const CLOCK_MONOTONIC: i32 = 1;
-
-struct RawTimespec {
-    tv_sec: i64;
-    tv_nsec: i64;
-}
 
 /// A signed span of time stored in nanoseconds.
 pub struct Duration {
@@ -131,8 +134,8 @@ pub proc (d: Duration) lt(other: Duration): bool {
 
 /// Captures the current monotonic timestamp.
 pub proc Instant.now(): Instant {
-    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_MONOTONIC, @cast(*void, &ts));
+    mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_MONOTONIC, &raw mut ts);
     return .{ .sec = ts.tv_sec, .nsec = ts.tv_nsec };
 }
 
@@ -208,22 +211,22 @@ pub proc (sw: &Stopwatch) elapsed(): Duration {
 
 /// Returns the current wall-clock Unix timestamp in seconds.
 pub proc unix_secs(): i64 {
-    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
     return ts.tv_sec;
 }
 
 /// Returns the current wall-clock Unix timestamp in milliseconds.
 pub proc unix_ms(): i64 {
-    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
     return ts.tv_sec * 1000 + ts.tv_nsec / NS_PER_MS;
 }
 
 /// Returns the current wall-clock Unix timestamp in nanoseconds.
 pub proc unix_ns(): i64 {
-    mut ts: RawTimespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_REALTIME, @cast(*void, &ts));
+    mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
     return ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
 }
 
@@ -232,11 +235,11 @@ pub proc sleep(d: Duration): void {
     if d.ns <= 0 {
         return;
     }
-    mut req: RawTimespec = .{
+    mut req: timespec = .{
         .tv_sec = d.ns / NS_PER_SEC,
         .tv_nsec = d.ns % NS_PER_SEC,
     };
-    c_nanosleep(@cast(*void, &req), nullptr);
+    c_nanosleep(&raw req, nullptr);
 }
 
 /// Sleeps for `ms` milliseconds.

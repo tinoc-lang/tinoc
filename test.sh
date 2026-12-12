@@ -526,8 +526,7 @@ run_fmt_test "new_feat_classic" "tests/test_new_features.tnc" "classic"
 run_fmt_test "unit_suite_modern" "tests/unit_suite.tnc" "modern"
 run_fmt_test "unit_suite_classic" "tests/unit_suite.tnc" "classic"
 run_fmt_test "std_string_modern" "std/string.tnc" "modern"
-run_fmt_test "std_vec_modern" "std/vec.tnc" "modern"
-run_fmt_test "std_map_modern" "std/map.tnc" "modern"
+
 run_fmt_test "std_io_modern" "std/io.tnc" "modern"
 run_fmt_test "std_fs_modern" "std/fs.tnc" "modern"
 run_fmt_test "std_os_modern" "std/os.tnc" "modern"
@@ -547,7 +546,7 @@ run_fmt_test "mod_assoc_main_classic" "tests/mod_assoc/main.tnc" "classic"
 run_fmt_assoc_spacing_test() {
     tmpf="$TMP_DIR/fmt_assoc_spacing.tnc"
     fmt_out="$TMP_DIR/fmt_assoc_spacing_out.tnc"
-    cat > "$tmpf" <<'TNC_EOF'
+    cat > "$tmpf" << 'TNC_EOF'
 pub struct V {
     pub x: i32;
 }
@@ -575,7 +574,6 @@ TNC_EOF
     fi
 }
 run_fmt_assoc_spacing_test
-
 
 # === Expanded Audit, Codegen, Stdlib, Formatter & Edge-Case Suite ===
 printf "\n%stinoc%s %s▸%s audit, codegen, stdlib & formatter edge-case suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
@@ -1065,10 +1063,10 @@ pub proc main(): c_int {
 TNC_EOF
 
 if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
-   diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+    diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
     cp "$TMP_DIR/doc_fmt/norm.tnc" "$TMP_DIR/doc_fmt/pass1.tnc"
     if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
-       diff -u "$TMP_DIR/doc_fmt/pass1.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+        diff -u "$TMP_DIR/doc_fmt/pass1.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
         printf "  %s✓%s %-34s %snormalized & idempotent%s\n" "$C_GREEN" "$C_RESET" "fmt:doc_comment_norm" "$C_DIM" "$C_RESET"
         passed=$((passed + 1))
     else

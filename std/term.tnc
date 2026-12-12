@@ -451,7 +451,10 @@ proc test_term_28(): void {
     let a: bool = stdin_is_tty();
     let b: bool = stdout_is_tty();
     let c: bool = stderr_is_tty();
-    @assert(a == a and b == b and c == c);
+    @assert(!is_tty(-1));
+    let _a: bool = a;
+    let _b: bool = b;
+    let _c: bool = c;
 }
 
 #test "term: supports_color runs cleanly"

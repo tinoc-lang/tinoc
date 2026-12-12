@@ -195,7 +195,13 @@ proc test_std_21(): void {
 
 #test "std: fs roundtrip integration"
 proc test_std_22(): void {
-    let p: str = "/tmp/tinoc_std_mod_test_22.txt";
+    mut p_s: String = String.from_str(os.temp_dir());
+    defer p_s.deinit();
+    if !p_s.ends_with("/") {
+        p_s.push_byte(47);
+    }
+    p_s.push_str("tinoc_std_mod_test_22.txt");
+    let p: str = p_s.as_str();
     fs.write_file(p, "std-ok") catch { @assert(false); };
     defer { fs.remove(p) catch {}; }
     mut got: String = fs.read_to_string(p) catch String.init();
