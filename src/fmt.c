@@ -692,11 +692,46 @@ static bool need_space_between(
         return true;
     }
 
-    // Function call `foo(` vs keyword `if (` / `return (` / `catch -> e (`
+    // Function call `foo(` / fn-ptr type `proc(` vs receiver proc `proc (v: T)
+    // f(` vs keyword `if (` / `return (` / `catch -> e (`
     if (equal(tok, "("))
     {
-        if (!prev_is_cap && (prev->kind == TK_IDENT || equal(prev, ")") ||
-                             equal(prev, "]") || equal(prev, "proc")))
+        if (equal(prev, "proc"))
+        {
+            // Distinguish receiver proc `proc (self: T) name(` (space before
+            // `(`) from function pointer type `proc(a: T): R` (no space before
+            // `(`).
+            const Token *scan  = tok;
+            u32          depth = 0;
+            while (scan != nullptr && scan->kind != TK_EOF)
+            {
+                if (equal(scan, "("))
+                {
+                    depth++;
+                }
+                else if (equal(scan, ")"))
+                {
+                    if (depth == 0)
+                    {
+                        break;
+                    }
+                    depth--;
+                    if (depth == 0)
+                    {
+                        if (scan->next != nullptr &&
+                            scan->next->kind == TK_IDENT)
+                        {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+                scan = scan->next;
+            }
+            return false;
+        }
+        if (!prev_is_cap &&
+            (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]")))
         {
             return false;
         }

@@ -3314,12 +3314,32 @@ static void lsp_emit_doc_sym_entry(
     }
 
     sb_append_cstr(sb, "{\"name\":");
-    sb_append_json_str(sb, e->name);
+    if (e->kind == LSP_SYM_PROC && e->is_assoc && e->owner.len > 0)
+    {
+        sb_append_char(sb, '"');
+        for (usize ci = 0; ci < e->owner.len; ci++)
+        {
+            sb_append_char(sb, e->owner.ptr[ci]);
+        }
+        sb_append_char(sb, '.');
+        for (usize ci = 0; ci < e->name.len; ci++)
+        {
+            sb_append_char(sb, e->name.ptr[ci]);
+        }
+        sb_append_char(sb, '"');
+    }
+    else
+    {
+        sb_append_json_str(sb, e->name);
+    }
     if (e->hover.len > 0)
     {
         sb_append_cstr(sb, ",\"detail\":");
         sb_append_json_str(sb, e->hover);
     }
+    u32 sym_kind = (e->kind == LSP_SYM_PROC && e->is_assoc)
+                       ? 6u
+                       : lsp_symbol_kind(e->kind);
     sb_append_fmt(
         sb,
         ",\"kind\":%u,"
@@ -3327,7 +3347,7 @@ static void lsp_emit_doc_sym_entry(
         "\"end\":{\"line\":%u,\"character\":%u}},"
         "\"selectionRange\":{\"start\":{\"line\":%u,\"character\":%u},"
         "\"end\":{\"line\":%u,\"character\":%u}}",
-        lsp_symbol_kind(e->kind),
+        sym_kind,
         e->line,
         e->col,
         r_end_line,
@@ -4372,7 +4392,8 @@ static void lsp_emit_module_pub_exports(
                     continue;
                 }
                 if (e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM ||
-                    e->kind == LSP_SYM_FIELD || e->kind == LSP_SYM_ENUM_VARIANT)
+                    e->kind == LSP_SYM_FIELD ||
+                    e->kind == LSP_SYM_ENUM_VARIANT || e->is_assoc)
                 {
                     continue;
                 }
@@ -5257,6 +5278,222 @@ lsp_find_var_type(const LspDoc *doc, Str doc_path, Str name, u32 line)
                                       : lsp_extract_type_from_hover(sym);
     }
     return STR_EMPTY;
+}
+
+static bool lsp_find_var_mutability(
+    const LspDoc *doc,
+    Str           doc_path,
+    Str           name,
+    u32           line,
+    bool         *out_is_mut
+)
+{
+    const LspEntry     *sym = nullptr;
+    const LspFileIndex *fi  = lsp_index_find_file(&doc->index, doc_path);
+    if (fi != nullptr)
+    {
+        for (usize idx = 0; idx < fi->count; idx++)
+        {
+            const LspEntry *e = fi->entries[idx];
+            if (!str_eq(e->name, name))
+            {
+                continue;
+            }
+            if (e->kind != LSP_SYM_VAR && e->kind != LSP_SYM_PARAM &&
+                e->kind != LSP_SYM_GLOBAL)
+            {
+                continue;
+            }
+            if ((e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM) &&
+                e->scope_end_line > 0 &&
+                (line < e->scope_start_line || line > e->scope_end_line))
+            {
+                continue;
+            }
+            if (e->line <= line && (sym == nullptr || e->line >= sym->line))
+            {
+                sym = e;
+            }
+        }
+    }
+    if (sym != nullptr)
+    {
+        *out_is_mut = sym->is_mut;
+        return true;
+    }
+    return false;
+}
+
+static usize lsp_skip_balanced_back(
+    const char *text,
+    usize       pos,
+    char        open_ch,
+    char        close_ch
+);
+
+static bool lsp_extract_type_target_before_dot(
+    const char *text,
+    usize       dot_off,
+    Str        *out_ns,
+    Str        *out_type
+)
+{
+    *out_ns   = STR_EMPTY;
+    *out_type = STR_EMPTY;
+    usize end = dot_off;
+    while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '	'))
+    {
+        end--;
+    }
+    if (end == 0)
+    {
+        return false;
+    }
+    if (text[end - 1] == ')')
+    {
+        usize lp = lsp_skip_balanced_back(text, end, '(', ')');
+        end      = lp;
+        while (end > 0 && (text[end - 1] == ' ' || text[end - 1] == '	'))
+        {
+            end--;
+        }
+        if (end == 0)
+        {
+            return false;
+        }
+    }
+    if (!is_ident_char(text[end - 1]))
+    {
+        return false;
+    }
+    usize ts = end;
+    while (ts > 0 && is_ident_char(text[ts - 1]))
+    {
+        ts--;
+    }
+    *out_type = str_from_parts(text + ts, end - ts);
+    if (ts > 0 && text[ts - 1] == '.')
+    {
+        usize ns_end   = ts - 1;
+        usize ns_start = ns_end;
+        while (ns_start > 0 &&
+               (is_ident_char(text[ns_start - 1]) || text[ns_start - 1] == '.'))
+        {
+            ns_start--;
+        }
+        *out_ns = str_from_parts(text + ns_start, ns_end - ns_start);
+    }
+    return out_type->len > 0;
+}
+
+static bool lsp_recv_mode_compatible(
+    Str          obj_ty,
+    bool         has_mut_info,
+    bool         is_mut_var,
+    ReceiverKind meth_rk
+)
+{
+    if (meth_rk == RECV_NONE)
+    {
+        return false;
+    }
+    if (str_starts_with(obj_ty, STR_LIT("*mut ")))
+    {
+        return meth_rk == RECV_PTR || meth_rk == RECV_MUT_PTR;
+    }
+    if (str_starts_with(obj_ty, STR_LIT("*")))
+    {
+        return meth_rk == RECV_PTR;
+    }
+    if (str_starts_with(obj_ty, STR_LIT("&mut ")))
+    {
+        return meth_rk == RECV_REF || meth_rk == RECV_MUT_REF;
+    }
+    if (str_starts_with(obj_ty, STR_LIT("&")))
+    {
+        return meth_rk == RECV_REF;
+    }
+    // Value T
+    if (meth_rk == RECV_VAL || meth_rk == RECV_REF)
+    {
+        return true;
+    }
+    if (meth_rk == RECV_MUT_REF)
+    {
+        return has_mut_info ? is_mut_var : false;
+    }
+    return false;
+}
+
+static Str lsp_format_ufcs_signature(Arena *a, const LspEntry *e)
+{
+    // Convert "proc (v: &mut Vec2) scale(factor: f32): void"
+    // to      "proc Vec2.scale(v: &mut Vec2, factor: f32): void"
+    Str h = e->hover;
+    if (h.len == 0 || !e->is_assoc || e->recv_kind == RECV_NONE)
+    {
+        return h;
+    }
+    const char *lp1 = nullptr;
+    const char *rp1 = nullptr;
+    int         pd  = 0;
+    for (usize i = 0; i < h.len; i++)
+    {
+        if (h.ptr[i] == '(')
+        {
+            if (pd == 0 && lp1 == nullptr)
+            {
+                lp1 = h.ptr + i;
+            }
+            pd++;
+        }
+        else if (h.ptr[i] == ')')
+        {
+            pd--;
+            if (pd == 0 && lp1 != nullptr)
+            {
+                rp1 = h.ptr + i;
+                break;
+            }
+        }
+    }
+    if (lp1 == nullptr || rp1 == nullptr || rp1 <= lp1 + 1)
+    {
+        return h;
+    }
+    usize       after1 = (usize)(rp1 - h.ptr) + 1;
+    const char *lp2    = nullptr;
+    for (usize i = after1; i < h.len; i++)
+    {
+        if (h.ptr[i] == '(')
+        {
+            lp2 = h.ptr + i;
+            break;
+        }
+    }
+    if (lp2 == nullptr)
+    {
+        return h;
+    }
+    Str        recv_param = str_from_parts(lp1 + 1, (usize)(rp1 - (lp1 + 1)));
+    usize      rest_off   = (usize)(lp2 - h.ptr) + 1;
+    bool       has_rest   = rest_off < h.len && h.ptr[rest_off] != ')';
+    StrBuilder sb         = sb_init(a);
+    sb_append_cstr(&sb, "proc ");
+    if (e->owner.len > 0)
+    {
+        sb_append_str(&sb, e->owner);
+        sb_append_char(&sb, '.');
+    }
+    sb_append_str(&sb, e->name);
+    sb_append_char(&sb, '(');
+    sb_append_str(&sb, recv_param);
+    if (has_rest)
+    {
+        sb_append_cstr(&sb, ", ");
+    }
+    sb_append_str(&sb, str_from_parts(h.ptr + rest_off, h.len - rest_off));
+    return sb_as_str(&sb);
 }
 
 static Str
@@ -6352,65 +6589,123 @@ static void lsp_handle_completion(
                         }
                     }
 
-                    // 2. Enum type receiver (`CalcErr.`, `std.io.IoErr.`)
-                    if (!handled && is_ident_char(prev_ch))
+                    // 2. Type / UFCS receiver (`Vec2.`, `Option(i32).`,
+                    // `CalcErr.`, `geo.Vec2.`, `std.io.IoErr.`)
+                    if (!handled && (is_ident_char(prev_ch) || prev_ch == ')'))
                     {
-                        usize es = dot_off;
-                        while (es > 0 && is_ident_char(doc->text[es - 1]))
+                        Str tns   = STR_EMPTY;
+                        Str tname = STR_EMPTY;
+                        if (lsp_extract_type_target_before_dot(
+                                doc->text,
+                                dot_off,
+                                &tns,
+                                &tname
+                            ))
                         {
-                            es--;
-                        }
-                        Str ename =
-                            str_from_parts(doc->text + es, dot_off - es);
-                        bool                   is_enum = false;
-                        usize                  dcount  = 0;
-                        const LspEntry *const *edefs =
-                            lsp_index_find_defs_by_name(
-                                &doc->index,
-                                ename,
-                                &dcount
-                            );
-                        for (usize di = 0; di < dcount; di++)
-                        {
-                            if (edefs[di]->is_def &&
-                                edefs[di]->kind == LSP_SYM_ENUM)
+                            Str tmod_path =
+                                tns.len > 0
+                                    ? lsp_resolve_ns_chain(doc, doc_path, tns)
+                                    : STR_EMPTY;
+                            bool shadowed_by_var =
+                                (tns.len == 0 && prev_ch != ')' &&
+                                 lsp_find_var_type(doc, doc_path, tname, line)
+                                         .len > 0);
+                            const LspEntry *type_def = nullptr;
+                            if (!shadowed_by_var &&
+                                (tns.len == 0 || tmod_path.len > 0))
                             {
-                                is_enum = true;
-                                break;
+                                usize                  dcount = 0;
+                                const LspEntry *const *tdefs =
+                                    lsp_index_find_defs_by_name(
+                                        &doc->index,
+                                        tname,
+                                        &dcount
+                                    );
+                                for (usize di = 0; di < dcount; di++)
+                                {
+                                    const LspEntry *td = tdefs[di];
+                                    if (!td->is_def)
+                                    {
+                                        continue;
+                                    }
+                                    if (td->kind != LSP_SYM_STRUCT &&
+                                        td->kind != LSP_SYM_UNION &&
+                                        td->kind != LSP_SYM_ENUM &&
+                                        td->kind != LSP_SYM_ALIAS)
+                                    {
+                                        continue;
+                                    }
+                                    if (tmod_path.len > 0 &&
+                                        !str_eq(td->path, tmod_path))
+                                    {
+                                        continue;
+                                    }
+                                    type_def = td;
+                                    break;
+                                }
                             }
-                        }
-                        if (is_enum)
-                        {
-                            handled                       = true;
-                            usize                  mcount = 0;
-                            const LspEntry *const *members =
-                                lsp_index_find_members_by_owner(
-                                    &doc->index,
-                                    ename,
-                                    &mcount
-                                );
-                            for (usize mi = 0; mi < mcount; mi++)
+                            if (type_def != nullptr)
                             {
-                                const LspEntry *e = members[mi];
-                                if (!e->is_def ||
-                                    e->kind != LSP_SYM_ENUM_VARIANT)
+                                handled = true;
+                                const char *wroot =
+                                    lsp_workspace_root_for_path(st, doc->path);
+                                if (wroot == nullptr && plan != nullptr)
                                 {
-                                    continue;
+                                    wroot = plan->workspace_root;
                                 }
-                                if (!str_starts_with_ci(e->name, prefix) ||
-                                    strmap_get_ptr(&seen, e->name) != nullptr)
+                                usize                  mcount = 0;
+                                const LspEntry *const *members =
+                                    lsp_index_find_members_by_owner(
+                                        &doc->index,
+                                        tname,
+                                        &mcount
+                                    );
+                                for (usize mi = 0; mi < mcount; mi++)
                                 {
-                                    continue;
+                                    const LspEntry *e = members[mi];
+                                    if (!e->is_def)
+                                    {
+                                        continue;
+                                    }
+                                    bool is_variant =
+                                        (type_def->kind == LSP_SYM_ENUM &&
+                                         e->kind == LSP_SYM_ENUM_VARIANT);
+                                    bool is_method =
+                                        (e->kind == LSP_SYM_PROC &&
+                                         e->is_assoc);
+                                    if (!is_variant && !is_method)
+                                    {
+                                        continue;
+                                    }
+                                    if (is_method && !lsp_is_visible_from(
+                                                         e,
+                                                         doc_path,
+                                                         wroot
+                                                     ))
+                                    {
+                                        continue;
+                                    }
+                                    if (!str_starts_with_ci(e->name, prefix) ||
+                                        strmap_get_ptr(&seen, e->name) !=
+                                            nullptr)
+                                    {
+                                        continue;
+                                    }
+                                    strmap_put_ptr(&seen, e->name, (void *)1);
+                                    u32 ckind =
+                                        is_method
+                                            ? (e->recv_kind != RECV_NONE ? 2u
+                                                                         : 3u)
+                                            : lsp_completion_kind(e->kind);
+                                    emit_completion_item_doc(
+                                        &sb,
+                                        &first,
+                                        e->name,
+                                        ckind,
+                                        e->hover,
+                                        e->doc
+                                    );
                                 }
-                                strmap_put_ptr(&seen, e->name, (void *)1);
-                                emit_completion_item_doc(
-                                    &sb,
-                                    &first,
-                                    e->name,
-                                    lsp_completion_kind(e->kind),
-                                    e->hover,
-                                    e->doc
-                                );
                             }
                         }
                     }
@@ -6454,6 +6749,33 @@ static void lsp_handle_completion(
                             }
                             else
                             {
+                                bool has_mut_info = false;
+                                bool is_mut_var   = false;
+                                if (is_ident_char(prev_ch))
+                                {
+                                    usize vs = dot_off;
+                                    while (vs > 0 &&
+                                           is_ident_char(doc->text[vs - 1]))
+                                    {
+                                        vs--;
+                                    }
+                                    if (vs == 0 || doc->text[vs - 1] != '.')
+                                    {
+                                        Str vname = str_from_parts(
+                                            doc->text + vs,
+                                            dot_off - vs
+                                        );
+                                        has_mut_info = lsp_find_var_mutability(
+                                            doc,
+                                            doc_path,
+                                            vname,
+                                            line,
+                                            &is_mut_var
+                                        );
+                                    }
+                                }
+                                bool is_raw_ptr =
+                                    str_starts_with(ty, STR_LIT("*"));
                                 Str   owners[2] = { lsp_strip_type_wrappers(ty),
                                                     lsp_unwrap_base_type(ty) };
                                 usize n_owners =
@@ -6476,8 +6798,23 @@ static void lsp_handle_completion(
                                     for (usize mi = 0; mi < mcount; mi++)
                                     {
                                         const LspEntry *e = members[mi];
-                                        if (!e->is_def ||
-                                            e->kind != LSP_SYM_FIELD)
+                                        if (!e->is_def)
+                                        {
+                                            continue;
+                                        }
+                                        bool is_field =
+                                            (e->kind == LSP_SYM_FIELD &&
+                                             !is_raw_ptr);
+                                        bool is_method =
+                                            (e->kind == LSP_SYM_PROC &&
+                                             e->is_assoc &&
+                                             lsp_recv_mode_compatible(
+                                                 ty,
+                                                 has_mut_info,
+                                                 is_mut_var,
+                                                 e->recv_kind
+                                             ));
+                                        if (!is_field && !is_method)
                                         {
                                             continue;
                                         }
@@ -6503,11 +6840,15 @@ static void lsp_handle_completion(
                                             e->name,
                                             (void *)1
                                         );
+                                        u32 ckind =
+                                            is_method
+                                                ? 2u
+                                                : lsp_completion_kind(e->kind);
                                         emit_completion_item_doc(
                                             &sb,
                                             &first,
                                             e->name,
-                                            lsp_completion_kind(e->kind),
+                                            ckind,
                                             e->hover,
                                             e->doc
                                         );
@@ -6583,7 +6924,7 @@ static void lsp_handle_completion(
                     {
                         const LspEntry *e = fi->entries[idx];
                         if (!e->is_def || e->kind == LSP_SYM_FIELD ||
-                            e->kind == LSP_SYM_ENUM_VARIANT)
+                            e->kind == LSP_SYM_ENUM_VARIANT || e->is_assoc)
                         {
                             continue;
                         }
@@ -7400,7 +7741,8 @@ static bool lsp_rename_has_collision(
         return false;
     }
 
-    if (target->kind == LSP_SYM_FIELD || target->kind == LSP_SYM_ENUM_VARIANT)
+    if (target->kind == LSP_SYM_FIELD || target->kind == LSP_SYM_ENUM_VARIANT ||
+        (target->kind == LSP_SYM_PROC && target->is_assoc))
     {
         if (target->owner.len > 0)
         {
@@ -7413,8 +7755,22 @@ static bool lsp_rename_has_collision(
             for (usize i = 0; i < mcount; i++)
             {
                 const LspEntry *e = members[i];
-                if (e->is_def && e->kind == target->kind &&
-                    e->sym_id != target->sym_id && str_eq(e->name, new_name))
+                if (!e->is_def || e->sym_id == target->sym_id ||
+                    !str_eq(e->name, new_name))
+                {
+                    continue;
+                }
+                if (target->kind == LSP_SYM_PROC && target->is_assoc)
+                {
+                    if (e->kind == LSP_SYM_FIELD ||
+                        e->kind == LSP_SYM_ENUM_VARIANT ||
+                        (e->kind == LSP_SYM_PROC && e->is_assoc))
+                    {
+                        return true;
+                    }
+                }
+                else if (e->kind == target->kind ||
+                         (e->kind == LSP_SYM_PROC && e->is_assoc))
                 {
                     return true;
                 }
@@ -7435,7 +7791,7 @@ static bool lsp_rename_has_collision(
             continue;
         }
         if (lsp_sym_is_local(e->kind) || e->kind == LSP_SYM_FIELD ||
-            e->kind == LSP_SYM_ENUM_VARIANT)
+            e->kind == LSP_SYM_ENUM_VARIANT || e->is_assoc)
         {
             continue;
         }
@@ -8936,8 +9292,9 @@ static void lsp_handle_signature_help(
     Str  callee = str_from_parts(doc->text + name_start, name_end - name_start);
     bool is_builtin = name_start > 0 && doc->text[name_start - 1] == '@';
 
-    Str sig_label = STR_EMPTY;
-    Str sig_doc   = STR_EMPTY;
+    Str  sig_label              = STR_EMPTY;
+    Str  sig_doc                = STR_EMPTY;
+    bool skip_first_paren_group = false;
     if (is_builtin)
     {
         static const struct
@@ -8991,19 +9348,21 @@ static void lsp_handle_signature_help(
     {
         Str doc_path = { .ptr = doc->path, .len = strlen(doc->path) };
 
-        // 1. Module-qualified call (`vec.add_vec(`, `std.io.println(`)
+        // 1. Dotted call: module (`vec.add(`), UFCS (`Vec2.scale(`,
+        // `Option(i32).some(`, `geo.Vec2.new(`), or receiver dot-call
+        // (`v.scale(`)
         if (doc->has_index && name_start > 0 &&
             doc->text[name_start - 1] == '.')
         {
-            usize ns_end   = name_start - 1;
-            usize ns_start = ns_end;
+            usize dot_off  = name_start - 1;
+            usize ns_start = dot_off;
             while (ns_start > 0 && (is_ident_char(doc->text[ns_start - 1]) ||
                                     doc->text[ns_start - 1] == '.'))
             {
                 ns_start--;
             }
             Str ns_chain =
-                str_from_parts(doc->text + ns_start, ns_end - ns_start);
+                str_from_parts(doc->text + ns_start, dot_off - ns_start);
             Str mod_path = lsp_resolve_ns_chain(doc, doc_path, ns_chain);
             if (mod_path.len > 0)
             {
@@ -9015,11 +9374,118 @@ static void lsp_handle_signature_help(
                     {
                         const LspEntry *e = mfi->entries[i];
                         if (e->is_def && e->kind == LSP_SYM_PROC &&
-                            str_eq(e->name, callee))
+                            !e->is_assoc && str_eq(e->name, callee))
                         {
                             sig_label = e->hover;
                             sig_doc   = e->doc;
                             break;
+                        }
+                    }
+                }
+            }
+
+            // 1b. Type / UFCS call (`Vec2.scale(`, `Option(i32).some(`,
+            // `geo.Vec2.scale(`)
+            if (sig_label.len == 0)
+            {
+                Str tns   = STR_EMPTY;
+                Str tname = STR_EMPTY;
+                if (lsp_extract_type_target_before_dot(
+                        doc->text,
+                        dot_off,
+                        &tns,
+                        &tname
+                    ))
+                {
+                    Str  tmod = tns.len > 0
+                                    ? lsp_resolve_ns_chain(doc, doc_path, tns)
+                                    : STR_EMPTY;
+                    bool shadowed =
+                        (tns.len == 0 && dot_off > 0 &&
+                         doc->text[dot_off - 1] != ')' &&
+                         lsp_find_var_type(doc, doc_path, tname, line).len > 0);
+                    if (!shadowed && (tns.len == 0 || tmod.len > 0))
+                    {
+                        usize                  mcount = 0;
+                        const LspEntry *const *members =
+                            lsp_index_find_members_by_owner(
+                                &doc->index,
+                                tname,
+                                &mcount
+                            );
+                        for (usize mi = 0; mi < mcount; mi++)
+                        {
+                            const LspEntry *e = members[mi];
+                            if (!e->is_def || e->kind != LSP_SYM_PROC ||
+                                !e->is_assoc || !str_eq(e->name, callee))
+                            {
+                                continue;
+                            }
+                            if (tmod.len > 0 && !str_eq(e->path, tmod))
+                            {
+                                continue;
+                            }
+                            if (e->recv_kind != RECV_NONE)
+                            {
+                                sig_label =
+                                    lsp_format_ufcs_signature(req_arena, e);
+                            }
+                            else
+                            {
+                                sig_label = e->hover;
+                                // Generic assoc proc `proc FixedStack($T, $N:
+                                // usize).init(...)` has a generic param group
+                                // before `.name(`
+                                const char *first_lp = (const char *)
+                                    memchr(sig_label.ptr, '(', sig_label.len);
+                                const char *dot_p = (const char *)
+                                    memchr(sig_label.ptr, '.', sig_label.len);
+                                if (first_lp != nullptr && dot_p != nullptr &&
+                                    first_lp < dot_p)
+                                {
+                                    skip_first_paren_group = true;
+                                }
+                            }
+                            sig_doc = e->doc;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 1c. Value / receiver dot-call (`v.scale(`, `p.write_xy(`,
+            // `opt.map(`)
+            if (sig_label.len == 0)
+            {
+                Str rty =
+                    lsp_resolve_receiver_type(doc, doc_path, line, dot_off, 0);
+                if (rty.len > 0)
+                {
+                    Str   owners[2] = { lsp_strip_type_wrappers(rty),
+                                        lsp_unwrap_base_type(rty) };
+                    usize n_owners  = str_eq(owners[0], owners[1]) ? 1 : 2;
+                    for (usize oi = 0; oi < n_owners && sig_label.len == 0;
+                         oi++)
+                    {
+                        usize                  mcount = 0;
+                        const LspEntry *const *members =
+                            lsp_index_find_members_by_owner(
+                                &doc->index,
+                                owners[oi],
+                                &mcount
+                            );
+                        for (usize mi = 0; mi < mcount; mi++)
+                        {
+                            const LspEntry *e = members[mi];
+                            if (e->is_def && e->kind == LSP_SYM_PROC &&
+                                e->is_assoc && e->recv_kind != RECV_NONE &&
+                                str_eq(e->name, callee))
+                            {
+                                sig_label              = e->hover;
+                                sig_doc                = e->doc;
+                                skip_first_paren_group = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -9041,7 +9507,7 @@ static void lsp_handle_signature_help(
                         continue;
                     }
                     bool is_callable_decl =
-                        e->kind == LSP_SYM_PROC ||
+                        (e->kind == LSP_SYM_PROC && !e->is_assoc) ||
                         ((e->kind == LSP_SYM_STRUCT ||
                           e->kind == LSP_SYM_UNION || e->kind == LSP_SYM_ENUM ||
                           e->kind == LSP_SYM_ALIAS ||
@@ -9074,7 +9540,8 @@ static void lsp_handle_signature_help(
                 lsp_index_find_defs_by_name(&doc->index, callee, &dcount);
             for (usize di = 0; di < dcount; di++)
             {
-                if (defs[di]->is_def && defs[di]->kind == LSP_SYM_PROC)
+                if (defs[di]->is_def && defs[di]->kind == LSP_SYM_PROC &&
+                    !defs[di]->is_assoc)
                 {
                     sig_label = defs[di]->hover;
                     sig_doc   = defs[di]->doc;
@@ -9096,7 +9563,8 @@ static void lsp_handle_signature_help(
                     lsp_index_find_defs_by_name(&d->index, callee, &dcount);
                 for (usize k = 0; k < dcount; k++)
                 {
-                    if (defs[k]->is_def && defs[k]->kind == LSP_SYM_PROC)
+                    if (defs[k]->is_def && defs[k]->kind == LSP_SYM_PROC &&
+                        !defs[k]->is_assoc)
                     {
                         sig_label = defs[k]->hover;
                         sig_doc   = defs[k]->doc;
@@ -9127,10 +9595,33 @@ static void lsp_handle_signature_help(
     }
     sb_append_cstr(&sb, ",\"parameters\":[");
 
-    const char *lp = nullptr;
-    const char *rp = nullptr;
-    int         pd = 0;
-    for (usize i = 0; i < sig_label.len; i++)
+    const char *lp    = nullptr;
+    const char *rp    = nullptr;
+    int         pd    = 0;
+    usize       start = 0;
+    if (skip_first_paren_group)
+    {
+        int  spd    = 0;
+        bool saw_lp = false;
+        for (usize i = 0; i < sig_label.len; i++)
+        {
+            if (sig_label.ptr[i] == '(')
+            {
+                saw_lp = true;
+                spd++;
+            }
+            else if (sig_label.ptr[i] == ')' && saw_lp)
+            {
+                spd--;
+                if (spd == 0)
+                {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+    }
+    for (usize i = start; i < sig_label.len; i++)
     {
         if (sig_label.ptr[i] == '(')
         {

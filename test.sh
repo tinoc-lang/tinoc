@@ -536,6 +536,45 @@ run_fmt_test "generics" "syntax/generics.tnc" "modern"
 run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "modern"
 run_fmt_test "generics" "syntax/generics.tnc" "classic"
 run_fmt_test "generics_3b" "tests/test_generics_3b.tnc" "classic"
+run_fmt_test "assoc_recv_modern" "tests/test_associated_receiver_procs.tnc" "modern"
+run_fmt_test "assoc_recv_classic" "tests/test_associated_receiver_procs.tnc" "classic"
+run_fmt_test "mod_assoc_geo_modern" "tests/mod_assoc/geo.tnc" "modern"
+run_fmt_test "mod_assoc_geo_classic" "tests/mod_assoc/geo.tnc" "classic"
+run_fmt_test "mod_assoc_main_modern" "tests/mod_assoc/main.tnc" "modern"
+run_fmt_test "mod_assoc_main_classic" "tests/mod_assoc/main.tnc" "classic"
+
+# Verify receiver proc keeps space after `proc` while fn-ptr type keeps `proc(`
+run_fmt_assoc_spacing_test() {
+    tmpf="$TMP_DIR/fmt_assoc_spacing.tnc"
+    fmt_out="$TMP_DIR/fmt_assoc_spacing_out.tnc"
+    cat > "$tmpf" <<'TNC_EOF'
+pub struct V {
+    pub x: i32;
+}
+
+pub proc V.new(x: i32): V {
+    return .{ .x = x };
+}
+
+pub proc(v: &mut V) apply(f: proc (a: i32): i32): void {
+    v.&.x = f(v.&.x);
+}
+TNC_EOF
+    if "$TINOC" fmt --style=modern --stdin < "$tmpf" > "$fmt_out" 2> "$TMP_DIR/fmt_assoc_spacing.err" &&
+        "$TINOC" fmt --style=modern --stdin --check < "$fmt_out" > /dev/null 2>> "$TMP_DIR/fmt_assoc_spacing.err" &&
+        grep -q "pub proc (v: &mut V) apply(f: proc(a: i32): i32): void {" "$fmt_out" &&
+        grep -q "pub proc V.new(x: i32): V {" "$fmt_out"; then
+        printf "  %s✓%s %-34s %s%s%s
+" "$C_GREEN" "$C_RESET" "fmt:assoc_spacing" "$C_DIM" "modern ok" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s%s%s
+" "$C_RED" "$C_RESET" "fmt:assoc_spacing" "$C_DIM" "failed" "$C_RESET"
+        cat "$TMP_DIR/fmt_assoc_spacing.err" >&2
+        failed=$((failed + 1))
+    fi
+}
+run_fmt_assoc_spacing_test
 
 
 # === Expanded Audit, Codegen, Stdlib, Formatter & Edge-Case Suite ===

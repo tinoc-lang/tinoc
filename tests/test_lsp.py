@@ -5077,6 +5077,470 @@ def test_real_std_module_doc_hover(bin_path: str):
             c.close()
 
 
+
+def test_associated_receiver_completions_and_hover(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        geo_f = root / "geo.tnc"
+        geo_src = (
+            "pub struct Pt {\n"
+            "    pub x: i32;\n"
+            "    pub y: i32;\n"
+            "}\n"
+            "\n"
+            "/// Creates a point at the origin.\n"
+            "pub proc Pt.origin(): Pt {\n"
+            "    return .{ .x = 0, .y = 0 };\n"
+            "}\n"
+            "\n"
+            "/// Returns x + y.\n"
+            "pub proc (p: &Pt) sum(): i32 {\n"
+            "    return p.&.x + p.&.y;\n"
+            "}\n"
+            "\n"
+            "proc (p: &Pt) secret(): i32 {\n"
+            "    return p.&.x;\n"
+            "}\n"
+        )
+        geo_f.write_text(geo_src)
+
+        main_f = root / "main.tnc"
+        main_src = (
+            "import geo;\n"
+            "\n"
+            "pub struct Vec2 {\n"
+            "    pub x: f32;\n"
+            "    pub y: f32;\n"
+            "}\n"
+            "\n"
+            "/// Constructs a Vec2.\n"
+            "pub proc Vec2.new(x: f32, y: f32): Vec2 {\n"
+            "    return .{ .x = x, .y = y };\n"
+            "}\n"
+            "\n"
+            "pub proc (v: Vec2) dot(other: Vec2): f32 {\n"
+            "    return v.x * other.x + v.y * other.y;\n"
+            "}\n"
+            "\n"
+            "pub proc (v: &Vec2) is_zero(): bool {\n"
+            "    return v.&.x == 0.0 and v.&.y == 0.0;\n"
+            "}\n"
+            "\n"
+            "/// Scales vector in place.\n"
+            "pub proc (v: &mut Vec2) scale(factor: f32): void {\n"
+            "    v.&.x *= factor;\n"
+            "    v.&.y *= factor;\n"
+            "}\n"
+            "\n"
+            "pub proc (p: *Vec2) read_x(): f32 {\n"
+            "    return p.*.x;\n"
+            "}\n"
+            "\n"
+            "pub proc (p: *mut Vec2) write_xy(x: f32, y: f32): void {\n"
+            "    p.*.x = x;\n"
+            "    p.*.y = y;\n"
+            "}\n"
+            "\n"
+            "pub struct Option($T) {\n"
+            "    pub has_val: bool;\n"
+            "    pub val: $T;\n"
+            "}\n"
+            "\n"
+            "/// Wraps a value in Option.\n"
+            "pub proc Option($T).some(val: $T): Option($T) {\n"
+            "    return .{ .has_val = true, .val = val };\n"
+            "}\n"
+            "\n"
+            "pub proc (o: &Option($T)) unwrap_or(fb: $T): $T {\n"
+            "    if o.&.has_val { return o.&.val; }\n"
+            "    return fb;\n"
+            "}\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    let v: Vec2 = Vec2.new(1.0, 2.0);\n"
+            "    mut mv: Vec2 = Vec2.new(3.0, 4.0);\n"
+            "    let p: *Vec2 = &raw v;\n"
+            "    let mp: *mut Vec2 = &raw mut mv;\n"
+            "    mv.scale(2.0);\n"
+            "    Vec2.scale(&mut mv, 0.5);\n"
+            "    let _o: Option(i32) = Option(i32).some(42);\n"
+            "    let _pt = geo.Pt.origin();\n"
+            "    let _s = _pt.sum();\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": main_uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": main_src,
+                    }
+                },
+            )
+            diags = c.wait_for_diag(main_uri)
+            assert [
+                x for x in diags["params"]["diagnostics"] if x.get("severity", 1) == 1
+            ] == [], f"unexpected error diags: {diags}"
+
+            # 1. Hover on associated proc def (`Vec2.new`), dot-call (`mv.scale`),
+            #    UFCS call (`Vec2.scale`), and generic associated proc (`Option(i32).some`)
+            def hover_at(line_substr: str, token: str) -> str:
+                lines = main_src.splitlines()
+                for li, ln in enumerate(lines):
+                    if line_substr in ln:
+                        ci = ln.index(token) + 1
+                        r = c.request(
+                            "textDocument/hover",
+                            {
+                                "textDocument": {"uri": main_uri},
+                                "position": {"line": li, "character": ci},
+                            },
+                        )
+                        assert r["result"] is not None, f"no hover at {line_substr!r}/{token!r}"
+                        return r["result"]["contents"]["value"]
+                raise AssertionError(f"line not found: {line_substr!r}")
+
+            h_new = hover_at("let v: Vec2 = Vec2.new(1.0, 2.0);", "new")
+            assert "proc Vec2.new(x: f32, y: f32): Vec2" in h_new, h_new
+            assert "Constructs a Vec2." in h_new, h_new
+
+            h_dot = hover_at("mv.scale(2.0);", "scale")
+            assert "proc (v: &mut Vec2) scale(factor: f32): void" in h_dot, h_dot
+            assert "Scales vector in place." in h_dot, h_dot
+
+            h_ufcs = hover_at("Vec2.scale(&mut mv, 0.5);", "scale")
+            assert "proc (v: &mut Vec2) scale(factor: f32): void" in h_ufcs, h_ufcs
+
+            h_gen = hover_at("Option(i32).some(42);", "some")
+            assert "proc Option($T).some(val: $T): Option($T)" in h_gen, h_gen
+            assert "Wraps a value in Option." in h_gen, h_gen
+
+            # 2. Completion checks via didChange probes inside main()
+            def complete_after(expr: str) -> set[str]:
+                probe_src = main_src.replace("    return 0;", f"    {expr}\n    return 0;")
+                ver = getattr(complete_after, "ver", 2)
+                complete_after.ver = ver + 1
+                c.notify(
+                    "textDocument/didChange",
+                    {
+                        "textDocument": {"uri": main_uri, "version": ver},
+                        "contentChanges": [{"text": probe_src}],
+                    },
+                )
+                lines = probe_src.splitlines()
+                li = next(i for i, l in enumerate(lines) if f"    {expr}" == l)
+                ci = len(lines[li])
+                r = c.request(
+                    "textDocument/completion",
+                    {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": li, "character": ci},
+                    },
+                )
+                items = r["result"] or []
+                if isinstance(items, dict):
+                    items = items.get("items", [])
+                return {it["label"] for it in items}
+
+            # Immutable value `v.` -> fields + T + &T (no &mut T, *T, *mut T, or assoc `new`)
+            v_labels = complete_after("v.")
+            assert {"x", "y", "dot", "is_zero"}.issubset(v_labels), v_labels
+            assert "scale" not in v_labels, v_labels
+            assert "read_x" not in v_labels, v_labels
+            assert "write_xy" not in v_labels, v_labels
+            assert "new" not in v_labels, v_labels
+
+            # Mutable value `mv.` -> fields + T + &T + &mut T
+            mv_labels = complete_after("mv.")
+            assert {"x", "y", "dot", "is_zero", "scale"}.issubset(mv_labels), mv_labels
+            assert "read_x" not in mv_labels, mv_labels
+            assert "new" not in mv_labels, mv_labels
+
+            # Const raw ptr `p.` -> only `*T` receiver (`read_x`), no fields or `*mut`
+            p_labels = complete_after("p.")
+            assert "read_x" in p_labels, p_labels
+            assert "write_xy" not in p_labels, p_labels
+            assert "dot" not in p_labels, p_labels
+            assert "x" not in p_labels, p_labels
+
+            # Mut raw ptr `mp.` -> `*T` + `*mut T`
+            mp_labels = complete_after("mp.")
+            assert {"read_x", "write_xy"}.issubset(mp_labels), mp_labels
+            assert "scale" not in mp_labels, mp_labels
+            assert "x" not in mp_labels, mp_labels
+
+            # Type/UFCS `Vec2.` -> associated + all receiver methods, no fields
+            t_labels = complete_after("Vec2.")
+            assert {"new", "dot", "is_zero", "scale", "read_x", "write_xy"}.issubset(t_labels), t_labels
+            assert "x" not in t_labels, t_labels
+
+            # Generic Type/UFCS `Option(i32).` -> `some`, `unwrap_or`
+            opt_labels = complete_after("Option(i32).")
+            assert {"some", "unwrap_or"}.issubset(opt_labels), opt_labels
+
+            # Module-qualified Type/UFCS `geo.Pt.` -> pub `origin`, `sum`, NOT private `secret`
+            gpt_labels = complete_after("geo.Pt.")
+            assert {"origin", "sum"}.issubset(gpt_labels), gpt_labels
+            assert "secret" not in gpt_labels, gpt_labels
+
+            # Module namespace `geo.` -> `Pt`, NOT associated procs `origin`/`sum`
+            g_labels = complete_after("geo.")
+            assert "Pt" in g_labels, g_labels
+            assert "origin" not in g_labels, g_labels
+            assert "sum" not in g_labels, g_labels
+        finally:
+            c.close()
+
+
+def test_associated_receiver_sighelp_and_doc_symbols(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        f = root / "sig.tnc"
+        src = (
+            "pub struct Vec2 {\n"
+            "    pub x: f32;\n"
+            "    pub y: f32;\n"
+            "}\n"
+            "\n"
+            "pub proc Vec2.new(x: f32, y: f32): Vec2 {\n"
+            "    return .{ .x = x, .y = y };\n"
+            "}\n"
+            "\n"
+            "pub proc (v: &mut Vec2) scale(factor: f32): void {\n"
+            "    v.&.x *= factor;\n"
+            "    v.&.y *= factor;\n"
+            "}\n"
+            "\n"
+            "pub struct Box($T) {\n"
+            "    pub val: $T;\n"
+            "}\n"
+            "\n"
+            "pub proc Box($T).make(val: $T): Box($T) {\n"
+            "    return .{ .val = val };\n"
+            "}\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    mut v: Vec2 = Vec2.new(1.0, 2.0);\n"
+            "    v.scale(2.0);\n"
+            "    Vec2.scale(&mut v, 0.5);\n"
+            "    let _b = Box(i32).make(7);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        f.write_text(src)
+        uri = path_to_uri(f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            c.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": uri,
+                        "languageId": "tinoc",
+                        "version": 1,
+                        "text": src,
+                    }
+                },
+            )
+            c.wait_for_diag(uri)
+
+            lines = src.splitlines()
+
+            # 1. Dot-call signatureHelp (`v.scale(2.0)`) hides `self`
+            li_dot = next(i for i, l in enumerate(lines) if "v.scale(2.0);" in l)
+            ci_dot = lines[li_dot].index("2.0")
+            r_dot = c.request(
+                "textDocument/signatureHelp",
+                {"textDocument": {"uri": uri}, "position": {"line": li_dot, "character": ci_dot}},
+            )
+            sig_dot = r_dot["result"]["signatures"][0]
+            params_dot = [p["label"] for p in sig_dot["parameters"]]
+            assert params_dot == ["factor: f32"], f"dot sigHelp params: {params_dot}"
+            assert r_dot["result"]["activeParameter"] == 0
+
+            # 2. UFCS signatureHelp (`Vec2.scale(&mut v, 0.5)`) shows `self` as param 0
+            li_ufcs = next(i for i, l in enumerate(lines) if "Vec2.scale(&mut v, 0.5);" in l)
+            ci_ufcs = lines[li_ufcs].index("0.5")
+            r_ufcs = c.request(
+                "textDocument/signatureHelp",
+                {"textDocument": {"uri": uri}, "position": {"line": li_ufcs, "character": ci_ufcs}},
+            )
+            sig_ufcs = r_ufcs["result"]["signatures"][0]
+            params_ufcs = [p["label"] for p in sig_ufcs["parameters"]]
+            assert params_ufcs == ["v: &mut Vec2", "factor: f32"], f"UFCS sigHelp params: {params_ufcs}"
+            assert r_ufcs["result"]["activeParameter"] == 1
+
+            # 3. Generic associated proc signatureHelp (`Box(i32).make(7)`) skips `($T)`
+            li_gen = next(i for i, l in enumerate(lines) if "Box(i32).make(7);" in l)
+            ci_gen = lines[li_gen].index("7")
+            r_gen = c.request(
+                "textDocument/signatureHelp",
+                {"textDocument": {"uri": uri}, "position": {"line": li_gen, "character": ci_gen}},
+            )
+            sig_gen = r_gen["result"]["signatures"][0]
+            params_gen = [p["label"] for p in sig_gen["parameters"]]
+            assert params_gen == ["val: $T"], f"generic assoc sigHelp params: {params_gen}"
+
+            # 4. documentSymbol shows Owner.method with SymbolKind.Method (6)
+            r_ds = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            syms = {s["name"]: s["kind"] for s in r_ds["result"]}
+            assert syms.get("Vec2.new") == 6, syms
+            assert syms.get("Vec2.scale") == 6, syms
+            assert syms.get("Box.make") == 6, syms
+        finally:
+            c.close()
+
+
+def test_associated_receiver_def_refs_rename_call_hierarchy(bin_path: str):
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        geo_f = root / "geo.tnc"
+        geo_src = (
+            "pub struct Pt {\n"
+            "    pub x: i32;\n"
+            "    pub y: i32;\n"
+            "}\n"
+            "\n"
+            "pub proc Pt.origin(): Pt {\n"
+            "    return .{ .x = 0, .y = 0 };\n"
+            "}\n"
+            "\n"
+            "pub proc (p: &Pt) sum(): i32 {\n"
+            "    return p.&.x + p.&.y;\n"
+            "}\n"
+        )
+        geo_f.write_text(geo_src)
+        geo_uri = path_to_uri(geo_f)
+
+        main_f = root / "main.tnc"
+        main_src = (
+            "import geo;\n"
+            "\n"
+            "proc main(): c_int {\n"
+            "    let p: geo.Pt = geo.Pt.origin();\n"
+            "    let a: i32 = p.sum();\n"
+            "    let b: i32 = geo.Pt.sum(&p);\n"
+            "    let fp: proc(p: &geo.Pt): i32 = geo.Pt.sum;\n"
+            "    let _c: i32 = a + b + fp(&p);\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        main_f.write_text(main_src)
+        main_uri = path_to_uri(main_f)
+
+        c = LspClient(bin_path)
+        try:
+            c.request(
+                "initialize",
+                {
+                    "workspaceFolders": [{"uri": path_to_uri(root), "name": "proj"}],
+                    "capabilities": {},
+                },
+            )
+            c.notify("initialized", {})
+            for u, t in [(geo_uri, geo_src), (main_uri, main_src)]:
+                c.notify(
+                    "textDocument/didOpen",
+                    {"textDocument": {"uri": u, "languageId": "tinoc", "version": 1, "text": t}},
+                )
+            c.wait_for_diag(main_uri)
+
+            mlines = main_src.splitlines()
+            li_dot = next(i for i, l in enumerate(mlines) if "p.sum();" in l)
+            ci_dot = mlines[li_dot].index("sum") + 1
+            li_ufcs = next(i for i, l in enumerate(mlines) if "geo.Pt.sum(&p);" in l)
+            ci_ufcs = mlines[li_ufcs].index("sum") + 1
+            li_fp = next(i for i, l in enumerate(mlines) if "= geo.Pt.sum;" in l)
+            ci_fp = mlines[li_fp].index("sum") + 1
+
+            # 1. Go-to-definition from dot-call, UFCS call, and fn-ptr all jump to geo.tnc:9
+            for li, ci in [(li_dot, ci_dot), (li_ufcs, ci_ufcs), (li_fp, ci_fp)]:
+                r_def = c.request(
+                    "textDocument/definition",
+                    {"textDocument": {"uri": main_uri}, "position": {"line": li, "character": ci}},
+                )
+                locs = r_def["result"]
+                if isinstance(locs, dict):
+                    locs = [locs]
+                assert len(locs) >= 1, f"def missing at {li}:{ci}"
+                assert locs[0]["uri"] == geo_uri, locs
+                assert locs[0]["range"]["start"]["line"] == 9, locs
+
+            # 2. References finds def in geo.tnc + all 3 uses in main.tnc
+            r_refs = c.request(
+                "textDocument/references",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": li_dot, "character": ci_dot},
+                    "context": {"includeDeclaration": True},
+                },
+            )
+            refs = r_refs["result"]
+            assert len(refs) == 4, f"expected 4 refs (def+dot+ufcs+fp), got {refs}"
+
+            # 3. Cross-file rename `sum` -> `total` updates geo.tnc (1) + main.tnc (3)
+            r_ren = c.request(
+                "textDocument/rename",
+                {
+                    "textDocument": {"uri": main_uri},
+                    "position": {"line": li_dot, "character": ci_dot},
+                    "newName": "total",
+                },
+            )
+            changes = r_ren["result"]["changes"]
+            assert len(changes[geo_uri]) == 1, changes
+            assert len(changes[main_uri]) == 3, changes
+
+            # 4. Rename collision against field `x` and method `origin` on `Pt`
+            for bad_name in ("x", "origin"):
+                r_col = c.request(
+                    "textDocument/rename",
+                    {
+                        "textDocument": {"uri": main_uri},
+                        "position": {"line": li_dot, "character": ci_dot},
+                        "newName": bad_name,
+                    },
+                )
+                assert "error" in r_col and r_col["error"]["code"] == -32602, r_col
+
+            # 5. callHierarchy: prepare + incomingCalls finds `main`
+            r_prep = c.request(
+                "textDocument/prepareCallHierarchy",
+                {"textDocument": {"uri": main_uri}, "position": {"line": li_dot, "character": ci_dot}},
+            )
+            assert r_prep["result"] and len(r_prep["result"]) == 1, r_prep
+            r_inc = c.request("callHierarchy/incomingCalls", {"item": r_prep["result"][0]})
+            callers = [x["from"]["name"] for x in r_inc["result"]]
+            assert "main" in callers, r_inc
+        finally:
+            c.close()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tinoc LSP test suite")
     ap.add_argument("--bin", default="./out/tinoc", help="Path to tinoc binary")
@@ -5275,6 +5739,18 @@ def main():
         (
             "real std.mem/std.fs //! hover docs",
             lambda: test_real_std_module_doc_hover(args.bin),
+        ),
+        (
+            "assoc/recv completions & hover",
+            lambda: test_associated_receiver_completions_and_hover(args.bin),
+        ),
+        (
+            "assoc/recv sigHelp & docSymbols",
+            lambda: test_associated_receiver_sighelp_and_doc_symbols(args.bin),
+        ),
+        (
+            "assoc/recv def/refs/rename/calls",
+            lambda: test_associated_receiver_def_refs_rename_call_hierarchy(args.bin),
         ),
     ]
 
