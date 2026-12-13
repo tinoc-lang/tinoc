@@ -411,7 +411,7 @@ static char *read_file_text(Arena *arena, const char *path)
     FILE *fp = fopen(path, "rb");
     if (fp == nullptr)
     {
-        char title_buf[160] = {};
+        char title_buf[512] = {};
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
@@ -508,7 +508,7 @@ static void write_file_bytes(const char *path, const char *data, usize len)
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_TRUNC, 0644);
     if (fd < 0)
     {
-        char title_buf[160] = {};
+        char title_buf[512] = {};
         (void
         )snprintf(title_buf, sizeof(title_buf), "cannot write file '%s'", path);
         Diag d = {
@@ -5317,7 +5317,7 @@ static int run_init_or_new_command(const BuildPlan *plan)
         }
         if (dir_exists(plan->input_path) && !plan->init_force)
         {
-            char title_buf[160] = {};
+            char title_buf[512] = {};
             (void)snprintf(
                 title_buf,
                 sizeof(title_buf),

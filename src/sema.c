@@ -2592,7 +2592,7 @@ static ExportEntry *lookup_mod_export(
     {
         if (strmap_get_ptr(&target->namespaces, name) != nullptr)
         {
-            char title_buf[160] = {};
+            char title_buf[512] = {};
             (void)snprintf(
                 title_buf,
                 sizeof(title_buf),
@@ -2610,7 +2610,7 @@ static ExportEntry *lookup_mod_export(
             };
             diag_emit(&d);
         }
-        char title_buf[128] = {};
+        char title_buf[512] = {};
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
@@ -2629,7 +2629,7 @@ static ExportEntry *lookup_mod_export(
 
     if (!is_vis_allowed(ctx->cur_mod, exp->source_mod, exp->vis))
     {
-        char title_buf[128] = {};
+        char title_buf[512] = {};
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
@@ -2660,7 +2660,7 @@ static void check_not_glob_ambiguous(const ModInfo *mi, Str name, Span use_span)
 {
     if (mi != nullptr && strmap_get_ptr(&mi->glob_ambiguous, name) != nullptr)
     {
-        char title_buf[160] = {};
+        char title_buf[512] = {};
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
@@ -16750,7 +16750,7 @@ static void emit_import_conflict_diag(
     Span        import_span
 )
 {
-    char title_buf[160] = {};
+    char title_buf[512] = {};
     (void)snprintf(
         title_buf,
         sizeof(title_buf),
@@ -17055,7 +17055,7 @@ static void bind_imported_export(
             {
                 if (!is_glob)
                 {
-                    char title_buf[128] = {};
+                    char title_buf[512] = {};
                     (void)snprintf(
                         title_buf,
                         sizeof(title_buf),
