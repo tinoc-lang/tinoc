@@ -44,30 +44,30 @@ import std.mem;
 // ----------------------------------------------------------------------------
 
 /// Generic dynamic array backed by an optional `mem.Arena`.
-pub struct Vec($ T) {
+pub struct Vec($T) {
     pub arena: *mut mem.Arena;
-    pub items: [*]mut $ T;
+    pub items: [*]mut $T;
     pub len: usize;
     pub cap: usize;
 }
 
 /// Multiple type parameters.
-pub struct Person($ T, $ U) {
-    pub first: $ T;
-    pub second: $ U;
+pub struct Person($T, $U) {
+    pub first: $T;
+    pub second: $U;
 }
 
 /// Mixed type parameter (`$T`) and compile-time constant parameter (`$N`).
-pub struct RingBuf($ T, $ N: usize) {
-    pub data: [$ N] $ T;
+pub struct RingBuf($T, $N: usize) {
+    pub data: [$N]$T;
     pub head: usize;
     pub len: usize;
 }
 
 /// Generic C-ABI union.
-pub union Either($ A, $ B) {
-    pub left: $ A;
-    pub right: $ B;
+pub union Either($A, $B) {
+    pub left: $A;
+    pub right: $B;
 }
 
 // ----------------------------------------------------------------------------
@@ -75,7 +75,7 @@ pub union Either($ A, $ B) {
 // ----------------------------------------------------------------------------
 
 /// Integer-backed enum with a generic backing integer type.
-pub enum Flags($ T) : $ T {
+pub enum Flags($T) : $T {
     None = 0,
     Read = 1,
     Write = 2,
@@ -87,32 +87,32 @@ pub enum Flags($ T) : $ T {
 // ----------------------------------------------------------------------------
 
 /// Homogeneous pair alias.
-pub type Pair($ T) = Person($ T, $ T);
+pub type Pair($T) = Person($T, $T);
 
 /// Mutable slice alias.
-pub type MutSlice($ T) = []mut $ T;
+pub type MutSlice($T) = []mut $T;
 
 /// Generic function pointer comparator.
-pub type Comparator($ T) = proc(a: &$ T, b: &$ T): i32;
+pub type Comparator($T) = proc(a: &$T, b: &$T): i32;
 
 // ----------------------------------------------------------------------------
 // 4. Generic Procedures
 // ----------------------------------------------------------------------------
 
 /// Type parameter `$T` inferred from `val` and returned as `$T`.
-pub proc identity(val: $ T): $ T {
+pub proc identity(val: $T): $T {
     return val;
 }
 
 /// Repeated `$T` enforces that both arguments have the exact same type.
-pub proc swap(a: &mut $ T, b: &mut $ T): void {
-    let tmp: $ T = a.&;
+pub proc swap(a: &mut $T, b: &mut $T): void {
+    let tmp: $T = a.&;
     a.& = b.&;
     b.& = tmp;
 }
 
 /// Multiple inferred type parameters returning a generic struct.
-pub proc make_person(first: $ T, second: $ U): Person($ T, $ U) {
+pub proc make_person(first: $T, second: $U): Person($T, $U) {
     return .{
         .first = first,
         .second = second,
@@ -120,28 +120,28 @@ pub proc make_person(first: $ T, second: $ U): Person($ T, $ U) {
 }
 
 /// Explicit type parameter (bare `$T`, no `name:`) - no turbofish needed.
-pub proc arena_push(a: &mut mem.Arena, $ T): *mut $ T {
-    let raw: *mut void = a.alloc_aligned(@size_of($ T), @align_of($ T));
-    return @cast(*mut $ T, raw);
+pub proc arena_push(a: &mut mem.Arena, $T): *mut $T {
+    let raw: *mut void = a.alloc_aligned(@size_of($T), @align_of($T));
+    return @cast(*mut $T, raw);
 }
 
 /// Generic procedure operating on a generic struct (`$T` inferred from `v`).
-pub proc vec_push(v: &mut Vec($ T), val: $ T): void {
+pub proc vec_push(v: &mut Vec($T), val: $T): void {
     v.&.items[v.&.len] = val;
     v.&.len += 1;
 }
 
 /// Const generic `$N` and element type `$T` inferred from a fixed array.
-pub proc sum_array(arr: [$ N] $ T): $ T {
-    mut total: $ T = 0;
-    for 0..$ N -> i {
+pub proc sum_array(arr: [$N]$T): $T {
+    mut total: $T = 0;
+    for 0..$N -> i {
         total += arr[i];
     }
     return total;
 }
 
 /// Explicit const generic parameter (`$N: usize`) passed as a compile-time value.
-pub proc make_ring($ T, $ N: usize): RingBuf($ T, $ N) {
+pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
     return .{};
 }
 

@@ -23,7 +23,7 @@ proc sum_ref_slice(rs: []&i32): i32 {
 
 proc main(): c_int {
     // Inline struct literal with block comment
-    let p = Point { .x = 1 /* note */, .y = 2 };
+    let p = Point { .x = 1 /* note */ , .y = 2 };
     @assert_eq(p.x + p.y, 3);
 
     // Unary `+ +x` must stay separated and NOT fuse into `++x`
@@ -52,7 +52,7 @@ proc main(): c_int {
 
     // 3-clause `for` with struct literal in init, cond, and step
     mut total: i32 = 0;
-    for mut cur: Point = Point { .x = 0, .y = 1 }; cur.x < Point { .x = 4, .y = 0 }.x; cur = .{ .x = cur.x + 1, .y = cur.y * 2 } {
+    for mut cur: Point = Point { .x = 0, .y = 1 }; cur.x < Point { .x = 4, .y = 0 } .x; cur = .{ .x = cur.x + 1, .y = cur.y * 2 } {
         total += cur.x + cur.y;
     }
     // (0+1) + (1+2) + (2+4) + (3+8) = 1 + 3 + 6 + 11 = 21

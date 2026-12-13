@@ -1,16 +1,16 @@
 // Phase 3B: when, @compile_error, where, generic const concepts, defaults,
 // type equality ($T == U), and type predicates (@is_*, @has_field, @type_name)
 
-pub const Numeric($ T): bool = @is_int($ T) or @is_float($ T);
-pub const SmallCopy($ T): bool = @size_of($ T) <= 16;
+pub const Numeric($T): bool = @is_int($T) or @is_float($T);
+pub const SmallCopy($T): bool = @size_of($T) <= 16;
 
-pub struct SmallBuf($ T, $ N: usize = 16) where $ N > 0 {
-    pub data: [$ N] $ T;
+pub struct SmallBuf($T, $N: usize = 16) where $N > 0 {
+    pub data: [$N]$T;
     pub len: usize;
 }
 
-pub struct Box($ T = i32) {
-    pub value: $ T;
+pub struct Box($T = i32) {
+    pub value: $T;
 }
 
 struct User {
@@ -18,28 +18,28 @@ struct User {
     name: str;
 }
 
-pub proc sum_checked(arr: [$ N] $ T): $ T where Numeric($ T), $ N > 0 {
-    mut total: $ T = 0;
-    for 0..$ N -> i {
+pub proc sum_checked(arr: [$N]$T): $T where Numeric($T), $N > 0 {
+    mut total: $T = 0;
+    for 0..$N -> i {
         total += arr[i];
     }
     return total;
 }
 
-pub proc get_id(item: $ T): u32 where @has_field($ T, "id") {
+pub proc get_id(item: $T): u32 where @has_field($T, "id") {
     return item.id;
 }
 
-pub proc describe(val: $ T): str {
-    when @is_int($ T) {
+pub proc describe(val: $T): str {
+    when @is_int($T) {
         let _doubled = val + val;
-        return "int:" ++ @type_name($ T);
-    } else when @is_float($ T) {
-        return "float:" ++ @type_name($ T);
-    } else when $ T == str {
+        return "int:" ++ @type_name($T);
+    } else when @is_float($T) {
+        return "float:" ++ @type_name($T);
+    } else when $T == str {
         let _n = val.len;
         return "str";
-    } else when @is_pointer($ T) {
+    } else when @is_pointer($T) {
         return "ptr";
     } else {
         @compile_error("describe() does not support this type");

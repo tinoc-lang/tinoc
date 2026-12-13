@@ -86,7 +86,7 @@ proc scale_value(x: i32, factor: i32): i32 {
 
 proc double_in_place(ptr: [*]mut i32, len: usize): void {
     for 0..len -> i {
-        ptr[i] = ptr[i]* 2;
+        ptr[i] = ptr[i] * 2;
     }
 }
 

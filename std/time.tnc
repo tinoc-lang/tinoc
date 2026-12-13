@@ -31,7 +31,7 @@ pub const NS_PER_MS: i64 = 1000000;
 /// Nanoseconds in one second.
 pub const NS_PER_SEC: i64 = 1000000000;
 
-const CLOCK_REALTIME: i32  = 0;
+const CLOCK_REALTIME: i32 = 0;
 const CLOCK_MONOTONIC: i32 = 1;
 
 /// A signed span of time stored in nanoseconds.

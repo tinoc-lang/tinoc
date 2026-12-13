@@ -311,7 +311,9 @@ proc test_generic_methods(): void {
     @assert_eq(taken.unwrap_or(0), 21);
 
     mut st = FixedStack(i32, 4).init();
-    st.push_twice(10) catch { @assert(false); };
+    st.push_twice(10) catch {
+        @assert(false);
+    };
     @assert_eq(st.len(), 2);
     @assert_eq(ok_peek(&st).&, 10);
     let popped = st.pop() catch 0;
@@ -391,9 +393,15 @@ proc main(): i32 {
     // 4. Const-generic FixedStack($T, $N: usize) + UFCS + first-class generic fn ptr
     mut st = FixedStack(i32, 4).init();
     let push_fn = FixedStack(i32, 4).push;
-    push_fn(&mut st, 11) catch { return 1; };
-    FixedStack(i32, 4).push(&mut st, 22) catch { return 2; };
-    st.push_twice(33) catch { return 3; };
+    push_fn(&mut st, 11) catch {
+        return 1;
+    };
+    FixedStack(i32, 4).push(&mut st, 22) catch {
+        return 2;
+    };
+    st.push_twice(33) catch {
+        return 3;
+    };
     @assert_eq(st.len(), 4);
     @assert_eq(ok_peek(&st).&, 33);
 
@@ -405,7 +413,9 @@ proc main(): i32 {
     };
     @assert(full_hit);
 
-    let top_val = st.pop() catch { return 4; };
+    let top_val = st.pop() catch {
+        return 4;
+    };
     @assert_eq(top_val, 33);
 
     // 5. Default generic args
@@ -431,7 +441,9 @@ proc main(): i32 {
     let va = Vec2Alias.new(5.0, 12.0);
     @assert_eq(va.mag_sq(), 169.0);
     mut ist = IntStack(4).init();
-    ist.push(7) catch { return 5; };
+    ist.push(7) catch {
+        return 5;
+    };
     @assert_eq(ist.len(), 1);
 
     // 8. Non-conflicting App.main

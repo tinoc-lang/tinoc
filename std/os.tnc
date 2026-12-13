@@ -257,24 +257,38 @@ proc test_os_05(): void {
 
 #test "os: set_env and env roundtrip"
 proc test_os_06(): void {
-    set_env("TINOC_TEST_KEY_06", "hello_env") catch { @assert(false); };
-    defer { unset_env("TINOC_TEST_KEY_06") catch {}; }
+    set_env("TINOC_TEST_KEY_06", "hello_env") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_TEST_KEY_06") catch {};
+    }
     @assert(has_env("TINOC_TEST_KEY_06"));
     @assert(str_util.eq(env("TINOC_TEST_KEY_06").unwrap(), "hello_env"));
 }
 
 #test "os: set_env overwrites existing value"
 proc test_os_07(): void {
-    set_env("TINOC_TEST_KEY_07", "v1") catch { @assert(false); };
-    defer { unset_env("TINOC_TEST_KEY_07") catch {}; }
-    set_env("TINOC_TEST_KEY_07", "v2") catch { @assert(false); };
+    set_env("TINOC_TEST_KEY_07", "v1") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_TEST_KEY_07") catch {};
+    }
+    set_env("TINOC_TEST_KEY_07", "v2") catch {
+        @assert(false);
+    };
     @assert(str_util.eq(env("TINOC_TEST_KEY_07").unwrap(), "v2"));
 }
 
 #test "os: set_env empty value is allowed"
 proc test_os_08(): void {
-    set_env("TINOC_TEST_KEY_08", "") catch { @assert(false); };
-    defer { unset_env("TINOC_TEST_KEY_08") catch {}; }
+    set_env("TINOC_TEST_KEY_08", "") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_TEST_KEY_08") catch {};
+    }
     @assert(has_env("TINOC_TEST_KEY_08"));
     @assert(str_util.eq(env("TINOC_TEST_KEY_08").unwrap(), ""));
 }
@@ -282,28 +296,40 @@ proc test_os_08(): void {
 #test "os: set_env empty name returns error"
 proc test_os_09(): void {
     mut failed: bool = false;
-    set_env("", "x") catch { failed = true; };
+    set_env("", "x") catch {
+        failed = true;
+    };
     @assert(failed);
 }
 
 #test "os: unset_env removes variable"
 proc test_os_10(): void {
-    set_env("TINOC_TEST_KEY_10", "temp") catch { @assert(false); };
-    unset_env("TINOC_TEST_KEY_10") catch { @assert(false); };
+    set_env("TINOC_TEST_KEY_10", "temp") catch {
+        @assert(false);
+    };
+    unset_env("TINOC_TEST_KEY_10") catch {
+        @assert(false);
+    };
     @assert(!has_env("TINOC_TEST_KEY_10"));
 }
 
 #test "os: unset_env empty name returns error"
 proc test_os_11(): void {
     mut failed: bool = false;
-    unset_env("") catch { failed = true; };
+    unset_env("") catch {
+        failed = true;
+    };
     @assert(failed);
 }
 
 #test "os: env_or returns real value when set"
 proc test_os_12(): void {
-    set_env("TINOC_TEST_KEY_12", "real") catch { @assert(false); };
-    defer { unset_env("TINOC_TEST_KEY_12") catch {}; }
+    set_env("TINOC_TEST_KEY_12", "real") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_TEST_KEY_12") catch {};
+    }
     @assert(str_util.eq(env_or("TINOC_TEST_KEY_12", "fallback"), "real"));
 }
 
@@ -320,8 +346,12 @@ proc test_os_14(): void {
     mut orig: String = cwd() catch String.init();
     defer orig.deinit();
     let td: str = temp_dir();
-    chdir(td) catch { @assert(false); };
-    defer { chdir(orig.as_str()) catch {}; }
+    chdir(td) catch {
+        @assert(false);
+    };
+    defer {
+        chdir(orig.as_str()) catch {};
+    }
     mut now: String = cwd() catch String.init();
     defer now.deinit();
     @assert(now.len() > 0);
@@ -330,7 +360,9 @@ proc test_os_14(): void {
 #test "os: chdir missing directory returns error"
 proc test_os_15(): void {
     mut failed: bool = false;
-    chdir("/definitely_nonexistent_dir_tinoc_99") catch { failed = true; };
+    chdir("/definitely_nonexistent_dir_tinoc_99") catch {
+        failed = true;
+    };
     @assert(failed);
 }
 
@@ -345,7 +377,9 @@ proc test_os_17(): void {
     let had: bool = has_env("TMPDIR");
     mut saved: String = String.from_str(env_or("TMPDIR", ""));
     defer saved.deinit();
-    set_env("TMPDIR", "/var/tmp") catch { @assert(false); };
+    set_env("TMPDIR", "/var/tmp") catch {
+        @assert(false);
+    };
     @assert(str_util.eq(temp_dir(), "/var/tmp"));
     if had {
         set_env("TMPDIR", saved.as_str()) catch {};
@@ -371,7 +405,10 @@ proc test_os_20(): void {
 
 #test "os: run_capture captures stdout"
 proc test_os_21(): void {
-    mut res: CmdResult = run_capture("printf 'tinoc-ok'") catch { @assert(false); return; };
+    mut res: CmdResult = run_capture("printf 'tinoc-ok'") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(res.ok());
     @assert_eq(res.exit_code, 0);
@@ -380,7 +417,10 @@ proc test_os_21(): void {
 
 #test "os: run_capture captures multiline stdout"
 proc test_os_22(): void {
-    mut res: CmdResult = run_capture("printf 'a\\nb\\n'") catch { @assert(false); return; };
+    mut res: CmdResult = run_capture("printf 'a\\nb\\n'") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(res.ok());
     @assert(res.stdout.eq("a\nb\n"));
@@ -388,7 +428,10 @@ proc test_os_22(): void {
 
 #test "os: run_capture captures non-zero exit code"
 proc test_os_23(): void {
-    mut res: CmdResult = run_capture("printf 'err'; exit 3") catch { @assert(false); return; };
+    mut res: CmdResult = run_capture("printf 'err'; exit 3") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(!res.ok());
     @assert_eq(res.exit_code, 3);
@@ -397,7 +440,10 @@ proc test_os_23(): void {
 
 #test "os: run_capture empty output"
 proc test_os_24(): void {
-    mut res: CmdResult = run_capture("true") catch { @assert(false); return; };
+    mut res: CmdResult = run_capture("true") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(res.ok());
     @assert(res.stdout.is_empty());
@@ -405,9 +451,16 @@ proc test_os_24(): void {
 
 #test "os: run_capture sees set_env variable"
 proc test_os_25(): void {
-    set_env("TINOC_SUBPROC_TEST", "visible") catch { @assert(false); };
-    defer { unset_env("TINOC_SUBPROC_TEST") catch {}; }
-    mut res: CmdResult = run_capture("printf '%s' \"$TINOC_SUBPROC_TEST\"") catch { @assert(false); return; };
+    set_env("TINOC_SUBPROC_TEST", "visible") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_SUBPROC_TEST") catch {};
+    }
+    mut res: CmdResult = run_capture("printf '%s' \"$TINOC_SUBPROC_TEST\"") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(res.stdout.eq("visible"));
 }
@@ -448,7 +501,10 @@ proc test_os_29(): void {
 
 #test "os: CmdResult double deinit is safe"
 proc test_os_30(): void {
-    mut res: CmdResult = run_capture("printf 'hi'") catch { @assert(false); return; };
+    mut res: CmdResult = run_capture("printf 'hi'") catch {
+        @assert(false);
+        return;
+    };
     res.deinit();
     res.deinit();
     @assert(res.stdout.is_empty());

@@ -113,6 +113,5 @@ proc main(): c_int {
     tag[2] = 67; // 'C'
     @assert(@cast(str, tag) == "TNC");
     local_arena.destroy(); // safe no-op for non-owned backing buffer
-
     return 0;
 }

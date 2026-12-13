@@ -22,8 +22,8 @@ extern <stdlib.h> {
     proc c_free(ptr: *mut void): void;
 }
 
-const SLOT_EMPTY: u8     = 0;
-const SLOT_OCCUPIED: u8  = 1;
+const SLOT_EMPTY: u8 = 0;
+const SLOT_OCCUPIED: u8 = 1;
 const SLOT_TOMBSTONE: u8 = 2;
 
 struct MapSlot($K, $V) {
@@ -309,8 +309,8 @@ pub proc (it: &mut HashMapIter($K, $V)) next(): Option(MapEntry($K, $V)) {
         it.&.idx = i + 1;
         if it.&.slots[i].state == SLOT_OCCUPIED {
             return Option(MapEntry($K, $V)).some(.{
-                .key = it.&.slots[i].key,
-                .val = it.&.slots[i].val,
+                    .key = it.&.slots[i].key,
+                    .val = it.&.slots[i].val,
             });
         }
     }
