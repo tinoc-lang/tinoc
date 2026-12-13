@@ -30,41 +30,41 @@ typedef struct LspEntry LspEntry;
 
 struct LspEntry
 {
-    LspEntry    *next;
-    LspSymKind   kind;
-    bool         is_def;
-    bool         is_pub;
-    bool         is_pkg;
-    bool         is_mut;
-    bool         is_const;
-    bool         is_capture;    // true for `-> c` in for / catch / errdefer
-    bool         is_field_init; // true for `.f = v` inside struct literal
-    bool         has_layout;    // true when ABI layout_size/align are valid
-    bool         is_assoc;      // true for associated & receiver procs
-    ReceiverKind recv_kind;     // RECV_NONE for associated, RECV_* for receiver
-    u64          sym_id;        // Hash of (def_path, def_line, def_col)
-    u32          scope_start_line; // Enclosing proc start line (locals/params)
-    u32          scope_end_line;   // Enclosing proc end line (locals/params)
-    u32          layout_size;   // ABI size in bytes (structs, unions, fields)
-    u32          layout_align;  // ABI alignment in bytes
-    u32          layout_offset; // Field byte offset (for LSP_SYM_FIELD)
-    Str          name;
-    Str          owner;
-    Str          type_name; // Canonical Tinoc type string (e.g. "Vec2", "[]u8")
-    Str          hover;
-    Str          doc;
-    Str          path;
-    u32          line;
-    u32          col;
-    u32          end_line;
-    u32          end_col;
-    u32          decl_end_line; // Full declaration end line (0 = fall back)
-    u32          decl_end_col;  // Full declaration end col (0 = fall back)
-    Str          def_path;
-    u32          def_line;
-    u32          def_col;
-    u32          def_end_line;
-    u32          def_end_col;
+    LspEntry  *next;
+    LspSymKind kind;
+    bool       is_def;
+    bool       is_pub;
+    bool       is_pkg;
+    bool       is_mut;
+    bool       is_const;
+    bool       is_capture;       // true for `-> c` in for / catch / errdefer
+    bool       is_field_init;    // true for `.f = v` inside struct literal
+    bool         has_layout;       // true when ABI layout_size/align are valid
+    bool         is_assoc;         // true for associated & receiver procs
+    ReceiverKind recv_kind;        // RECV_NONE for associated, RECV_* for receiver
+    u64          sym_id;           // Hash of (def_path, def_line, def_col)
+    u32        scope_start_line; // Enclosing proc start line (locals/params)
+    u32        scope_end_line;   // Enclosing proc end line (locals/params)
+    u32        layout_size;      // ABI size in bytes (structs, unions, fields)
+    u32        layout_align;     // ABI alignment in bytes
+    u32        layout_offset;    // Field byte offset (for LSP_SYM_FIELD)
+    Str        name;
+    Str        owner;
+    Str        type_name; // Canonical Tinoc type string (e.g. "Vec2", "[]u8")
+    Str        hover;
+    Str        doc;
+    Str        path;
+    u32        line;
+    u32        col;
+    u32        end_line;
+    u32        end_col;
+    u32        decl_end_line; // Full declaration end line (0 = fall back)
+    u32        decl_end_col;  // Full declaration end col (0 = fall back)
+    Str        def_path;
+    u32        def_line;
+    u32        def_col;
+    u32        def_end_line;
+    u32        def_end_col;
 };
 
 typedef struct LspImport LspImport;
@@ -79,7 +79,7 @@ struct LspImport
     Str        orig_name; // Original symbol name (IMP_SELECTIVE)
     Str        importer_path;
     Str        target_path;
-    Str        doc; // Target module's `//!` doc comment (IMP_NAMESPACE)
+    Str        doc;       // Target module's `//!` doc comment (IMP_NAMESPACE)
 };
 
 typedef enum
@@ -159,11 +159,8 @@ lsp_index_find_defs_by_name(const LspIndex *idx, Str name, usize *out_count);
 
 // Returns all `LSP_SYM_FIELD`, `LSP_SYM_ENUM_VARIANT`, and associated/receiver
 // `LSP_SYM_PROC` `is_def` entries belonging to `owner` in O(1), or nullptr.
-NODISCARD const LspEntry *const *lsp_index_find_members_by_owner(
-    const LspIndex *idx,
-    Str             owner,
-    usize          *out_count
-);
+NODISCARD const LspEntry *const *
+lsp_index_find_members_by_owner(const LspIndex *idx, Str owner, usize *out_count);
 
 // Finds the tightest LspEntry covering `(line, col)` in `path` in O(log N).
 NODISCARD const LspEntry *

@@ -3,35 +3,46 @@
 //! Run with:
 //!   ./out/tinoc run -std=std examples/std_io.tnc
 //!
-//! std.io gives you one unified `print` / `println` / `eprint` / `eprintln`
-//! family that accepts any primitive type (`str`, integers, floats, `bool`,
-//! `char`) plus `{}` templates (`printlnf1`..`printlnf3`).
+//! std.io gives you one unified variadic `print` / `println` / `eprint` / `eprintln`
+//! family that accepts any number of arguments (strings, numbers, floats, `bool`,
+//! `char`, pointers, enums, slices, arrays, `Option`, and structs via compile-time
+//! reflection) plus `{}` templates (`printf`, `printlnf`, `eprintf`, `eprintlnf`).
 
 import std.io;
+import std.option : Option;
+
+struct Point {
+    pub x: i32;
+    pub y: i32;
+}
+
+enum Mode {
+    Fast,
+    Safe,
+}
 
 proc main(): c_int {
-    // 1. Unified printing to stdout
+    // 1. Unified variadic printing to stdout
     io.println("=== std.io example ===");
     io.print("Hello, ");
     io.println("Tinoc!");
 
-    // 2. Numbers, floats, and booleans use the exact same print/println procs
-    io.print("signed   = ");
-    io.println(@cast(i64, -2026));
+    // 2. Mix multiple types directly in one call
+    io.println("signed   = ", @cast(i64, -2026));
+    io.println("unsigned = ", @cast(u64, 42000));
+    io.println("float    = ", 3.14159);
+    io.println("ready    = ", true);
 
-    io.print("unsigned = ");
-    io.println(@cast(u64, 42000));
+    // 3. Variadic template formatting with {} placeholders
+    io.printlnf("version = {}, ready = {}", "0.3.5-p1", true);
 
-    io.print("float    = ");
-    io.println(3.14159);
+    // 4. Automatic formatting for structs, enums, arrays, and Option
+    let pt: Point = .{ .x = 10, .y = 20 };
+    let arr: [3]i32 = [1, 2, 3];
+    let opt: Option(i32) = Option(i32).some(99);
+    io.printlnf("point = {}, mode = {}, arr = {}, opt = {}", pt, Mode.Fast, arr, opt);
 
-    io.print("ready    = ");
-    io.println(true);
-
-    // 3. Template formatting with {} placeholders
-    io.printlnf2("version = {}, ready = {}", "0.3.5-p1", true);
-
-    // 4. Writing raw byte slices directly to a file descriptor
+    // 5. Writing raw byte slices directly to a file descriptor
     let raw_bytes: [6]u8 = [84, 73, 78, 79, 67, 10]; // "TINOC\n"
     io.write_all(io.STDOUT_FD, raw_bytes[..]) catch {
         return 1;
@@ -41,10 +52,10 @@ proc main(): c_int {
         return 1;
     };
 
-    // 5. Diagnostics on stderr
-    io.eprintlnf2("[stderr] sample warning code = {}, ok = {}", 404, false);
+    // 6. Diagnostics on stderr
+    io.eprintlnf("[stderr] sample warning code = {}, ok = {}", 404, false);
 
-    // 6. Flush stdio buffers
+    // 7. Flush stdio buffers
     io.flush();
 
     return 0;

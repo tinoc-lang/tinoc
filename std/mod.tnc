@@ -180,9 +180,9 @@ proc test_std_19(): void {
     testing.expect_str_eq(out, "src/main.c");
 }
 
-#test "std: fmt format2 integration"
+#test "std: fmt variadic format integration"
 proc test_std_20(): void {
-    mut s: String = fmt.format2("v{} ({})", STD_VERSION, true);
+    mut s: String = fmt.format("v{} ({})", STD_VERSION, true);
     defer s.deinit();
     testing.expect_str_eq(s.as_str(), "v0.3.5-p1 (true)");
 }
@@ -202,8 +202,12 @@ proc test_std_22(): void {
     }
     p_s.push_str("tinoc_std_mod_test_22.txt");
     let p: str = p_s.as_str();
-    fs.write_file(p, "std-ok") catch { @assert(false); };
-    defer { fs.remove(p) catch {}; }
+    fs.write_file(p, "std-ok") catch {
+        @assert(false);
+    };
+    defer {
+        fs.remove(p) catch {};
+    }
     mut got: String = fs.read_to_string(p) catch String.init();
     defer got.deinit();
     testing.expect_str_eq(got.as_str(), "std-ok");
@@ -211,7 +215,10 @@ proc test_std_22(): void {
 
 #test "std: os run_capture integration"
 proc test_std_23(): void {
-    mut res: os.CmdResult = os.run_capture("printf 'ok'") catch { @assert(false); return; };
+    mut res: os.CmdResult = os.run_capture("printf 'ok'") catch {
+        @assert(false);
+        return;
+    };
     defer res.deinit();
     @assert(res.ok());
     testing.expect_str_eq(res.stdout.as_str(), "ok");
@@ -227,7 +234,7 @@ proc test_std_24(): void {
     tokens.push(pool.intern("main"));
     tokens.push(pool.intern("proc"));
 
-    mut out: String = fmt.format2("unique={} total={}", pool.len(), tokens.len());
+    mut out: String = fmt.format("unique={} total={}", pool.len(), tokens.len());
     defer out.deinit();
     testing.expect_str_eq(out.as_str(), "unique=2 total=3");
 }
@@ -263,7 +270,7 @@ proc test_std_27(): void {
     mut m: HashMap(str, i32) = HashMap(str, i32).init();
     defer m.deinit();
     m.put("errors", 0);
-    mut line: String = fmt.format1("errors={}", m.get("errors").unwrap());
+    mut line: String = fmt.format("errors={}", m.get("errors").unwrap());
     defer line.deinit();
     testing.expect_str_eq(line.as_str(), "errors=0");
 }
@@ -289,8 +296,12 @@ proc test_std_29(): void {
     mut a: Arena = Arena.create(4096);
     defer a.destroy();
     let p: str = path.join(&mut a, os.temp_dir(), "tinoc_std_mod_29.txt");
-    fs.write_file(p, "hi") catch { @assert(false); };
-    defer { fs.remove(p) catch {}; }
+    fs.write_file(p, "hi") catch {
+        @assert(false);
+    };
+    defer {
+        fs.remove(p) catch {};
+    }
     @assert(fs.is_file(p));
 }
 

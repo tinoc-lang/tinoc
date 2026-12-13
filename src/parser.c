@@ -1074,8 +1074,8 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
     Span open_sp = tok_span(tok);
     tok          = expect_punct(tok, "{");
 
-    Node head          = {};
-    Node *volatile cur = &head;
+    Node           head = {};
+    Node *volatile cur  = &head;
 
     while (!equal(tok, "}"))
     {
@@ -1107,11 +1107,11 @@ static Node *compound_stmt(Arena *arena, Token **rest, Token *tok)
                 "expected '}' before end of file"
             );
         }
-        Token *volatile saved_tok         = tok;
-        volatile bool saved_no_struct_lit = g_no_struct_lit;
-        volatile u32  saved_depth         = g_parse_depth;
-        jmp_buf       renv;
-        bool          pushed = diag_recover_push(&renv);
+        Token *volatile saved_tok           = tok;
+        bool volatile   saved_no_struct_lit = g_no_struct_lit;
+        u32 volatile    saved_depth         = g_parse_depth;
+        jmp_buf         renv;
+        bool            pushed = diag_recover_push(&renv);
         if (!pushed || setjmp(renv) == 0)
         {
             reject_doc_on_tok(
@@ -1189,6 +1189,41 @@ static Node *when_stmt(Arena *arena, Token **rest, Token *tok)
     parse_depth_enter(tok);
     Span start_sp = tok_span(tok);
     tok           = expect_punct(tok, "when");
+
+    if (equal(tok, "for"))
+    {
+        tok        = tok->next;
+        Node *iter = expr_no_struct(arena, &tok, tok);
+        tok        = expect_punct(tok, "->");
+
+        Token *cap_tok = tok;
+        Str    cap     = consume_ident(&tok, tok);
+
+        Str  idx_name = {};
+        Span idx_span = {};
+        Span end_sp   = tok_span(cap_tok);
+        if (equal(tok, ","))
+        {
+            tok            = tok->next;
+            Token *idx_tok = tok;
+            idx_name       = consume_ident(&tok, tok);
+            idx_span       = tok_span(idx_tok);
+            end_sp         = idx_span;
+        }
+
+        Node *node       = new_node(arena, ND_WHEN_FOR);
+        node->lhs        = iter;
+        node->name       = cap;
+        node->annot_span = tok_span(cap_tok);
+        node->idx_name   = idx_name;
+        node->idx_span   = idx_span;
+        node->span       = span_join(start_sp, end_sp);
+        node->body       = compound_stmt(arena, &tok, tok);
+
+        *rest = tok;
+        parse_depth_leave();
+        return node;
+    }
 
     Node *node        = new_node(arena, ND_WHEN);
     node->span        = start_sp;
@@ -2253,9 +2288,17 @@ static Node *postfix(Arena *arena, Token **rest, Token *tok)
             {
                 for (;;)
                 {
-                    bool is_type_only = looks_like_type_only_arg(tok);
-
-                    if (is_type_only)
+                    if (equal(tok, "..."))
+                    {
+                        Span  sp    = tok_span(tok);
+                        tok         = tok->next;
+                        Node *inner = expr(arena, &tok, tok);
+                        Node *spr   = new_node(arena, ND_PACK_SPREAD);
+                        spr->lhs    = inner;
+                        spr->span   = span_join(sp, inner->span);
+                        cur = cur->next = spr;
+                    }
+                    else if (looks_like_type_only_arg(tok))
                     {
                         TypeExpr *arg_te = parse_type_expr(arena, &tok, tok);
                         Node     *ta     = new_node(arena, ND_TYPE_ARG);
@@ -2396,6 +2439,9 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
         { "is_enum", BLT_IS_ENUM, true, 0 },
         { "has_field", BLT_HAS_FIELD, true, 1 },
         { "type_name", BLT_TYPE_NAME, true, 0 },
+        { "fields_of", BLT_FIELDS_OF, true, 0 },
+        { "field", BLT_FIELD, false, 2 },
+        { "enum_name", BLT_ENUM_NAME, false, 1 },
     };
 
     Span start_sp   = tok_span(tok);
@@ -2423,7 +2469,8 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
             "is_int",    "is_float",   "is_signed",  "is_unsigned",
             "is_bool",   "is_pointer", "is_ref",     "is_slice",
             "is_array",  "is_struct",  "is_union",   "is_enum",
-            "has_field", "type_name",
+            "has_field", "type_name", "fields_of", "field",
+            "enum_name",
         };
 
         char found_buf[64] = {};
@@ -2927,10 +2974,9 @@ static Proc *proc_def_ext(
         if (is_extern)
         {
             Diag d = {
-                .stage   = DIAG_PARSE,
-                .primary = tok_span(tok),
-                .primary_msg =
-                    "receiver procedures cannot be declared 'extern'",
+                .stage       = DIAG_PARSE,
+                .primary     = tok_span(tok),
+                .primary_msg = "receiver procedures cannot be declared 'extern'",
             };
             diag_emit(&d);
         }
@@ -2943,19 +2989,18 @@ static Proc *proc_def_ext(
             "document the receiver in the procedure's '///' doc comment"
         );
 
-        Span rsp      = tok_span(tok);
-        Str  rnm      = consume_ident(&tok, tok);
+        Span      rsp = tok_span(tok);
+        Str       rnm = consume_ident(&tok, tok);
         tok           = expect_punct(tok, ":");
         TypeExpr *rte = parse_type_expr(arena, &tok, tok);
 
         if (equal(tok, ","))
         {
             Diag d = {
-                .stage   = DIAG_PARSE,
-                .primary = tok_span(tok),
-                .primary_msg =
-                    "receiver list must contain exactly one parameter",
-                .help = "put additional parameters after the method name",
+                .stage       = DIAG_PARSE,
+                .primary     = tok_span(tok),
+                .primary_msg = "receiver list must contain exactly one parameter",
+                .help        = "put additional parameters after the method name",
             };
             diag_emit(&d);
         }
@@ -2988,12 +3033,10 @@ static Proc *proc_def_ext(
         if (inner->mod_name.len > 0)
         {
             Diag d = {
-                .stage   = DIAG_PARSE,
-                .primary = inner->span,
-                .primary_msg =
-                    "cannot define methods on a qualified/imported type",
-                .help =
-                    "define receiver procedures in the same module as the type",
+                .stage       = DIAG_PARSE,
+                .primary     = inner->span,
+                .primary_msg = "cannot define methods on a qualified/imported type",
+                .help        = "define receiver procedures in the same module as the type",
             };
             diag_emit(&d);
         }
@@ -3015,10 +3058,9 @@ static Proc *proc_def_ext(
         if (is_extern)
         {
             Diag d = {
-                .stage   = DIAG_PARSE,
-                .primary = tok_span(tok),
-                .primary_msg =
-                    "associated procedures cannot be declared 'extern'",
+                .stage       = DIAG_PARSE,
+                .primary     = tok_span(tok),
+                .primary_msg = "associated procedures cannot be declared 'extern'",
             };
             diag_emit(&d);
         }
@@ -3036,10 +3078,9 @@ static Proc *proc_def_ext(
         if (is_extern)
         {
             Diag d = {
-                .stage   = DIAG_PARSE,
-                .primary = tok_span(tok),
-                .primary_msg =
-                    "associated procedures cannot be declared 'extern'",
+                .stage       = DIAG_PARSE,
+                .primary     = tok_span(tok),
+                .primary_msg = "associated procedures cannot be declared 'extern'",
             };
             diag_emit(&d);
         }
@@ -3114,16 +3155,40 @@ static Proc *proc_def_ext(
             }
             else
             {
-                Span psp      = tok_span(tok);
-                Str  pnm      = consume_ident(&tok, tok);
-                tok           = expect_punct(tok, ":");
-                TypeExpr *pte = parse_type_expr(arena, &tok, tok);
+                Span psp = tok_span(tok);
+                Str  pnm = consume_ident(&tok, tok);
+                tok      = expect_punct(tok, ":");
+                if (equal(tok, "..."))
+                {
+                    tok            = tok->next;
+                    Span dollar_sp = tok_span(tok);
+                    tok            = expect_punct(tok, "$");
+                    Token *pk_tok  = tok;
+                    Str    pk_nm   = consume_ident(&tok, tok);
 
-                Param *p     = arena_push_array(arena, Param, 1);
-                p->name      = pnm;
-                p->type_expr = pte;
-                p->span      = span_join(psp, pte->span);
-                pcur = pcur->next = p;
+                    TypeExpr *pte = arena_push_array(arena, TypeExpr, 1);
+                    pte->kind     = TYE_GENERIC_PARAM;
+                    pte->name     = pk_nm;
+                    pte->span     = span_join(dollar_sp, tok_span(pk_tok));
+
+                    Param *p           = arena_push_array(arena, Param, 1);
+                    p->name            = pnm;
+                    p->type_expr       = pte;
+                    p->is_pack         = true;
+                    p->span            = span_join(psp, pte->span);
+                    fn->has_pack_param = true;
+                    pcur = pcur->next = p;
+                }
+                else
+                {
+                    TypeExpr *pte = parse_type_expr(arena, &tok, tok);
+
+                    Param *p     = arena_push_array(arena, Param, 1);
+                    p->name      = pnm;
+                    p->type_expr = pte;
+                    p->span      = span_join(psp, pte->span);
+                    pcur = pcur->next = p;
+                }
             }
 
             if (!equal(tok, ","))
@@ -3668,29 +3733,29 @@ Program parse(Arena *arena, Token *tok)
     g_no_struct_lit = false;
     g_parse_depth   = 0;
 
-    ExternHeader ehhead          = {};
-    ExternHeader *volatile ehcur = &ehhead;
+    ExternHeader           ehhead = {};
+    ExternHeader *volatile ehcur  = &ehhead;
 
-    ExternImport eihead          = {};
-    ExternImport *volatile eicur = &eihead;
+    ExternImport           eihead = {};
+    ExternImport *volatile eicur  = &eihead;
 
-    ImportDecl ihead          = {};
-    ImportDecl *volatile icur = &ihead;
+    ImportDecl           ihead = {};
+    ImportDecl *volatile icur  = &ihead;
 
-    TypeAliasDecl ahead          = {};
-    TypeAliasDecl *volatile acur = &ahead;
+    TypeAliasDecl           ahead = {};
+    TypeAliasDecl *volatile acur  = &ahead;
 
-    EnumDecl ehead          = {};
-    EnumDecl *volatile ecur = &ehead;
+    EnumDecl           ehead = {};
+    EnumDecl *volatile ecur  = &ehead;
 
-    StructDecl shead          = {};
-    StructDecl *volatile scur = &shead;
+    StructDecl           shead = {};
+    StructDecl *volatile scur  = &shead;
 
-    Node ghead          = {};
-    Node *volatile gcur = &ghead;
+    Node           ghead = {};
+    Node *volatile gcur  = &ghead;
 
-    Proc phead          = {};
-    Proc *volatile pcur = &phead;
+    Proc           phead = {};
+    Proc *volatile pcur  = &phead;
 
     StrBuilder mod_doc_sb   = sb_init(arena);
     bool       has_mod_doc  = false;
@@ -4110,8 +4175,8 @@ Program parse(Arena *arena, Token *tok)
                 );
             }
             ImportDecl *icur_tmp = icur;
-            tok  = parse_import_stmt(arena, tok, vis, &icur_tmp);
-            icur = icur_tmp;
+            tok                  = parse_import_stmt(arena, tok, vis, &icur_tmp);
+            icur                 = icur_tmp;
             if (pushed)
             {
                 diag_recover_pop();

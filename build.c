@@ -24,7 +24,6 @@ enum
     MAX_SRC_FILES = 256,
     MAX_PATH_LEN  = PATH_MAX,
 };
-
 static const char *const BUILD_DIR  = "out";
 static const char *const OUT_BIN    = "out/tinoc";
 static const char *const TEST_BIN   = "out/test_core";
@@ -298,8 +297,8 @@ static void cmd_push_common_flags(Cmd *cmd)
             cmd_push(cmd, sys_inc);
         }
 
-        static char       arch_inc[MAX_PATH_LEN] = {};
-        const char *const triplets[]             = {
+        static char        arch_inc[MAX_PATH_LEN] = {};
+        const char *const  triplets[]             = {
 #if defined(__aarch64__)
             "aarch64-linux-android",
             "aarch64-linux-gnu",
@@ -393,14 +392,13 @@ static LibTccInfo detect_libtcc(void)
         char stat_a[MAX_PATH_LEN] = {};
         char shar_s[MAX_PATH_LEN] = {};
         int  n_hdr = snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
-        int n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
-        int n_shr =
-            snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+        int  n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
+        int  n_shr = snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
 
-        if (n_hdr > 0 && (size_t)n_hdr < sizeof(hdr) && n_sta > 0 &&
-            (size_t)n_sta < sizeof(stat_a) && n_shr > 0 &&
-            (size_t)n_shr < sizeof(shar_s) && file_exists(hdr) &&
-            (file_exists(stat_a) || file_exists(shar_s)))
+        if (n_hdr > 0 && (size_t)n_hdr < sizeof(hdr) &&
+            n_sta > 0 && (size_t)n_sta < sizeof(stat_a) &&
+            n_shr > 0 && (size_t)n_shr < sizeof(shar_s) &&
+            file_exists(hdr) && (file_exists(stat_a) || file_exists(shar_s)))
         {
             info.enabled = true;
             if (file_exists(stat_a))
@@ -428,9 +426,11 @@ static LibTccInfo detect_libtcc(void)
          file_exists("/opt/homebrew/lib/libtcc.so")))
     {
         info.enabled = true;
-        (
-            void
-        )snprintf(info.inc_dir, sizeof(info.inc_dir), "/opt/homebrew/include");
+        (void)snprintf(
+            info.inc_dir,
+            sizeof(info.inc_dir),
+            "/opt/homebrew/include"
+        );
         if (file_exists("/opt/homebrew/lib/libtcc.a"))
         {
             info.is_path_arg = true;

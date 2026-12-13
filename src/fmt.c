@@ -22,23 +22,23 @@ typedef enum
 
 typedef struct
 {
-    Arena     *arena;
-    StrBuilder sb;
-    FmtStyle   style;
-    u32        indent;
-    bool       at_line_start;
-    bool       pending_space;
-    bool       just_opened_block;
-    bool       in_sys_header;
-    bool       in_import_stmt;
-    bool       in_extern_import;
-    bool       in_enum_decl;
-    bool       in_for_header;
-    bool       last_closed_bracket_is_index;
-    u32        paren_depth;
-    u32        bracket_depth;
+    Arena         *arena;
+    StrBuilder     sb;
+    FmtStyle       style;
+    u32            indent;
+    bool           at_line_start;
+    bool           pending_space;
+    bool           just_opened_block;
+    bool           in_sys_header;
+    bool           in_import_stmt;
+    bool           in_extern_import;
+    bool           in_enum_decl;
+    bool           in_for_header;
+    bool           last_closed_bracket_is_index;
+    u32            paren_depth;
+    u32            bracket_depth;
     Vec(BraceKind) brace_stack;
-    Vec(bool) bracket_is_index;
+    Vec(bool)      bracket_is_index;
 } Fmt;
 
 static bool tok_is(const Token *t, const char *s)
@@ -142,17 +142,17 @@ static void fmt_emit_raw(Fmt *f, const char *ptr, usize len)
 
 // Emits a single-line comment, normalizing `///` and `//!` doc comments:
 // - Empty doc line (`///` or `//!`) emits bare prefix with no trailing space.
-// - Non-empty doc line without a space after `///`/`//!` inserts a single
-// space.
+// - Non-empty doc line without a space after `///`/`//!` inserts a single space.
 // - Extra indentation after the first space is preserved for Markdown blocks.
-// - Banner comments (`////`, `//!!`) and regular `//` comments are emitted
-// verbatim.
-static void fmt_emit_line_comment(Fmt *f, const char *p, const char *trim)
+// - Banner comments (`////`, `//!!`) and regular `//` comments are emitted verbatim.
+static void
+fmt_emit_line_comment(Fmt *f, const char *p, const char *trim)
 {
-    usize len    = (usize)(trim - p);
-    bool  is_doc = len >= 3 && p[0] == '/' && p[1] == '/' &&
-                  ((p[2] == '/' && !(len >= 4 && p[3] == '/')) ||
-                   (p[2] == '!' && !(len >= 4 && p[3] == '!')));
+    usize len = (usize)(trim - p);
+    bool  is_doc =
+        len >= 3 && p[0] == '/' && p[1] == '/' &&
+        ((p[2] == '/' && !(len >= 4 && p[3] == '/')) ||
+         (p[2] == '!' && !(len >= 4 && p[3] == '!')));
     if (is_doc)
     {
         const char *body = p + 3;
@@ -440,8 +440,10 @@ static bool is_struct_lit_expr_prefix(const Token *t)
             equal(t, "return") || equal(t, "=>") || equal(t, "catch"));
 }
 
-static bool
-is_generic_type_rparen_prefix(const Token *stream_start, const Token *rparen)
+static bool is_generic_type_rparen_prefix(
+    const Token *stream_start,
+    const Token *rparen
+)
 {
     if (stream_start == nullptr || rparen == nullptr)
     {
@@ -642,7 +644,8 @@ static bool need_space_between(
     // Never space after these
     if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
         equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||
-        equal(prev, "$") || equal(prev, "..") || equal(prev, "..="))
+        equal(prev, "$") || equal(prev, "..") || equal(prev, "..=") ||
+        equal(prev, "..."))
     {
         return false;
     }
@@ -692,15 +695,14 @@ static bool need_space_between(
         return true;
     }
 
-    // Function call `foo(` / fn-ptr type `proc(` vs receiver proc `proc (v: T)
-    // f(` vs keyword `if (` / `return (` / `catch -> e (`
+    // Function call `foo(` / fn-ptr type `proc(` vs receiver proc `proc (v: T) f(`
+    // vs keyword `if (` / `return (` / `catch -> e (`
     if (equal(tok, "("))
     {
         if (equal(prev, "proc"))
         {
-            // Distinguish receiver proc `proc (self: T) name(` (space before
-            // `(`) from function pointer type `proc(a: T): R` (no space before
-            // `(`).
+            // Distinguish receiver proc `proc (self: T) name(` (space before `(`)
+            // from function pointer type `proc(a: T): R` (no space before `(`).
             const Token *scan  = tok;
             u32          depth = 0;
             while (scan != nullptr && scan->kind != TK_EOF)
@@ -730,8 +732,8 @@ static bool need_space_between(
             }
             return false;
         }
-        if (!prev_is_cap &&
-            (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]")))
+        if (!prev_is_cap && (prev->kind == TK_IDENT || equal(prev, ")") ||
+                             equal(prev, "]")))
         {
             return false;
         }
@@ -899,9 +901,14 @@ Str tinoc_format_source(
 
             if (bk == BRACE_STRUCT_LIT_INLINE)
             {
-                (
-                    void
-                )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, true, 0);
+                (void)fmt_emit_gap(
+                    &f,
+                    gap_start,
+                    gap_end,
+                    prev == nullptr,
+                    true,
+                    0
+                );
                 vec_pop(&f.brace_stack);
                 if (need_space_between(&f, prev, prev2, prev3, tok))
                 {

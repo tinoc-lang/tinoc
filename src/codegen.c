@@ -14,101 +14,38 @@
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
-        "alignas",
-        "alignof",
-        "auto",
-        "bool",
-        "break",
-        "case",
-        "char",
-        "const",
-        "constexpr",
-        "continue",
-        "default",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "extern",
-        "false",
-        "float",
-        "for",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "long",
-        "nullptr",
-        "register",
-        "restrict",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "static_assert",
-        "struct",
-        "switch",
-        "thread_local",
-        "true",
-        "typedef",
-        "typeof",
-        "typeof_unqual",
-        "union",
-        "unsigned",
-        "void",
-        "volatile",
-        "while",
-        "str_t",
-        "size_t",
-        "ptrdiff_t",
-        "int8_t",
-        "int16_t",
-        "int32_t",
-        "int64_t",
-        "uint8_t",
-        "uint16_t",
-        "uint32_t",
-        "uint64_t",
-        "FILE",
-        "NULL",
-        "stdin",
-        "stdout",
-        "stderr",
-        "fprintf",
-        "printf",
-        "abort",
-        "exit",
-        "memcmp",
-        "memcpy",
-        "memset",
-        "strlen",
-        "va_list",
-        "_Alignas",
-        "_Alignof",
-        "_Atomic",
-        "_BitInt",
-        "_Bool",
-        "_Complex",
-        "_Generic",
-        "_Imaginary",
-        "_Noreturn",
-        "_Static_assert",
-        "_Thread_local",
-        "asm",
-        "jmp_buf",
-        "setjmp",
-        "longjmp",
-        "TNC_UNUSED",
-        "errno",
-        "NAN",
-        "INFINITY",
-        "timespec",
-        "SIZE_MAX",
-        "INT8_MIN",
-        "INT16_MIN",
-        "INT32_MIN",
-        "INT64_MIN",
+        "alignas",       "alignof",  "auto",
+        "bool",          "break",    "case",
+        "char",          "const",    "constexpr",
+        "continue",      "default",  "do",
+        "double",        "else",     "enum",
+        "extern",        "false",    "float",
+        "for",           "goto",     "if",
+        "inline",        "int",      "long",
+        "nullptr",       "register", "restrict",
+        "return",        "short",    "signed",
+        "sizeof",        "static",   "static_assert",
+        "struct",        "switch",   "thread_local",
+        "true",          "typedef",  "typeof",
+        "typeof_unqual", "union",    "unsigned",
+        "void",          "volatile", "while",
+        "str_t",         "size_t",   "ptrdiff_t",
+        "int8_t",        "int16_t",  "int32_t",
+        "int64_t",       "uint8_t",  "uint16_t",
+        "uint32_t",      "uint64_t", "FILE",
+        "NULL",          "stdin",    "stdout",
+        "stderr",        "fprintf",  "printf",
+        "abort",         "exit",     "memcmp",
+        "memcpy",        "memset",   "strlen",
+        "va_list",       "_Alignas", "_Alignof",
+        "_Atomic",       "_BitInt",  "_Bool",
+        "_Complex",      "_Generic", "_Imaginary",
+        "_Noreturn",     "_Static_assert", "_Thread_local",
+        "asm",           "jmp_buf",  "setjmp",
+        "longjmp",       "TNC_UNUSED",
+        "errno",         "NAN",      "INFINITY",
+        "timespec",      "SIZE_MAX", "INT8_MIN",
+        "INT16_MIN",     "INT32_MIN", "INT64_MIN",
         "PTRDIFF_MIN",
     };
 
@@ -695,6 +632,23 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 return;
             }
 
+        case BLT_FIELDS_OF:
+        case BLT_FIELD:
+            diag_fatal(
+                DIAG_CODEGEN,
+                "internal: compile-time reflection builtin reached codegen"
+            );
+            return;
+        case BLT_ENUM_NAME:
+            {
+                const Type *ety = node->args->ty;
+                const char *cname =
+                    ety->c_name != nullptr ? ety->c_name : ety->name;
+                sb_append_fmt(sb, "tinoc_enum_name_%s(", cname);
+                gen_expr_top(sb, node->args);
+                sb_append_char(sb, ')');
+                return;
+            }
         case BLT_ERROR_NAME:
             {
                 const Type *ety = node->args->ty;
@@ -845,12 +799,8 @@ static i64 trunc_const_int_for_ty(const Type *ty, i64 val)
     }
 }
 
-static bool try_eval_const_int(
-    const Node *node,
-    i64        *out_val,
-    bool       *out_unsigned,
-    u32         depth
-)
+static bool
+try_eval_const_int(const Node *node, i64 *out_val, bool *out_unsigned, u32 depth)
 {
     if (node == nullptr || depth > 64)
     {
@@ -896,8 +846,7 @@ static bool try_eval_const_int(
                 {
                     return false;
                 }
-                *out_val =
-                    trunc_const_int_for_ty(node->ty, (i64)(0ULL - (u64)v));
+                *out_val = trunc_const_int_for_ty(node->ty, (i64)(0ULL - (u64)v));
                 *out_unsigned = node->ty != nullptr && ty_is_unsigned(node->ty);
                 return true;
             }
@@ -979,12 +928,12 @@ static bool try_eval_const_int(
                 {
                     return false;
                 }
-                bool is_u = (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
-                            (node->lhs->ty != nullptr &&
-                             ty_is_unsigned(node->lhs->ty)) ||
-                            lu;
-                u64 l   = (u64)lv;
-                u64 r   = (u64)rv;
+                bool is_u =
+                    (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
+                    (node->lhs->ty != nullptr && ty_is_unsigned(node->lhs->ty)) ||
+                    lu;
+                u64 l = (u64)lv;
+                u64 r = (u64)rv;
                 i64 res = 0;
                 switch (node->kind)
                 {
@@ -1084,8 +1033,9 @@ static bool try_eval_const_int(
                     default:
                         return false;
                 }
-                *out_val      = trunc_const_int_for_ty(node->ty, res);
-                *out_unsigned = node->ty != nullptr && ty_is_unsigned(node->ty);
+                *out_val = trunc_const_int_for_ty(node->ty, res);
+                *out_unsigned =
+                    node->ty != nullptr && ty_is_unsigned(node->ty);
                 return true;
             }
         default:
@@ -1527,10 +1477,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 const Type *lhs_ty = node->lhs->ty;
                 const Type *dst_ty = node->ty;
                 bool        lo_s   = node->init != nullptr &&
-                            node->init->ty != nullptr &&
-                            ty_is_signed(node->init->ty);
-                bool hi_s = node->rhs != nullptr && node->rhs->ty != nullptr &&
-                            ty_is_signed(node->rhs->ty);
+                                     node->init->ty != nullptr &&
+                                     ty_is_signed(node->init->ty);
+                bool        hi_s   = node->rhs != nullptr &&
+                                     node->rhs->ty != nullptr &&
+                                     ty_is_signed(node->rhs->ty);
 
                 if (lhs_ty->kind == TY_STR)
                 {
@@ -1543,7 +1494,8 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         {
                             sb_append_cstr(
                                 sb,
-                                lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                                lo_s ? "tinoc_bound_s((int64_t)("
+                                     : "(size_t)("
                             );
                             gen_expr_top(sb, node->init);
                             sb_append_cstr(sb, lo_s ? "))" : ")");
@@ -1554,7 +1506,8 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         }
                         sb_append_cstr(
                             sb,
-                            hi_s ? ", tinoc_bound_s((int64_t)(" : ", (size_t)("
+                            hi_s ? ", tinoc_bound_s((int64_t)("
+                                 : ", (size_t)("
                         );
                         gen_expr_top(sb, node->rhs);
                         sb_append_cstr(sb, hi_s ? ")))" : "))");
@@ -1988,12 +1941,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     if (fn_prefix != nullptr)
                     {
-                        sb_append_fmt(
-                            sb,
-                            "%s%s(",
-                            fn_prefix,
-                            ty_name(node->ty)
-                        );
+                        sb_append_fmt(sb, "%s%s(", fn_prefix, ty_name(node->ty));
                         gen_expr_opt(sb, node->lhs, false, false);
                         sb_append_cstr(sb, is_shift ? ", (uint64_t)(" : ", ");
                         gen_expr_opt(sb, node->rhs, false, false);
@@ -2119,6 +2067,8 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case ND_BLOCK:
         case ND_IF:
         case ND_WHEN:
+        case ND_WHEN_FOR:
+        case ND_PACK_SPREAD:
         case ND_WHILE:
         case ND_LOOP:
         case ND_FOR:
@@ -2225,10 +2175,10 @@ typedef struct
 
 typedef struct
 {
-    const Proc *cur_proc;
-    DeferScope  scopes[MAX_DEFER_SCOPES];
-    u32         depth;
-    bool        next_is_loop;
+    const Proc     *cur_proc;
+    DeferScope      scopes[MAX_DEFER_SCOPES];
+    u32             depth;
+    bool            next_is_loop;
     Vec(HoistEntry) hoists;
 } DeferCtx;
 
@@ -2590,7 +2540,12 @@ static void gen_assign_inline(StrBuilder *sb, const Node *node)
         }
         if (fn_prefix != nullptr)
         {
-            sb_append_fmt(sb, "%s%s(&(", fn_prefix, ty_name(node->lhs->ty));
+            sb_append_fmt(
+                sb,
+                "%s%s(&(",
+                fn_prefix,
+                ty_name(node->lhs->ty)
+            );
             gen_expr_top(sb, node->lhs);
             sb_append_cstr(sb, is_shift ? "), (uint64_t)(" : "), ");
             gen_expr_top(sb, node->rhs);
@@ -3633,8 +3588,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     {
         sb_append_cstr(sb, "extern ");
     }
-    else if (!fn->is_exported &&
-             (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
+    else if (!fn->is_exported && (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
     {
         sb_append_cstr(sb, "TNC_UNUSED static ");
     }
@@ -3796,7 +3750,8 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         return;
     }
 
-    if (node->kind == ND_FLOAT && (isnan(node->fval) || isinf(node->fval)))
+    if (node->kind == ND_FLOAT &&
+        (isnan(node->fval) || isinf(node->fval)))
     {
         needs->need_math = true;
     }
@@ -4110,11 +4065,11 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
 
         if (ty_is_integer(ty))
         {
-            const char *ut_str  = "uint32_t";
-            const char *wu_str  = "uint32_t";
-            const char *min_str = "((int32_t)(-2147483647 - 1))";
-            const char *w_str   = "32U";
-            bool        is_sig  = ty_is_signed(ty);
+            const char *ut_str   = "uint32_t";
+            const char *wu_str   = "uint32_t";
+            const char *min_str  = "((int32_t)(-2147483647 - 1))";
+            const char *w_str    = "32U";
+            bool        is_sig   = ty_is_signed(ty);
             switch ((TypeKind)k)
             {
                 case TY_CHAR:
@@ -4260,8 +4215,7 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         " tinoc_div_%s(" STR_FMT " a, " STR_FMT " b) {\n"
                         "#ifndef TINOC_RELEASE\n"
                         "    if (b == 0) tinoc_trap(\"division by zero\");\n"
-                        "    if (a == %s && b == -1) tinoc_trap(\"signed "
-                        "division overflow\");\n"
+                        "    if (a == %s && b == -1) tinoc_trap(\"signed division overflow\");\n"
                         "#else\n"
                         "    if (b == 0) return 0;\n"
                         "    if (a == %s && b == -1) return %s;\n"
@@ -4307,8 +4261,7 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         " tinoc_mod_%s(" STR_FMT " a, " STR_FMT " b) {\n"
                         "#ifndef TINOC_RELEASE\n"
                         "    if (b == 0) tinoc_trap(\"modulo by zero\");\n"
-                        "    if (a == %s && b == -1) tinoc_trap(\"signed "
-                        "modulo overflow\");\n"
+                        "    if (a == %s && b == -1) tinoc_trap(\"signed modulo overflow\");\n"
                         "#else\n"
                         "    if (b == 0) return 0;\n"
                         "    if (a == %s && b == -1) return 0;\n"
@@ -4347,11 +4300,10 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
             {
                 sb_append_fmt(
                     sb,
-                    "TNC_UNUSED static inline " STR_FMT " tinoc_shl_%s(" STR_FMT
-                    " a, uint64_t b) {\n"
+                    "TNC_UNUSED static inline " STR_FMT
+                    " tinoc_shl_%s(" STR_FMT " a, uint64_t b) {\n"
                     "#ifndef TINOC_RELEASE\n"
-                    "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out "
-                    "of bounds\");\n"
+                    "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
                     "#else\n"
                     "    b &= (uint64_t)(%s - 1U);\n"
                     "#endif\n"
@@ -4375,8 +4327,7 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         "TNC_UNUSED static inline " STR_FMT
                         " tinoc_shr_%s(" STR_FMT " a, uint64_t b) {\n"
                         "#ifndef TINOC_RELEASE\n"
-                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count "
-                        "out of bounds\");\n"
+                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
                         "#else\n"
                         "    b &= (uint64_t)(%s - 1U);\n"
                         "#endif\n"
@@ -4396,13 +4347,11 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         "TNC_UNUSED static inline " STR_FMT
                         " tinoc_shr_%s(" STR_FMT " a, uint64_t b) {\n"
                         "#ifndef TINOC_RELEASE\n"
-                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count "
-                        "out of bounds\");\n"
+                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
                         "#else\n"
                         "    b &= (uint64_t)(%s - 1U);\n"
                         "#endif\n"
-                        "    return (" STR_FMT
-                        ")((%s)(%s)a >> (unsigned)b);\n}\n",
+                        "    return (" STR_FMT ")((%s)(%s)a >> (unsigned)b);\n}\n",
                         STR_ARG(c_ty),
                         tnm,
                         STR_ARG(c_ty),
@@ -4774,7 +4723,11 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
 
         if (is_eu)
         {
-            sb_append_fmt(sb, "        if (!jumped && err_%zu == 0)\n", idx);
+            sb_append_fmt(
+                sb,
+                "        if (!jumped && err_%zu == 0)\n",
+                idx
+            );
         }
         else
         {
@@ -4984,8 +4937,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     {
         sb_append_cstr(
             &sb,
-            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && "
-            "!defined(_GNU_SOURCE)\n"
+            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && !defined(_GNU_SOURCE)\n"
             "#define _XOPEN_SOURCE 700\n"
             "#endif\n"
         );
@@ -5075,15 +5027,13 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "TNC_UNUSED static inline size_t tinoc_idx_s(int64_t idx, size_t len)\n"
         "{\n"
         "#ifndef TINOC_RELEASE\n"
-        "    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) tinoc_trap(\"index "
-        "out of bounds\");\n"
+        "    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) tinoc_trap(\"index out of bounds\");\n"
         "#else\n"
         "    (void)len;\n"
         "#endif\n"
         "    return (size_t)idx;\n"
         "}\n"
-        "TNC_UNUSED static inline size_t tinoc_idx_u(uint64_t idx, size_t "
-        "len)\n"
+        "TNC_UNUSED static inline size_t tinoc_idx_u(uint64_t idx, size_t len)\n"
         "{\n"
         "#ifndef TINOC_RELEASE\n"
         "    if (idx >= (uint64_t)len) tinoc_trap(\"index out of bounds\");\n"
@@ -5101,26 +5051,22 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
-        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_s(str_t s, "
-        "int64_t idx)\n"
+        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_s(str_t s, int64_t idx)\n"
         "{ return s.ptr + tinoc_idx_s(idx, s.len); }\n"
-        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_u(str_t s, "
-        "uint64_t idx)\n"
+        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_u(str_t s, uint64_t idx)\n"
         "{ return s.ptr + tinoc_idx_u(idx, s.len); }\n"
         "TNC_UNUSED static inline str_t tinoc_str_slice("
         "str_t s, size_t lo, size_t hi)\n"
         "{\n"
         "    if (hi > s.len) hi = s.len;\n"
         "    if (lo > hi) lo = hi;\n"
-        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = hi - lo "
-        "};\n"
+        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = hi - lo };\n"
         "}\n"
         "TNC_UNUSED static inline str_t tinoc_str_tail("
         "str_t s, size_t lo)\n"
         "{\n"
         "    if (lo > s.len) lo = s.len;\n"
-        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = s.len - lo "
-        "};\n"
+        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = s.len - lo };\n"
         "}\n\n"
     );
 
@@ -5285,7 +5231,12 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         else if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
         {
             has_anon_fwd = true;
-            sb_append_fmt(&sb, "typedef struct %s %s;\n", t->c_name, t->c_name);
+            sb_append_fmt(
+                &sb,
+                "typedef struct %s %s;\n",
+                t->c_name,
+                t->c_name
+            );
         }
     }
     if (has_anon_fwd)
@@ -5368,17 +5319,20 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         scount++;
     }
     TypeEmitCtx emit_ctx = {
-        .sdecls = scount > 0
-                      ? arena_push_array(arena, const StructDecl *, scount)
-                      : nullptr,
-        .scount = scount,
-        .struct_state =
-            scount > 0 ? arena_push_array(arena, u8, scount) : nullptr,
-        .anon_state =
-            prog->anon_count > 0
-                ? arena_push_array(arena, u8, (usize)prog->anon_count + 1)
-                : nullptr,
-        .anon_count = prog->anon_count,
+        .sdecls       = scount > 0
+                            ? arena_push_array(arena, const StructDecl *, scount)
+                            : nullptr,
+        .scount       = scount,
+        .struct_state = scount > 0 ? arena_push_array(arena, u8, scount)
+                                   : nullptr,
+        .anon_state   = prog->anon_count > 0
+                            ? arena_push_array(
+                                  arena,
+                                  u8,
+                                  (usize)prog->anon_count + 1
+                              )
+                            : nullptr,
+        .anon_count   = prog->anon_count,
     };
     {
         usize si = 0;
@@ -5433,8 +5387,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
                 "%sptr, size_t len, size_t lo, size_t hi) {\n"
                 "    if (hi > len) hi = len;\n"
                 "    if (lo > hi) lo = hi;\n"
-                "    return (%s){ .ptr = lo ? ptr + lo : ptr, .len = hi - lo "
-                "};\n"
+                "    return (%s){ .ptr = lo ? ptr + lo : ptr, .len = hi - lo };\n"
                 "}\n",
                 t->is_mut ? " *" : " const *",
                 t->c_name
@@ -5538,18 +5491,19 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
-    // Error enum name helpers (`@error_name(e)`)
+    // Enum name helpers (`@enum_name(e)` for all enums, `@error_name(e)` for error enums)
     for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
     {
-        if (ed->ty == nullptr || !ed->ty->is_error)
+        if (ed->ty == nullptr)
         {
             continue;
         }
         const char *cname =
             ed->ty->c_name != nullptr ? ed->ty->c_name : ed->ty->name;
+        bool is_u = ed->ty->base != nullptr && ty_is_unsigned(ed->ty->base);
         sb_append_fmt(
             &sb,
-            "TNC_UNUSED static inline str_t tinoc_err_name_%s(",
+            "TNC_UNUSED static inline str_t tinoc_enum_name_%s(",
             cname
         );
         gen_c_type(&sb, ed->ty);
@@ -5557,14 +5511,53 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
 
         for (const EnumVariant *v = ed->ty->variants; v != nullptr; v = v->next)
         {
-            sb_append_fmt(
-                &sb,
-                "        case %lld: return (str_t){ .ptr = (const uint8_t "
-                "*)\"" STR_FMT "\", .len = %zu };\n",
-                (long long)v->val,
-                STR_ARG(v->name),
-                (size_t)v->name.len
-            );
+            bool dup = false;
+            for (const EnumVariant *prev = ed->ty->variants; prev != v;
+                 prev                    = prev->next)
+            {
+                if (prev->val == v->val)
+                {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup)
+            {
+                continue;
+            }
+            if (is_u)
+            {
+                sb_append_fmt(
+                    &sb,
+                    "        case %lluULL: return (str_t){ .ptr = (const "
+                    "uint8_t *)\"" STR_FMT "\", .len = %zu };\n",
+                    (unsigned long long)(u64)v->val,
+                    STR_ARG(v->name),
+                    (size_t)v->name.len
+                );
+            }
+            else if (v->val == INT64_MIN)
+            {
+                sb_append_fmt(
+                    &sb,
+                    "        case (-9223372036854775807LL - 1LL): return "
+                    "(str_t){ .ptr = (const uint8_t *)\"" STR_FMT
+                    "\", .len = %zu };\n",
+                    STR_ARG(v->name),
+                    (size_t)v->name.len
+                );
+            }
+            else
+            {
+                sb_append_fmt(
+                    &sb,
+                    "        case %lldLL: return (str_t){ .ptr = (const "
+                    "uint8_t *)\"" STR_FMT "\", .len = %zu };\n",
+                    (long long)v->val,
+                    STR_ARG(v->name),
+                    (size_t)v->name.len
+                );
+            }
         }
         sb_append_cstr(
             &sb,
@@ -5572,6 +5565,21 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
             "*)\"Unknown\", .len = 7 };\n"
             "    }\n}\n\n"
         );
+
+        if (ed->ty->is_error)
+        {
+            sb_append_fmt(
+                &sb,
+                "TNC_UNUSED static inline str_t tinoc_err_name_%s(",
+                cname
+            );
+            gen_c_type(&sb, ed->ty);
+            sb_append_fmt(
+                &sb,
+                " e)\n{\n    return tinoc_enum_name_%s(e);\n}\n\n",
+                cname
+            );
+        }
     }
 
     // Top-level globals (already topologically sorted by sema)
@@ -5592,8 +5600,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         {
             continue;
         }
-        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) &&
-            !fn->is_header_extern)
+        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) && !fn->is_header_extern)
         {
             gen_proc_sig(&sb, fn);
             sb_append_cstr(&sb, ";\n");

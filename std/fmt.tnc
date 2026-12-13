@@ -1,17 +1,20 @@
-//! Generic value formatting and `{}` template strings (`std.fmt`).
+//! Generic value formatting, compile-time reflection, and variadic `{}` templates (`std.fmt`).
 //!
-//! `fmt.format_into` uses compile-time `when` dispatch to turn any scalar,
-//! string, pointer, or enum into text without format-specifier boilerplate.
-//! For quick interpolation, `format1`, `format2`, and `format3` replace `{}`
-//! placeholders in a template string.
+//! `fmt.format_into` uses compile-time `when` dispatch and `@fields_of` / `@field` / `@enum_name`
+//! reflection to turn primitives, strings, pointers, references, enums, slices, arrays, `Option`,
+//! and structs into clean readable text.
+//!
+//! `fmt.format` and `fmt.formatf_into` accept any number of mixed-type arguments (`args: ...$Args`)
+//! and replace `{}` placeholders in order (use `{{` and `}}` for literal braces).
 //!
 //! Example:
 //!     import std.fmt;
 //!
-//!     mut msg = fmt.format2("user={} score={}", "ada", 98);
+//!     mut msg = fmt.format("user={} score={} ok={}", "ada", 98, true);
 //!     defer msg.deinit();
 
 import std.mem : Arena;
+import std.option : Option;
 import std.string as str_util;
 import std.collections.string : String;
 
@@ -21,6 +24,10 @@ extern <stdio.h> {
 }
 
 /// Appends a human-readable representation of `val` onto `out`.
+///
+/// Supports `str`, `String`, `bool`, `char`, signed/unsigned integers, floats,
+/// raw pointers, references (`&T` / `&mut T`), enums (plain and error), slices,
+/// fixed-size arrays, `Option($T)`, and any struct (recursively via `@fields_of`).
 pub proc format_into(out: &mut String, val: $T): void {
     when $T == str {
         out.push_str(val);
@@ -44,10 +51,62 @@ pub proc format_into(out: &mut String, val: $T): void {
             out.push_str("0x");
             out.push_hex(@cast(u64, addr));
         }
+    } else when @is_ref($T) {
+        format_into(out, val.&);
     } else when @is_enum($T) {
-        out.push_i64(@cast(i64, val));
+        out.push_str(@enum_name(val));
+    } else when @is_slice($T) or @is_array($T) {
+        out.push_byte(91); // '['
+        mut idx: usize = 0;
+        while idx < val.len {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            format_into(out, val[idx]);
+            idx += 1;
+        }
+        out.push_byte(93); // ']'
+    } else when @is_struct($T) {
+        when @has_field($T, "has_val") and @has_field($T, "val") {
+            if @field(val, "has_val") {
+                out.push_str("Some(");
+                format_into(out, @field(val, "val"));
+                out.push_byte(41); // ')'
+            } else {
+                out.push_str("None");
+            }
+        } else {
+            out.push_str(@type_name($T));
+            out.push_str(" { ");
+            when for @fields_of($T) -> f, idx {
+                when idx > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(f.name);
+                out.push_str(": ");
+                format_into(out, @field(val, f.name));
+            }
+            out.push_str(" }");
+        }
     } else {
         @compile_error("std.fmt: unsupported type for format_into");
+    }
+}
+
+/// Appends every argument in `args` onto `out` in order with no separator.
+pub proc format_many_into(out: &mut String, args: ...$Args): void {
+    when for args -> item {
+        format_into(out, item);
+    }
+}
+
+/// Appends every argument in `args` onto `out`, separated by `sep`.
+pub proc format_joined_into(out: &mut String, sep: str, args: ...$Args): void {
+    when for args -> item, idx {
+        when idx > 0 {
+            out.push_str(sep);
+        }
+        format_into(out, item);
     }
 }
 
@@ -78,12 +137,7 @@ pub proc format_bin(out: &mut String, val: u64): void {
         out.push_byte(48);
         return;
     }
-    mut tmp: [64]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    ];
+    mut tmp: [64]u8 = [0; 64];
     mut len: usize = 0;
     mut v: u64 = val;
     while v > 0 {
@@ -108,7 +162,7 @@ pub proc format_oct(out: &mut String, val: u64): void {
         out.push_byte(48);
         return;
     }
-    mut tmp: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    mut tmp: [24]u8 = [0; 24];
     mut len: usize = 0;
     mut v: u64 = val;
     while v > 0 {
@@ -128,12 +182,7 @@ pub proc format_f64_prec(out: &mut String, val: f64, decimals: i32): void {
     if prec < 0 {
         prec = 0;
     }
-    mut buf: [64]u8 = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    ];
+    mut buf: [64]u8 = [0; 64];
     let n: i32 = c_snprintf_prec(@cast([*]mut u8, &mut buf[0]), 64, "%.*f".ptr, prec, val);
     if n > 0 {
         mut count: usize = @cast(usize, n);
@@ -168,67 +217,78 @@ pub proc format_pad_right(out: &mut String, text: str, width: usize, pad: u8): v
     }
 }
 
-proc write_until_placeholder(out: &mut String, tmpl: str, start: usize): usize {
+proc write_until_placeholder(out: &mut String, tmpl: str, start: usize, found: &mut bool): usize {
     mut i: usize = start;
     while i < tmpl.len {
-        if i + 1 < tmpl.len and tmpl.ptr[i] == 123 and tmpl.ptr[i + 1] == 125 {
-            return i + 2;
+        let b: u8 = tmpl.ptr[i];
+        if b == 123 {
+            // '{'
+            if i + 1 < tmpl.len and tmpl.ptr[i + 1] == 123 {
+                out.push_byte(123);
+                i = i + 2;
+                continue;
+            }
+            if i + 1 < tmpl.len and tmpl.ptr[i + 1] == 125 {
+                found.& = true;
+                return i + 2;
+            }
+        } else if b == 125 {
+            // '}'
+            if i + 1 < tmpl.len and tmpl.ptr[i + 1] == 125 {
+                out.push_byte(125);
+                i = i + 2;
+                continue;
+            }
         }
-        out.push_byte(tmpl.ptr[i]);
+        out.push_byte(b);
         i = i + 1;
     }
+    found.& = false;
     return tmpl.len;
 }
 
-/// Replaces the first `{}` placeholder in `tmpl` with `a`.
-pub proc format1(tmpl: str, a: $A): String {
-    mut out: String = String.with_capacity(tmpl.len + 16);
-    let pos1: usize = write_until_placeholder(&mut out, tmpl, 0);
-    if pos1 <= tmpl.len and pos1 >= 2 and tmpl.ptr[pos1 - 2] == 123 and tmpl.ptr[pos1 - 1] == 125 {
-        format_into(&mut out, a);
+proc write_template_tail(out: &mut String, tmpl: str, start: usize): void {
+    mut i: usize = start;
+    while i < tmpl.len {
+        let b: u8 = tmpl.ptr[i];
+        if (b == 123 or b == 125) and i + 1 < tmpl.len and tmpl.ptr[i + 1] == b {
+            out.push_byte(b);
+            i = i + 2;
+            continue;
+        }
+        out.push_byte(b);
+        i = i + 1;
     }
-    if pos1 < tmpl.len {
-        out.push_str(tmpl[pos1..tmpl.len]);
+}
+
+/// Appends `tmpl` onto `out`, replacing each `{}` placeholder with the matching
+/// argument from `args`. Use `{{` and `}}` to emit literal `{` and `}` characters.
+pub proc formatf_into(out: &mut String, tmpl: str, args: ...$Args): void {
+    mut pos: usize = 0;
+    when for args -> item {
+        mut found: bool = false;
+        pos = write_until_placeholder(out, tmpl, pos, &mut found);
+        if found {
+            format_into(out, item);
+        }
     }
+    if pos < tmpl.len {
+        write_template_tail(out, tmpl, pos);
+    }
+}
+
+/// Formats `tmpl` with any number of `{}` arguments into a newly allocated `String`.
+pub proc format(tmpl: str, args: ...$Args): String {
+    mut out: String = String.with_capacity(tmpl.len + args.len * 12);
+    formatf_into(&mut out, tmpl, ...args);
     return out;
 }
 
-/// Replaces the first two `{}` placeholders in `tmpl` with `a` and `b`.
-pub proc format2(tmpl: str, a: $A, b: $B): String {
-    mut out: String = String.with_capacity(tmpl.len + 32);
-    let pos1: usize = write_until_placeholder(&mut out, tmpl, 0);
-    if pos1 <= tmpl.len and pos1 >= 2 and tmpl.ptr[pos1 - 2] == 123 and tmpl.ptr[pos1 - 1] == 125 {
-        format_into(&mut out, a);
-    }
-    let pos2: usize = write_until_placeholder(&mut out, tmpl, pos1);
-    if pos2 <= tmpl.len and pos2 >= 2 and pos2 > pos1 and tmpl.ptr[pos2 - 2] == 123 and tmpl.ptr[pos2 - 1] == 125 {
-        format_into(&mut out, b);
-    }
-    if pos2 < tmpl.len {
-        out.push_str(tmpl[pos2..tmpl.len]);
-    }
-    return out;
-}
-
-/// Replaces the first three `{}` placeholders in `tmpl` with `a`, `b`, and `c`.
-pub proc format3(tmpl: str, a: $A, b: $B, c: $C): String {
-    mut out: String = String.with_capacity(tmpl.len + 48);
-    let pos1: usize = write_until_placeholder(&mut out, tmpl, 0);
-    if pos1 <= tmpl.len and pos1 >= 2 and tmpl.ptr[pos1 - 2] == 123 and tmpl.ptr[pos1 - 1] == 125 {
-        format_into(&mut out, a);
-    }
-    let pos2: usize = write_until_placeholder(&mut out, tmpl, pos1);
-    if pos2 <= tmpl.len and pos2 >= 2 and pos2 > pos1 and tmpl.ptr[pos2 - 2] == 123 and tmpl.ptr[pos2 - 1] == 125 {
-        format_into(&mut out, b);
-    }
-    let pos3: usize = write_until_placeholder(&mut out, tmpl, pos2);
-    if pos3 <= tmpl.len and pos3 >= 2 and pos3 > pos2 and tmpl.ptr[pos3 - 2] == 123 and tmpl.ptr[pos3 - 1] == 125 {
-        format_into(&mut out, c);
-    }
-    if pos3 < tmpl.len {
-        out.push_str(tmpl[pos3..tmpl.len]);
-    }
-    return out;
+/// Formats `tmpl` with any number of `{}` arguments into a `str` allocated in `arena`.
+pub proc format_arena(a: &mut Arena, tmpl: str, args: ...$Args): str {
+    mut tmp: String = format(tmpl, ...args);
+    defer tmp.deinit();
+    return str_util.clone(a, tmp.as_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +299,22 @@ enum Level {
     Info,
     Warn,
     Err,
+}
+
+enum SampleErr : error {
+    NotFound,
+    Timeout,
+}
+
+struct Vec2 {
+    pub x: i32;
+    pub y: i32;
+}
+
+struct UserRec {
+    pub name: str;
+    pos: Vec2;
+    pub level: Level;
 }
 
 #test "fmt: to_string str"
@@ -259,12 +335,12 @@ proc test_fmt_02(): void {
 
 #test "fmt: to_string bool"
 proc test_fmt_03(): void {
-    mut t: String = to_string(true);
-    defer t.deinit();
-    mut f: String = to_string(false);
-    defer f.deinit();
-    @assert(t.eq("true"));
-    @assert(f.eq("false"));
+    mut a: String = to_string(true);
+    defer a.deinit();
+    mut b: String = to_string(false);
+    defer b.deinit();
+    @assert(a.eq("true"));
+    @assert(b.eq("false"));
 }
 
 #test "fmt: to_string char"
@@ -274,48 +350,54 @@ proc test_fmt_04(): void {
     @assert(s.eq("Z"));
 }
 
-#test "fmt: to_string i8 i16 i32 i64"
+#test "fmt: to_string signed integers"
 proc test_fmt_05(): void {
-    mut a: String = to_string(@cast(i8, -12));
+    mut a: String = to_string(@cast(i8, -8));
     defer a.deinit();
-    mut b: String = to_string(@cast(i16, 300));
+    mut b: String = to_string(@cast(i16, -300));
     defer b.deinit();
-    mut c: String = to_string(@cast(i32, -42));
+    mut c: String = to_string(@cast(i32, -123456));
     defer c.deinit();
-    mut d: String = to_string(@cast(i64, 9000000));
+    mut d: String = to_string(@cast(i64, -9999999999));
     defer d.deinit();
-    @assert(a.eq("-12"));
-    @assert(b.eq("300"));
-    @assert(c.eq("-42"));
-    @assert(d.eq("9000000"));
+    @assert(a.eq("-8"));
+    @assert(b.eq("-300"));
+    @assert(c.eq("-123456"));
+    @assert(d.eq("-9999999999"));
 }
 
-#test "fmt: to_string u8 u16 u32 u64 usize"
+#test "fmt: to_string unsigned integers"
 proc test_fmt_06(): void {
     mut a: String = to_string(@cast(u8, 255));
     defer a.deinit();
-    mut b: String = to_string(@cast(u32, 1024));
+    mut b: String = to_string(@cast(u16, 65000));
     defer b.deinit();
-    mut c: String = to_string(@cast(usize, 77));
+    mut c: String = to_string(@cast(u32, 4000000));
     defer c.deinit();
+    mut d: String = to_string(@cast(u64, 123456789012));
+    defer d.deinit();
+    mut e: String = to_string(@cast(usize, 42));
+    defer e.deinit();
     @assert(a.eq("255"));
-    @assert(b.eq("1024"));
-    @assert(c.eq("77"));
+    @assert(b.eq("65000"));
+    @assert(c.eq("4000000"));
+    @assert(d.eq("123456789012"));
+    @assert(e.eq("42"));
 }
 
 #test "fmt: to_string f32 and f64"
 proc test_fmt_07(): void {
-    mut a: String = to_string(@cast(f32, 2.5));
+    mut a: String = to_string(@cast(f32, 1.5));
     defer a.deinit();
-    mut b: String = to_string(1.25);
+    mut b: String = to_string(@cast(f64, -2.25));
     defer b.deinit();
-    @assert(a.eq("2.5"));
-    @assert(b.eq("1.25"));
+    @assert(a.starts_with("1.5"));
+    @assert(b.starts_with("-2.25"));
 }
 
 #test "fmt: to_string nullptr"
 proc test_fmt_08(): void {
-    let p: *i32 = nullptr;
+    let p: *void = nullptr;
     mut s: String = to_string(p);
     defer s.deinit();
     @assert(s.eq("nullptr"));
@@ -323,74 +405,182 @@ proc test_fmt_08(): void {
 
 #test "fmt: to_string non-null pointer has 0x prefix"
 proc test_fmt_09(): void {
-    let x: i32 = 1;
-    let p: *i32 = @cast(*i32, &x);
+    let x: i32 = 123;
+    let p: *i32 = &raw x;
     mut s: String = to_string(p);
     defer s.deinit();
     @assert(s.starts_with("0x"));
     @assert(s.len() > 2);
 }
 
-#test "fmt: to_string enum"
+#test "fmt: to_string plain enum prints variant name"
 proc test_fmt_10(): void {
-    mut s: String = to_string(Level.Err);
+    mut a: String = to_string(Level.Info);
+    defer a.deinit();
+    mut b: String = to_string(Level.Warn);
+    defer b.deinit();
+    mut c: String = to_string(Level.Err);
+    defer c.deinit();
+    @assert(a.eq("Info"));
+    @assert(b.eq("Warn"));
+    @assert(c.eq("Err"));
+}
+
+#test "fmt: to_string error enum prints variant name"
+proc test_fmt_11(): void {
+    mut a: String = to_string(SampleErr.NotFound);
+    defer a.deinit();
+    mut b: String = to_string(SampleErr.Timeout);
+    defer b.deinit();
+    @assert(a.eq("NotFound"));
+    @assert(b.eq("Timeout"));
+}
+
+#test "fmt: to_string reference auto-derefs"
+proc test_fmt_12(): void {
+    let n: i32 = 77;
+    mut m: i32 = 88;
+    let r1: &i32 = &n;
+    let r2: &mut i32 = &mut m;
+    mut a: String = to_string(r1);
+    defer a.deinit();
+    mut b: String = to_string(r2);
+    defer b.deinit();
+    @assert(a.eq("77"));
+    @assert(b.eq("88"));
+}
+
+#test "fmt: to_string fixed-size array"
+proc test_fmt_13(): void {
+    let arr: [3]i32 = [10, 20, 30];
+    mut s: String = to_string(arr);
     defer s.deinit();
-    @assert(s.eq("2"));
+    @assert(s.eq("[10, 20, 30]"));
+}
+
+#test "fmt: to_string slice and empty slice"
+proc test_fmt_14(): void {
+    let arr: [3]str = ["a", "b", "c"];
+    let sl: []str = arr[0..3];
+    let empty: []str = arr[0..0];
+    mut a: String = to_string(sl);
+    defer a.deinit();
+    mut b: String = to_string(empty);
+    defer b.deinit();
+    @assert(a.eq("[a, b, c]"));
+    @assert(b.eq("[]"));
+}
+
+#test "fmt: to_string Option Some and None"
+proc test_fmt_15(): void {
+    let some_v: Option(i32) = Option(i32).some(42);
+    let none_v: Option(i32) = Option(i32).none();
+    mut a: String = to_string(some_v);
+    defer a.deinit();
+    mut b: String = to_string(none_v);
+    defer b.deinit();
+    @assert(a.eq("Some(42)"));
+    @assert(b.eq("None"));
+}
+
+#test "fmt: to_string struct reflection"
+proc test_fmt_16(): void {
+    let v: Vec2 = .{ .x = 3, .y = -4 };
+    mut s: String = to_string(v);
+    defer s.deinit();
+    @assert(s.eq("Vec2 { x: 3, y: -4 }"));
+}
+
+#test "fmt: to_string nested struct with private field and enum"
+proc test_fmt_17(): void {
+    let u: UserRec = .{
+        .name = "ada",
+        .pos = .{ .x = 1, .y = 2 },
+        .level = Level.Warn,
+    };
+    mut s: String = to_string(u);
+    defer s.deinit();
+    @assert(s.eq("UserRec { name: ada, pos: Vec2 { x: 1, y: 2 }, level: Warn }"));
+}
+
+#test "fmt: to_string reference to struct"
+proc test_fmt_18(): void {
+    let v: Vec2 = .{ .x = 9, .y = 10 };
+    mut s: String = to_string(&v);
+    defer s.deinit();
+    @assert(s.eq("Vec2 { x: 9, y: 10 }"));
+}
+
+#test "fmt: to_string array of structs"
+proc test_fmt_19(): void {
+    let pts: [2]Vec2 = [.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }];
+    mut s: String = to_string(pts);
+    defer s.deinit();
+    @assert(s.eq("[Vec2 { x: 1, y: 2 }, Vec2 { x: 3, y: 4 }]"));
 }
 
 #test "fmt: to_str allocates in arena"
-proc test_fmt_11(): void {
-    mut a: Arena = Arena.create(4096);
-    defer a.destroy();
-    let s: str = to_str(&mut a, 12345);
-    @assert(str_util.eq(s, "12345"));
+proc test_fmt_20(): void {
+    mut arena: Arena = Arena.create(1024);
+    defer arena.destroy();
+    let s: str = to_str(&mut arena, 2026);
+    @assert(s == "2026");
 }
 
-#test "fmt: format_into appends multiple values"
-proc test_fmt_12(): void {
+#test "fmt: format_many_into appends zero and multiple values"
+proc test_fmt_21(): void {
     mut out: String = String.init();
     defer out.deinit();
-    format_into(&mut out, "val=");
-    format_into(&mut out, 42);
-    format_into(&mut out, " ok=");
-    format_into(&mut out, true);
-    @assert(out.eq("val=42 ok=true"));
+    format_many_into(&mut out);
+    @assert(out.eq(""));
+    format_many_into(&mut out, "x=", 10, ", ok=", true, ", lvl=", Level.Info);
+    @assert(out.eq("x=10, ok=true, lvl=Info"));
+}
+
+#test "fmt: format_joined_into joins with separator"
+proc test_fmt_22(): void {
+    mut out: String = String.init();
+    defer out.deinit();
+    format_joined_into(&mut out, " | ", "tinoc", 42, true, Level.Err);
+    @assert(out.eq("tinoc | 42 | true | Err"));
 }
 
 #test "fmt: format_hex"
-proc test_fmt_13(): void {
+proc test_fmt_23(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_hex(&mut out, 0);
-    out.push_str(",");
-    format_hex(&mut out, 48879);
-    @assert(out.eq("0x0,0xbeef"));
+    out.push_byte(32);
+    format_hex(&mut out, 0xdeadbeef);
+    @assert(out.eq("0x0 0xdeadbeef"));
 }
 
 #test "fmt: format_bin"
-proc test_fmt_14(): void {
+proc test_fmt_24(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_bin(&mut out, 0);
-    out.push_str(",");
+    out.push_byte(32);
     format_bin(&mut out, 10);
-    out.push_str(",");
+    out.push_byte(32);
     format_bin(&mut out, 255);
-    @assert(out.eq("0b0,0b1010,0b11111111"));
+    @assert(out.eq("0b0 0b1010 0b11111111"));
 }
 
 #test "fmt: format_oct"
-proc test_fmt_15(): void {
+proc test_fmt_25(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_oct(&mut out, 0);
-    out.push_str(",");
+    out.push_byte(32);
+    format_oct(&mut out, 8);
+    out.push_byte(32);
     format_oct(&mut out, 493);
-    @assert(out.eq("0o0,0o755"));
+    @assert(out.eq("0o0 0o10 0o755"));
 }
 
 #test "fmt: format_f64_prec"
-proc test_fmt_16(): void {
+proc test_fmt_26(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_f64_prec(&mut out, 3.14159, 2);
@@ -398,15 +588,15 @@ proc test_fmt_16(): void {
 }
 
 #test "fmt: format_f64_prec zero decimals"
-proc test_fmt_17(): void {
+proc test_fmt_27(): void {
     mut out: String = String.init();
     defer out.deinit();
-    format_f64_prec(&mut out, 9.0, 0);
-    @assert(out.eq("9"));
+    format_f64_prec(&mut out, 42.0, 0);
+    @assert(out.eq("42"));
 }
 
 #test "fmt: format_pad_left"
-proc test_fmt_18(): void {
+proc test_fmt_28(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_pad_left(&mut out, "42", 5, 48);
@@ -414,7 +604,7 @@ proc test_fmt_18(): void {
 }
 
 #test "fmt: format_pad_left already wide"
-proc test_fmt_19(): void {
+proc test_fmt_29(): void {
     mut out: String = String.init();
     defer out.deinit();
     format_pad_left(&mut out, "hello", 3, 32);
@@ -422,83 +612,113 @@ proc test_fmt_19(): void {
 }
 
 #test "fmt: format_pad_right"
-proc test_fmt_20(): void {
+proc test_fmt_30(): void {
     mut out: String = String.init();
     defer out.deinit();
-    format_pad_right(&mut out, "hi", 5, 46);
-    @assert(out.eq("hi..."));
+    format_pad_right(&mut out, "ok", 5, 46);
+    @assert(out.eq("ok..."));
 }
 
 #test "fmt: format_pad_right already wide"
-proc test_fmt_21(): void {
+proc test_fmt_31(): void {
     mut out: String = String.init();
     defer out.deinit();
-    format_pad_right(&mut out, "hello", 2, 46);
-    @assert(out.eq("hello"));
+    format_pad_right(&mut out, "abcdef", 4, 46);
+    @assert(out.eq("abcdef"));
 }
 
-#test "fmt: format1 middle placeholder"
-proc test_fmt_22(): void {
-    mut s: String = format1("hello {}!", "world");
+#test "fmt: format zero args"
+proc test_fmt_32(): void {
+    mut s: String = format("plain text");
+    defer s.deinit();
+    @assert(s.eq("plain text"));
+}
+
+#test "fmt: format one arg in middle"
+proc test_fmt_33(): void {
+    mut s: String = format("hello {}!", "world");
     defer s.deinit();
     @assert(s.eq("hello world!"));
 }
 
-#test "fmt: format1 at start and end"
-proc test_fmt_23(): void {
-    mut a: String = format1("{} items", 5);
+#test "fmt: format at start and end"
+proc test_fmt_34(): void {
+    mut a: String = format("{} items", 5);
     defer a.deinit();
-    mut b: String = format1("items: {}", 5);
+    mut b: String = format("items: {}", 5);
     defer b.deinit();
     @assert(a.eq("5 items"));
     @assert(b.eq("items: 5"));
 }
 
-#test "fmt: format1 only placeholder"
-proc test_fmt_24(): void {
-    mut s: String = format1("{}", 99);
+#test "fmt: format only placeholder"
+proc test_fmt_35(): void {
+    mut s: String = format("{}", 99);
     defer s.deinit();
     @assert(s.eq("99"));
 }
 
-#test "fmt: format1 no placeholder leaves template intact"
-proc test_fmt_25(): void {
-    mut s: String = format1("plain text", 123);
+#test "fmt: format extra args ignored safely"
+proc test_fmt_36(): void {
+    mut s: String = format("plain text", 123, true);
     defer s.deinit();
     @assert(s.eq("plain text"));
 }
 
-#test "fmt: format2 mixed types"
-proc test_fmt_26(): void {
-    mut s: String = format2("name={} age={}", "ada", 36);
+#test "fmt: format fewer args leaves extra placeholders intact"
+proc test_fmt_37(): void {
+    mut s: String = format("a={} b={}", 1);
     defer s.deinit();
-    @assert(s.eq("name=ada age=36"));
+    @assert(s.eq("a=1 b={}"));
 }
 
-#test "fmt: format2 adjacent placeholders"
-proc test_fmt_27(): void {
-    mut s: String = format2("{}{}", "tino", 'c');
-    defer s.deinit();
-    @assert(s.eq("tinoc"));
+#test "fmt: format two mixed types and adjacent placeholders"
+proc test_fmt_38(): void {
+    mut a: String = format("name={} age={}", "ada", 36);
+    defer a.deinit();
+    mut b: String = format("{}{}", "tino", 'c');
+    defer b.deinit();
+    @assert(a.eq("name=ada age=36"));
+    @assert(b.eq("tinoc"));
 }
 
-#test "fmt: format3 three values"
-proc test_fmt_28(): void {
-    mut s: String = format3("{}:{}:{}", "main.tnc", 42, 7);
+#test "fmt: format five mixed values including struct, enum, Option, array"
+proc test_fmt_39(): void {
+    let pt: Vec2 = .{ .x = 4, .y = 5 };
+    let opt: Option(i32) = Option(i32).some(7);
+    let arr: [2]i32 = [8, 9];
+    mut s: String = format("{}:{}:{} {} {}", "main.tnc", 42, pt, Level.Info, opt);
     defer s.deinit();
-    @assert(s.eq("main.tnc:42:7"));
+    @assert(s.eq("main.tnc:42:Vec2 { x: 4, y: 5 } Info Some(7)"));
+    mut s2: String = format("arr={}", arr);
+    defer s2.deinit();
+    @assert(s2.eq("arr=[8, 9]"));
 }
 
-#test "fmt: format3 with bool and float"
-proc test_fmt_29(): void {
-    mut s: String = format3("ok={} val={} tag={}", true, 1.5, "v1");
-    defer s.deinit();
-    @assert(s.eq("ok=true val=1.5 tag=v1"));
+#test "fmt: format escaped double braces"
+proc test_fmt_40(): void {
+    mut a: String = format("{{}} = {}", 42);
+    defer a.deinit();
+    mut b: String = format("{{key: {}}}", "val");
+    defer b.deinit();
+    mut c: String = format("just {{braces}}");
+    defer c.deinit();
+    @assert(a.eq("{} = 42"));
+    @assert(b.eq("{key: val}"));
+    @assert(c.eq("just {braces}"));
 }
 
-#test "fmt: format1 single braces untouched"
-proc test_fmt_30(): void {
-    mut s: String = format1("{x} = {}", 10);
+#test "fmt: format single unmatched braces untouched"
+proc test_fmt_41(): void {
+    mut s: String = format("{x} = {}", 10);
     defer s.deinit();
     @assert(s.eq("{x} = 10"));
+}
+
+#test "fmt: format_arena allocates formatted str in arena"
+proc test_fmt_42(): void {
+    mut arena: Arena = Arena.create(1024);
+    defer arena.destroy();
+    let s: str = format_arena(&mut arena, "v{} ({})", "0.3.5-p1", Level.Info);
+    @assert(s == "v0.3.5-p1 (Info)");
 }

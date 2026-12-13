@@ -1,8 +1,8 @@
 # Tinoc Standard Library (`std`) — v0.3.5-p1
 
-This folder holds the standard library for Tinoc. It gives you the basic tools you need to write everyday CLI apps and even a self-hosted Tinoc compiler, without pulling in extra dependencies.
+This folder holds the standard library for Tinoc. It gives you the tools you need to write everyday CLI apps and even a self-hosted Tinoc compiler, without pulling in extra dependencies.
 
-Every module uses modern Tinoc features like generics (`$T`), compile-time `when` dispatch, `Option($T)`, typed error unions, `defer`/`errdefer`, and built-in `#test` blocks.
+Every module uses modern Tinoc features like generics (`$T`), variadic packs (`...$Args`), compile-time `when` and reflection (`@fields_of`, `@field`, `@enum_name`), `Option($T)`, typed error unions, `defer`/`errdefer`, and built-in `#test` blocks.
 
 ## Quick start (for consumers)
 
@@ -13,10 +13,10 @@ import std.io;
 import std.collections : Vec, String, HashMap;
 
 proc main(): void {
-    // Unified print works on strings, numbers, bools, chars, pointers, and enums
-    io.println("Hello from Tinoc v0.3.5-p1!");
+    // Variadic print and printlnf work on primitives, enums, slices, Option, and structs
+    io.println("Hello from Tinoc ", "v0.3.5-p1!");
     io.println(42);
-    io.printlnf2("x={}, ok={}", 10, true);
+    io.printlnf("x={}, ok={}", 10, true);
 
     // Growable heap collections follow init() + defer deinit()
     mut nums: Vec(i32) = Vec(i32).init();
@@ -27,7 +27,7 @@ proc main(): void {
     mut scores: HashMap(str, i32) = HashMap(str, i32).init();
     defer scores.deinit();
     scores.put("ada", 98);
-    io.printlnf1("ada={}", scores.get_or("ada", 0));
+    io.printlnf("ada={}", scores.get_or("ada", 0));
 }
 ```
 
@@ -59,8 +59,8 @@ All collections are published directly by `std/collections/mod.tnc`, so `import 
 - `std.collections.str_pool`: `StrPool` arena-backed string interner mapping strings to compact `u32` IDs.
 
 ### Formatting, I/O, terminal, time, and OS
-- `std.fmt`: Generic `format_into`, `to_string`, `to_str`, radix/padding helpers (`format_hex`, `format_bin`, `format_oct`, `format_f64_prec`, `format_pad_left`), and `{}` templates (`format1`..`format3`).
-- `std.io`: Unified generic `print`, `println`, `eprint`, `eprintln`, `fprint`, `fprintln`, template printers (`printf1`..`printlnf3`, `eprintlnf1`..`eprintlnf3`), plus `write_all`, `read_some`, `read_all`, and `read_line`.
+- `std.fmt`: Recursive `format_into` (primitives, enums via `@enum_name`, slices/arrays, `Option`, and structs via `@fields_of`), `to_string`, `to_str`, radix/padding helpers (`format_hex`, `format_bin`, `format_oct`, `format_f64_prec`, `format_pad_left`), and variadic `{}` templates (`format`, `formatf_into`, `format_many_into`, `format_joined_into`, `format_arena`).
+- `std.io`: Unified variadic `print`, `println`, `eprint`, `eprintln`, `fprint`, `fprintln`, variadic template printers (`printf`, `printlnf`, `eprintf`, `eprintlnf`, `fprintf`, `fprintlnf`), plus `write_all`, `read_some`, `read_all`, and `read_line`.
 - `std.fs`: `File` handle plus whole-file helpers (`read_to_string`, `read_file`, `read_bytes`, `write_file`, `write_bytes`, `append_file`, `copy_file`) and directory/metadata ops (`exists`, `is_file`, `is_dir`, `file_size`, `mkdir`, `rmdir`, `remove`, `rename`).
 - `std.os`: Environment variables (`env`, `env_or`, `set_env`, `unset_env`), `cwd`, `chdir`, `temp_dir`, `pid`, `args`, `run`, and `run_capture`.
 - `std.term`: ANSI style/color constants, `Color` enum, `is_tty`, `supports_color`, `term_size`, and styled writes.

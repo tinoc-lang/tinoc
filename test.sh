@@ -526,7 +526,8 @@ run_fmt_test "new_feat_classic" "tests/test_new_features.tnc" "classic"
 run_fmt_test "unit_suite_modern" "tests/unit_suite.tnc" "modern"
 run_fmt_test "unit_suite_classic" "tests/unit_suite.tnc" "classic"
 run_fmt_test "std_string_modern" "std/string.tnc" "modern"
-
+run_fmt_test "std_collections_vec_modern" "std/collections/vec.tnc" "modern"
+run_fmt_test "std_collections_hash_map_modern" "std/collections/hash_map.tnc" "modern"
 run_fmt_test "std_io_modern" "std/io.tnc" "modern"
 run_fmt_test "std_fs_modern" "std/fs.tnc" "modern"
 run_fmt_test "std_os_modern" "std/os.tnc" "modern"
@@ -546,7 +547,7 @@ run_fmt_test "mod_assoc_main_classic" "tests/mod_assoc/main.tnc" "classic"
 run_fmt_assoc_spacing_test() {
     tmpf="$TMP_DIR/fmt_assoc_spacing.tnc"
     fmt_out="$TMP_DIR/fmt_assoc_spacing_out.tnc"
-    cat > "$tmpf" << 'TNC_EOF'
+    cat > "$tmpf" <<'TNC_EOF'
 pub struct V {
     pub x: i32;
 }
@@ -574,6 +575,7 @@ TNC_EOF
     fi
 }
 run_fmt_assoc_spacing_test
+
 
 # === Expanded Audit, Codegen, Stdlib, Formatter & Edge-Case Suite ===
 printf "\n%stinoc%s %s▸%s audit, codegen, stdlib & formatter edge-case suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
@@ -1063,10 +1065,10 @@ pub proc main(): c_int {
 TNC_EOF
 
 if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
-    diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+   diff -u "$TMP_DIR/doc_fmt/expected.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
     cp "$TMP_DIR/doc_fmt/norm.tnc" "$TMP_DIR/doc_fmt/pass1.tnc"
     if "$TINOC" fmt "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1 &&
-        diff -u "$TMP_DIR/doc_fmt/pass1.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
+       diff -u "$TMP_DIR/doc_fmt/pass1.tnc" "$TMP_DIR/doc_fmt/norm.tnc" > /dev/null 2>&1; then
         printf "  %s✓%s %-34s %snormalized & idempotent%s\n" "$C_GREEN" "$C_RESET" "fmt:doc_comment_norm" "$C_DIM" "$C_RESET"
         passed=$((passed + 1))
     else
@@ -1236,6 +1238,55 @@ if "$TINOC" check "$TMP_DIR/mod_assoc_neg/priv_meth.tnc" > /dev/null 2>&1; then
     failed=$((failed + 1))
 else
     printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:assoc_private_method" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+# 5b. Phase 3C: Variadic Generic Packs & Compile-Time Reflection
+printf "\n%stinoc%s %s▸%s phase 3C variadic packs & reflection suite\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+run_pass_test "tests/test_phase3c.tnc" 0 -std=std
+run_c11_pedantic_test "tests/test_phase3c.tnc" -std=std
+run_build_test "tests/test_phase3c.tnc" 0 -std=std
+run_build_test "tests/test_phase3c.tnc" 0 --release -std=std
+run_cli_expect "jit:phase3c" 0 "" run -q -std=std tests/test_phase3c.tnc
+run_cli_expect "check:phase3c" 0 "ok" check -std=std tests/test_phase3c.tnc
+run_cli_expect "test:phase3c" 0 "8/8 passed" test --cc "$CC" -std=std tests/test_phase3c.tnc
+run_cli_expect "fmt:phase3c" 0 "" fmt --check tests/test_phase3c.tnc
+
+# Negative tests for Phase 3C (variadic packs & reflection)
+run_fail_test "p3c_pack_not_last" 'proc f(a: ...$A, b: i32): void {} proc main(): i32 { return 0; }'
+run_fail_test "p3c_two_packs" 'proc f(a: ...$A, b: ...$B): void {} proc main(): i32 { return 0; }'
+run_fail_test "p3c_spread_non_pack" 'proc g(x: i32): void { let _ = x; } proc main(): i32 { let x: i32 = 1; g(...x); return 0; }'
+run_fail_test "p3c_fields_of_non_struct" 'proc f($T): void { when for @fields_of($T) -> fld { let _ = fld.name; } } proc main(): i32 { f(i32); return 0; }'
+run_fail_test "p3c_field_missing" 'struct S { pub x: i32; } proc main(): i32 { let s: S = .{ .x = 1 }; let _ = @field(s, "nope"); return 0; }'
+run_fail_test "p3c_field_non_const" 'struct S { pub x: i32; } proc f(s: S, n: str): i32 { return @field(s, n); } proc main(): i32 { let s: S = .{ .x = 1 }; return f(s, "x"); }'
+run_fail_test "p3c_field_mut_immutable" 'struct S { pub x: i32; } proc main(): i32 { let s: S = .{ .x = 1 }; @field(s, "x") = 2; return 0; }'
+run_fail_test "p3c_enum_name_non_enum" 'proc main(): i32 { let _ = @enum_name(42); return 0; }'
+run_fail_test "p3c_pack_where_fail" 'proc f(args: ...$Args): usize where args.len > 0 { return args.len; } proc main(): i32 { let _ = f(); return 0; }'
+run_fail_test "p3c_field_ummm_escape" 'struct S { pub x: i32; } proc bad(): &i32 { let s: S = .{ .x = 1 }; return &@field(s, "x"); } proc main(): i32 { let _ = bad(); return 0; }'
+
+# Cross-module private field write via @field must be rejected (read-only reflection is allowed)
+mkdir -p "$TMP_DIR/p3c_priv"
+cat > "$TMP_DIR/p3c_priv/box.tnc" << 'TNC_EOF'
+pub struct Box {
+    pub pub_x: i32;
+    priv_y: i32;
+}
+pub proc make_box(): Box { return .{ .pub_x = 1, .priv_y = 2 }; }
+TNC_EOF
+cat > "$TMP_DIR/p3c_priv/main.tnc" << 'TNC_EOF'
+import .box;
+proc main(): i32 {
+    mut b = box.make_box();
+    @field(b, "priv_y") = 9;
+    return 0;
+}
+TNC_EOF
+if "$TINOC" check "$TMP_DIR/p3c_priv/main.tnc" > /dev/null 2>&1; then
+    printf "  %s✗%s %-34s %s(unexpectedly passed)%s\n" "$C_RED" "$C_RESET" "neg:p3c_cross_mod_priv_write" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:p3c_cross_mod_priv_write" "$C_DIM" "$C_RESET"
     passed=$((passed + 1))
 fi
 

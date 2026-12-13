@@ -170,7 +170,7 @@ NODISCARD static inline void *vec_grow_impl(
 #define vec_push(v_ptr, arena, val) \
     do \
     { \
-        typeof(v_ptr) vec_push_v_                        = (v_ptr); \
+        typeof(v_ptr)                      vec_push_v_   = (v_ptr); \
         typeof_unqual(*vec_push_v_->items) vec_push_val_ = (val); \
         if (vec_push_v_->len >= vec_push_v_->cap) \
         { \
@@ -226,7 +226,8 @@ NODISCARD static inline void *vec_grow_impl(
             vec_reserve(vec_ext_v_, (arena), vec_ext_v_->len + vec_ext_cnt_); \
             if (vec_ext_self_) \
             { \
-                vec_ext_src_ = (const byte *)vec_ext_v_->items + vec_ext_off_; \
+                vec_ext_src_ = \
+                    (const byte *)vec_ext_v_->items + vec_ext_off_; \
             } \
             memmove( \
                 vec_ext_v_->items + vec_ext_v_->len, \

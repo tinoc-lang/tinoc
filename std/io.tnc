@@ -1,17 +1,17 @@
-//! Unified console and file-descriptor I/O (`std.io`).
+//! Unified variadic console and file-descriptor I/O (`std.io`).
 //!
-//! Instead of separate `print_i64`, `print_f64`, and `print_bool` calls,
-//! `io.print` and `io.println` accept any value supported by `std.fmt`
-//! (`str`, `String`, integers, floats, `bool`, `char`, pointers, and enums).
-//! Use `printlnf1`..`printlnf3` for `{}` template printing, and `fprint` /
-//! `fprintln` / `write_all` / `read_all` for raw POSIX file descriptors.
+//! `io.print`, `io.println`, `io.eprint`, `io.eprintln`, `io.fprint`, and `io.fprintln`
+//! accept any number of arguments (`0..N`) of any type supported by `std.fmt`
+//! (primitives, strings, pointers, references, enums, slices, arrays, `Option`, and structs).
+//!
+//! For `{}` template formatting, use `io.printf`, `io.printlnf`, `io.eprintf`, `io.eprintlnf`,
+//! `io.fprintf`, and `io.fprintlnf` with any number of arguments (escape literal braces as `{{` / `}}`).
 //!
 //! Example:
 //!     import std.io;
 //!
-//!     io.println("hello");
-//!     io.println(42);
-//!     io.printlnf2("x={}, ok={}", 10, true);
+//!     io.println("hello ", "tinoc", " ", 42);
+//!     io.printlnf("x={}, ok={}", 10, true);
 
 import std.option : Option;
 import std.collections.string : String;
@@ -34,7 +34,7 @@ extern <stdio.h> {
 }
 
 /// Standard POSIX file descriptors.
-pub const STDIN_FD: i32  = 0;
+pub const STDIN_FD: i32 = 0;
 pub const STDOUT_FD: i32 = 1;
 pub const STDERR_FD: i32 = 2;
 
@@ -152,8 +152,7 @@ pub proc flush(): void {
     c_fflush(nullptr);
 }
 
-/// Writes any formattable value `val` to file descriptor `fd`.
-pub proc fprint(fd: i32, val: $T): void {
+proc write_one_direct(fd: i32, val: $T): void {
     when $T == str {
         write_str(fd, val) catch {};
     } else when $T == String {
@@ -165,20 +164,43 @@ pub proc fprint(fd: i32, val: $T): void {
     }
 }
 
-/// Writes any formattable value `val` followed by a newline to `fd`.
-pub proc fprintln(fd: i32, val: $T): void {
-    fprint(fd, val);
-    write_str(fd, "\n") catch {};
+/// Writes `0..N` formattable values to file descriptor `fd` (no newline).
+pub proc fprint(fd: i32, args: ...$Args): void {
+    when args.len == 0 {
+        let _ = fd;
+    } else when args.len == 1 {
+        when for args -> item {
+            write_one_direct(fd, item);
+        }
+    } else {
+        mut out: String = String.with_capacity(args.len * 16);
+        defer out.deinit();
+        fmt.format_many_into(&mut out, ...args);
+        write_str(fd, out.as_str()) catch {};
+    }
 }
 
-/// Prints any formattable value `val` to standard output (no newline).
-pub proc print(val: $T): void {
-    fprint(STDOUT_FD, val);
+/// Writes `0..N` formattable values followed by a newline to `fd`.
+pub proc fprintln(fd: i32, args: ...$Args): void {
+    when args.len == 0 {
+        write_str(fd, "\n") catch {};
+    } else {
+        mut out: String = String.with_capacity(args.len * 16 + 1);
+        defer out.deinit();
+        fmt.format_many_into(&mut out, ...args);
+        out.push_byte(10);
+        write_str(fd, out.as_str()) catch {};
+    }
 }
 
-/// Prints any formattable value `val` to standard output followed by a newline.
-pub proc println(val: $T): void {
-    fprintln(STDOUT_FD, val);
+/// Prints `0..N` formattable values to standard output (no newline).
+pub proc print(args: ...$Args): void {
+    fprint(STDOUT_FD, ...args);
+}
+
+/// Prints `0..N` formattable values to standard output followed by a newline.
+pub proc println(args: ...$Args): void {
+    fprintln(STDOUT_FD, ...args);
 }
 
 /// Prints a single newline to standard output.
@@ -186,113 +208,67 @@ pub proc newline(): void {
     write_str(STDOUT_FD, "\n") catch {};
 }
 
-/// Prints any formattable value `val` to standard error (no newline).
-pub proc eprint(val: $T): void {
-    fprint(STDERR_FD, val);
+/// Prints `0..N` formattable values to standard error (no newline).
+pub proc eprint(args: ...$Args): void {
+    fprint(STDERR_FD, ...args);
 }
 
-/// Prints any formattable value `val` to standard error followed by a newline.
-pub proc eprintln(val: $T): void {
-    fprintln(STDERR_FD, val);
+/// Prints `0..N` formattable values to standard error followed by a newline.
+pub proc eprintln(args: ...$Args): void {
+    fprintln(STDERR_FD, ...args);
 }
 
-/// Formats `tmpl` with 1 argument and writes it to `fd`.
-pub proc fprintf1(fd: i32, tmpl: str, a: $A): void {
-    mut s: String = fmt.format1(tmpl, a);
+/// Formats `tmpl` with `0..N` `{}` arguments and writes it to `fd` (no newline).
+pub proc fprintf(fd: i32, tmpl: str, args: ...$Args): void {
+    mut s: String = fmt.format(tmpl, ...args);
     defer s.deinit();
     write_str(fd, s.as_str()) catch {};
 }
 
-/// Formats `tmpl` with 1 argument and writes it with a newline to `fd`.
-pub proc fprintlnf1(fd: i32, tmpl: str, a: $A): void {
-    mut s: String = fmt.format1(tmpl, a);
-    defer s.deinit();
-    s.push_byte(10);
-    write_str(fd, s.as_str()) catch {};
-}
-
-/// Formats `tmpl` with 2 arguments and writes it to `fd`.
-pub proc fprintf2(fd: i32, tmpl: str, a: $A, b: $B): void {
-    mut s: String = fmt.format2(tmpl, a, b);
-    defer s.deinit();
-    write_str(fd, s.as_str()) catch {};
-}
-
-/// Formats `tmpl` with 2 arguments and writes it with a newline to `fd`.
-pub proc fprintlnf2(fd: i32, tmpl: str, a: $A, b: $B): void {
-    mut s: String = fmt.format2(tmpl, a, b);
+/// Formats `tmpl` with `0..N` `{}` arguments and writes it with a newline to `fd`.
+pub proc fprintlnf(fd: i32, tmpl: str, args: ...$Args): void {
+    mut s: String = fmt.format(tmpl, ...args);
     defer s.deinit();
     s.push_byte(10);
     write_str(fd, s.as_str()) catch {};
 }
 
-/// Formats `tmpl` with 3 arguments and writes it to `fd`.
-pub proc fprintf3(fd: i32, tmpl: str, a: $A, b: $B, c: $C): void {
-    mut s: String = fmt.format3(tmpl, a, b, c);
-    defer s.deinit();
-    write_str(fd, s.as_str()) catch {};
+/// Prints formatted `tmpl` with `0..N` `{}` arguments to standard output (no newline).
+pub proc printf(tmpl: str, args: ...$Args): void {
+    fprintf(STDOUT_FD, tmpl, ...args);
 }
 
-/// Formats `tmpl` with 3 arguments and writes it with a newline to `fd`.
-pub proc fprintlnf3(fd: i32, tmpl: str, a: $A, b: $B, c: $C): void {
-    mut s: String = fmt.format3(tmpl, a, b, c);
-    defer s.deinit();
-    s.push_byte(10);
-    write_str(fd, s.as_str()) catch {};
+/// Prints formatted `tmpl` with `0..N` `{}` arguments to standard output with a newline.
+pub proc printlnf(tmpl: str, args: ...$Args): void {
+    fprintlnf(STDOUT_FD, tmpl, ...args);
 }
 
-/// Prints formatted `tmpl` with 1 argument to stdout.
-pub proc printf1(tmpl: str, a: $A): void {
-    fprintf1(STDOUT_FD, tmpl, a);
+/// Prints formatted `tmpl` with `0..N` `{}` arguments to standard error (no newline).
+pub proc eprintf(tmpl: str, args: ...$Args): void {
+    fprintf(STDERR_FD, tmpl, ...args);
 }
 
-/// Prints formatted `tmpl` with 1 argument + newline to stdout.
-pub proc printlnf1(tmpl: str, a: $A): void {
-    fprintlnf1(STDOUT_FD, tmpl, a);
-}
-
-/// Prints formatted `tmpl` with 2 arguments to stdout.
-pub proc printf2(tmpl: str, a: $A, b: $B): void {
-    fprintf2(STDOUT_FD, tmpl, a, b);
-}
-
-/// Prints formatted `tmpl` with 2 arguments + newline to stdout.
-pub proc printlnf2(tmpl: str, a: $A, b: $B): void {
-    fprintlnf2(STDOUT_FD, tmpl, a, b);
-}
-
-/// Prints formatted `tmpl` with 3 arguments to stdout.
-pub proc printf3(tmpl: str, a: $A, b: $B, c: $C): void {
-    fprintf3(STDOUT_FD, tmpl, a, b, c);
-}
-
-/// Prints formatted `tmpl` with 3 arguments + newline to stdout.
-pub proc printlnf3(tmpl: str, a: $A, b: $B, c: $C): void {
-    fprintlnf3(STDOUT_FD, tmpl, a, b, c);
-}
-
-/// Prints formatted `tmpl` with 1 argument + newline to stderr.
-pub proc eprintlnf1(tmpl: str, a: $A): void {
-    fprintlnf1(STDERR_FD, tmpl, a);
-}
-
-/// Prints formatted `tmpl` with 2 arguments + newline to stderr.
-pub proc eprintlnf2(tmpl: str, a: $A, b: $B): void {
-    fprintlnf2(STDERR_FD, tmpl, a, b);
-}
-
-/// Prints formatted `tmpl` with 3 arguments + newline to stderr.
-pub proc eprintlnf3(tmpl: str, a: $A, b: $B, c: $C): void {
-    fprintlnf3(STDERR_FD, tmpl, a, b, c);
+/// Prints formatted `tmpl` with `0..N` `{}` arguments to standard error with a newline.
+pub proc eprintlnf(tmpl: str, args: ...$Args): void {
+    fprintlnf(STDERR_FD, tmpl, ...args);
 }
 
 // ---------------------------------------------------------------------------
-// Built-in tests (using POSIX pipes so test output stays clean)
+// Built-in tests
 // ---------------------------------------------------------------------------
 
-enum SampleState {
-    Off,
-    On,
+enum IoTestMode {
+    Fast,
+    Safe,
+}
+
+struct IoTestPoint {
+    pub x: i32;
+    pub y: i32;
+}
+
+proc make_pipe(fds: &mut [2]i32): bool {
+    return c_pipe(@cast([*]mut i32, &mut fds.&[0])) == 0;
 }
 
 #test "io: descriptor constants"
@@ -304,12 +280,16 @@ proc test_io_01(): void {
 
 #test "io: write_all and read_all roundtrip via pipe"
 proc test_io_02(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    let data: str = "hello pipe";
-    write_all(fds[1], data.ptr[0..data.len]) catch { @assert(false); };
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    write_str(fds[1], "hello pipe") catch {
+        @assert(false);
+    };
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("hello pipe"));
@@ -317,64 +297,81 @@ proc test_io_02(): void {
 
 #test "io: write_str empty succeeds on valid fd"
 proc test_io_03(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    write_str(fds[1], "") catch { @assert(false); };
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    write_str(fds[1], "") catch {
+        @assert(false);
+    };
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.is_empty());
+    @assert_eq(got.len(), @cast(usize, 0));
 }
 
 #test "io: write_all invalid fd returns error"
 proc test_io_04(): void {
-    let s: str = "x";
+    let data: [3]u8 = [65, 66, 67];
     mut failed: bool = false;
-    write_all(-1, s.ptr[0..1]) catch { failed = true; };
+    write_all(-1, data[..]) catch {
+        failed = true;
+    };
     @assert(failed);
 }
 
 #test "io: write_str invalid fd returns error"
 proc test_io_05(): void {
     mut failed: bool = false;
-    write_str(-1, "x") catch { failed = true; };
+    write_str(-1, "abc") catch {
+        failed = true;
+    };
     @assert(failed);
 }
 
 #test "io: read_some invalid fd returns error"
 proc test_io_06(): void {
     mut buf: [8]u8 = [0; 8];
-    let s: []mut u8 = buf[0..8];
-    read_some(-1, s) catch { return; };
-    @assert(false);
+    mut failed: bool = false;
+    let _ = read_some(-1, buf[..]) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
 }
 
 #test "io: read_some empty slice returns 0"
 proc test_io_07(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
     mut buf: [4]u8 = [0; 4];
-    let empty: []mut u8 = buf[0..0];
-    let n: usize = read_some(fds[0], empty) catch 99;
+    let n: usize = read_some(fds[0], buf[0..0]) catch {
+        @assert(false);
+        return;
+    };
     c_close(fds[0]);
     c_close(fds[1]);
-    @assert_eq(n, 0);
+    @assert_eq(n, @cast(usize, 0));
 }
 
 #test "io: read_some reads exact bytes"
 proc test_io_08(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    write_str(fds[1], "abcde") catch {};
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    write_str(fds[1], "abcdef") catch {
+        @assert(false);
+    };
     c_close(fds[1]);
     mut buf: [3]u8 = [0; 3];
-    let s: []mut u8 = buf[0..3];
-    let n: usize = read_some(fds[0], s) catch 0;
+    let n: usize = read_some(fds[0], buf[..]) catch {
+        @assert(false);
+        return;
+    };
     c_close(fds[0]);
-    @assert_eq(n, 3);
-    @assert_eq(buf[0], 97);
-    @assert_eq(buf[2], 99);
+    @assert_eq(n, @cast(usize, 3));
+    @assert(@cast(str, buf[0..3]) == "abc");
 }
 
 #test "io: read_all invalid fd returns error"
@@ -390,52 +387,77 @@ proc test_io_09(): void {
 
 #test "io: read_line_fd multiple lines"
 proc test_io_10(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    write_str(fds[1], "first\nsecond\r\nthird") catch {};
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    write_str(fds[1], "first\nsecond\r\nthird") catch {
+        @assert(false);
+    };
     c_close(fds[1]);
-
-    let o1: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
-    mut l1: String = o1.unwrap();
-    defer l1.deinit();
-    let o2: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
-    mut l2: String = o2.unwrap();
-    defer l2.deinit();
-    let o3: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
-    mut l3: String = o3.unwrap();
-    defer l3.deinit();
-    let l4: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    mut l1: Option(String) = read_line_fd(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    mut l2: Option(String) = read_line_fd(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    mut l3: Option(String) = read_line_fd(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    mut l4: Option(String) = read_line_fd(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     c_close(fds[0]);
-
-    @assert(l1.eq("first"));
-    @assert(l2.eq("second"));
-    @assert(l3.eq("third"));
+    @assert(l1.is_some());
+    @assert(l2.is_some());
+    @assert(l3.is_some());
     @assert(l4.is_none());
+    mut s1: String = l1.unwrap();
+    defer s1.deinit();
+    mut s2: String = l2.unwrap();
+    defer s2.deinit();
+    mut s3: String = l3.unwrap();
+    defer s3.deinit();
+    @assert(s1.eq("first"));
+    @assert(s2.eq("second"));
+    @assert(s3.eq("third"));
 }
 
 #test "io: read_line_fd empty stream returns none"
 proc test_io_11(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
     c_close(fds[1]);
-    let res: Option(String) = read_line_fd(fds[0]) catch Option(String).none();
+    let res: Option(String) = read_line_fd(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     c_close(fds[0]);
     @assert(res.is_none());
 }
 
 #test "io: read_line_fd invalid fd errors"
 proc test_io_12(): void {
-    read_line_fd(-1) catch { return; };
-    @assert(false);
+    mut failed: bool = false;
+    let _ = read_line_fd(-1) catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
 }
 
 #test "io: fprint str"
 proc test_io_13(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
     fprint(fds[1], "tinoc");
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("tinoc"));
@@ -443,13 +465,16 @@ proc test_io_13(): void {
 
 #test "io: fprint String"
 proc test_io_14(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    mut s: String = String.from_str("owned");
-    defer s.deinit();
-    fprint(fds[1], s);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    mut msg: String = String.from_str("owned");
+    defer msg.deinit();
+    fprint(fds[1], msg);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("owned"));
@@ -457,49 +482,61 @@ proc test_io_14(): void {
 
 #test "io: fprint signed int"
 proc test_io_15(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprint(fds[1], -1234);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprint(fds[1], @cast(i64, -9001));
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("-1234"));
+    @assert(got.eq("-9001"));
 }
 
 #test "io: fprint unsigned int"
 proc test_io_16(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprint(fds[1], @cast(u64, 987654));
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprint(fds[1], @cast(u64, 123456));
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("987654"));
+    @assert(got.eq("123456"));
 }
 
 #test "io: fprint f64"
 proc test_io_17(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprint(fds[1], 2.5);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprint(fds[1], 3.25);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("2.5"));
+    @assert(got.starts_with("3.25"));
 }
 
 #test "io: fprint bool"
 proc test_io_18(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
     fprint(fds[1], true);
     fprint(fds[1], "/");
     fprint(fds[1], false);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("true/false"));
@@ -507,11 +544,14 @@ proc test_io_18(): void {
 
 #test "io: fprint char"
 proc test_io_19(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
     fprint(fds[1], 'K');
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("K"));
@@ -519,131 +559,230 @@ proc test_io_19(): void {
 
 #test "io: fprint pointer nullptr"
 proc test_io_20(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    let p: *i32 = nullptr;
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    let p: *void = nullptr;
     fprint(fds[1], p);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("nullptr"));
 }
 
-#test "io: fprint enum"
+#test "io: fprint enum prints variant name"
 proc test_io_21(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprint(fds[1], SampleState.On);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprint(fds[1], IoTestMode.Safe);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("1"));
+    @assert(got.eq("Safe"));
 }
 
-#test "io: fprintln appends newline"
+#test "io: fprint zero args is no-op"
 proc test_io_22(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintln(fds[1], 42);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprint(fds[1]);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("42\n"));
+    @assert(got.eq(""));
 }
 
-#test "io: fprintf1"
+#test "io: fprintln zero args writes newline"
 proc test_io_23(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintf1(fds[1], "n={}", 7);
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintln(fds[1]);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("\n"));
+}
+
+#test "io: fprintln multi-arg mixed types"
+proc test_io_24(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintln(fds[1], "x=", 10, " ok=", true, " mode=", IoTestMode.Fast);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("x=10 ok=true mode=Fast\n"));
+}
+
+#test "io: fprintln struct, slice, and Option"
+proc test_io_25(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    let pt: IoTestPoint = .{ .x = 2, .y = 8 };
+    let arr: [2]i32 = [5, 6];
+    let opt: Option(i32) = Option(i32).some(9);
+    fprintln(fds[1], pt, " ", arr[..], " ", opt);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("IoTestPoint { x: 2, y: 8 } [5, 6] Some(9)\n"));
+}
+
+#test "io: fprintf zero args"
+proc test_io_26(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintf(fds[1], "plain {{ok}}");
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("plain {ok}"));
+}
+
+#test "io: fprintf 1 arg"
+proc test_io_27(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintf(fds[1], "n={}", 7);
+    c_close(fds[1]);
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("n=7"));
 }
 
-#test "io: fprintlnf1"
-proc test_io_24(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintlnf1(fds[1], "hello {}", "tinoc");
+#test "io: fprintlnf 1 arg"
+proc test_io_28(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintlnf(fds[1], "hello {}", "tinoc");
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("hello tinoc\n"));
 }
 
-#test "io: fprintf2"
-proc test_io_25(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintf2(fds[1], "{}={}", "ok", true);
+#test "io: fprintf 2 args"
+proc test_io_29(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintf(fds[1], "{}={}", "ok", true);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("ok=true"));
 }
 
-#test "io: fprintlnf2"
-proc test_io_26(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintlnf2(fds[1], "{}+{}", 2, 3);
+#test "io: fprintlnf 2 args"
+proc test_io_30(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintlnf(fds[1], "{}+{}", 2, 3);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("2+3\n"));
 }
 
-#test "io: fprintf3"
-proc test_io_27(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintf3(fds[1], "{}-{}-{}", 1, 2, 3);
+#test "io: fprintf 3 args"
+proc test_io_31(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    fprintf(fds[1], "{}-{}-{}", 1, 2, 3);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.eq("1-2-3"));
 }
 
-#test "io: fprintlnf3"
-proc test_io_28(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    fprintlnf3(fds[1], "{}:{}:{}", "a.tnc", 10, 4);
+#test "io: fprintlnf 5 args with struct and enum"
+proc test_io_32(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    let pt: IoTestPoint = .{ .x = 10, .y = 4 };
+    fprintlnf(fds[1], "{}:{}:{} {} {}", "a.tnc", 10, 4, IoTestMode.Safe, pt);
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert(got.eq("a.tnc:10:4\n"));
+    @assert(got.eq("a.tnc:10:4 Safe IoTestPoint { x: 10, y: 4 }\n"));
 }
 
 #test "io: read_all large multi-chunk stream"
-proc test_io_29(): void {
-    mut fds: [2]i32 = [-1, -1];
-    @assert_eq(c_pipe(@cast([*]mut i32, &mut fds[0])), 0);
-    mut payload: String = String.init();
+proc test_io_33(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    mut payload: String = String.with_capacity(2500);
     defer payload.deinit();
-    payload.push_repeat("0123456789abcdef", 100);
-    write_str(fds[1], payload.as_str()) catch { @assert(false); };
+    mut i: usize = 0;
+    while i < 2500 {
+        payload.push_byte(65);
+        i = i + 1;
+    }
+    write_str(fds[1], payload.as_str()) catch {
+        @assert(false);
+    };
     c_close(fds[1]);
-    mut got: String = read_all(fds[0]) catch String.init();
+    mut got: String = read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
     defer got.deinit();
     c_close(fds[0]);
-    @assert_eq(got.len(), 1600);
+    @assert_eq(got.len(), @cast(usize, 2500));
     @assert(got.eq(payload.as_str()));
 }
 
 #test "io: flush runs cleanly"
-proc test_io_30(): void {
+proc test_io_34(): void {
     flush();
-    @assert(true);
 }

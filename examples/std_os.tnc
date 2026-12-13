@@ -22,7 +22,7 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
 
     let prog: str = argv_list.at(0);
     @assert(prog.len > 0);
-    io.printlnf1("program  = {}", prog);
+    io.printlnf("program  = {}", prog);
 
     // 3. Reading environment variables
     let path_env = os.env("PATH");
@@ -38,7 +38,7 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     defer cwd.deinit();
     @assert(cwd.len() > 0);
     @assert(cwd.as_str()[0] == 47); // '/'
-    io.printlnf1("cwd      = {}", cwd.as_str());
+    io.printlnf("cwd      = {}", cwd.as_str());
 
     // 5. Running child commands
     @assert(os.run("true") == 0);
@@ -53,12 +53,12 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     // 6. Terminal and color detection
     let tty: bool = term.stdout_is_tty();
     let color: bool = term.supports_color();
-    io.printlnf2("isatty   = {}, color = {}", tty, color);
+    io.printlnf("isatty   = {}, color = {}", tty, color);
 
     // 7. Elapsed time
     let elapsed = start.elapsed();
     @assert(elapsed.as_ns() >= 0);
-    io.printlnf1("elapsed  = {} ms", elapsed.as_ms());
+    io.printlnf("elapsed  = {} ms", elapsed.as_ms());
 
     return 0;
 }

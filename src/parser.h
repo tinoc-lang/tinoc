@@ -51,7 +51,8 @@ typedef enum
 
     // Postfix & builtins
     ND_FIELD,     // expr.ident
-    ND_CALL,      // expr(arg1, arg2, ...)
+    ND_CALL,        // expr(arg1, arg2, ...)
+    ND_PACK_SPREAD, // ...args inside ND_CALL arguments
     ND_BUILTIN,   // @prelude(...)
     ND_DEREF_PTR, // expr.*
     ND_DEREF_REF, // expr.&
@@ -71,6 +72,7 @@ typedef enum
     ND_BLOCK,     // { ... }
     ND_IF,        // if cond { ... } else ...
     ND_WHEN,      // when const_cond { ... } else when ... else ...
+    ND_WHEN_FOR,  // when for iter -> item[, idx] { ... }
     ND_WHILE,     // while cond { ... }
     ND_LOOP,      // loop { ... }
     ND_FOR,       // for init; cond; step { ... }
@@ -190,6 +192,9 @@ typedef enum
     BLT_IS_ENUM,       // @is_enum(T) -> bool
     BLT_HAS_FIELD,     // @has_field(T, "field") -> bool
     BLT_TYPE_NAME,     // @type_name(T) -> str
+    BLT_FIELDS_OF,     // @fields_of(T) (compile-time struct field list)
+    BLT_FIELD,         // @field(expr, name) (compile-time field access)
+    BLT_ENUM_NAME,     // @enum_name(val) -> str
 } BuiltinKind;
 
 // === Tags / Attributes ===
@@ -237,7 +242,8 @@ struct Node
     double    fval;   // Value if kind == ND_FLOAT
     Str       str;    // Value if kind == ND_STR
     Str       doc;    // Optional `///` doc comment (top-level globals)
-    Str       name;   // Identifier / field / range capture name
+    Str       name;     // Identifier / field / range capture name
+    Str       idx_name; // Optional index capture name for ND_WHEN_FOR
     Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
     TypeExpr *type_expr;      // Explicit type annotation or builtin type arg
     GenericParam *gen_params; // Optional `($T)` for generic `const` concepts
@@ -248,11 +254,10 @@ struct Node
     bool is_extern;        // true for `extern` global declaration
     bool is_header_extern; // true if declared inside `extern <hdr> { ... }`
     bool is_raw;           // true for `&raw` / `&raw mut` in ND_ADDR
-    bool is_rvalue_temp;   // true for synthetic ND_ADDR hoisting rvalue for &T
-                           // receiver
+    bool is_rvalue_temp;   // true for synthetic ND_ADDR hoisting rvalue for &T receiver
     bool is_inclusive;     // true for `..=` in ND_FOR_RANGE
     bool is_default;       // true for `else =>` arm in ND_CASE
-    bool is_exhaustive; // true if ND_SWITCH covers all cases (filled by sema)
+    bool is_exhaustive;    // true if ND_SWITCH covers all cases (filled by sema)
     bool has_break; // true if any `break;` targets this loop (filled by sema)
 
     u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`
@@ -264,6 +269,7 @@ struct Node
     Type *coerce_ty; // Target type for implicit []mut T -> []T downgrade
     Span  span;      // Source span for diagnostics
     Span annot_span; // Source span of explicit type annotation or range capture
+    Span idx_span;   // Source span of optional index capture in ND_WHEN_FOR
 };
 
 struct Param
@@ -274,6 +280,7 @@ struct Param
     Type     *ty;
     bool      is_type_param;  // true for bare `$T` parameter
     bool      is_const_param; // true for `$N: Type` parameter
+    bool      is_pack;        // true for `args: ...$Args` pack parameter
     Span      span;
 };
 
@@ -289,34 +296,33 @@ typedef enum
 
 struct Proc
 {
-    Proc      *next;         // Next procedure in translation unit
-    Tag       *tags;         // Attribute tags (#export, #cname, ...)
-    Visibility vis;          // Module visibility
-    bool       is_exported;  // true if #export / #cname / main
-    bool       is_test;      // true if #test
-    bool       is_entry_mod; // true if defined in the entry module
-    bool       is_generic;   // true if proc has any `$T` / `$N` generic param
-    bool       is_variadic;  // true if parameter list ends with `...`
-    bool       is_extern;    // true if `extern proc`
-    bool       is_header_extern; // true if inside `extern <hdr> { ... }`
-    bool is_assoc; // true for associated (`Type.f`) & receiver (`(s: T) f`)
-                   // procs
-    ReceiverKind recv_kind;    // Receiver mode (RECV_NONE if free/associated)
-    u32          owner_mod_id; // Defining module ID (for cross-module mono)
-    Str          owner_name;   // Owner nominal type name (when is_assoc)
-    Span         owner_span;   // Source span of owner type name
-    GenericParam
-             *owner_gen_params; // Optional `($T, $N: usize)` on `Type($T).foo`
-    Str       doc;              // Optional `///` doc comment
-    Str       name;             // Procedure name
-    Str       test_name;        // Custom label from `#test "..."` (or `name`)
-    Str       c_name;           // Emitted C symbol name (filled by sema)
-    Param    *params;           // Parameter list
-    TypeExpr *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
-    Type     *ret_ty;           // Resolved return type (filled by sema)
-    Node     *where_clauses;    // Optional `where expr1, expr2` constraints
-    Node     *body;             // ND_BLOCK body (nullptr for extern)
-    Span      span;             // Source span of the procedure
+    Proc         *next;             // Next procedure in translation unit
+    Tag          *tags;             // Attribute tags (#export, #cname, ...)
+    Visibility    vis;              // Module visibility
+    bool          is_exported;      // true if #export / #cname / main
+    bool          is_test;          // true if #test
+    bool          is_entry_mod;     // true if defined in the entry module
+    bool          is_generic;       // true if proc has any `$T` / `$N` generic param
+    bool          is_variadic;      // true if parameter list ends with `...`
+    bool          has_pack_param;   // true if parameter list has `args: ...$Args`
+    bool          is_extern;        // true if `extern proc`
+    bool          is_header_extern; // true if inside `extern <hdr> { ... }`
+    bool          is_assoc;         // true for associated (`Type.f`) & receiver (`(s: T) f`) procs
+    ReceiverKind  recv_kind;        // Receiver mode (RECV_NONE if free/associated)
+    u32           owner_mod_id;     // Defining module ID (for cross-module mono)
+    Str           owner_name;       // Owner nominal type name (when is_assoc)
+    Span          owner_span;       // Source span of owner type name
+    GenericParam *owner_gen_params; // Optional `($T, $N: usize)` on `Type($T).foo`
+    Str           doc;              // Optional `///` doc comment
+    Str           name;             // Procedure name
+    Str        test_name;        // Custom label from `#test "..."` (or `name`)
+    Str        c_name;           // Emitted C symbol name (filled by sema)
+    Param     *params;           // Parameter list
+    TypeExpr  *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
+    Type      *ret_ty;           // Resolved return type (filled by sema)
+    Node      *where_clauses;    // Optional `where expr1, expr2` constraints
+    Node      *body;             // ND_BLOCK body (nullptr for extern)
+    Span       span;             // Source span of the procedure
 };
 
 typedef struct FieldDecl FieldDecl;
@@ -449,7 +455,7 @@ struct ExternImport
 
 typedef struct
 {
-    Str            doc; // Optional `//!` top-level/module doc comment
+    Str            doc;            // Optional `//!` top-level/module doc comment
     ExternHeader  *extern_headers; // #include headers from extern blocks
     ExternImport  *extern_imports; // `extern import c { ... }` namespaces
     ImportDecl    *imports;        // Top-level import declarations

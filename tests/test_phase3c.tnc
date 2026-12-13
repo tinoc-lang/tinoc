@@ -1,0 +1,381 @@
+//! Phase 3C comprehensive test suite:
+//! - Variadic generic packs (`args: ...$Args`, `...args` spread, `args.len`, `when for`)
+//! - Compile-time reflection (`@fields_of`, `@field`, `@enum_name`)
+//! - Unified variadic `std.fmt` & `std.io` with recursive reflection
+
+import std.fmt;
+import std.collections : String;
+import std.option : Option;
+import std.mem : Arena;
+
+// ============================================================================
+// Test Types
+// ============================================================================
+
+struct Empty {}
+
+struct Vec2 {
+    pub x: i32;
+    pub y: i32;
+}
+
+struct Mixed {
+    pub id: u32;
+    secret: i32;
+    pub label: str;
+    pub active: bool;
+}
+
+struct Outer {
+    pub name: str;
+    pub pos: Vec2;
+}
+
+struct Pair($A, $B) {
+    pub first: $A;
+    pub second: $B;
+}
+
+struct Accumulator {
+    pub total: i64;
+    pub count: usize;
+}
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+enum SignedCode : i64 {
+    Neg = -100,
+    Zero = 0,
+    Pos = 42,
+    AliasPos = 42,
+}
+
+enum BigFlags : u64 {
+    None = 0,
+    High = 10000000000000000000,
+    AliasHigh = 10000000000000000000,
+}
+
+enum MyErr : error {
+    NotFound,
+    Denied,
+}
+
+// ============================================================================
+// Variadic Generic Pack Helpers
+// ============================================================================
+
+proc count_args(args: ...$Args): usize {
+    return args.len;
+}
+
+proc int_or_zero(val: $T): i64 {
+    when @is_int($T) {
+        return @cast(i64, val);
+    } else {
+        return 0;
+    }
+}
+
+proc sum_ints(args: ...$Args): i64 {
+    mut total: i64 = 0;
+    when for args -> item {
+        total += int_or_zero(item);
+    }
+    return total;
+}
+
+proc weighted_sum(args: ...$Args): i64 {
+    mut total: i64 = 0;
+    when for args -> item, idx {
+        total += @cast(i64, item) * @cast(i64, idx + 1);
+    }
+    return total;
+}
+
+proc with_prefix(prefix: i64, rest: ...$Rest): i64 {
+    mut total: i64 = prefix;
+    when for rest -> item {
+        total += @cast(i64, item);
+    }
+    return total;
+}
+
+proc typed_head($T, first: $T, rest: ...$Rest): usize {
+    let _ = first;
+    return 1 + rest.len;
+}
+
+proc require_non_empty(args: ...$Args): usize where args.len > 0 {
+    return args.len;
+}
+
+proc add3(a: i32, b: i32, c: i32): i32 {
+    return a + b * 10 + c * 100;
+}
+
+proc forward_to_concrete(args: ...$Args): i32 {
+    return add3(...args);
+}
+
+proc forward_hop2(args: ...$Args): i64 {
+    return sum_ints(...args);
+}
+
+proc forward_hop1(args: ...$Args): i64 {
+    return forward_hop2(...args);
+}
+
+proc forward_with_bookends(args: ...$Args): i64 {
+    return sum_ints(1, ...args, 100);
+}
+
+proc bump_all_mut_refs(refs: ...$Refs): void {
+    when for refs -> r {
+        r.& += 10;
+    }
+}
+
+proc (self: &mut Accumulator) push_many(vals: ...$Vals): void {
+    when for vals -> v {
+        self.&.total += @cast(i64, v);
+        self.&.count += 1;
+    }
+}
+
+// ============================================================================
+// Compile-Time Reflection Helpers
+// ============================================================================
+
+proc field_count($T): usize {
+    mut n: usize = 0;
+    when for @fields_of($T) -> f {
+        let _ = f.name;
+        n += 1;
+    }
+    return n;
+}
+
+proc field_index_sum($T): usize {
+    mut s: usize = 0;
+    when for @fields_of($T) -> f {
+        s += f.index;
+    }
+    return s;
+}
+
+proc pub_field_count($T): usize {
+    mut n: usize = 0;
+    when for @fields_of($T) -> f {
+        when f.is_pub {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+proc sum_value_ints(val: $T): i64 {
+    when @is_int($T) {
+        return @cast(i64, val);
+    } else when @is_struct($T) {
+        mut total: i64 = 0;
+        when for @fields_of($T) -> f {
+            total += sum_value_ints(@field(val, f.name));
+        }
+        return total;
+    } else {
+        return 0;
+    }
+}
+
+proc zero_if_int(val: &mut $T): void {
+    when @is_int($T) {
+        val.& = 0;
+    }
+}
+
+proc zero_int_fields(val: &mut $T): void {
+    when for @fields_of($T) -> f {
+        zero_if_int(&mut @field(val, f.name));
+    }
+}
+
+proc read_x_via_ref(v: &Vec2): i32 {
+    return @field(v, "x");
+}
+
+proc borrow_x(v: &Vec2): &i32 {
+    return &@field(v, "x");
+}
+
+// ============================================================================
+// Built-in #test Suite
+// ============================================================================
+
+proc run_p3c_01(): void {
+    @assert(count_args() == 0);
+    @assert(count_args(1) == 1);
+    @assert(count_args(1, "two", true, 4.5) == 4);
+    @assert(sum_ints() == 0);
+    @assert(sum_ints(10) == 10);
+    @assert(sum_ints(1, "skip", 2, true, 3) == 6);
+}
+
+#test "phase3c: variadic pack 0, 1, and N arguments"
+proc test_p3c_01(): void {
+    run_p3c_01();
+}
+
+proc run_p3c_02(): void {
+    @assert(weighted_sum(10, 20, 30) == 10 * 1 + 20 * 2 + 30 * 3);
+    @assert(with_prefix(5) == 5);
+    @assert(with_prefix(5, 10, 20) == 35);
+    @assert(typed_head(i32, 7) == 1);
+    @assert(typed_head(str, "hi", 1, 2, 3) == 4);
+    @assert(require_non_empty(42) == 1);
+}
+
+#test "phase3c: variadic pack index binding and fixed prefix params"
+proc test_p3c_02(): void {
+    run_p3c_02();
+}
+
+proc run_p3c_03(): void {
+    @assert(forward_to_concrete(1, 2, 3) == 321);
+    @assert(forward_hop1() == 0);
+    @assert(forward_hop1(5, 10, 15) == 30);
+    @assert(forward_with_bookends() == 101);
+    @assert(forward_with_bookends(10, 20) == 131);
+}
+
+#test "phase3c: spread forwarding to concrete, multi-hop generic, empty, and bookends"
+proc test_p3c_03(): void {
+    run_p3c_03();
+}
+
+proc run_p3c_04(): void {
+    mut a: i32 = 1;
+    mut b: i32 = 2;
+    mut c: i32 = 3;
+    bump_all_mut_refs(&mut a, &mut b, &mut c);
+    @assert(a == 11 and b == 12 and c == 13);
+
+    mut acc: Accumulator = .{ .total = 0, .count = 0 };
+    acc.push_many();
+    @assert(acc.total == 0 and acc.count == 0);
+    acc.push_many(4, 5, 6);
+    @assert(acc.total == 15 and acc.count == 3);
+}
+
+#test "phase3c: variadic pack with &mut elements and receiver methods"
+proc test_p3c_04(): void {
+    run_p3c_04();
+}
+
+proc run_p3c_05(): void {
+    @assert(field_count(Empty) == 0);
+    @assert(field_count(Vec2) == 2);
+    @assert(field_count(Mixed) == 4);
+    @assert(field_index_sum(Mixed) == 6);
+    @assert(pub_field_count(Mixed) == 3);
+    @assert(field_count(Pair(i32, str)) == 2);
+}
+
+#test "phase3c: @fields_of metadata (count, index, is_pub, empty struct, generic struct)"
+proc test_p3c_05(): void {
+    run_p3c_05();
+}
+
+proc run_p3c_06(): void {
+    mut v: Vec2 = .{ .x = 7, .y = 8 };
+    @assert(@field(v, "x") == 7);
+    @assert(read_x_via_ref(&v) == 7);
+    let rx: &i32 = borrow_x(&v);
+    @assert(rx.& == 7);
+
+    @field(v, "y") = 99;
+    @assert(v.y == 99);
+
+    let px: &mut i32 = &mut @field(v, "x");
+    px.& = 12;
+    @assert(v.x == 12);
+
+    zero_int_fields(&mut v);
+    @assert(v.x == 0 and v.y == 0);
+
+    let o: Outer = .{ .name = "origin", .pos = .{ .x = 3, .y = 4 } };
+    @assert(sum_value_ints(o) == 7);
+
+    let m: Mixed = .{ .id = 10, .secret = 5, .label = "ok", .active = true };
+    @assert(sum_value_ints(m) == 15);
+}
+
+#test "phase3c: @field read, write, auto-deref, borrow, and nested struct reflection"
+proc test_p3c_06(): void {
+    run_p3c_06();
+}
+
+proc run_p3c_07(): void {
+    mut c: Color = Color.Green;
+    @assert(@enum_name(c) == "Green");
+    c = Color.Blue;
+    @assert(@enum_name(c) == "Blue");
+    let bad_c: Color = @cast(Color, 99);
+    @assert(@enum_name(bad_c) == "Unknown");
+
+    let s1: SignedCode = SignedCode.Neg;
+    let s2: SignedCode = SignedCode.Pos;
+    let s3: SignedCode = SignedCode.AliasPos;
+    @assert(@enum_name(s1) == "Neg");
+    @assert(@enum_name(s2) == "Pos");
+    @assert(@enum_name(s3) == "Pos");
+
+    let u1: BigFlags = BigFlags.High;
+    let u2: BigFlags = BigFlags.AliasHigh;
+    @assert(@enum_name(u1) == "High");
+    @assert(@enum_name(u2) == "High");
+
+    let e: MyErr = MyErr.Denied;
+    @assert(@enum_name(e) == "Denied");
+}
+
+#test "phase3c: @enum_name plain, signed, unsigned, aliases, error enum, and unknown"
+proc test_p3c_07(): void {
+    run_p3c_07();
+}
+
+proc run_p3c_08(): void {
+    let o: Outer = .{ .name = "hero", .pos = .{ .x = 1, .y = 2 } };
+    let arr: [2]Color = [Color.Red, Color.Blue];
+    let opt: Option(Vec2) = Option(Vec2).some(.{ .x = 9, .y = 8 });
+
+    mut s: String = fmt.format("o={} arr={} opt={} {{lit}}", o, arr, opt);
+    defer s.deinit();
+    @assert(s.eq("o=Outer { name: hero, pos: Vec2 { x: 1, y: 2 } } arr=[Red, Blue] opt=Some(Vec2 { x: 9, y: 8 }) {lit}"));
+
+    mut arena: Arena = Arena.create(1024);
+    defer arena.destroy();
+    let a_str: str = fmt.format_arena(&mut arena, "{}={}", Color.Red, 42);
+    @assert(a_str == "Red=42");
+}
+
+#test "phase3c: std.fmt end-to-end variadic and reflection formatting"
+proc test_p3c_08(): void {
+    run_p3c_08();
+}
+
+proc main(): c_int {
+    run_p3c_01();
+    run_p3c_02();
+    run_p3c_03();
+    run_p3c_04();
+    run_p3c_05();
+    run_p3c_06();
+    run_p3c_07();
+    run_p3c_08();
+    return 0;
+}
