@@ -133,12 +133,14 @@ struct ModInfo
 {
     ModInfo     *next;
     Module      *mod;
-    Scope        scope;        // Module-level globals + imported globals
-    StrMap       types;        // Local + imported: name -> TypeEntry*
-    StrMap       procs;        // Local + imported: name -> Proc*
-    StrMap       namespaces;   // Bound Tinoc namespaces: alias -> ModInfo*
-    StrMap       c_namespaces; // Bound `extern import` C namespaces
-    StrMap       exports;      // Exported/re-exported: name -> ExportEntry*
+    Scope        scope;          // Module-level globals + imported globals
+    StrMap       types;          // Local + imported: name -> TypeEntry*
+    StrMap       procs;          // Local + imported: name -> Proc*
+    StrMap       namespaces;     // Bound Tinoc namespaces: alias -> ModInfo*
+    StrMap       c_namespaces;   // Bound `extern import` C namespaces
+    StrMap       exports;        // Exported/re-exported: name -> ExportEntry*
+    StrMap       glob_origins;   // Glob-imported names: name -> (void*)1
+    StrMap       glob_ambiguous; // Ambiguous glob names: name -> (void*)1
     GlobalEntry *global_entries;
 };
 
@@ -202,11 +204,11 @@ typedef struct
     U64Map         type_to_entry;         // (uptr)Type* -> TypeEntry*
     StrMap         mono_types;            // mangled_c_name -> Type*
     StrMap         mono_procs;            // mangled_c_name -> Proc*
-    u32            mono_depth;            // Generic instantiation recursion depth
-    u32            struct_mono_depth;     // Nested generic struct field resolution
+    u32            mono_depth;        // Generic instantiation recursion depth
+    u32            struct_mono_depth; // Nested generic struct field resolution
     Str            active_gen_keys[MAX_MONO_DEPTH];
     u32            active_gen_depth;
-    TypeEntryNode *pending_mono_structs;  // Deferred until Pass 0d topo-sort
+    TypeEntryNode *pending_mono_structs; // Deferred until Pass 0d topo-sort
     bool           pass0d_done;
     EnumDecl      *mono_enums_head;
     EnumDecl      *mono_enums_tail;
@@ -310,10 +312,8 @@ static void gen_env_add_pack(
     }
 }
 
-static const GenBind *gen_env_lookup_pack_param(
-    const GenEnv *env,
-    Str           param_name
-)
+static const GenBind *
+gen_env_lookup_pack_param(const GenEnv *env, Str param_name)
 {
     for (const GenEnv *e = env; e != nullptr; e = e->parent)
     {
@@ -860,10 +860,10 @@ static LspEntry *lsp_record_typed(
         same_span
                 ? path
                 : (dloc.ok ? lsp_intern_cstr(g_lsp_index, dloc.path) : STR_EMPTY);
-    u32       dline    = dloc.ok ? dloc.line : 0;
-    u32       dcol     = dloc.ok ? dloc.col : 0;
-    u32       sc_lo    = 0;
-    u32       sc_hi    = 0;
+    u32 dline = dloc.ok ? dloc.line : 0;
+    u32 dcol  = dloc.ok ? dloc.col : 0;
+    u32 sc_lo = 0;
+    u32 sc_hi = 0;
     if (kind == LSP_SYM_PARAM)
     {
         sc_lo = g_lsp_proc_scope_lo;
@@ -874,30 +874,30 @@ static LspEntry *lsp_record_typed(
         sc_lo = g_lsp_scope_lo;
         sc_hi = g_lsp_scope_hi;
     }
-    LspEntry *e        = arena_push(a, LspEntry);
-    *e                 = (LspEntry){
-                        .next             = nullptr,
-                        .kind             = kind,
-                        .is_def           = is_def,
-                        .is_pub           = is_pub,
-                        .sym_id           = lsp_compute_sym_id(def_path, dline, dcol),
-                        .scope_start_line = sc_lo,
-                        .scope_end_line   = sc_hi,
-                        .name             = lsp_intern(g_lsp_index, name),
-                        .owner            = lsp_intern(g_lsp_index, owner),
-                        .type_name        = lsp_intern_cstr(g_lsp_index, type_cstr),
-                        .hover            = hover,
-                        .doc              = lsp_dup_str(a, doc),
-                        .path             = path,
-                        .line             = uloc.line,
-                        .col              = uloc.col,
-                        .end_line         = uloc.end_line,
-                        .end_col          = uloc.end_col,
-                        .def_path         = def_path,
-                        .def_line         = dline,
-                        .def_col          = dcol,
-                        .def_end_line     = dloc.ok ? dloc.end_line : 0,
-                        .def_end_col      = dloc.ok ? dloc.end_col : 0,
+    LspEntry *e = arena_push(a, LspEntry);
+    *e          = (LspEntry){
+                 .next             = nullptr,
+                 .kind             = kind,
+                 .is_def           = is_def,
+                 .is_pub           = is_pub,
+                 .sym_id           = lsp_compute_sym_id(def_path, dline, dcol),
+                 .scope_start_line = sc_lo,
+                 .scope_end_line   = sc_hi,
+                 .name             = lsp_intern(g_lsp_index, name),
+                 .owner            = lsp_intern(g_lsp_index, owner),
+                 .type_name        = lsp_intern_cstr(g_lsp_index, type_cstr),
+                 .hover            = hover,
+                 .doc              = lsp_dup_str(a, doc),
+                 .path             = path,
+                 .line             = uloc.line,
+                 .col              = uloc.col,
+                 .end_line         = uloc.end_line,
+                 .end_col          = uloc.end_col,
+                 .def_path         = def_path,
+                 .def_line         = dline,
+                 .def_col          = dcol,
+                 .def_end_line     = dloc.ok ? dloc.end_line : 0,
+                 .def_end_col      = dloc.ok ? dloc.end_col : 0,
     };
 
     if (g_lsp_index->tail == nullptr)
@@ -1235,7 +1235,12 @@ lsp_type_layout(const Type *ty, u32 *out_size, u32 *out_align, int depth)
         case TY_ENUM:
             if (ty->base != nullptr)
             {
-                return lsp_type_layout(ty->base, out_size, out_align, depth + 1);
+                return lsp_type_layout(
+                    ty->base,
+                    out_size,
+                    out_align,
+                    depth + 1
+                );
             }
             sz = 4;
             al = 4;
@@ -1667,10 +1672,8 @@ void lsp_index_finalize(LspIndex *idx)
              (e->kind == LSP_SYM_PROC && e->is_assoc)) &&
             e->owner.len > 0)
         {
-            LspSymBucket *mb = (LspSymBucket *)strmap_get_ptr(
-                &idx->members_by_owner,
-                e->owner
-            );
+            LspSymBucket *mb = (LspSymBucket *)
+                strmap_get_ptr(&idx->members_by_owner, e->owner);
             if (mb == nullptr)
             {
                 mb = arena_push(a, LspSymBucket);
@@ -1699,10 +1702,9 @@ void lsp_index_finalize(LspIndex *idx)
         {
             continue;
         }
-        LspSymBucket *sb =
-            (LspSymBucket *)(uptr)idx->syms_by_id.slots[i].val;
-        sb->entries = arena_push_array(a, LspEntry *, sb->count);
-        sb->count   = 0;
+        LspSymBucket *sb = (LspSymBucket *)(uptr)idx->syms_by_id.slots[i].val;
+        sb->entries      = arena_push_array(a, LspEntry *, sb->count);
+        sb->count        = 0;
     }
 
     for (usize i = 0; i < idx->defs_by_name.cap; i++)
@@ -1711,10 +1713,9 @@ void lsp_index_finalize(LspIndex *idx)
         {
             continue;
         }
-        LspSymBucket *db =
-            (LspSymBucket *)(uptr)idx->defs_by_name.slots[i].val;
-        db->entries = arena_push_array(a, LspEntry *, db->count);
-        db->count   = 0;
+        LspSymBucket *db = (LspSymBucket *)(uptr)idx->defs_by_name.slots[i].val;
+        db->entries      = arena_push_array(a, LspEntry *, db->count);
+        db->count        = 0;
     }
 
     for (usize i = 0; i < idx->members_by_owner.cap; i++)
@@ -1755,10 +1756,8 @@ void lsp_index_finalize(LspIndex *idx)
              (e->kind == LSP_SYM_PROC && e->is_assoc)) &&
             e->owner.len > 0)
         {
-            LspSymBucket *mb = (LspSymBucket *)strmap_get_ptr(
-                &idx->members_by_owner,
-                e->owner
-            );
+            LspSymBucket *mb = (LspSymBucket *)
+                strmap_get_ptr(&idx->members_by_owner, e->owner);
             mb->entries[mb->count++] = e;
         }
     }
@@ -2591,6 +2590,26 @@ static ExportEntry *lookup_mod_export(
     ExportEntry *exp = (ExportEntry *)strmap_get_ptr(&target->exports, name);
     if (exp == nullptr)
     {
+        if (strmap_get_ptr(&target->namespaces, name) != nullptr)
+        {
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "submodule '" STR_FMT "' in module '" STR_FMT "' is private",
+                STR_ARG(name),
+                STR_ARG(target->mod->path)
+            );
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .title       = title_buf,
+                .primary     = use_span,
+                .primary_msg = "cannot access private imported submodule",
+                .help        = "import the submodule directly or add 'pub' to "
+                               "its import to re-export it",
+            };
+            diag_emit(&d);
+        }
         char title_buf[128] = {};
         (void)snprintf(
             title_buf,
@@ -2637,6 +2656,29 @@ static ExportEntry *lookup_mod_export(
 // Resolves a dot-separated namespace path (e.g. "std.mem") starting from
 // `ctx->cur_mod->namespaces`. Returns nullptr if the root segment is not a
 // bound namespace.
+static void check_not_glob_ambiguous(const ModInfo *mi, Str name, Span use_span)
+{
+    if (mi != nullptr && strmap_get_ptr(&mi->glob_ambiguous, name) != nullptr)
+    {
+        char title_buf[160] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "ambiguous glob-imported symbol '" STR_FMT "'",
+            STR_ARG(name)
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .title       = title_buf,
+            .primary     = use_span,
+            .primary_msg = "multiple wildcard imports export this name",
+            .help        = "import the symbol explicitly or qualify it with a "
+                           "module namespace",
+        };
+        diag_emit(&d);
+    }
+}
+
 static ModInfo *
 resolve_namespace_path(const SemaCtx *ctx, Str dotted_ns, Span span)
 {
@@ -2655,6 +2697,10 @@ resolve_namespace_path(const SemaCtx *ctx, Str dotted_ns, Span span)
 
     Str      first = str_from_parts(p, (usize)(dot - p));
     ModInfo *cur = (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, first);
+    if (cur != nullptr)
+    {
+        check_not_glob_ambiguous(ctx->cur_mod, first, span);
+    }
     if (cur == nullptr)
     {
         return nullptr;
@@ -2705,6 +2751,10 @@ resolve_namespace_expr(const SemaCtx *ctx, Scope *scope, const Node *expr)
         }
         ModInfo *ns =
             (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, expr->name);
+        if (ns != nullptr)
+        {
+            check_not_glob_ambiguous(ctx->cur_mod, expr->name, expr->span);
+        }
         if (ns != nullptr && g_lsp_index != nullptr)
         {
             lsp_record_module_ref(
@@ -3482,13 +3532,12 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
         case ND_FIELD:
             if (n->lhs != nullptr && n->lhs->ty != nullptr)
             {
-                if (n->lhs->ty->kind == TY_ARRAY &&
-                    str_eq_cstr(n->name, "ptr"))
+                if (n->lhs->ty->kind == TY_ARRAY && str_eq_cstr(n->name, "ptr"))
                 {
                     return lvalue_is_local_storage(scope, n->lhs);
                 }
-                if ((n->lhs->ty->kind == TY_SLICE ||
-                     n->lhs->ty->kind == TY_STR) &&
+                if ((n->lhs->ty->kind == TY_SLICE || n->lhs->ty->kind == TY_STR
+                    ) &&
                     str_eq_cstr(n->name, "ptr"))
                 {
                     return expr_has_local_provenance(scope, n->lhs);
@@ -3580,15 +3629,14 @@ static Symbol *lvalue_root_local_sym(Scope *scope, const Node *n)
             return (sym != nullptr && sym->global_entry == nullptr) ? sym
                                                                     : nullptr;
         }
-        if (n->kind == ND_FIELD && n->lhs != nullptr &&
-            n->lhs->ty != nullptr &&
+        if (n->kind == ND_FIELD && n->lhs != nullptr && n->lhs->ty != nullptr &&
             (n->lhs->ty->kind == TY_STRUCT || n->lhs->ty->kind == TY_UNION))
         {
             n = n->lhs;
             continue;
         }
-        if (n->kind == ND_INDEX && n->lhs != nullptr &&
-            n->lhs->ty != nullptr && n->lhs->ty->kind == TY_ARRAY)
+        if (n->kind == ND_INDEX && n->lhs != nullptr && n->lhs->ty != nullptr &&
+            n->lhs->ty->kind == TY_ARRAY)
         {
             n = n->lhs;
             continue;
@@ -3600,12 +3648,8 @@ static Symbol *lvalue_root_local_sym(Scope *scope, const Node *n)
 
 // Rejects constant zero divisors (including `+0.0`, `-0.0`, and const exprs)
 // and signed INT_MIN / -1 overflow for `/`, `%`, `/=`, and `%=`.
-static void check_div_by_zero(
-    Scope      *scope,
-    const Node *lhs,
-    const Node *rhs,
-    bool        is_mod
-)
+static void
+check_div_by_zero(Scope *scope, const Node *lhs, const Node *rhs, bool is_mod)
 {
     u64  rmag      = 0;
     bool rneg      = false;
@@ -3717,8 +3761,7 @@ static void check_int_sign_compat(
 
 // Rejects negative or out-of-range literal shift counts for `<<`, `>>`,
 // `<<=`, and `>>=`.
-static void
-check_shift_count(Scope *scope, const Type *lhs_ty, const Node *rhs)
+static void check_shift_count(Scope *scope, const Type *lhs_ty, const Node *rhs)
 {
     u64  mag    = 0;
     bool is_neg = false;
@@ -4090,10 +4133,10 @@ static Type *instantiate_generic_type(
     if (ctx->mono_depth >= MAX_MONO_DEPTH)
     {
         Diag d = {
-            .stage       = DIAG_SEMA,
-            .primary     = inst_span,
-            .primary_msg = "maximum generic instantiation depth exceeded",
-            .secondary   = entry->span,
+            .stage         = DIAG_SEMA,
+            .primary       = inst_span,
+            .primary_msg   = "maximum generic instantiation depth exceeded",
+            .secondary     = entry->span,
             .secondary_msg = "generic type declared here",
         };
         diag_emit(&d);
@@ -4542,14 +4585,14 @@ static Type *instantiate_generic_type(
         };
         (void)u64map_put_ptr(&ctx->type_to_entry, (u64)(uptr)inst_ty, inst_te);
 
-        ModInfo *volatile  saved_mod        = ctx->cur_mod;
-        GenEnv *volatile   saved_env        = ctx->gen_env;
-        LspIndex *volatile saved_lsp        = g_lsp_index;
-        u32 volatile       saved_mono_depth = ctx->mono_depth;
-        u32 volatile       saved_smono      = ctx->struct_mono_depth;
-        g_lsp_index                         = nullptr;
-        ctx->cur_mod                        = entry->owner;
-        ctx->gen_env                        = &new_env;
+        ModInfo *volatile saved_mod   = ctx->cur_mod;
+        GenEnv *volatile saved_env    = ctx->gen_env;
+        LspIndex *volatile saved_lsp  = g_lsp_index;
+        volatile u32 saved_mono_depth = ctx->mono_depth;
+        volatile u32 saved_smono      = ctx->struct_mono_depth;
+        g_lsp_index                   = nullptr;
+        ctx->cur_mod                  = entry->owner;
+        ctx->gen_env                  = &new_env;
         ctx->mono_depth++;
         ctx->struct_mono_depth++;
         if (diag_is_collecting() || diag_is_suppressed())
@@ -4679,6 +4722,10 @@ static Type *resolve_type_name(
     {
         TypeEntry *entry =
             (TypeEntry *)strmap_get_ptr(&ctx->cur_mod->types, name);
+        if (entry != nullptr)
+        {
+            check_not_glob_ambiguous(ctx->cur_mod, name, span);
+        }
         if (entry != nullptr)
         {
             if (type_entry_is_generic(entry))
@@ -5118,18 +5165,21 @@ static Type *resolve_type_expr(
                         entry->kind == TY_DECL_STRUCT ? entry->struct_decl->doc
                         : entry->kind == TY_DECL_ENUM ? entry->enum_decl->doc
                                                       : entry->alias_decl->doc;
-                    (void)lsp_mark_pkg(lsp_record_typed(
-                        lsp_kind_for_type_entry(entry, inst_ty),
-                        false,
-                        entry->vis != VIS_PRIVATE,
-                        entry->name,
-                        STR_EMPTY,
-                        ty_name(inst_ty),
-                        use_sp,
-                        def_sp,
-                        hover,
-                        doc
-                    ), entry->vis);
+                    (void)lsp_mark_pkg(
+                        lsp_record_typed(
+                            lsp_kind_for_type_entry(entry, inst_ty),
+                            false,
+                            entry->vis != VIS_PRIVATE,
+                            entry->name,
+                            STR_EMPTY,
+                            ty_name(inst_ty),
+                            use_sp,
+                            def_sp,
+                            hover,
+                            doc
+                        ),
+                        entry->vis
+                    );
                 }
                 return inst_ty;
             }
@@ -5652,16 +5702,17 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         return true;
                     case ND_DIV:
                         {
-                            bool is_u =
-                                (node->ty != nullptr &&
-                                 ty_is_unsigned(node->ty)) ||
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty));
+                            bool is_u = (node->ty != nullptr &&
+                                         ty_is_unsigned(node->ty)) ||
+                                        (node->lhs != nullptr &&
+                                         node->lhs->ty != nullptr &&
+                                         ty_is_unsigned(node->lhs->ty));
                             if (is_u)
                             {
-                                u64 ulv = (u64)truncate_int_to_type(lv, node->ty);
-                                u64 urv = (u64)truncate_int_to_type(rv, node->ty);
+                                u64 ulv =
+                                    (u64)truncate_int_to_type(lv, node->ty);
+                                u64 urv =
+                                    (u64)truncate_int_to_type(rv, node->ty);
                                 if (urv == 0)
                                 {
                                     return false;
@@ -5683,16 +5734,17 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_MOD:
                         {
-                            bool is_u =
-                                (node->ty != nullptr &&
-                                 ty_is_unsigned(node->ty)) ||
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty));
+                            bool is_u = (node->ty != nullptr &&
+                                         ty_is_unsigned(node->ty)) ||
+                                        (node->lhs != nullptr &&
+                                         node->lhs->ty != nullptr &&
+                                         ty_is_unsigned(node->lhs->ty));
                             if (is_u)
                             {
-                                u64 ulv = (u64)truncate_int_to_type(lv, node->ty);
-                                u64 urv = (u64)truncate_int_to_type(rv, node->ty);
+                                u64 ulv =
+                                    (u64)truncate_int_to_type(lv, node->ty);
+                                u64 urv =
+                                    (u64)truncate_int_to_type(rv, node->ty);
                                 if (urv == 0)
                                 {
                                     return false;
@@ -5714,15 +5766,14 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_SHL:
                         {
-                            const Type *shift_ty =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr)
-                                    ? node->lhs->ty
-                                    : node->ty;
-                            usize shift_sz = (shift_ty != nullptr &&
-                                              ty_is_integer(shift_ty))
-                                                 ? ty_size(shift_ty)
-                                                 : 8;
+                            const Type *shift_ty = (node->lhs != nullptr &&
+                                                    node->lhs->ty != nullptr)
+                                                       ? node->lhs->ty
+                                                       : node->ty;
+                            usize       shift_sz =
+                                (shift_ty != nullptr && ty_is_integer(shift_ty))
+                                          ? ty_size(shift_ty)
+                                          : 8;
                             i64 max_bits = (shift_sz > 0 && shift_sz <= 8)
                                                ? (i64)(shift_sz * 8)
                                                : 64;
@@ -5739,15 +5790,14 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_SHR:
                         {
-                            const Type *shift_ty =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr)
-                                    ? node->lhs->ty
-                                    : node->ty;
-                            usize shift_sz = (shift_ty != nullptr &&
-                                              ty_is_integer(shift_ty))
-                                                 ? ty_size(shift_ty)
-                                                 : 8;
+                            const Type *shift_ty = (node->lhs != nullptr &&
+                                                    node->lhs->ty != nullptr)
+                                                       ? node->lhs->ty
+                                                       : node->ty;
+                            usize       shift_sz =
+                                (shift_ty != nullptr && ty_is_integer(shift_ty))
+                                          ? ty_size(shift_ty)
+                                          : 8;
                             i64 max_bits = (shift_sz > 0 && shift_sz <= 8)
                                                ? (i64)(shift_sz * 8)
                                                : 64;
@@ -5771,8 +5821,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                                 u64 res = (slv < 0 && rv > 0)
                                               ? (~((~ulv) >> (u64)rv))
                                               : (ulv >> (u64)rv);
-                                *out =
-                                    truncate_int_to_type((i64)res, node->ty);
+                                *out = truncate_int_to_type((i64)res, node->ty);
                             }
                             return true;
                         }
@@ -5803,13 +5852,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         return true;
                     case ND_LT:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv < (u64)rv) : (lv < rv))
                                        ? 1
                                        : 0;
@@ -5817,13 +5865,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_LE:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv <= (u64)rv) : (lv <= rv))
                                        ? 1
                                        : 0;
@@ -5831,13 +5878,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_GT:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv > (u64)rv) : (lv > rv))
                                        ? 1
                                        : 0;
@@ -5845,13 +5891,12 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                         }
                     case ND_GE:
                         {
-                            bool cmp_u =
-                                (node->lhs != nullptr &&
-                                 node->lhs->ty != nullptr &&
-                                 ty_is_unsigned(node->lhs->ty)) ||
-                                (node->rhs != nullptr &&
-                                 node->rhs->ty != nullptr &&
-                                 ty_is_unsigned(node->rhs->ty));
+                            bool cmp_u = (node->lhs != nullptr &&
+                                          node->lhs->ty != nullptr &&
+                                          ty_is_unsigned(node->lhs->ty)) ||
+                                         (node->rhs != nullptr &&
+                                          node->rhs->ty != nullptr &&
+                                          ty_is_unsigned(node->rhs->ty));
                             *out = (cmp_u ? ((u64)lv >= (u64)rv) : (lv >= rv))
                                        ? 1
                                        : 0;
@@ -5916,8 +5961,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                             return false;
                         }
                         bool is_u =
-                            (node->ty != nullptr &&
-                             ty_is_unsigned(node->ty)) ||
+                            (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
                             (node->args != nullptr &&
                              node->args->ty != nullptr &&
                              ty_is_unsigned(node->args->ty));
@@ -5946,8 +5990,7 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                             return false;
                         }
                         bool is_u =
-                            (node->ty != nullptr &&
-                             ty_is_unsigned(node->ty)) ||
+                            (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
                             (node->args != nullptr &&
                              node->args->ty != nullptr &&
                              ty_is_unsigned(node->args->ty));
@@ -6211,13 +6254,12 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
-                bool src_is_indir =
-                    ty_is_any_ptr(src) || ty_is_ref(src) ||
-                    src->kind == TY_STR || src->kind == TY_CSTR ||
-                    src->kind == TY_SLICE;
-                bool dst_is_indir =
-                    ty_is_any_ptr(dst) || ty_is_ref(dst) ||
-                    dst->kind == TY_SLICE;
+                bool src_is_indir = ty_is_any_ptr(src) || ty_is_ref(src) ||
+                                    src->kind == TY_STR ||
+                                    src->kind == TY_CSTR ||
+                                    src->kind == TY_SLICE;
+                bool dst_is_indir = ty_is_any_ptr(dst) || ty_is_ref(dst) ||
+                                    dst->kind == TY_SLICE;
                 if (src_is_indir && dst_is_indir && dst->is_mut && !src->is_mut)
                 {
                     Diag d = {
@@ -6244,10 +6286,9 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                      ty_is_any_ptr(dst)) ||
                     (src->kind == TY_C_RAW);
 
-                bool enum_cast =
-                    (src->kind == TY_ENUM && ty_is_integer(dst)) ||
-                    (ty_is_integer(src) && dst->kind == TY_ENUM &&
-                     !dst->is_error);
+                bool enum_cast = (src->kind == TY_ENUM && ty_is_integer(dst)) ||
+                                 (ty_is_integer(src) && dst->kind == TY_ENUM &&
+                                  !dst->is_error);
 
                 bool str_slice_cast =
                     (src->kind == TY_SLICE && src->base->kind == TY_U8 &&
@@ -6863,7 +6904,8 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
             diag_error(
                 DIAG_SEMA,
                 node->span,
-                "@fields_of() can only be used as the iterable in 'when for @fields_of($T) -> f { ... }'"
+                "@fields_of() can only be used as the iterable in 'when for "
+                "@fields_of($T) -> f { ... }'"
             );
             return &ty_error;
 
@@ -6899,10 +6941,10 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 {
                     Node *deref = arena_push(ctx->arena, Node);
                     *deref      = (Node){
-                        .kind = ND_DEREF_REF,
-                        .span = base_expr->span,
-                        .lhs  = base_expr,
-                        .ty   = obj_ty->base,
+                             .kind = ND_DEREF_REF,
+                             .span = base_expr->span,
+                             .lhs  = base_expr,
+                             .ty   = obj_ty->base,
                     };
                     base_expr = deref;
                     obj_ty    = obj_ty->base;
@@ -7423,7 +7465,8 @@ static TypeExpr *subst_type_expr(
     *copy          = *te;
     if (te->inner != nullptr)
     {
-        copy->inner = subst_type_expr(arena, te->inner, params, args, depth + 1);
+        copy->inner =
+            subst_type_expr(arena, te->inner, params, args, depth + 1);
     }
     if (te->err_type != nullptr)
     {
@@ -7897,9 +7940,9 @@ static Proc *instantiate_generic_proc_call(
         {
             pack_len++;
         }
-        Type **pack_tys = pack_len > 0
-                              ? arena_push_array(ctx->arena, Type *, pack_len)
-                              : nullptr;
+        Type **pack_tys   = pack_len > 0
+                                ? arena_push_array(ctx->arena, Type *, pack_len)
+                                : nullptr;
         Str   *pack_names = pack_len > 0
                                 ? arena_push_array(ctx->arena, Str, pack_len)
                                 : nullptr;
@@ -7919,19 +7962,19 @@ static Proc *instantiate_generic_proc_call(
                 };
                 diag_emit(&d);
             }
-            pack_tys[pi]     = arg_ty;
-            StrBuilder nb    = sb_init(ctx->arena);
+            pack_tys[pi]  = arg_ty;
+            StrBuilder nb = sb_init(ctx->arena);
             sb_append_fmt(&nb, "__pack_%zu", pi);
-            pack_names[pi]   = sb_to_str(&nb, ctx->arena);
-            a->next          = nullptr;
+            pack_names[pi] = sb_to_str(&nb, ctx->arena);
+            a->next        = nullptr;
             rt_cur = rt_cur->next = a;
             a                     = next_a;
             pi++;
         }
-        Str pack_ty_name = (p->type_expr != nullptr &&
-                            p->type_expr->kind == TYE_GENERIC_PARAM)
-                               ? p->type_expr->name
-                               : p->name;
+        Str pack_ty_name =
+            (p->type_expr != nullptr && p->type_expr->kind == TYE_GENERIC_PARAM)
+                ? p->type_expr->name
+                : p->name;
         gen_env_add_pack(
             ctx->arena,
             &env,
@@ -8143,15 +8186,15 @@ static Proc *instantiate_generic_proc_call(
     strmap_put_ptr(&ctx->mono_procs, mangled, inst);
 
     // Save caller analysis state and analyze the monomorphized body
-    Proc *volatile     saved_proc       = ctx->cur_proc;
-    u32 volatile       saved_loop       = ctx->loop_depth;
-    u32 volatile       saved_switch     = ctx->switch_depth;
-    u32 volatile       saved_defer      = ctx->defer_depth;
-    u32 volatile       saved_mono_depth = ctx->mono_depth;
-    ModInfo *volatile  saved_mod_v      = saved_mod;
-    GenEnv *volatile   saved_env_v      = saved_env;
-    LspIndex *volatile saved_lsp        = g_lsp_index;
-    LoopInfo           saved_loops[MAX_LOOP_DEPTH];
+    Proc *volatile saved_proc     = ctx->cur_proc;
+    volatile u32 saved_loop       = ctx->loop_depth;
+    volatile u32 saved_switch     = ctx->switch_depth;
+    volatile u32 saved_defer      = ctx->defer_depth;
+    volatile u32 saved_mono_depth = ctx->mono_depth;
+    ModInfo *volatile saved_mod_v = saved_mod;
+    GenEnv *volatile saved_env_v  = saved_env;
+    LspIndex *volatile saved_lsp  = g_lsp_index;
+    LoopInfo saved_loops[MAX_LOOP_DEPTH];
     if (saved_loop > 0)
     {
         memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
@@ -8318,11 +8361,8 @@ static TypeArg *call_args_to_type_args(
     return head.next;
 }
 
-static TypeEntry *lookup_type_entry_expr(
-    SemaCtx *ctx,
-    Scope   *scope,
-    Node    *target
-)
+static TypeEntry *
+lookup_type_entry_expr(SemaCtx *ctx, Scope *scope, Node *target)
 {
     if (target == nullptr)
     {
@@ -8394,11 +8434,8 @@ static void lsp_record_method_use(
     );
 }
 
-static void lsp_record_owner_type_ref(
-    const TypeEntry *te,
-    const Type      *ty,
-    Span             use_sp
-)
+static void
+lsp_record_owner_type_ref(const TypeEntry *te, const Type *ty, Span use_sp)
 {
     if (g_lsp_index == nullptr || te == nullptr || use_sp.len == 0)
     {
@@ -8482,9 +8519,8 @@ static bool resolve_type_target_expr(
             return false;
         }
         const GenericParam *gp_head = type_entry_gen_params(te);
-        TypeArg            *ta =
-            call_args_to_type_args(ctx->arena, gp_head, target->args);
-        Type *inst_ty =
+        TypeArg *ta = call_args_to_type_args(ctx->arena, gp_head, target->args);
+        Type    *inst_ty =
             instantiate_generic_type(ctx, te, ta, target->span, false);
         TypeEntry *nom = find_owner_entry_for_type(ctx, inst_ty);
         if (nom == nullptr)
@@ -8831,15 +8867,15 @@ static Proc *finish_mono_method(
 
     strmap_put_ptr(&ctx->mono_procs, mangled, inst);
 
-    Proc *volatile     saved_proc       = ctx->cur_proc;
-    u32 volatile       saved_loop       = ctx->loop_depth;
-    u32 volatile       saved_switch     = ctx->switch_depth;
-    u32 volatile       saved_defer      = ctx->defer_depth;
-    u32 volatile       saved_mono_depth = ctx->mono_depth;
-    ModInfo *volatile  saved_mod_v      = saved_mod;
-    GenEnv *volatile   saved_env_v      = saved_env;
-    LspIndex *volatile saved_lsp        = g_lsp_index;
-    LoopInfo           saved_loops[MAX_LOOP_DEPTH];
+    Proc *volatile saved_proc     = ctx->cur_proc;
+    volatile u32 saved_loop       = ctx->loop_depth;
+    volatile u32 saved_switch     = ctx->switch_depth;
+    volatile u32 saved_defer      = ctx->defer_depth;
+    volatile u32 saved_mono_depth = ctx->mono_depth;
+    ModInfo *volatile saved_mod_v = saved_mod;
+    GenEnv *volatile saved_env_v  = saved_env;
+    LspIndex *volatile saved_lsp  = g_lsp_index;
+    LoopInfo saved_loops[MAX_LOOP_DEPTH];
     if (saved_loop > 0)
     {
         memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
@@ -9184,9 +9220,9 @@ static Proc *instantiate_generic_method_call(
         {
             pack_len++;
         }
-        Type **pack_tys = pack_len > 0
-                              ? arena_push_array(ctx->arena, Type *, pack_len)
-                              : nullptr;
+        Type **pack_tys   = pack_len > 0
+                                ? arena_push_array(ctx->arena, Type *, pack_len)
+                                : nullptr;
         Str   *pack_names = pack_len > 0
                                 ? arena_push_array(ctx->arena, Str, pack_len)
                                 : nullptr;
@@ -9206,19 +9242,19 @@ static Proc *instantiate_generic_method_call(
                 };
                 diag_emit(&d);
             }
-            pack_tys[pi]     = arg_ty;
-            StrBuilder nb    = sb_init(ctx->arena);
+            pack_tys[pi]  = arg_ty;
+            StrBuilder nb = sb_init(ctx->arena);
             sb_append_fmt(&nb, "__pack_%zu", pi);
-            pack_names[pi]   = sb_to_str(&nb, ctx->arena);
-            a->next          = nullptr;
+            pack_names[pi] = sb_to_str(&nb, ctx->arena);
+            a->next        = nullptr;
             rt_cur = rt_cur->next = a;
             a                     = next_a;
             pi++;
         }
-        Str pack_ty_name = (p->type_expr != nullptr &&
-                            p->type_expr->kind == TYE_GENERIC_PARAM)
-                               ? p->type_expr->name
-                               : p->name;
+        Str pack_ty_name =
+            (p->type_expr != nullptr && p->type_expr->kind == TYE_GENERIC_PARAM)
+                ? p->type_expr->name
+                : p->name;
         gen_env_add_pack(
             ctx->arena,
             &env,
@@ -9255,8 +9291,8 @@ static Proc *instantiate_generic_method_call(
             (void)snprintf(
                 title_buf,
                 sizeof(title_buf),
-                "cannot infer generic parameter '$" STR_FMT
-                "' for '" STR_FMT "." STR_FMT "'",
+                "cannot infer generic parameter '$" STR_FMT "' for '" STR_FMT
+                "." STR_FMT "'",
                 STR_ARG(ogp->name),
                 STR_ARG(tmpl->owner_name),
                 STR_ARG(tmpl->name)
@@ -9271,7 +9307,8 @@ static Proc *instantiate_generic_method_call(
         }
     }
 
-    Proc *inst = finish_mono_method(ctx, callee_mod, tmpl, &env, call_node->span);
+    Proc *inst =
+        finish_mono_method(ctx, callee_mod, tmpl, &env, call_node->span);
 
     call_node->args = rt_head.next;
 
@@ -9346,7 +9383,7 @@ static Type *eval_generic_const_call(
     Node        *call_node
 )
 {
-    Node               *decl    = ge->decl;
+    Node *decl = ge->decl;
     if (ctx->mono_depth >= MAX_MONO_DEPTH)
     {
         Diag d = {
@@ -9592,11 +9629,11 @@ static Type *eval_generic_const_call(
             ctx->gen_env = saved_env;
             ctx->mono_depth--;
             ctx->active_gen_depth--;
-            Diag d       = {
-                      .stage       = DIAG_SEMA,
-                      .primary     = decl->init->span,
-                      .primary_msg = "generic const did not fold to a compile-time "
-                                     "string",
+            Diag d = {
+                .stage       = DIAG_SEMA,
+                .primary     = decl->init->span,
+                .primary_msg = "generic const did not fold to a compile-time "
+                               "string",
             };
             diag_emit(&d);
         }
@@ -9618,11 +9655,11 @@ static Type *eval_generic_const_call(
         ctx->gen_env = saved_env;
         ctx->mono_depth--;
         ctx->active_gen_depth--;
-        Diag d       = {
-                  .stage       = DIAG_SEMA,
-                  .primary     = decl->init->span,
-                  .primary_msg = "generic const must evaluate to a compile-time "
-                                 "constant",
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = decl->init->span,
+            .primary_msg = "generic const must evaluate to a compile-time "
+                           "constant",
         };
         diag_emit(&d);
     }
@@ -9654,18 +9691,21 @@ static Type *eval_generic_const_call(
         {
             sb_append_fmt(&hsb, " // => %lld", (long long)val);
         }
-        LspEntry *ce = lsp_mark_pkg(lsp_record_typed(
-            LSP_SYM_GLOBAL,
-            false,
-            decl->vis != VIS_PRIVATE,
-            decl->name,
-            STR_EMPTY,
-            ty_name(init_ty),
-            use_sp,
-            def_sp,
-            sb_as_str(&hsb),
-            decl->doc
-        ), decl->vis);
+        LspEntry *ce = lsp_mark_pkg(
+            lsp_record_typed(
+                LSP_SYM_GLOBAL,
+                false,
+                decl->vis != VIS_PRIVATE,
+                decl->name,
+                STR_EMPTY,
+                ty_name(init_ty),
+                use_sp,
+                def_sp,
+                sb_as_str(&hsb),
+                decl->doc
+            ),
+            decl->vis
+        );
         if (ce != nullptr)
         {
             ce->is_const = true;
@@ -9874,11 +9914,11 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     node->args->next != nullptr)
                 {
                     Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = node->args->next->span,
-                        .primary_msg = "union literal can initialize at most "
-                                       "one field",
-                        .secondary   = node->args->span,
+                        .stage         = DIAG_SEMA,
+                        .primary       = node->args->next->span,
+                        .primary_msg   = "union literal can initialize at most "
+                                         "one field",
+                        .secondary     = node->args->span,
                         .secondary_msg = "first union field initialized here",
                     };
                     diag_emit(&d);
@@ -9960,18 +10000,21 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         sb_append_fmt(&hsb, "(field) %s.", ty_name(st_ty));
                         sb_append_str(&hsb, sf->name);
                         sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
-                        LspEntry *fe = lsp_mark_pkg(lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            false,
-                            sf->vis != VIS_PRIVATE,
-                            sf->name,
-                            str_from_cstr(ty_name(st_ty)),
-                            ty_name(sf->ty),
-                            span_make(fi->name.ptr, (u32)fi->name.len),
-                            span_make(sf->name.ptr, (u32)sf->name.len),
-                            sb_as_str(&hsb),
-                            STR_EMPTY
-                        ), sf->vis);
+                        LspEntry *fe = lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                false,
+                                sf->vis != VIS_PRIVATE,
+                                sf->name,
+                                str_from_cstr(ty_name(st_ty)),
+                                ty_name(sf->ty),
+                                span_make(fi->name.ptr, (u32)fi->name.len),
+                                span_make(sf->name.ptr, (u32)sf->name.len),
+                                sb_as_str(&hsb),
+                                STR_EMPTY
+                            ),
+                            sf->vis
+                        );
                         if (fe != nullptr)
                         {
                             fe->is_field_init = true;
@@ -9983,8 +10026,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 for (const StructField *sf = st_ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    bool needs_init =
-                        sf->ty->kind == TY_REF || sf->ty->has_ref;
+                    bool needs_init = sf->ty->kind == TY_REF || sf->ty->has_ref;
                     if (!needs_init)
                     {
                         continue;
@@ -10424,11 +10466,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 if (obj_ty->kind == TY_ARRAY || obj_ty->kind == TY_SLICE ||
                     obj_ty->kind == TY_MPTR)
                 {
-                    check_not_opaque(
-                        obj_ty->base,
-                        node->span,
-                        "for indexing"
-                    );
+                    check_not_opaque(obj_ty->base, node->span, "for indexing");
                     node->ty = obj_ty->base;
                     return node->ty;
                 }
@@ -10651,6 +10689,14 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_IDENT:
             {
                 Symbol *sym = scope_lookup(scope, node->name);
+                if (sym != nullptr && sym->global_entry != nullptr)
+                {
+                    check_not_glob_ambiguous(
+                        ctx->cur_mod,
+                        node->name,
+                        node->span
+                    );
+                }
                 if (sym == nullptr)
                 {
                     if (gen_env_lookup_pack_param(ctx->gen_env, node->name) !=
@@ -10681,12 +10727,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 STR_ARG(fn->name)
                             );
                             Diag d = {
-                                .stage       = DIAG_SEMA,
-                                .title       = title_buf,
-                                .primary     = node->span,
-                                .primary_msg = "generic procedures cannot be "
-                                               "used as first-class function "
-                                               "values",
+                                .stage         = DIAG_SEMA,
+                                .title         = title_buf,
+                                .primary       = node->span,
+                                .primary_msg   = "generic procedures cannot be "
+                                                 "used as first-class function "
+                                                 "values",
                                 .secondary     = fn->span,
                                 .secondary_msg = "generic procedure declared "
                                                  "here",
@@ -10792,10 +10838,10 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         {
                             Node *num = arena_push(ctx->arena, Node);
                             *num      = (Node){
-                                .kind = ND_NUM,
-                                .span = node->span,
-                                .val  = (i64)pb->pack_len,
-                                .ty   = &ty_usize,
+                                     .kind = ND_NUM,
+                                     .span = node->span,
+                                     .val  = (i64)pb->pack_len,
+                                     .ty   = &ty_usize,
                             };
                             node->kind      = ND_BUILTIN;
                             node->builtin   = BLT_CAST;
@@ -10806,10 +10852,11 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             return node->ty;
                         }
                         Diag d = {
-                            .stage       = DIAG_SEMA,
-                            .primary     = node->span,
-                            .primary_msg = "variadic pack only supports '.len', "
-                                           "'when for', or '...' spread",
+                            .stage   = DIAG_SEMA,
+                            .primary = node->span,
+                            .primary_msg =
+                                "variadic pack only supports '.len', "
+                                "'when for', or '...' spread",
                         };
                         diag_emit(&d);
                     }
@@ -10844,13 +10891,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 {
                                     TypeEntry *nom_e =
                                         find_owner_entry_for_type(ctx, et);
-                                    Proc *meth =
-                                        nom_e != nullptr
-                                            ? (Proc *)strmap_get_ptr(
-                                                  &nom_e->methods,
-                                                  node->name
-                                              )
-                                            : nullptr;
+                                    Proc *meth = nom_e != nullptr
+                                                     ? (Proc *)strmap_get_ptr(
+                                                           &nom_e->methods,
+                                                           node->name
+                                                       )
+                                                     : nullptr;
                                     if (meth != nullptr)
                                     {
                                         check_method_visible(
@@ -10908,25 +10954,28 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                         exp->type_entry->name.ptr,
                                         (u32)exp->type_entry->name.len
                                     );
-                                    (void)lsp_mark_pkg(lsp_record_typed(
-                                        LSP_SYM_ENUM,
-                                        false,
-                                        exp->vis != VIS_PRIVATE,
-                                        exp->type_entry->name,
-                                        STR_EMPTY,
-                                        ty_name(et),
-                                        span_make(
-                                            node->lhs->name.ptr,
-                                            (u32)node->lhs->name.len
+                                    (void)lsp_mark_pkg(
+                                        lsp_record_typed(
+                                            LSP_SYM_ENUM,
+                                            false,
+                                            exp->vis != VIS_PRIVATE,
+                                            exp->type_entry->name,
+                                            STR_EMPTY,
+                                            ty_name(et),
+                                            span_make(
+                                                node->lhs->name.ptr,
+                                                (u32)node->lhs->name.len
+                                            ),
+                                            edef,
+                                            lsp_fmt_type_hover(
+                                                g_lsp_index->arena,
+                                                et,
+                                                exp->type_entry
+                                            ),
+                                            STR_EMPTY
                                         ),
-                                        edef,
-                                        lsp_fmt_type_hover(
-                                            g_lsp_index->arena,
-                                            et,
-                                            exp->type_entry
-                                        ),
-                                        STR_EMPTY
-                                    ), exp->vis);
+                                        exp->vis
+                                    );
                                     StrBuilder hsb =
                                         sb_init(g_lsp_index->arena);
                                     sb_append_fmt(&hsb, "%s.", ty_name(et));
@@ -10936,24 +10985,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                         " = %lld",
                                         (long long)v->val
                                     );
-                                    (void)lsp_mark_pkg(lsp_record_typed(
-                                        LSP_SYM_ENUM_VARIANT,
-                                        false,
-                                        exp->vis != VIS_PRIVATE,
-                                        v->name,
-                                        exp->type_entry->name,
-                                        ty_name(et),
-                                        span_make(
-                                            node->name.ptr,
-                                            (u32)node->name.len
+                                    (void)lsp_mark_pkg(
+                                        lsp_record_typed(
+                                            LSP_SYM_ENUM_VARIANT,
+                                            false,
+                                            exp->vis != VIS_PRIVATE,
+                                            v->name,
+                                            exp->type_entry->name,
+                                            ty_name(et),
+                                            span_make(
+                                                node->name.ptr,
+                                                (u32)node->name.len
+                                            ),
+                                            span_make(
+                                                v->name.ptr,
+                                                (u32)v->name.len
+                                            ),
+                                            sb_as_str(&hsb),
+                                            STR_EMPTY
                                         ),
-                                        span_make(
-                                            v->name.ptr,
-                                            (u32)v->name.len
-                                        ),
-                                        sb_as_str(&hsb),
-                                        STR_EMPTY
-                                    ), exp->vis);
+                                        exp->vis
+                                    );
                                 }
                                 node->kind = ND_ENUM_LIT;
                                 node->val  = v->val;
@@ -10993,24 +11045,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                             if (g_lsp_index != nullptr)
                             {
-                                lsp_mark_pkg(lsp_record_typed(
-                                    LSP_SYM_GLOBAL,
-                                    false,
-                                    ge->decl->vis != VIS_PRIVATE,
-                                    ge->sym->name,
-                                    STR_EMPTY,
-                                    ty_name(ge->sym->ty),
-                                    use_sp,
-                                    span_make(
-                                        ge->sym->name.ptr,
-                                        (u32)ge->sym->name.len
+                                lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_GLOBAL,
+                                        false,
+                                        ge->decl->vis != VIS_PRIVATE,
+                                        ge->sym->name,
+                                        STR_EMPTY,
+                                        ty_name(ge->sym->ty),
+                                        use_sp,
+                                        span_make(
+                                            ge->sym->name.ptr,
+                                            (u32)ge->sym->name.len
+                                        ),
+                                        lsp_fmt_sym_hover(
+                                            g_lsp_index->arena,
+                                            ge->sym
+                                        ),
+                                        ge->decl->doc
                                     ),
-                                    lsp_fmt_sym_hover(
-                                        g_lsp_index->arena,
-                                        ge->sym
-                                    ),
-                                    ge->decl->doc
-                                ), ge->decl->vis);
+                                    ge->decl->vis
+                                );
                             }
                             return node->ty;
                         }
@@ -11069,13 +11124,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             {
                                 TypeEntry *nom_e =
                                     find_owner_entry_for_type(ctx, et);
-                                Proc *meth =
-                                    nom_e != nullptr
-                                        ? (Proc *)strmap_get_ptr(
-                                              &nom_e->methods,
-                                              node->name
-                                          )
-                                        : nullptr;
+                                Proc *meth = nom_e != nullptr
+                                                 ? (Proc *)strmap_get_ptr(
+                                                       &nom_e->methods,
+                                                       node->name
+                                                   )
+                                                 : nullptr;
                                 if (meth != nullptr)
                                 {
                                     check_method_visible(
@@ -11130,22 +11184,25 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             {
                                 Span edef =
                                     span_make(te->name.ptr, (u32)te->name.len);
-                                (void)lsp_mark_pkg(lsp_record_typed(
-                                    LSP_SYM_ENUM,
-                                    false,
-                                    te->vis != VIS_PRIVATE,
-                                    te->name,
-                                    STR_EMPTY,
-                                    ty_name(et),
-                                    node->lhs->span,
-                                    edef,
-                                    lsp_fmt_type_hover(
-                                        g_lsp_index->arena,
-                                        et,
-                                        te
+                                (void)lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_ENUM,
+                                        false,
+                                        te->vis != VIS_PRIVATE,
+                                        te->name,
+                                        STR_EMPTY,
+                                        ty_name(et),
+                                        node->lhs->span,
+                                        edef,
+                                        lsp_fmt_type_hover(
+                                            g_lsp_index->arena,
+                                            et,
+                                            te
+                                        ),
+                                        STR_EMPTY
                                     ),
-                                    STR_EMPTY
-                                ), te->vis);
+                                    te->vis
+                                );
                                 StrBuilder hsb = sb_init(g_lsp_index->arena);
                                 sb_append_fmt(&hsb, "%s.", ty_name(et));
                                 sb_append_str(&hsb, v->name);
@@ -11154,21 +11211,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     " = %lld",
                                     (long long)v->val
                                 );
-                                (void)lsp_mark_pkg(lsp_record_typed(
-                                    LSP_SYM_ENUM_VARIANT,
-                                    false,
-                                    te->vis != VIS_PRIVATE,
-                                    v->name,
-                                    te->name,
-                                    ty_name(et),
-                                    span_make(
-                                        node->name.ptr,
-                                        (u32)node->name.len
+                                (void)lsp_mark_pkg(
+                                    lsp_record_typed(
+                                        LSP_SYM_ENUM_VARIANT,
+                                        false,
+                                        te->vis != VIS_PRIVATE,
+                                        v->name,
+                                        te->name,
+                                        ty_name(et),
+                                        span_make(
+                                            node->name.ptr,
+                                            (u32)node->name.len
+                                        ),
+                                        span_make(
+                                            v->name.ptr,
+                                            (u32)v->name.len
+                                        ),
+                                        sb_as_str(&hsb),
+                                        STR_EMPTY
                                     ),
-                                    span_make(v->name.ptr, (u32)v->name.len),
-                                    sb_as_str(&hsb),
-                                    STR_EMPTY
-                                ), te->vis);
+                                    te->vis
+                                );
                             }
                             node->kind = ND_ENUM_LIT;
                             node->val  = v->val;
@@ -11178,8 +11241,9 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     }
                 }
 
-                // 2c. First-class function pointer value from associated/receiver
-                // proc: `Vec2.scale`, `mod.Vec2.new`, `FixedStack(i32, 8).push`
+                // 2c. First-class function pointer value from
+                // associated/receiver proc: `Vec2.scale`, `mod.Vec2.new`,
+                // `FixedStack(i32, 8).push`
                 {
                     TypeEntry *owner_e = nullptr;
                     Type      *inst_ty = nullptr;
@@ -11191,10 +11255,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             &inst_ty
                         ))
                     {
-                        Proc *meth = (Proc *)strmap_get_ptr(
-                            &owner_e->methods,
-                            node->name
-                        );
+                        Proc *meth = (Proc *)
+                            strmap_get_ptr(&owner_e->methods, node->name);
                         if (meth != nullptr)
                         {
                             check_method_visible(
@@ -11447,18 +11509,21 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         sb_append_fmt(&hsb, "(field) %s.", ty_name(obj_ty));
                         sb_append_str(&hsb, sf->name);
                         sb_append_fmt(&hsb, ": %s", ty_name(sf->ty));
-                        (void)lsp_mark_pkg(lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            false,
-                            sf->vis != VIS_PRIVATE,
-                            sf->name,
-                            str_from_cstr(ty_name(obj_ty)),
-                            ty_name(sf->ty),
-                            span_make(node->name.ptr, (u32)node->name.len),
-                            span_make(sf->name.ptr, (u32)sf->name.len),
-                            sb_as_str(&hsb),
-                            STR_EMPTY
-                        ), sf->vis);
+                        (void)lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                false,
+                                sf->vis != VIS_PRIVATE,
+                                sf->name,
+                                str_from_cstr(ty_name(obj_ty)),
+                                ty_name(sf->ty),
+                                span_make(node->name.ptr, (u32)node->name.len),
+                                span_make(sf->name.ptr, (u32)sf->name.len),
+                                sb_as_str(&hsb),
+                                STR_EMPTY
+                            ),
+                            sf->vis
+                        );
                     }
 
                     return node->ty;
@@ -11487,7 +11552,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_CALL:
             {
-                // Expand any `...pack` spread arguments into synthetic pack params
+                // Expand any `...pack` spread arguments into synthetic pack
+                // params
                 bool has_spread = false;
                 for (const Node *sa = node->args; sa != nullptr; sa = sa->next)
                 {
@@ -11531,9 +11597,9 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                             {
                                 Node *id = arena_push(ctx->arena, Node);
                                 *id      = (Node){
-                                    .kind = ND_IDENT,
-                                    .span = sa->span,
-                                    .name = pb->pack_names[pi],
+                                         .kind = ND_IDENT,
+                                         .span = sa->span,
+                                         .name = pb->pack_names[pi],
                                 };
                                 exp_cur = exp_cur->next = id;
                             }
@@ -11568,7 +11634,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
                 else if (node->lhs != nullptr && node->lhs->kind == ND_FIELD)
                 {
-                    // 1. `extern import c` raw call: `c.malloc(64)`, `c.free(mem)`
+                    // 1. `extern import c` raw call: `c.malloc(64)`,
+                    // `c.free(mem)`
                     if (node->lhs->lhs != nullptr &&
                         node->lhs->lhs->kind == ND_IDENT &&
                         scope_lookup(scope, node->lhs->lhs->name) == nullptr &&
@@ -11646,8 +11713,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 (void)snprintf(
                                     title_buf,
                                     sizeof(title_buf),
-                                    "no associated procedure or method '" STR_FMT
-                                    "' on type '" STR_FMT "'",
+                                    "no associated procedure or method "
+                                    "'" STR_FMT "' on type '" STR_FMT "'",
                                     STR_ARG(node->lhs->name),
                                     STR_ARG(owner_e->name)
                                 );
@@ -11716,8 +11783,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     sf,
                                     node->lhs->span
                                 );
-                                Type *ft       = sf->ty;
-                                node->lhs->ty  = ft;
+                                Type *ft          = sf->ty;
+                                node->lhs->ty     = ft;
                                 const TypeList *p = ft->params;
                                 Node           *a = node->args;
                                 while (p != nullptr && a != nullptr)
@@ -11755,439 +11822,435 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 return node->ty;
                             }
                         }
-                            ReceiverKind obj_mode   = RECV_VAL;
-                            Type        *nominal_ty = obj_ty;
-                            if (obj_ty->kind == TY_REF)
-                            {
-                                obj_mode   = obj_ty->is_mut ? RECV_MUT_REF
-                                                            : RECV_REF;
-                                nominal_ty = obj_ty->base;
-                            }
-                            else if (obj_ty->kind == TY_PTR)
-                            {
-                                obj_mode   = obj_ty->is_mut ? RECV_MUT_PTR
-                                                            : RECV_PTR;
-                                nominal_ty = obj_ty->base;
-                            }
+                        ReceiverKind obj_mode   = RECV_VAL;
+                        Type        *nominal_ty = obj_ty;
+                        if (obj_ty->kind == TY_REF)
+                        {
+                            obj_mode = obj_ty->is_mut ? RECV_MUT_REF : RECV_REF;
+                            nominal_ty = obj_ty->base;
+                        }
+                        else if (obj_ty->kind == TY_PTR)
+                        {
+                            obj_mode = obj_ty->is_mut ? RECV_MUT_PTR : RECV_PTR;
+                            nominal_ty = obj_ty->base;
+                        }
 
-                            TypeEntry *owner_e =
-                                find_owner_entry_for_type(ctx, nominal_ty);
-                            Proc *meth =
-                                owner_e != nullptr
-                                    ? (Proc *)strmap_get_ptr(
-                                          &owner_e->methods,
-                                          node->lhs->name
-                                      )
-                                    : nullptr;
+                        TypeEntry *owner_e =
+                            find_owner_entry_for_type(ctx, nominal_ty);
+                        Proc *meth = owner_e != nullptr
+                                         ? (Proc *)strmap_get_ptr(
+                                               &owner_e->methods,
+                                               node->lhs->name
+                                           )
+                                         : nullptr;
 
-                            if (meth != nullptr)
+                        if (meth != nullptr)
+                        {
+                            if (meth->recv_kind == RECV_NONE)
                             {
-                                if (meth->recv_kind == RECV_NONE)
-                                {
-                                    char title_buf[160] = {};
-                                    char help_buf[160]  = {};
-                                    (void)snprintf(
-                                        title_buf,
-                                        sizeof(title_buf),
-                                        "'" STR_FMT "." STR_FMT
-                                        "' is an associated procedure with no "
-                                        "receiver",
-                                        STR_ARG(owner_e->name),
-                                        STR_ARG(meth->name)
-                                    );
-                                    (void)snprintf(
-                                        help_buf,
-                                        sizeof(help_buf),
-                                        "call it on the type instead: '" STR_FMT
-                                        "." STR_FMT "(...)'",
-                                        STR_ARG(owner_e->name),
-                                        STR_ARG(meth->name)
-                                    );
-                                    Diag d = {
-                                        .stage   = DIAG_SEMA,
-                                        .title   = title_buf,
-                                        .primary = node->lhs->span,
-                                        .primary_msg =
-                                            "cannot call associated procedure "
-                                            "with dot-receiver syntax",
-                                        .secondary     = meth->span,
-                                        .secondary_msg = "procedure declared "
-                                                         "here",
-                                        .help          = help_buf,
-                                    };
-                                    diag_emit(&d);
-                                }
-
-                                check_method_visible(
-                                    ctx,
-                                    owner_e,
-                                    meth,
-                                    node->lhs->span
+                                char title_buf[160] = {};
+                                char help_buf[160]  = {};
+                                (void)snprintf(
+                                    title_buf,
+                                    sizeof(title_buf),
+                                    "'" STR_FMT "." STR_FMT
+                                    "' is an associated procedure with no "
+                                    "receiver",
+                                    STR_ARG(owner_e->name),
+                                    STR_ARG(meth->name)
                                 );
+                                (void)snprintf(
+                                    help_buf,
+                                    sizeof(help_buf),
+                                    "call it on the type instead: '" STR_FMT
+                                    "." STR_FMT "(...)'",
+                                    STR_ARG(owner_e->name),
+                                    STR_ARG(meth->name)
+                                );
+                                Diag d = {
+                                    .stage   = DIAG_SEMA,
+                                    .title   = title_buf,
+                                    .primary = node->lhs->span,
+                                    .primary_msg =
+                                        "cannot call associated procedure "
+                                        "with dot-receiver syntax",
+                                    .secondary     = meth->span,
+                                    .secondary_msg = "procedure declared "
+                                                     "here",
+                                    .help          = help_buf,
+                                };
+                                diag_emit(&d);
+                            }
 
-                                Node *recv_arg = nullptr;
-                                switch (meth->recv_kind)
-                                {
-                                    case RECV_VAL:
-                                        if (obj_mode == RECV_VAL)
-                                        {
-                                            recv_arg = obj_expr;
-                                        }
-                                        else if (obj_mode == RECV_REF ||
-                                                 obj_mode == RECV_MUT_REF)
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot implicitly copy "
-                                                    "by-value receiver through "
-                                                    "a reference",
-                                                .found = ty_name(obj_ty),
-                                                .expected = ty_name(nominal_ty),
-                                                .help =
-                                                    "dereference explicitly "
+                            check_method_visible(
+                                ctx,
+                                owner_e,
+                                meth,
+                                node->lhs->span
+                            );
+
+                            Node *recv_arg = nullptr;
+                            switch (meth->recv_kind)
+                            {
+                                case RECV_VAL:
+                                    if (obj_mode == RECV_VAL)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_REF ||
+                                             obj_mode == RECV_MUT_REF)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly copy "
+                                                "by-value receiver through "
+                                                "a reference",
+                                            .found    = ty_name(obj_ty),
+                                            .expected = ty_name(nominal_ty),
+                                            .help = "dereference explicitly "
                                                     "with '.&' before calling",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        else
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot call by-value "
-                                                    "method directly on a raw "
-                                                    "pointer",
-                                                .found = ty_name(obj_ty),
-                                                .expected = ty_name(nominal_ty),
-                                                .help =
-                                                    "dereference explicitly "
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call by-value "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found    = ty_name(obj_ty),
+                                            .expected = ty_name(nominal_ty),
+                                            .help = "dereference explicitly "
                                                     "with '.*' after checking "
                                                     "for nullptr",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        break;
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
 
-                                    case RECV_REF:
-                                        if (obj_mode == RECV_REF ||
-                                            obj_mode == RECV_MUT_REF)
-                                        {
-                                            recv_arg = obj_expr;
-                                        }
-                                        else if (obj_mode == RECV_VAL)
-                                        {
-                                            bool        is_mut   = false;
-                                            Span        decl_sp  = obj_expr->span;
-                                            const char *decl_msg = "target here";
-                                            bool        is_lval  = check_lvalue_mut(
-                                                scope,
-                                                obj_expr,
-                                                &is_mut,
-                                                &decl_sp,
-                                                &decl_msg
-                                            );
-                                            Node *addr =
-                                                arena_push_array(ctx->arena, Node, 1);
-                                            addr->kind           = ND_ADDR;
-                                            addr->lhs            = obj_expr;
-                                            addr->is_mut         = false;
-                                            addr->is_raw         = false;
-                                            addr->is_rvalue_temp = !is_lval;
-                                            addr->ty             = ty_make_ref(
-                                                ctx->arena,
-                                                nominal_ty,
-                                                false
-                                            );
-                                            addr->span = obj_expr->span;
-                                            recv_arg   = addr;
-                                        }
-                                        else
+                                case RECV_REF:
+                                    if (obj_mode == RECV_REF ||
+                                        obj_mode == RECV_MUT_REF)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_VAL)
+                                    {
+                                        bool        is_mut   = false;
+                                        Span        decl_sp  = obj_expr->span;
+                                        const char *decl_msg = "target here";
+                                        bool        is_lval  = check_lvalue_mut(
+                                            scope,
+                                            obj_expr,
+                                            &is_mut,
+                                            &decl_sp,
+                                            &decl_msg
+                                        );
+                                        Node *addr = arena_push_array(
+                                            ctx->arena,
+                                            Node,
+                                            1
+                                        );
+                                        addr->kind           = ND_ADDR;
+                                        addr->lhs            = obj_expr;
+                                        addr->is_mut         = false;
+                                        addr->is_raw         = false;
+                                        addr->is_rvalue_temp = !is_lval;
+                                        addr->ty             = ty_make_ref(
+                                            ctx->arena,
+                                            nominal_ty,
+                                            false
+                                        );
+                                        addr->span = obj_expr->span;
+                                        recv_arg   = addr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&T' receiver "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.*' after checking "
+                                                     "for nullptr",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
+
+                                case RECV_MUT_REF:
+                                    if (obj_mode == RECV_MUT_REF)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_REF)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&mut' "
+                                                "receiver method on a "
+                                                "shared reference",
+                                            .found     = ty_name(obj_ty),
+                                            .secondary = meth->span,
+                                            .secondary_msg =
+                                                "mutable receiver method "
+                                                "declared here",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else if (obj_mode == RECV_VAL)
+                                    {
+                                        bool        is_mut   = false;
+                                        Span        decl_sp  = obj_expr->span;
+                                        const char *decl_msg = "target here";
+                                        bool        is_lval  = check_lvalue_mut(
+                                            scope,
+                                            obj_expr,
+                                            &is_mut,
+                                            &decl_sp,
+                                            &decl_msg
+                                        );
+                                        if (!is_lval)
                                         {
                                             Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot call '&T' receiver "
-                                                    "method directly on a raw "
-                                                    "pointer",
-                                                .found = ty_name(obj_ty),
-                                                .help =
-                                                    "dereference explicitly "
-                                                    "with '.*' after checking "
-                                                    "for nullptr",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        break;
-
-                                    case RECV_MUT_REF:
-                                        if (obj_mode == RECV_MUT_REF)
-                                        {
-                                            recv_arg = obj_expr;
-                                        }
-                                        else if (obj_mode == RECV_REF)
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
+                                                .stage   = DIAG_SEMA,
                                                 .primary = obj_expr->span,
                                                 .primary_msg =
                                                     "cannot call '&mut' "
                                                     "receiver method on a "
-                                                    "shared reference",
-                                                .found = ty_name(obj_ty),
-                                                .secondary = meth->span,
-                                                .secondary_msg =
-                                                    "mutable receiver method "
-                                                    "declared here",
+                                                    "temporary value",
                                             };
                                             diag_emit(&d);
                                         }
-                                        else if (obj_mode == RECV_VAL)
+                                        if (!is_mut)
                                         {
-                                            bool        is_mut   = false;
-                                            Span        decl_sp  = obj_expr->span;
-                                            const char *decl_msg = "target here";
-                                            bool        is_lval  = check_lvalue_mut(
-                                                scope,
-                                                obj_expr,
-                                                &is_mut,
-                                                &decl_sp,
-                                                &decl_msg
-                                            );
-                                            if (!is_lval)
-                                            {
-                                                Diag d = {
-                                                    .stage   = DIAG_SEMA,
-                                                    .primary = obj_expr->span,
-                                                    .primary_msg =
-                                                        "cannot call '&mut' "
-                                                        "receiver method on a "
-                                                        "temporary value",
-                                                };
-                                                diag_emit(&d);
-                                            }
-                                            if (!is_mut)
-                                            {
-                                                Diag d = {
-                                                    .stage   = DIAG_SEMA,
-                                                    .primary = obj_expr->span,
-                                                    .primary_msg =
-                                                        "cannot call '&mut' "
-                                                        "receiver method on an "
-                                                        "immutable value",
-                                                    .secondary     = decl_sp,
-                                                    .secondary_msg = decl_msg,
-                                                    .help =
-                                                        "declare with 'mut' to "
+                                            Diag d = {
+                                                .stage   = DIAG_SEMA,
+                                                .primary = obj_expr->span,
+                                                .primary_msg =
+                                                    "cannot call '&mut' "
+                                                    "receiver method on an "
+                                                    "immutable value",
+                                                .secondary     = decl_sp,
+                                                .secondary_msg = decl_msg,
+                                                .help = "declare with 'mut' to "
                                                         "allow mutable "
                                                         "borrowing",
-                                                };
-                                                diag_emit(&d);
-                                            }
-                                            Node *addr =
-                                                arena_push_array(ctx->arena, Node, 1);
-                                            addr->kind   = ND_ADDR;
-                                            addr->lhs    = obj_expr;
-                                            addr->is_mut = true;
-                                            addr->is_raw = false;
-                                            addr->ty     = ty_make_ref(
-                                                ctx->arena,
-                                                nominal_ty,
-                                                true
-                                            );
-                                            addr->span = obj_expr->span;
-                                            recv_arg   = addr;
-                                        }
-                                        else
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot call '&mut' "
-                                                    "receiver method directly "
-                                                    "on a raw pointer",
-                                                .found = ty_name(obj_ty),
-                                                .help =
-                                                    "dereference explicitly "
-                                                    "with '.*' after checking "
-                                                    "for nullptr",
                                             };
                                             diag_emit(&d);
                                         }
-                                        break;
+                                        Node *addr = arena_push_array(
+                                            ctx->arena,
+                                            Node,
+                                            1
+                                        );
+                                        addr->kind   = ND_ADDR;
+                                        addr->lhs    = obj_expr;
+                                        addr->is_mut = true;
+                                        addr->is_raw = false;
+                                        addr->ty     = ty_make_ref(
+                                            ctx->arena,
+                                            nominal_ty,
+                                            true
+                                        );
+                                        addr->span = obj_expr->span;
+                                        recv_arg   = addr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&mut' "
+                                                "receiver method directly "
+                                                "on a raw pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.*' after checking "
+                                                     "for nullptr",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
 
-                                    case RECV_PTR:
-                                        if (obj_mode == RECV_PTR ||
-                                            obj_mode == RECV_MUT_PTR)
-                                        {
-                                            recv_arg = obj_expr;
-                                        }
-                                        else
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot implicitly convert "
-                                                    "receiver to raw pointer "
-                                                    "'*T'",
-                                                .found = ty_name(obj_ty),
-                                                .help =
-                                                    "take an explicit raw "
-                                                    "pointer with '&raw' "
-                                                    "first",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        break;
+                                case RECV_PTR:
+                                    if (obj_mode == RECV_PTR ||
+                                        obj_mode == RECV_MUT_PTR)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly convert "
+                                                "receiver to raw pointer "
+                                                "'*T'",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "take an explicit raw "
+                                                     "pointer with '&raw' "
+                                                     "first",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
 
-                                    case RECV_MUT_PTR:
-                                        if (obj_mode == RECV_MUT_PTR)
-                                        {
-                                            recv_arg = obj_expr;
-                                        }
-                                        else if (obj_mode == RECV_PTR)
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot call '*mut' "
-                                                    "receiver method on a "
-                                                    "const raw pointer '*T'",
-                                                .found = ty_name(obj_ty),
-                                                .secondary = meth->span,
-                                                .secondary_msg =
-                                                    "mutable pointer receiver "
-                                                    "declared here",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        else
-                                        {
-                                            Diag d = {
-                                                .stage   = DIAG_TYPE,
-                                                .primary = obj_expr->span,
-                                                .primary_msg =
-                                                    "cannot implicitly convert "
-                                                    "receiver to raw pointer "
-                                                    "'*mut T'",
-                                                .found = ty_name(obj_ty),
-                                                .help =
-                                                    "take an explicit mutable "
-                                                    "raw pointer with '&raw "
-                                                    "mut' first",
-                                            };
-                                            diag_emit(&d);
-                                        }
-                                        break;
+                                case RECV_MUT_PTR:
+                                    if (obj_mode == RECV_MUT_PTR)
+                                    {
+                                        recv_arg = obj_expr;
+                                    }
+                                    else if (obj_mode == RECV_PTR)
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '*mut' "
+                                                "receiver method on a "
+                                                "const raw pointer '*T'",
+                                            .found     = ty_name(obj_ty),
+                                            .secondary = meth->span,
+                                            .secondary_msg =
+                                                "mutable pointer receiver "
+                                                "declared here",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    else
+                                    {
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot implicitly convert "
+                                                "receiver to raw pointer "
+                                                "'*mut T'",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "take an explicit mutable "
+                                                     "raw pointer with '&raw "
+                                                     "mut' first",
+                                        };
+                                        diag_emit(&d);
+                                    }
+                                    break;
 
-                                    case RECV_NONE:
-                                        break;
-                                }
+                                case RECV_NONE:
+                                    break;
+                            }
 
-                                // Prepend receiver argument to call args
-                                recv_arg->next = node->args;
-                                node->args     = recv_arg;
+                            // Prepend receiver argument to call args
+                            recv_arg->next = node->args;
+                            node->args     = recv_arg;
 
-                                if (meth->is_generic)
-                                {
-                                    Proc *inst = instantiate_generic_method_call(
-                                        ctx,
-                                        scope,
-                                        owner_e,
-                                        nominal_ty,
-                                        meth,
-                                        node,
-                                        true
-                                    );
-                                    lsp_record_method_use(
-                                        owner_e,
-                                        meth,
-                                        inst,
-                                        span_make(
-                                            node->lhs->name.ptr,
-                                            (u32)node->lhs->name.len
-                                        )
-                                    );
-                                    node->callee = inst;
-                                    node->ty     = inst->ret_ty;
-                                    return node->ty;
-                                }
-
-                                // Non-generic receiver method: recv_arg is
-                                // already analyzed, check it and remaining args
-                                Param *p = meth->params;
-                                Node  *a = node->args;
-                                check_init_type(
-                                    a->span,
-                                    p->span,
-                                    "receiver parameter declared here",
-                                    p->ty,
-                                    a,
-                                    "receiver type mismatch"
+                            if (meth->is_generic)
+                            {
+                                Proc *inst = instantiate_generic_method_call(
+                                    ctx,
+                                    scope,
+                                    owner_e,
+                                    nominal_ty,
+                                    meth,
+                                    node,
+                                    true
                                 );
-                                p = p->next;
-                                a = a->next;
-                                while (p != nullptr && a != nullptr)
-                                {
-                                    analyze_expr_expected(ctx, scope, a, p->ty);
-                                    check_init_type(
-                                        a->span,
-                                        p->span,
-                                        "parameter declared here",
-                                        p->ty,
-                                        a,
-                                        "argument type mismatch"
-                                    );
-                                    p = p->next;
-                                    a = a->next;
-                                }
-                                if (p != nullptr ||
-                                    (a != nullptr && !meth->is_variadic))
-                                {
-                                    emit_call_arity_err(meth, node);
-                                }
-                                while (a != nullptr)
-                                {
-                                    (void)analyze_expr(ctx, scope, a);
-                                    a = a->next;
-                                }
                                 lsp_record_method_use(
                                     owner_e,
                                     meth,
-                                    meth,
+                                    inst,
                                     span_make(
                                         node->lhs->name.ptr,
                                         (u32)node->lhs->name.len
                                     )
                                 );
-                                node->callee = meth;
-                                node->ty     = meth->ret_ty;
+                                node->callee = inst;
+                                node->ty     = inst->ret_ty;
                                 return node->ty;
                             }
 
-                            // No matching method or TY_FN field: emit clean
-                            // diagnostic without re-analyzing `obj_expr`.
-                            char title_buf[160] = {};
-                            (void)snprintf(
-                                title_buf,
-                                sizeof(title_buf),
-                                "no method '" STR_FMT "' found on type '%s'",
-                                STR_ARG(node->lhs->name),
-                                ty_name(obj_ty)
+                            // Non-generic receiver method: recv_arg is
+                            // already analyzed, check it and remaining args
+                            Param *p = meth->params;
+                            Node  *a = node->args;
+                            check_init_type(
+                                a->span,
+                                p->span,
+                                "receiver parameter declared here",
+                                p->ty,
+                                a,
+                                "receiver type mismatch"
                             );
-                            Diag d = {
-                                .stage       = DIAG_TYPE,
-                                .title       = title_buf,
-                                .primary     = node->lhs->span,
-                                .primary_msg = "method not found on receiver type",
-                            };
-                            diag_emit(&d);
+                            p = p->next;
+                            a = a->next;
+                            while (p != nullptr && a != nullptr)
+                            {
+                                analyze_expr_expected(ctx, scope, a, p->ty);
+                                check_init_type(
+                                    a->span,
+                                    p->span,
+                                    "parameter declared here",
+                                    p->ty,
+                                    a,
+                                    "argument type mismatch"
+                                );
+                                p = p->next;
+                                a = a->next;
+                            }
+                            if (p != nullptr ||
+                                (a != nullptr && !meth->is_variadic))
+                            {
+                                emit_call_arity_err(meth, node);
+                            }
+                            while (a != nullptr)
+                            {
+                                (void)analyze_expr(ctx, scope, a);
+                                a = a->next;
+                            }
+                            lsp_record_method_use(
+                                owner_e,
+                                meth,
+                                meth,
+                                span_make(
+                                    node->lhs->name.ptr,
+                                    (u32)node->lhs->name.len
+                                )
+                            );
+                            node->callee = meth;
+                            node->ty     = meth->ret_ty;
+                            return node->ty;
+                        }
+
+                        // No matching method or TY_FN field: emit clean
+                        // diagnostic without re-analyzing `obj_expr`.
+                        char title_buf[160] = {};
+                        (void)snprintf(
+                            title_buf,
+                            sizeof(title_buf),
+                            "no method '" STR_FMT "' found on type '%s'",
+                            STR_ARG(node->lhs->name),
+                            ty_name(obj_ty)
+                        );
+                        Diag d = {
+                            .stage       = DIAG_TYPE,
+                            .title       = title_buf,
+                            .primary     = node->lhs->span,
+                            .primary_msg = "method not found on receiver type",
+                        };
+                        diag_emit(&d);
                     }
                 }
 
@@ -12198,6 +12261,14 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 {
                     callee = (Proc *)
                         strmap_get_ptr(&ctx->cur_mod->procs, node->lhs->name);
+                    if (callee != nullptr)
+                    {
+                        check_not_glob_ambiguous(
+                            ctx->cur_mod,
+                            node->lhs->name,
+                            node->lhs->span
+                        );
+                    }
                 }
 
                 // 4. Indirect function pointer call (`fn_ptr(...)`)
@@ -12306,21 +12377,27 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                                       (u32)node->lhs->name.len
                                                   )
                                                 : node->lhs->span;
-                        lsp_mark_pkg(lsp_record_typed(
-                            LSP_SYM_PROC,
-                            false,
-                            callee->vis != VIS_PRIVATE,
-                            callee->name,
-                            STR_EMPTY,
-                            ty_name(inst->ret_ty),
-                            call_name_sp,
-                            span_make(callee->name.ptr, (u32)callee->name.len),
-                            lsp_fmt_generic_proc_hover(
-                                g_lsp_index->arena,
-                                callee
+                        lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_PROC,
+                                false,
+                                callee->vis != VIS_PRIVATE,
+                                callee->name,
+                                STR_EMPTY,
+                                ty_name(inst->ret_ty),
+                                call_name_sp,
+                                span_make(
+                                    callee->name.ptr,
+                                    (u32)callee->name.len
+                                ),
+                                lsp_fmt_generic_proc_hover(
+                                    g_lsp_index->arena,
+                                    callee
+                                ),
+                                callee->doc
                             ),
-                            callee->doc
-                        ), callee->vis);
+                            callee->vis
+                        );
                     }
                     return node->ty;
                 }
@@ -13226,21 +13303,20 @@ static void analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block)
     g_lsp_scope_hi = prev_scope_hi;
 }
 
-
 static void make_usize_const_inplace(Arena *arena, Node *n, usize val)
 {
-    Span sp       = n->span;
-    Node *num     = arena_push(arena, Node);
-    *num          = (Node){
-        .kind = ND_NUM,
-        .span = sp,
-        .val  = (i64)val,
+    Span  sp  = n->span;
+    Node *num = arena_push(arena, Node);
+    *num      = (Node){
+             .kind = ND_NUM,
+             .span = sp,
+             .val  = (i64)val,
     };
-    TypeExpr *te  = arena_push(arena, TypeExpr);
-    *te           = (TypeExpr){
-        .kind = TYE_NAME,
-        .span = sp,
-        .name = STR_LIT("usize"),
+    TypeExpr *te = arena_push(arena, TypeExpr);
+    *te          = (TypeExpr){
+                 .kind = TYE_NAME,
+                 .span = sp,
+                 .name = STR_LIT("usize"),
     };
     n->kind      = ND_BUILTIN;
     n->builtin   = BLT_CAST;
@@ -13420,15 +13496,13 @@ static void sub_when_for_node(Arena *arena, Node *n, WhenForSub sub)
         sub_when_for_node(arena, n->cond, sub);
         sub_when_for_node(arena, n->step, sub);
         WhenForSub inner = sub;
-        if (inner.item_name.len > 0 &&
-            (str_eq(n->name, inner.item_name) ||
-             str_eq(n->idx_name, inner.item_name)))
+        if (inner.item_name.len > 0 && (str_eq(n->name, inner.item_name) ||
+                                        str_eq(n->idx_name, inner.item_name)))
         {
             inner.item_name = STR_EMPTY;
         }
-        if (inner.idx_name.len > 0 &&
-            (str_eq(n->name, inner.idx_name) ||
-             str_eq(n->idx_name, inner.idx_name)))
+        if (inner.idx_name.len > 0 && (str_eq(n->name, inner.idx_name) ||
+                                       str_eq(n->idx_name, inner.idx_name)))
         {
             inner.idx_name = STR_EMPTY;
         }
@@ -13440,15 +13514,13 @@ static void sub_when_for_node(Arena *arena, Node *n, WhenForSub sub)
     {
         sub_when_for_node(arena, n->lhs, sub);
         WhenForSub inner = sub;
-        if (inner.item_name.len > 0 &&
-            (str_eq(n->name, inner.item_name) ||
-             str_eq(n->idx_name, inner.item_name)))
+        if (inner.item_name.len > 0 && (str_eq(n->name, inner.item_name) ||
+                                        str_eq(n->idx_name, inner.item_name)))
         {
             inner.item_name = STR_EMPTY;
         }
-        if (inner.idx_name.len > 0 &&
-            (str_eq(n->name, inner.idx_name) ||
-             str_eq(n->idx_name, inner.idx_name)))
+        if (inner.idx_name.len > 0 && (str_eq(n->name, inner.idx_name) ||
+                                       str_eq(n->idx_name, inner.idx_name)))
         {
             inner.idx_name = STR_EMPTY;
         }
@@ -13590,12 +13662,11 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 node->ty = ty;
 
                 Symbol *sym = arena_push(scope->arena, Symbol);
-                bool init_local_ref =
+                bool    init_local_ref =
                     node->init != nullptr &&
                     expr_has_local_provenance(scope, node->init);
-                bool init_known_null =
-                    !node->is_mut && node->init != nullptr &&
-                    expr_is_known_null(scope, node->init);
+                bool init_known_null = !node->is_mut && node->init != nullptr &&
+                                       expr_is_known_null(scope, node->init);
                 *sym = (Symbol){
                     .name          = node->name,
                     .ty            = ty,
@@ -13864,7 +13935,12 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         }
                         if (node->assign_op == ASSIGN_DIV)
                         {
-                            check_div_by_zero(scope, node->lhs, node->rhs, false);
+                            check_div_by_zero(
+                                scope,
+                                node->lhs,
+                                node->rhs,
+                                false
+                            );
                         }
                         check_init_type(
                             node->rhs->span,
@@ -13895,7 +13971,12 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         }
                         if (node->assign_op == ASSIGN_MOD)
                         {
-                            check_div_by_zero(scope, node->lhs, node->rhs, true);
+                            check_div_by_zero(
+                                scope,
+                                node->lhs,
+                                node->rhs,
+                                true
+                            );
                         }
                         check_init_type(
                             node->rhs->span,
@@ -14002,9 +14083,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                                     .stage       = DIAG_SEMA,
                                     .primary     = node->lhs->span,
                                     .primary_msg = msg_buf,
-                                    .help = "qualify explicitly as "
-                                            "'ErrType.Variant' or "
-                                            "'OkType.Variant'",
+                                    .help        = "qualify explicitly as "
+                                                   "'ErrType.Variant' or "
+                                                   "'OkType.Variant'",
                                 };
                                 diag_emit(&d);
                             }
@@ -14269,14 +14350,14 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     for (const StructField *sf = t->fields; sf != nullptr;
                          sf                    = sf->next, fi++)
                     {
-                        Node      *iter_body = clone_node(ctx->arena, node->body);
-                        WhenForSub sub       = {
-                            .is_field        = true,
-                            .item_name       = node->name,
-                            .pack_param_name = STR_EMPTY,
-                            .sf              = sf,
-                            .idx_name        = node->idx_name,
-                            .idx_val         = fi,
+                        Node *iter_body = clone_node(ctx->arena, node->body);
+                        WhenForSub sub  = {
+                             .is_field        = true,
+                             .item_name       = node->name,
+                             .pack_param_name = STR_EMPTY,
+                             .sf              = sf,
+                             .idx_name        = node->idx_name,
+                             .idx_val         = fi,
                         };
                         sub_when_for_node(ctx->arena, iter_body, sub);
                         iter_body->next = nullptr;
@@ -14290,9 +14371,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 }
 
                 Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = node->lhs != nullptr ? node->lhs->span
-                                                        : node->span,
+                    .stage = DIAG_SEMA,
+                    .primary =
+                        node->lhs != nullptr ? node->lhs->span : node->span,
                     .primary_msg = "'when for' iterable must be a variadic "
                                    "generic pack parameter or '@fields_of($T)'",
                 };
@@ -14683,11 +14764,11 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                     if (!has_false || !has_true)
                     {
-                        const char *missing =
-                            (!has_true && !has_false) ? "'true', 'false'"
-                            : !has_true               ? "'true'"
-                                                      : "'false'";
-                        char msg_buf[128] = {};
+                        const char *missing      = (!has_true && !has_false)
+                                                       ? "'true', 'false'"
+                                                   : !has_true ? "'true'"
+                                                               : "'false'";
+                        char        msg_buf[128] = {};
                         (void)snprintf(
                             msg_buf,
                             sizeof(msg_buf),
@@ -14707,8 +14788,8 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else if (scrut_ty->kind == TY_ENUM)
                 {
-                    StrBuilder msb       = sb_init(ctx->arena);
-                    usize      miss_cnt  = 0;
+                    StrBuilder msb      = sb_init(ctx->arena);
+                    usize      miss_cnt = 0;
                     for (const EnumVariant *ev = scrut_ty->variants;
                          ev != nullptr;
                          ev = ev->next)
@@ -14743,12 +14824,13 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                     if (miss_cnt > 0)
                     {
-                        Str  miss_str    = sb_as_str(&msb);
+                        Str  miss_str     = sb_as_str(&msb);
                         char msg_buf[256] = {};
                         (void)snprintf(
                             msg_buf,
                             sizeof(msg_buf),
-                            "non-exhaustive switch on enum '%s': missing " STR_FMT,
+                            "non-exhaustive switch on enum '%s': "
+                            "missing " STR_FMT,
                             ty_name(scrut_ty),
                             STR_ARG(miss_str)
                         );
@@ -14975,18 +15057,24 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         {
             Span nsp =
                 span_make(entry->decl->name.ptr, (u32)entry->decl->name.len);
-            LspEntry *ge = lsp_mark_pkg(lsp_record_typed(
-                LSP_SYM_GLOBAL,
-                true,
-                entry->decl->vis != VIS_PRIVATE,
-                entry->decl->name,
-                STR_EMPTY,
-                "bool",
-                nsp,
-                nsp,
-                lsp_fmt_generic_const_hover(g_lsp_index->arena, entry->decl),
-                entry->decl->doc
-            ), entry->decl->vis);
+            LspEntry *ge = lsp_mark_pkg(
+                lsp_record_typed(
+                    LSP_SYM_GLOBAL,
+                    true,
+                    entry->decl->vis != VIS_PRIVATE,
+                    entry->decl->name,
+                    STR_EMPTY,
+                    "bool",
+                    nsp,
+                    nsp,
+                    lsp_fmt_generic_const_hover(
+                        g_lsp_index->arena,
+                        entry->decl
+                    ),
+                    entry->decl->doc
+                ),
+                entry->decl->vis
+            );
             if (ge != nullptr)
             {
                 ge->is_const = true;
@@ -15017,18 +15105,21 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         if (g_lsp_index != nullptr)
         {
             Span      nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-            LspEntry *ge  = lsp_mark_pkg(lsp_record_typed(
-                LSP_SYM_GLOBAL,
-                true,
-                decl->vis != VIS_PRIVATE,
-                entry->sym->name,
-                STR_EMPTY,
-                ty_name(entry->sym->ty),
-                nsp,
-                nsp,
-                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
-                decl->doc
-            ), decl->vis);
+            LspEntry *ge  = lsp_mark_pkg(
+                lsp_record_typed(
+                    LSP_SYM_GLOBAL,
+                    true,
+                    decl->vis != VIS_PRIVATE,
+                    entry->sym->name,
+                    STR_EMPTY,
+                    ty_name(entry->sym->ty),
+                    nsp,
+                    nsp,
+                    lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+                    decl->doc
+                ),
+                decl->vis
+            );
             if (ge != nullptr)
             {
                 ge->is_mut   = entry->sym->is_mut;
@@ -15134,18 +15225,21 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     if (g_lsp_index != nullptr)
     {
         Span      nsp = span_make(decl->name.ptr, (u32)decl->name.len);
-        LspEntry *ge  = lsp_mark_pkg(lsp_record_typed(
-            LSP_SYM_GLOBAL,
-            true,
-            decl->vis != VIS_PRIVATE,
-            entry->sym->name,
-            STR_EMPTY,
-            ty_name(entry->sym->ty),
-            nsp,
-            nsp,
-            lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
-            decl->doc
-        ), decl->vis);
+        LspEntry *ge  = lsp_mark_pkg(
+            lsp_record_typed(
+                LSP_SYM_GLOBAL,
+                true,
+                decl->vis != VIS_PRIVATE,
+                entry->sym->name,
+                STR_EMPTY,
+                ty_name(entry->sym->ty),
+                nsp,
+                nsp,
+                lsp_fmt_sym_hover(g_lsp_index->arena, entry->sym),
+                decl->doc
+            ),
+            decl->vis
+        );
         if (ge != nullptr)
         {
             ge->is_mut   = entry->sym->is_mut;
@@ -15424,13 +15518,13 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         if (owner->kind == TY_DECL_ALIAS)
         {
             Diag d = {
-                .stage       = DIAG_SEMA,
-                .primary     = fn->owner_span,
-                .primary_msg = "cannot define methods on a type alias",
-                .secondary   = owner->span,
+                .stage         = DIAG_SEMA,
+                .primary       = fn->owner_span,
+                .primary_msg   = "cannot define methods on a type alias",
+                .secondary     = owner->span,
                 .secondary_msg = "type alias declared here",
-                .help        = "define methods on the underlying struct, "
-                               "union, or enum instead",
+                .help          = "define methods on the underlying struct, "
+                                 "union, or enum instead",
             };
             diag_emit(&d);
         }
@@ -15453,10 +15547,10 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             if (owner_cnt == 0 && decl_cnt > 0)
             {
                 Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = fn->owner_span,
-                    .primary_msg = "owner type is not generic",
-                    .secondary   = owner->span,
+                    .stage         = DIAG_SEMA,
+                    .primary       = fn->owner_span,
+                    .primary_msg   = "owner type is not generic",
+                    .secondary     = owner->span,
                     .secondary_msg = "type declared here",
                 };
                 diag_emit(&d);
@@ -15464,11 +15558,11 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             if (owner_cnt > 0 && decl_cnt != owner_cnt)
             {
                 Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = fn->owner_span,
-                    .primary_msg = "generic parameter count on associated "
-                                   "procedure does not match owner type",
-                    .secondary   = owner->span,
+                    .stage         = DIAG_SEMA,
+                    .primary       = fn->owner_span,
+                    .primary_msg   = "generic parameter count on associated "
+                                     "procedure does not match owner type",
+                    .secondary     = owner->span,
                     .secondary_msg = "generic type declared here",
                 };
                 diag_emit(&d);
@@ -15494,10 +15588,10 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
                 inner->kind == TYE_GENERIC_INST)
             {
                 Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .primary     = inner->span,
-                    .primary_msg = "receiver owner type is not generic",
-                    .secondary   = owner->span,
+                    .stage         = DIAG_SEMA,
+                    .primary       = inner->span,
+                    .primary_msg   = "receiver owner type is not generic",
+                    .secondary     = owner->span,
                     .secondary_msg = "type declared here",
                 };
                 diag_emit(&d);
@@ -15785,16 +15879,15 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         {
             Span ret_sp = fn->ret_type_expr != nullptr ? fn->ret_type_expr->span
                                                        : fn->span;
-            Diag d = {
-                .stage         = DIAG_TYPE,
-                .primary       = ret_sp,
-                .primary_msg   = "invalid return type for 'main'",
-                .secondary     = fn->span,
-                .secondary_msg = "in entry point procedure 'main'",
-                .found         = fn->ret_ty != nullptr ? ty_name(fn->ret_ty)
-                                                       : "void",
-                .expected      = "'c_int' or 'i32'",
-                .fix_text      = "proc main(): c_int",
+            Diag d      = {
+                     .stage         = DIAG_TYPE,
+                     .primary       = ret_sp,
+                     .primary_msg   = "invalid return type for 'main'",
+                     .secondary     = fn->span,
+                     .secondary_msg = "in entry point procedure 'main'",
+                     .found = fn->ret_ty != nullptr ? ty_name(fn->ret_ty) : "void",
+                     .expected = "'c_int' or 'i32'",
+                     .fix_text = "proc main(): c_int",
             };
             diag_emit(&d);
         }
@@ -15880,10 +15973,8 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         if (fn->is_assoc && fn->recv_kind == RECV_NONE &&
             fn->owner_span.len > 0)
         {
-            TypeEntry *ote = (TypeEntry *)strmap_get_ptr(
-                &ctx->cur_mod->types,
-                fn->owner_name
-            );
+            TypeEntry *ote = (TypeEntry *)
+                strmap_get_ptr(&ctx->cur_mod->types, fn->owner_name);
             if (ote != nullptr)
             {
                 lsp_record_owner_type_ref(ote, ote->resolved, fn->owner_span);
@@ -15948,7 +16039,7 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     {
         Span full_sp = fn->body != nullptr ? span_join(fn->span, fn->body->span)
                                            : fn->span;
-        SpanLoc ploc        = diag_locate_span(full_sp);
+        SpanLoc ploc = diag_locate_span(full_sp);
         g_lsp_proc_scope_lo = ploc.ok ? ploc.line : 0;
         g_lsp_proc_scope_hi = ploc.ok ? ploc.end_line : 0;
         g_lsp_scope_lo      = g_lsp_proc_scope_lo;
@@ -16001,11 +16092,12 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         }
     }
 
-    bool prev_track_locals = g_lsp_track_locals;
-    LspLocalDef *prev_locals_head = g_lsp_locals_head;
-    LspLocalDef *prev_locals_tail = g_lsp_locals_tail;
-    bool track_locals =
-        (g_lsp_index != nullptr && diag_is_collecting() && !diag_is_suppressed());
+    bool         prev_track_locals = g_lsp_track_locals;
+    LspLocalDef *prev_locals_head  = g_lsp_locals_head;
+    LspLocalDef *prev_locals_tail  = g_lsp_locals_tail;
+    bool         track_locals =
+        (g_lsp_index != nullptr && diag_is_collecting() && !diag_is_suppressed()
+        );
     LspEntry *entries_before = track_locals ? g_lsp_index->tail : nullptr;
     g_lsp_track_locals       = track_locals;
     g_lsp_locals_head        = nullptr;
@@ -16023,8 +16115,9 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
 
     if (track_locals && collected_locals != nullptr && !tinoc_is_cancelled())
     {
-        const LspEntry *first_proc_entry =
-            entries_before != nullptr ? entries_before->next : g_lsp_index->head;
+        const LspEntry *first_proc_entry = entries_before != nullptr
+                                               ? entries_before->next
+                                               : g_lsp_index->head;
         lsp_emit_unused_local_hints(
             ctx->arena,
             first_proc_entry,
@@ -16191,10 +16284,10 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     ed->ty->base     = backing;
     ed->ty->is_error = ed->is_error;
 
-    EnumVariant  vhead    = {};
-    EnumVariant *vcur     = &vhead;
-    i64  next_val          = ed->is_error ? 1 : 0;
-    bool next_val_overflow = false;
+    EnumVariant  vhead             = {};
+    EnumVariant *vcur              = &vhead;
+    i64          next_val          = ed->is_error ? 1 : 0;
+    bool         next_val_overflow = false;
 
     for (VariantDecl *vd = ed->variants; vd != nullptr; vd = vd->next)
     {
@@ -16253,8 +16346,9 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
                         fits = (val >= I32_MIN_VAL && val <= I32_MAX_VAL);
                         break;
                     case TY_ISIZE:
-                        fits = (val >= (i64)ISIZE_MIN_VAL &&
-                                val <= (i64)ISIZE_MAX_VAL);
+                        fits =
+                            (val >= (i64)ISIZE_MIN_VAL &&
+                             val <= (i64)ISIZE_MAX_VAL);
                         break;
                     case TY_I64:
                         fits = true;
@@ -16323,9 +16417,9 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     ed->ty->variants = vhead.next;
     if (g_lsp_index != nullptr)
     {
-        bool is_pub = ed->vis != VIS_PRIVATE;
-        Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-        LspEntry *ee = lsp_mark_pkg(
+        bool      is_pub = ed->vis != VIS_PRIVATE;
+        Span      esp    = span_make(ed->name.ptr, (u32)ed->name.len);
+        LspEntry *ee     = lsp_mark_pkg(
             lsp_record_full(
                 LSP_SYM_ENUM,
                 true,
@@ -16560,10 +16654,8 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
         else if (inner != nullptr &&
                  (inner->kind == TY_STRUCT || inner->kind == TY_UNION))
         {
-            TypeEntry *dep = (TypeEntry *)u64map_get_ptr(
-                &ctx->type_to_entry,
-                (u64)(uptr)inner
-            );
+            TypeEntry *dep = (TypeEntry *)
+                u64map_get_ptr(&ctx->type_to_entry, (u64)(uptr)inner);
             if (dep == nullptr && inner->name != nullptr)
             {
                 Str dep_name = {
@@ -16573,10 +16665,8 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
                 ModInfo *dep_mod = find_mod_by_id(ctx, inner->owner_mod_id);
                 if (dep_mod != nullptr)
                 {
-                    dep = (TypeEntry *)strmap_get_ptr(
-                        &dep_mod->types,
-                        dep_name
-                    );
+                    dep =
+                        (TypeEntry *)strmap_get_ptr(&dep_mod->types, dep_name);
                 }
             }
             if (dep != nullptr)
@@ -16621,6 +16711,63 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
     }
 }
 
+static Str sema_last_dot_segment(Str path)
+{
+    usize start = 0;
+    for (usize i = 0; i < path.len; i++)
+    {
+        if (path.ptr[i] == '.')
+        {
+            start = i + 1;
+        }
+    }
+    return str_slice(path, start);
+}
+
+static bool export_same_target(const ExportEntry *a, const ExportEntry *b)
+{
+    if (a->kind != b->kind)
+    {
+        return false;
+    }
+    switch (a->kind)
+    {
+        case EXP_TYPE:
+            return a->type_entry == b->type_entry;
+        case EXP_PROC:
+            return a->proc == b->proc;
+        case EXP_GLOBAL:
+            return a->global == b->global;
+        case EXP_NAMESPACE:
+            return a->ns_mod == b->ns_mod;
+    }
+    return false;
+}
+
+static void emit_import_conflict_diag(
+    const char *kind_label,
+    Str         local_name,
+    Span        import_span
+)
+{
+    char title_buf[160] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "conflicting import for %s '" STR_FMT "'",
+        kind_label,
+        STR_ARG(local_name)
+    );
+    Diag d = {
+        .stage       = DIAG_SEMA,
+        .title       = title_buf,
+        .primary     = import_span,
+        .primary_msg = "name already bound in this module",
+        .help        = "use 'as <alias>' to rename one of the imports",
+    };
+    diag_emit(&d);
+}
+
 static void bind_imported_export(
     SemaCtx           *ctx,
     ModInfo           *mi,
@@ -16631,75 +16778,311 @@ static void bind_imported_export(
     bool               is_glob
 )
 {
+    bool prev_is_glob =
+        strmap_get_ptr(&mi->glob_origins, local_name) != nullptr;
     switch (exp->kind)
     {
         case EXP_TYPE:
-            if (strmap_get_ptr(&mi->types, local_name) == nullptr)
             {
-                strmap_put_ptr(&mi->types, local_name, exp->type_entry);
+                void *existing = strmap_get_ptr(&mi->types, local_name);
+                if (existing == nullptr)
+                {
+                    strmap_put_ptr(&mi->types, local_name, exp->type_entry);
+                    if (is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_origins,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (existing != exp->type_entry)
+                {
+                    if (!is_glob)
+                    {
+                        if (prev_is_glob)
+                        {
+                            // Explicit import shadows a glob import cleanly
+                            strmap_put_ptr(
+                                &mi->types,
+                                local_name,
+                                exp->type_entry
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_origins,
+                                local_name,
+                                nullptr
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_ambiguous,
+                                local_name,
+                                nullptr
+                            );
+                        }
+                        else
+                        {
+                            emit_import_conflict_diag(
+                                "type",
+                                local_name,
+                                import_span
+                            );
+                        }
+                    }
+                    else if (prev_is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_ambiguous,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (!is_glob && prev_is_glob)
+                {
+                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
+                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                }
+                break;
             }
-            break;
 
         case EXP_PROC:
-            if (strmap_get_ptr(&mi->procs, local_name) == nullptr)
             {
-                strmap_put_ptr(&mi->procs, local_name, exp->proc);
+                void *existing = strmap_get_ptr(&mi->procs, local_name);
+                if (existing == nullptr)
+                {
+                    strmap_put_ptr(&mi->procs, local_name, exp->proc);
+                    if (is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_origins,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (existing != exp->proc)
+                {
+                    if (!is_glob)
+                    {
+                        if (prev_is_glob)
+                        {
+                            strmap_put_ptr(&mi->procs, local_name, exp->proc);
+                            strmap_put_ptr(
+                                &mi->glob_origins,
+                                local_name,
+                                nullptr
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_ambiguous,
+                                local_name,
+                                nullptr
+                            );
+                        }
+                        else
+                        {
+                            emit_import_conflict_diag(
+                                "procedure",
+                                local_name,
+                                import_span
+                            );
+                        }
+                    }
+                    else if (prev_is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_ambiguous,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (!is_glob && prev_is_glob)
+                {
+                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
+                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                }
+                break;
             }
-            break;
 
         case EXP_GLOBAL:
-            if (scope_lookup_local(&mi->scope, local_name) == nullptr)
             {
-                strmap_put_ptr(
-                    &mi->scope.symbols,
-                    local_name,
-                    exp->global->sym
-                );
+                void *existing = scope_lookup_local(&mi->scope, local_name);
+                if (existing == nullptr)
+                {
+                    strmap_put_ptr(
+                        &mi->scope.symbols,
+                        local_name,
+                        exp->global->sym
+                    );
+                    if (is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_origins,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (existing != exp->global->sym)
+                {
+                    if (!is_glob)
+                    {
+                        if (prev_is_glob)
+                        {
+                            strmap_put_ptr(
+                                &mi->scope.symbols,
+                                local_name,
+                                exp->global->sym
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_origins,
+                                local_name,
+                                nullptr
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_ambiguous,
+                                local_name,
+                                nullptr
+                            );
+                        }
+                        else
+                        {
+                            emit_import_conflict_diag(
+                                "symbol",
+                                local_name,
+                                import_span
+                            );
+                        }
+                    }
+                    else if (prev_is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_ambiguous,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (!is_glob && prev_is_glob)
+                {
+                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
+                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                }
+                break;
             }
-            break;
 
         case EXP_NAMESPACE:
-            if (strmap_get_ptr(&mi->namespaces, local_name) == nullptr)
             {
-                strmap_put_ptr(&mi->namespaces, local_name, exp->ns_mod);
+                void *existing = strmap_get_ptr(&mi->namespaces, local_name);
+                if (existing == nullptr)
+                {
+                    strmap_put_ptr(&mi->namespaces, local_name, exp->ns_mod);
+                    if (is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_origins,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (existing != exp->ns_mod)
+                {
+                    if (!is_glob)
+                    {
+                        if (prev_is_glob)
+                        {
+                            strmap_put_ptr(
+                                &mi->namespaces,
+                                local_name,
+                                exp->ns_mod
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_origins,
+                                local_name,
+                                nullptr
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_ambiguous,
+                                local_name,
+                                nullptr
+                            );
+                        }
+                        else
+                        {
+                            emit_import_conflict_diag(
+                                "module namespace",
+                                local_name,
+                                import_span
+                            );
+                        }
+                    }
+                    else if (prev_is_glob)
+                    {
+                        strmap_put_ptr(
+                            &mi->glob_ambiguous,
+                            local_name,
+                            (void *)1
+                        );
+                    }
+                }
+                else if (!is_glob && prev_is_glob)
+                {
+                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
+                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                }
+                break;
             }
-            break;
     }
 
-    if (reexport_vis != VIS_PRIVATE &&
-        strmap_get_ptr(&mi->exports, local_name) == nullptr)
+    if (reexport_vis != VIS_PRIVATE)
     {
-        Visibility eff_vis = reexport_vis;
-        if (reexport_vis > exp->vis)
+        ExportEntry *prev_exp =
+            (ExportEntry *)strmap_get_ptr(&mi->exports, local_name);
+        if (prev_exp != nullptr && !export_same_target(prev_exp, exp))
         {
             if (!is_glob)
             {
-                char title_buf[128] = {};
-                (void)snprintf(
-                    title_buf,
-                    sizeof(title_buf),
-                    "cannot re-export '" STR_FMT "' with broader visibility",
-                    STR_ARG(local_name)
-                );
-                Diag d = {
-                    .stage         = DIAG_SEMA,
-                    .title         = title_buf,
-                    .primary       = import_span,
-                    .primary_msg   = "re-export visibility exceeds original "
-                                     "declaration visibility",
-                    .secondary     = exp->span,
-                    .secondary_msg = "symbol originally exported here",
-                };
-                diag_emit(&d);
+                emit_import_conflict_diag("re-export", local_name, import_span);
             }
-            eff_vis = exp->vis;
+            return;
         }
-        ExportEntry *re = arena_push(ctx->arena, ExportEntry);
-        *re             = *exp;
-        re->vis         = eff_vis;
-        re->source_mod  = mi;
-        re->span        = import_span;
-        strmap_put_ptr(&mi->exports, local_name, re);
+        if (prev_exp == nullptr)
+        {
+            Visibility eff_vis = reexport_vis;
+            if (reexport_vis > exp->vis)
+            {
+                if (!is_glob)
+                {
+                    char title_buf[128] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "cannot re-export '" STR_FMT
+                        "' with broader visibility",
+                        STR_ARG(local_name)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .title       = title_buf,
+                        .primary     = import_span,
+                        .primary_msg = "re-export visibility exceeds original "
+                                       "declaration visibility",
+                        .secondary   = exp->span,
+                        .secondary_msg = "symbol originally exported here",
+                    };
+                    diag_emit(&d);
+                }
+                eff_vis = exp->vis;
+            }
+            ExportEntry *re = arena_push(ctx->arena, ExportEntry);
+            *re             = *exp;
+            re->vis         = eff_vis;
+            re->source_mod  = mi;
+            re->span        = import_span;
+            strmap_put_ptr(&mi->exports, local_name, re);
+        }
     }
 }
 
@@ -16720,6 +17103,33 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
         {
             case IMP_NAMESPACE:
                 {
+                    ModInfo *prev_ns =
+                        (ModInfo *)strmap_get_ptr(&mi->namespaces, imp->alias);
+                    if (prev_ns != nullptr && prev_ns != target)
+                    {
+                        if (strmap_get_ptr(&mi->glob_origins, imp->alias) !=
+                            nullptr)
+                        {
+                            strmap_put_ptr(
+                                &mi->glob_origins,
+                                imp->alias,
+                                nullptr
+                            );
+                            strmap_put_ptr(
+                                &mi->glob_ambiguous,
+                                imp->alias,
+                                nullptr
+                            );
+                        }
+                        else
+                        {
+                            emit_import_conflict_diag(
+                                "module namespace",
+                                imp->alias,
+                                imp->span
+                            );
+                        }
+                    }
                     strmap_put_ptr(&mi->namespaces, imp->alias, target);
                     if (g_lsp_index != nullptr)
                     {
@@ -16740,15 +17150,31 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
 
                     if (imp->vis != VIS_PRIVATE)
                     {
-                        ExportEntry *re = arena_push(ctx->arena, ExportEntry);
-                        *re             = (ExportEntry){
-                                        .kind       = EXP_NAMESPACE,
-                                        .vis        = imp->vis,
-                                        .source_mod = mi,
-                                        .span       = imp->span,
-                                        .ns_mod     = target,
-                        };
-                        strmap_put_ptr(&mi->exports, imp->alias, re);
+                        ExportEntry *prev_exp = (ExportEntry *)
+                            strmap_get_ptr(&mi->exports, imp->alias);
+                        if (prev_exp != nullptr &&
+                            !(prev_exp->kind == EXP_NAMESPACE &&
+                              prev_exp->ns_mod == target))
+                        {
+                            emit_import_conflict_diag(
+                                "re-export",
+                                imp->alias,
+                                imp->span
+                            );
+                        }
+                        else if (prev_exp == nullptr)
+                        {
+                            ExportEntry *re =
+                                arena_push(ctx->arena, ExportEntry);
+                            *re = (ExportEntry){
+                                .kind       = EXP_NAMESPACE,
+                                .vis        = imp->vis,
+                                .source_mod = mi,
+                                .span       = imp->span,
+                                .ns_mod     = target,
+                            };
+                            strmap_put_ptr(&mi->exports, imp->alias, re);
+                        }
                     }
                     break;
                 }
@@ -16758,6 +17184,46 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                     for (const ImportItem *it = imp->items; it != nullptr;
                          it                   = it->next)
                     {
+                        if (str_eq_cstr(it->name, "self"))
+                        {
+                            Str ns_alias =
+                                str_eq_cstr(it->alias, "self")
+                                    ? sema_last_dot_segment(imp->path)
+                                    : it->alias;
+                            ExportEntry self_exp = {
+                                .kind       = EXP_NAMESPACE,
+                                .vis        = VIS_PUB,
+                                .source_mod = target,
+                                .span       = it->span,
+                                .ns_mod     = target,
+                            };
+                            bind_imported_export(
+                                ctx,
+                                mi,
+                                ns_alias,
+                                &self_exp,
+                                imp->vis,
+                                it->span,
+                                false
+                            );
+                            if (g_lsp_index != nullptr)
+                            {
+                                lsp_record_import(
+                                    imp->vis,
+                                    ns_alias,
+                                    mi->mod->canon_path,
+                                    target->mod->canon_path,
+                                    target->mod->ast.doc
+                                );
+                                lsp_record_module_ref(
+                                    ns_alias,
+                                    it->span,
+                                    target->mod->canon_path,
+                                    target->mod->ast.doc
+                                );
+                            }
+                            continue;
+                        }
                         ExportEntry *exp =
                             lookup_mod_export(ctx, target, it->name, it->span);
                         bind_imported_export(
@@ -16771,15 +17237,28 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                         );
                         if (g_lsp_index != nullptr)
                         {
-                            lsp_record_import_ext(
-                                IMP_SELECTIVE,
-                                imp->vis,
-                                it->alias,
-                                it->name,
-                                mi->mod->canon_path,
-                                target->mod->canon_path,
-                                STR_EMPTY
-                            );
+                            if (exp->kind == EXP_NAMESPACE)
+                            {
+                                lsp_record_import(
+                                    imp->vis,
+                                    it->alias,
+                                    mi->mod->canon_path,
+                                    exp->ns_mod->mod->canon_path,
+                                    exp->ns_mod->mod->ast.doc
+                                );
+                            }
+                            else
+                            {
+                                lsp_record_import_ext(
+                                    IMP_SELECTIVE,
+                                    imp->vis,
+                                    it->alias,
+                                    it->name,
+                                    mi->mod->canon_path,
+                                    target->mod->canon_path,
+                                    STR_EMPTY
+                                );
+                            }
                             Span use_sp =
                                 span_make(it->name.ptr, (u32)it->name.len);
                             switch (exp->kind)
@@ -16793,33 +17272,37 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             &hsb,
                                             exp->type_entry->name
                                         );
-                                        (void)lsp_mark_pkg(lsp_record_typed(
-                                            lsp_kind_for_type_entry(
-                                                exp->type_entry,
-                                                exp->type_entry->resolved
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                lsp_kind_for_type_entry(
+                                                    exp->type_entry,
+                                                    exp->type_entry->resolved
+                                                ),
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->type_entry->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->type_entry->name.ptr,
+                                                    (u32
+                                                    )exp->type_entry->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                exp->type_entry->kind ==
+                                                        TY_DECL_STRUCT
+                                                    ? exp->type_entry
+                                                          ->struct_decl->doc
+                                                : exp->type_entry->kind ==
+                                                        TY_DECL_ENUM
+                                                    ? exp->type_entry->enum_decl
+                                                          ->doc
+                                                    : exp->type_entry
+                                                          ->alias_decl->doc
                                             ),
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->type_entry->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->type_entry->name.ptr,
-                                                (u32)exp->type_entry->name.len
-                                            ),
-                                            sb_as_str(&hsb),
-                                            exp->type_entry->kind ==
-                                                    TY_DECL_STRUCT
-                                                ? exp->type_entry->struct_decl
-                                                      ->doc
-                                            : exp->type_entry->kind ==
-                                                    TY_DECL_ENUM
-                                                ? exp->type_entry->enum_decl
-                                                      ->doc
-                                                : exp->type_entry->alias_decl
-                                                      ->doc
-                                        ), exp->vis);
+                                            exp->vis
+                                        );
                                         break;
                                     }
                                 case EXP_PROC:
@@ -16828,21 +17311,24 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             sb_init(g_lsp_index->arena);
                                         sb_append_cstr(&hsb, "proc ");
                                         sb_append_str(&hsb, exp->proc->name);
-                                        (void)lsp_mark_pkg(lsp_record_typed(
-                                            LSP_SYM_PROC,
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->proc->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->proc->name.ptr,
-                                                (u32)exp->proc->name.len
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                LSP_SYM_PROC,
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->proc->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->proc->name.ptr,
+                                                    (u32)exp->proc->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                exp->proc->doc
                                             ),
-                                            sb_as_str(&hsb),
-                                            exp->proc->doc
-                                        ), exp->vis);
+                                            exp->vis
+                                        );
                                         break;
                                     }
                                 case EXP_GLOBAL:
@@ -16859,21 +17345,25 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                             &hsb,
                                             exp->global->decl->name
                                         );
-                                        (void)lsp_mark_pkg(lsp_record_typed(
-                                            LSP_SYM_GLOBAL,
-                                            false,
-                                            exp->vis != VIS_PRIVATE,
-                                            exp->global->decl->name,
-                                            STR_EMPTY,
-                                            nullptr,
-                                            use_sp,
-                                            span_make(
-                                                exp->global->decl->name.ptr,
-                                                (u32)exp->global->decl->name.len
+                                        (void)lsp_mark_pkg(
+                                            lsp_record_typed(
+                                                LSP_SYM_GLOBAL,
+                                                false,
+                                                exp->vis != VIS_PRIVATE,
+                                                exp->global->decl->name,
+                                                STR_EMPTY,
+                                                nullptr,
+                                                use_sp,
+                                                span_make(
+                                                    exp->global->decl->name.ptr,
+                                                    (u32
+                                                    )exp->global->decl->name.len
+                                                ),
+                                                sb_as_str(&hsb),
+                                                exp->global->decl->doc
                                             ),
-                                            sb_as_str(&hsb),
-                                            exp->global->decl->doc
-                                        ), exp->vis);
+                                            exp->vis
+                                        );
                                         break;
                                     }
                                 case EXP_NAMESPACE:
@@ -17061,7 +17551,7 @@ static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
                 dummy_tys[0]     = &ty_error;
                 dummy_nms[0]     = STR_LIT("__pack_0");
                 Str pty_name     = (p->type_expr != nullptr &&
-                                    p->type_expr->kind == TYE_GENERIC_PARAM)
+                                p->type_expr->kind == TYE_GENERIC_PARAM)
                                        ? p->type_expr->name
                                        : p->name;
                 gen_env_add_pack(
@@ -17084,8 +17574,8 @@ static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
         ctx->cur_mod = mi;
         ctx->gen_env = &env;
 
-        Param           phead = {};
-        Param *volatile pcur  = &phead;
+        Param phead          = {};
+        Param *volatile pcur = &phead;
         for (const Param *volatile p = tmpl->params; p != nullptr; p = p->next)
         {
             if (p->is_type_param || p->is_const_param)
@@ -17206,14 +17696,16 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
     {
         ModInfo *mi = arena_push(arena, ModInfo);
         *mi         = (ModInfo){
-                    .next         = nullptr,
-                    .mod          = m,
-                    .scope        = scope_create(arena, nullptr),
-                    .types        = strmap_init(arena),
-                    .procs        = strmap_init(arena),
-                    .namespaces   = strmap_init(arena),
-                    .c_namespaces = strmap_init(arena),
-                    .exports      = strmap_init(arena),
+                    .next           = nullptr,
+                    .mod            = m,
+                    .scope          = scope_create(arena, nullptr),
+                    .types          = strmap_init(arena),
+                    .procs          = strmap_init(arena),
+                    .namespaces     = strmap_init(arena),
+                    .c_namespaces   = strmap_init(arena),
+                    .exports        = strmap_init(arena),
+                    .glob_origins   = strmap_init(arena),
+                    .glob_ambiguous = strmap_init(arena),
         };
         (void)u64map_put_ptr(&ctx.mod_by_ptr, (u64)(uptr)m, mi);
         (void)u64map_put_ptr(&ctx.mod_by_id, (u64)m->id, mi);
@@ -17376,18 +17868,24 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, td->name);
                     Span asp = span_make(td->name.ptr, (u32)td->name.len);
-                    (void)lsp_mark_pkg(lsp_record_typed(
-                        LSP_SYM_ALIAS,
-                        true,
-                        td->vis != VIS_PRIVATE,
-                        td->name,
-                        STR_EMPTY,
-                        nullptr,
-                        asp,
-                        asp,
-                        lsp_fmt_generic_type_entry_hover(g_lsp_index->arena, e),
-                        td->doc
-                    ), td->vis);
+                    (void)lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_ALIAS,
+                            true,
+                            td->vis != VIS_PRIVATE,
+                            td->name,
+                            STR_EMPTY,
+                            nullptr,
+                            asp,
+                            asp,
+                            lsp_fmt_generic_type_entry_hover(
+                                g_lsp_index->arena,
+                                e
+                            ),
+                            td->doc
+                        ),
+                        td->vis
+                    );
                     lsp_record_gen_params(td->gen_params);
                     lsp_record_type_expr_gen_params(td->target);
                 }
@@ -17407,18 +17905,21 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 if (g_lsp_index != nullptr)
                 {
                     Span asp = span_make(td->name.ptr, (u32)td->name.len);
-                    lsp_mark_pkg(lsp_record_typed(
-                        LSP_SYM_ALIAS,
-                        true,
-                        td->vis != VIS_PRIVATE,
-                        td->name,
-                        STR_EMPTY,
-                        ty_name(ty),
-                        asp,
-                        asp,
-                        lsp_fmt_type_hover(g_lsp_index->arena, ty, e),
-                        td->doc
-                    ), td->vis);
+                    lsp_mark_pkg(
+                        lsp_record_typed(
+                            LSP_SYM_ALIAS,
+                            true,
+                            td->vis != VIS_PRIVATE,
+                            td->name,
+                            STR_EMPTY,
+                            ty_name(ty),
+                            asp,
+                            asp,
+                            lsp_fmt_type_hover(g_lsp_index->arena, ty, e),
+                            td->doc
+                        ),
+                        td->vis
+                    );
                 }
                 if (pushed)
                 {
@@ -17450,9 +17951,9 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 {
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, ed->name);
-                    bool is_pub = ed->vis != VIS_PRIVATE;
-                    Span esp    = span_make(ed->name.ptr, (u32)ed->name.len);
-                    LspEntry *ee = lsp_mark_pkg(
+                    bool      is_pub = ed->vis != VIS_PRIVATE;
+                    Span      esp = span_make(ed->name.ptr, (u32)ed->name.len);
+                    LspEntry *ee  = lsp_mark_pkg(
                         lsp_record_full(
                             LSP_SYM_ENUM,
                             true,
@@ -17525,8 +18026,8 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                 {
                     TypeEntry *e =
                         (TypeEntry *)strmap_get_ptr(&mi->types, sd->name);
-                    Span ssp = span_make(sd->name.ptr, (u32)sd->name.len);
-                    LspEntry *se = lsp_mark_pkg(
+                    Span      ssp = span_make(sd->name.ptr, (u32)sd->name.len);
+                    LspEntry *se  = lsp_mark_pkg(
                         lsp_record_full(
                             sd->is_union ? LSP_SYM_UNION : LSP_SYM_STRUCT,
                             true,
@@ -17559,18 +18060,21 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                         sb_append_cstr(&hsb, ": ");
                         sb_append_str(&hsb, fty_str);
                         Span fsp = span_make(fd->name.ptr, (u32)fd->name.len);
-                        (void)lsp_mark_pkg(lsp_record_typed(
-                            LSP_SYM_FIELD,
-                            true,
-                            fd->vis != VIS_PRIVATE,
-                            fd->name,
-                            sd->name,
-                            arena_push_cstr(g_lsp_index->arena, fty_str),
-                            fsp,
-                            fsp,
-                            sb_as_str(&hsb),
-                            fd->doc
-                        ), fd->vis);
+                        (void)lsp_mark_pkg(
+                            lsp_record_typed(
+                                LSP_SYM_FIELD,
+                                true,
+                                fd->vis != VIS_PRIVATE,
+                                fd->name,
+                                sd->name,
+                                arena_push_cstr(g_lsp_index->arena, fty_str),
+                                fsp,
+                                fsp,
+                                sb_as_str(&hsb),
+                                fd->doc
+                            ),
+                            fd->vis
+                        );
                         lsp_record_type_expr_gen_params(fd->type_expr);
                     }
                 }
@@ -17637,10 +18141,8 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
                     if (fn->is_assoc && fn->recv_kind == RECV_NONE &&
                         fn->owner_span.len > 0)
                     {
-                        TypeEntry *ote = (TypeEntry *)strmap_get_ptr(
-                            &mi->types,
-                            fn->owner_name
-                        );
+                        TypeEntry *ote = (TypeEntry *)
+                            strmap_get_ptr(&mi->types, fn->owner_name);
                         if (ote != nullptr)
                         {
                             lsp_record_owner_type_ref(

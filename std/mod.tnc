@@ -19,28 +19,28 @@
 /// Standard library version string matching the Tinoc compiler release.
 pub const STD_VERSION: str = "0.3.5-p1";
 
-pub import .option : Option;
-pub import .mem : Arena, ArenaTemp, MemErr;
-pub import .collections : Vec, String, HashMap, HashSet, Deque, BitSet, StrPool;
+pub import .option : self, Option;
+pub import .mem : self, Arena, ArenaTemp, MemErr;
+pub import .collections : self, Vec, String, HashMap, HashSet, Deque, BitSet, StrPool;
+
+pub import .math;
+pub import .hash;
+pub import .utf8;
+pub import .rand;
+pub import .term;
+pub import .time;
+pub import .testing;
+pub import .slice;
+pub import .string;
+pub import .path;
+pub import .fmt;
+pub import .io;
+pub import .fs;
+pub import .os;
 
 // ---------------------------------------------------------------------------
 // Built-in tests (top-level std facade & cross-module integration)
 // ---------------------------------------------------------------------------
-
-import .math;
-import .hash;
-import .utf8;
-import .rand;
-import .term;
-import .time;
-import .testing;
-import .slice;
-import .string;
-import .path;
-import .fmt;
-import .io;
-import .fs;
-import .os;
 
 #test "std: STD_VERSION matches 0.3.5-p1"
 proc test_std_01(): void {

@@ -21,12 +21,12 @@ typedef struct Token Token;
 
 struct Token
 {
-    TokenKind   kind;     // Token kind
-    Token      *next;     // Next token
-    i64         val;      // Integer or character value
-    double      fval;     // Floating-point value (TK_FLOAT)
-    Str         str;      // Decoded string value (TK_STR, TK_MOD_DOC)
-    Str         doc;      // Attached `///` doc comments immediately preceding token
+    TokenKind   kind; // Token kind
+    Token      *next; // Next token
+    i64         val;  // Integer or character value
+    double      fval; // Floating-point value (TK_FLOAT)
+    Str         str;  // Decoded string value (TK_STR, TK_MOD_DOC)
+    Str         doc;  // Attached `///` doc comments immediately preceding token
     Span        doc_span; // Source span covering the attached `///` block
     const char *loc;      // Token location in source
     int         len;      // Token length in source

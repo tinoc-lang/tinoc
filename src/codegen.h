@@ -14,5 +14,9 @@ typedef struct
 } CodegenOpts;
 
 // Emits a complete C source program for `prog` into `arena`.
+// Marks reachable procedures (`fn->is_live`) starting from entry roots
+// (`main`, `#export`, or `#test` roots in `test_mode`) and global initializers.
+void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts);
+
 Str codegen(Arena *arena, const Program *prog);
 Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts);

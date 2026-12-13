@@ -629,9 +629,10 @@ Type *ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id)
     ty->err_ty  = err_ty;
     ty->base    = ok_ty;
     ty->type_id = type_id;
-    ty->has_ref = (ok_ty != nullptr && (ok_ty->kind == TY_REF || ok_ty->has_ref));
-    ty->name    = sb_to_cstr(&nb, arena);
-    ty->c_name  = sb_to_cstr(&cb, arena);
+    ty->has_ref =
+        (ok_ty != nullptr && (ok_ty->kind == TY_REF || ok_ty->has_ref));
+    ty->name   = sb_to_cstr(&nb, arena);
+    ty->c_name = sb_to_cstr(&cb, arena);
     return ty;
 }
 

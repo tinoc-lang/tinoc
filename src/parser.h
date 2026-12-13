@@ -50,14 +50,14 @@ typedef enum
     ND_ARRAY_LIT,  // [e1, e2, ...]
 
     // Postfix & builtins
-    ND_FIELD,     // expr.ident
+    ND_FIELD,       // expr.ident
     ND_CALL,        // expr(arg1, arg2, ...)
     ND_PACK_SPREAD, // ...args inside ND_CALL arguments
-    ND_BUILTIN,   // @prelude(...)
-    ND_DEREF_PTR, // expr.*
-    ND_DEREF_REF, // expr.&
-    ND_INDEX,     // expr[idx]
-    ND_SLICE,     // expr[lo..hi], expr[..hi], expr[lo..], expr[..]
+    ND_BUILTIN,     // @prelude(...)
+    ND_DEREF_PTR,   // expr.*
+    ND_DEREF_REF,   // expr.&
+    ND_INDEX,       // expr[idx]
+    ND_SLICE,       // expr[lo..hi], expr[..hi], expr[lo..], expr[..]
 
     // Names & storage
     ND_IDENT,       // Variable / identifier reference
@@ -238,10 +238,10 @@ struct Node
     Node *then_branch; // Then block for ND_IF
     Node *else_branch; // Optional else block or chained ND_IF
 
-    i64       val;    // Value if kind == ND_NUM or ND_CHAR
-    double    fval;   // Value if kind == ND_FLOAT
-    Str       str;    // Value if kind == ND_STR
-    Str       doc;    // Optional `///` doc comment (top-level globals)
+    i64       val;      // Value if kind == ND_NUM or ND_CHAR
+    double    fval;     // Value if kind == ND_FLOAT
+    Str       str;      // Value if kind == ND_STR
+    Str       doc;      // Optional `///` doc comment (top-level globals)
     Str       name;     // Identifier / field / range capture name
     Str       idx_name; // Optional index capture name for ND_WHEN_FOR
     Str       c_name; // Custom C symbol from #cname / #export (filled by sema)
@@ -254,10 +254,11 @@ struct Node
     bool is_extern;        // true for `extern` global declaration
     bool is_header_extern; // true if declared inside `extern <hdr> { ... }`
     bool is_raw;           // true for `&raw` / `&raw mut` in ND_ADDR
-    bool is_rvalue_temp;   // true for synthetic ND_ADDR hoisting rvalue for &T receiver
+    bool is_rvalue_temp;   // true for synthetic ND_ADDR hoisting rvalue for &T
+                           // receiver
     bool is_inclusive;     // true for `..=` in ND_FOR_RANGE
     bool is_default;       // true for `else =>` arm in ND_CASE
-    bool is_exhaustive;    // true if ND_SWITCH covers all cases (filled by sema)
+    bool is_exhaustive; // true if ND_SWITCH covers all cases (filled by sema)
     bool has_break; // true if any `break;` targets this loop (filled by sema)
 
     u32 break_label_id; // Non-zero when `break;` exits loop across a `switch`
@@ -296,33 +297,36 @@ typedef enum
 
 struct Proc
 {
-    Proc         *next;             // Next procedure in translation unit
-    Tag          *tags;             // Attribute tags (#export, #cname, ...)
-    Visibility    vis;              // Module visibility
-    bool          is_exported;      // true if #export / #cname / main
-    bool          is_test;          // true if #test
-    bool          is_entry_mod;     // true if defined in the entry module
-    bool          is_generic;       // true if proc has any `$T` / `$N` generic param
-    bool          is_variadic;      // true if parameter list ends with `...`
-    bool          has_pack_param;   // true if parameter list has `args: ...$Args`
-    bool          is_extern;        // true if `extern proc`
-    bool          is_header_extern; // true if inside `extern <hdr> { ... }`
-    bool          is_assoc;         // true for associated (`Type.f`) & receiver (`(s: T) f`) procs
-    ReceiverKind  recv_kind;        // Receiver mode (RECV_NONE if free/associated)
-    u32           owner_mod_id;     // Defining module ID (for cross-module mono)
-    Str           owner_name;       // Owner nominal type name (when is_assoc)
-    Span          owner_span;       // Source span of owner type name
-    GenericParam *owner_gen_params; // Optional `($T, $N: usize)` on `Type($T).foo`
-    Str           doc;              // Optional `///` doc comment
-    Str           name;             // Procedure name
-    Str        test_name;        // Custom label from `#test "..."` (or `name`)
-    Str        c_name;           // Emitted C symbol name (filled by sema)
-    Param     *params;           // Parameter list
-    TypeExpr  *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
-    Type      *ret_ty;           // Resolved return type (filled by sema)
-    Node      *where_clauses;    // Optional `where expr1, expr2` constraints
-    Node      *body;             // ND_BLOCK body (nullptr for extern)
-    Span       span;             // Source span of the procedure
+    Proc      *next;           // Next procedure in translation unit
+    Tag       *tags;           // Attribute tags (#export, #cname, ...)
+    Visibility vis;            // Module visibility
+    bool       is_exported;    // true if #export / #cname / main
+    bool       is_test;        // true if #test
+    bool       is_entry_mod;   // true if defined in the entry module
+    bool       is_live;        // true if reachable (set by liveness pass)
+    bool       is_generic;     // true if proc has any `$T` / `$N` generic param
+    bool       is_variadic;    // true if parameter list ends with `...`
+    bool       has_pack_param; // true if parameter list has `args: ...$Args`
+    bool       is_extern;      // true if `extern proc`
+    bool       is_header_extern; // true if inside `extern <hdr> { ... }`
+    bool is_assoc; // true for associated (`Type.f`) & receiver (`(s: T) f`)
+                   // procs
+    ReceiverKind recv_kind;    // Receiver mode (RECV_NONE if free/associated)
+    u32          owner_mod_id; // Defining module ID (for cross-module mono)
+    Str          owner_name;   // Owner nominal type name (when is_assoc)
+    Span         owner_span;   // Source span of owner type name
+    GenericParam
+             *owner_gen_params; // Optional `($T, $N: usize)` on `Type($T).foo`
+    Str       doc;              // Optional `///` doc comment
+    Str       name;             // Procedure name
+    Str       test_name;        // Custom label from `#test "..."` (or `name`)
+    Str       c_name;           // Emitted C symbol name (filled by sema)
+    Param    *params;           // Parameter list
+    TypeExpr *ret_type_expr;    // Return type AST (nullptr if omitted -> void)
+    Type     *ret_ty;           // Resolved return type (filled by sema)
+    Node     *where_clauses;    // Optional `where expr1, expr2` constraints
+    Node     *body;             // ND_BLOCK body (nullptr for extern)
+    Span      span;             // Source span of the procedure
 };
 
 typedef struct FieldDecl FieldDecl;
@@ -437,9 +441,11 @@ typedef struct ExternHeader ExternHeader;
 struct ExternHeader
 {
     ExternHeader *next;
-    Tag          *tags;      // #link tags attached to extern block
-    Str           path;      // e.g. "stdio.h" or "native_gfx.h"
-    bool          is_system; // true for <...>, false for "..."
+    Tag          *tags;         // #link tags attached to extern block
+    Str           path;         // e.g. "stdio.h" or "native_gfx.h"
+    bool          is_system;    // true for <...>, false for "..."
+    bool          is_entry_mod; // true if declared in entry module
+    bool          is_live;      // true if referenced by live code
     Span          span;
 };
 
@@ -455,7 +461,7 @@ struct ExternImport
 
 typedef struct
 {
-    Str            doc;            // Optional `//!` top-level/module doc comment
+    Str            doc; // Optional `//!` top-level/module doc comment
     ExternHeader  *extern_headers; // #include headers from extern blocks
     ExternImport  *extern_imports; // `extern import c { ... }` namespaces
     ImportDecl    *imports;        // Top-level import declarations
@@ -473,7 +479,8 @@ struct Module
 {
     Module     *next;
     u32         id;         // 1-based unique module ID
-    PackageKind pkg;        // PKG_USER or PKG_STD
+    PackageId   pkg;        // PKG_USER, PKG_STD, or PKG_DEP_BASE+
+    const char *pkg_root;   // Package root directory for `import pkg.*`
     Str         path;       // Display path
     Str         canon_path; // Canonical path key
     Program     ast;        // Parsed declarations for this module

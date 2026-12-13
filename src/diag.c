@@ -31,10 +31,11 @@ enum
     MAX_RECOVER_DEPTH = 64,
 };
 
-static jmp_buf     *diag_trap_env                         = nullptr;
-static DiagCapture *diag_trap_out                         = nullptr;
-static DiagList    *diag_collect_out                      = nullptr;
-static usize        diag_err_count                        = 0;
+static jmp_buf     *diag_trap_env    = nullptr;
+static DiagCapture *diag_trap_out    = nullptr;
+static DiagList    *diag_collect_out = nullptr;
+static usize        diag_err_count   = 0;
+
 typedef struct
 {
     jmp_buf *env;
@@ -43,7 +44,7 @@ typedef struct
 
 static u32              diag_suppress_depth                   = 0;
 static DiagRecoverFrame diag_recover_stack[MAX_RECOVER_DEPTH] = {};
-static usize        diag_recover_depth                    = 0;
+static usize            diag_recover_depth                    = 0;
 
 void diag_list_free(DiagList *list)
 {
@@ -141,7 +142,7 @@ void diag_trap_begin(jmp_buf *env, DiagCapture *out)
     diag_recover_depth  = 0;
     diag_suppress_depth = 0;
     diag_trap_env       = env;
-    diag_trap_out      = out;
+    diag_trap_out       = out;
     if (out != nullptr)
     {
         *out = (DiagCapture){};
@@ -1462,8 +1463,7 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
                 cap->fix_line = floc.line;
             }
         }
-        (
-            void
+        (void
         )snprintf(cap->fix_text, sizeof(cap->fix_text), "%s", diag->fix_text);
     }
 }
@@ -1822,8 +1822,12 @@ NORETURN void diag_fatal(DiagStage stage, const char *fmt, ...)
 
 u32 diag_edit_distance(Str a, Str b, u32 max_dist)
 {
-    enum { MAX_WORD = 64 };
-    u32             fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
+    enum
+    {
+        MAX_WORD = 64
+    };
+
+    u32 fail_dist = max_dist == UINT32_MAX ? UINT32_MAX : max_dist + 1U;
     if (a.ptr == nullptr || b.ptr == nullptr || a.len == 0 || b.len == 0 ||
         a.len > MAX_WORD || b.len > MAX_WORD)
     {

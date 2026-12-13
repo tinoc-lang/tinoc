@@ -19,13 +19,13 @@
 //!     defer items.deinit();
 //!     items.push(10);
 
-pub import .vec : Vec;
-pub import .string : String;
-pub import .hash_map : HashMap, HashMapIter, MapEntry;
-pub import .hash_set : HashSet, HashSetIter;
-pub import .deque : Deque;
-pub import .bitset : BitSet;
-pub import .str_pool : StrPool;
+pub import .vec : self, Vec;
+pub import .string : self, String;
+pub import .hash_map : self, HashMap, HashMapIter, MapEntry;
+pub import .hash_set : self, HashSet, HashSetIter;
+pub import .deque : self, Deque;
+pub import .bitset : self, BitSet;
+pub import .str_pool : self, StrPool;
 
 // ---------------------------------------------------------------------------
 // Built-in tests (facade re-exports & cross-collection integration)

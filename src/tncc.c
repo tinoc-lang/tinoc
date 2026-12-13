@@ -175,10 +175,12 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
         if ((unsigned char)ch < 0x20)
         {
             Diag d = {
-                .stage       = DIAG_PARSE,
-                .title       = "invalid control character in string literal in tinoc.tncc",
+                .stage = DIAG_PARSE,
+                .title =
+                    "invalid control character in string literal in tinoc.tncc",
                 .primary     = span_make(tp->p - 1, 1),
-                .primary_msg = "raw control characters and NUL bytes are not allowed in strings",
+                .primary_msg = "raw control characters and NUL bytes are not "
+                               "allowed in strings",
             };
             diag_emit(&d);
         }
@@ -224,8 +226,8 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                     if (tp->end - tp->p < 4)
                     {
                         Diag d = {
-                            .stage   = DIAG_PARSE,
-                            .title   = "incomplete unicode escape in tinoc.tncc",
+                            .stage = DIAG_PARSE,
+                            .title = "incomplete unicode escape in tinoc.tncc",
                             .primary = span_make(
                                 esc_start,
                                 (u32)(tp->end - esc_start)
@@ -254,10 +256,11 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         else
                         {
                             Diag err = {
-                                .stage       = DIAG_PARSE,
-                                .title       = "invalid unicode escape in tinoc.tncc",
-                                .primary     = span_make(esc_start, 6),
-                                .primary_msg = "expected hexadecimal digit in '\\uXXXX'",
+                                .stage = DIAG_PARSE,
+                                .title = "invalid unicode escape in tinoc.tncc",
+                                .primary = span_make(esc_start, 6),
+                                .primary_msg =
+                                    "expected hexadecimal digit in '\\uXXXX'",
                             };
                             diag_emit(&err);
                         }
@@ -267,10 +270,11 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                     if (cp == 0)
                     {
                         Diag err = {
-                            .stage       = DIAG_PARSE,
-                            .title       = "embedded NUL escape in tinoc.tncc",
-                            .primary     = span_make(esc_start, 6),
-                            .primary_msg = "NUL byte '\\u0000' is not allowed in strings",
+                            .stage   = DIAG_PARSE,
+                            .title   = "embedded NUL escape in tinoc.tncc",
+                            .primary = span_make(esc_start, 6),
+                            .primary_msg =
+                                "NUL byte '\\u0000' is not allowed in strings",
                         };
                         diag_emit(&err);
                     }
@@ -280,8 +284,8 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         if (tp->end - tp->p >= 6 && tp->p[0] == '\\' &&
                             tp->p[1] == 'u')
                         {
-                            u32  lo      = 0;
-                            bool hex_ok  = true;
+                            u32  lo     = 0;
+                            bool hex_ok = true;
                             for (int i = 0; i < 4; i++)
                             {
                                 char h = tp->p[2 + i];
@@ -308,7 +312,7 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                             if (hex_ok && lo >= 0xDC00 && lo <= 0xDFFF)
                             {
                                 tp->p += 6;
-                                cp     = 0x10000U + ((cp - 0xD800U) << 10) +
+                                cp = 0x10000U + ((cp - 0xD800U) << 10) +
                                      (lo - 0xDC00U);
                                 paired = true;
                             }
@@ -316,10 +320,12 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         if (!paired)
                         {
                             Diag err = {
-                                .stage       = DIAG_PARSE,
-                                .title       = "invalid unicode surrogate in tinoc.tncc",
+                                .stage = DIAG_PARSE,
+                                .title =
+                                    "invalid unicode surrogate in tinoc.tncc",
                                 .primary     = span_make(esc_start, 6),
-                                .primary_msg = "unpaired UTF-16 surrogate code point is not allowed",
+                                .primary_msg = "unpaired UTF-16 surrogate code "
+                                               "point is not allowed",
                             };
                             diag_emit(&err);
                         }
@@ -327,10 +333,11 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                     else if (cp >= 0xDC00 && cp <= 0xDFFF)
                     {
                         Diag err = {
-                            .stage       = DIAG_PARSE,
-                            .title       = "invalid unicode surrogate in tinoc.tncc",
+                            .stage = DIAG_PARSE,
+                            .title = "invalid unicode surrogate in tinoc.tncc",
                             .primary     = span_make(esc_start, 6),
-                            .primary_msg = "unpaired UTF-16 surrogate code point is not allowed",
+                            .primary_msg = "unpaired UTF-16 surrogate code "
+                                           "point is not allowed",
                         };
                         diag_emit(&err);
                     }
@@ -346,14 +353,23 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                     else if (cp <= 0xFFFF)
                     {
                         sb_append_char(&sb, (char)(0xE0U | (cp >> 12)));
-                        sb_append_char(&sb, (char)(0x80U | ((cp >> 6) & 0x3FU)));
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 6) & 0x3FU))
+                        );
                         sb_append_char(&sb, (char)(0x80U | (cp & 0x3FU)));
                     }
                     else
                     {
                         sb_append_char(&sb, (char)(0xF0U | (cp >> 18)));
-                        sb_append_char(&sb, (char)(0x80U | ((cp >> 12) & 0x3FU)));
-                        sb_append_char(&sb, (char)(0x80U | ((cp >> 6) & 0x3FU)));
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 12) & 0x3FU))
+                        );
+                        sb_append_char(
+                            &sb,
+                            (char)(0x80U | ((cp >> 6) & 0x3FU))
+                        );
                         sb_append_char(&sb, (char)(0x80U | (cp & 0x3FU)));
                     }
                     break;
@@ -364,9 +380,9 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         .stage       = DIAG_PARSE,
                         .title       = "invalid escape sequence in tinoc.tncc",
                         .primary     = span_make(esc_start, 2),
-                        .primary_msg = esc == '0'
-                                           ? "embedded NUL escape '\\0' is not allowed in strings"
-                                           : "unknown escape sequence",
+                        .primary_msg = esc == '0' ? "embedded NUL escape '\\0' "
+                                                    "is not allowed in strings"
+                                                  : "unknown escape sequence",
                     };
                     diag_emit(&d);
                 }
@@ -549,9 +565,9 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
                 if (clen + 1 >= sizeof(clean))
                 {
                     Diag d = {
-                        .stage       = DIAG_PARSE,
-                        .title       = "number literal too long in tinoc.tncc",
-                        .primary     = span_make(start, (u32)(tp->p - start + 1)),
+                        .stage   = DIAG_PARSE,
+                        .title   = "number literal too long in tinoc.tncc",
+                        .primary = span_make(start, (u32)(tp->p - start + 1)),
                         .primary_msg = "exceeds maximum literal length",
                     };
                     diag_emit(&d);
@@ -589,10 +605,10 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         diag_emit(&d);
     }
 
-    TnccVal *v    = arena_push(tp->arena, TnccVal);
-    *v            = (TnccVal){ .span = sp };
-    errno         = 0;
-    char *endptr  = nullptr;
+    TnccVal *v   = arena_push(tp->arena, TnccVal);
+    *v           = (TnccVal){ .span = sp };
+    errno        = 0;
+    char *endptr = nullptr;
     if (is_float)
     {
         v->kind = TNCC_V_FLOAT;
@@ -609,9 +625,8 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
             .stage       = DIAG_PARSE,
             .title       = "invalid number literal in tinoc.tncc",
             .primary     = sp,
-            .primary_msg = errno == ERANGE
-                               ? "number literal out of range"
-                               : "malformed number literal",
+            .primary_msg = errno == ERANGE ? "number literal out of range"
+                                           : "malformed number literal",
         };
         diag_emit(&d);
     }
@@ -936,8 +951,7 @@ NORETURN static void tncc_unknown_key(
         diag_find_closest_cstr(f->key, allowed, allowed_count, 2);
     if (closest != nullptr)
     {
-        (
-            void
+        (void
         )snprintf(help_buf, sizeof(help_buf), "did you mean '%s'?", closest);
     }
 

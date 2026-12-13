@@ -338,7 +338,7 @@ static double read_float_literal(const char **rest, const char *start)
         error_at(p, "invalid suffix '%c' on float literal", *p);
     }
 
-    char  *end = nullptr;
+    char *end  = nullptr;
     errno      = 0;
     double val = strtod(buf, &end);
     if (end != buf + len)
@@ -615,8 +615,8 @@ Token *lexme(Arena *arena, const char *p)
                     p++;
                 }
                 const char *line_raw_end = p;
-                while (line_raw_end > line_raw_start &&
-                       line_raw_end[-1] == '\r')
+                while (line_raw_end > line_raw_start && line_raw_end[-1] == '\r'
+                )
                 {
                     line_raw_end--;
                 }
@@ -823,7 +823,10 @@ Token *lexme(Arena *arena, const char *p)
                 }
                 if (*p == '\r')
                 {
-                    error_at(p, "unescaped carriage return '\\r' in string literal");
+                    error_at(
+                        p,
+                        "unescaped carriage return '\\r' in string literal"
+                    );
                 }
                 if (*p == '\\')
                 {

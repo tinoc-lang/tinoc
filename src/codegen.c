@@ -14,38 +14,101 @@
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
-        "alignas",       "alignof",  "auto",
-        "bool",          "break",    "case",
-        "char",          "const",    "constexpr",
-        "continue",      "default",  "do",
-        "double",        "else",     "enum",
-        "extern",        "false",    "float",
-        "for",           "goto",     "if",
-        "inline",        "int",      "long",
-        "nullptr",       "register", "restrict",
-        "return",        "short",    "signed",
-        "sizeof",        "static",   "static_assert",
-        "struct",        "switch",   "thread_local",
-        "true",          "typedef",  "typeof",
-        "typeof_unqual", "union",    "unsigned",
-        "void",          "volatile", "while",
-        "str_t",         "size_t",   "ptrdiff_t",
-        "int8_t",        "int16_t",  "int32_t",
-        "int64_t",       "uint8_t",  "uint16_t",
-        "uint32_t",      "uint64_t", "FILE",
-        "NULL",          "stdin",    "stdout",
-        "stderr",        "fprintf",  "printf",
-        "abort",         "exit",     "memcmp",
-        "memcpy",        "memset",   "strlen",
-        "va_list",       "_Alignas", "_Alignof",
-        "_Atomic",       "_BitInt",  "_Bool",
-        "_Complex",      "_Generic", "_Imaginary",
-        "_Noreturn",     "_Static_assert", "_Thread_local",
-        "asm",           "jmp_buf",  "setjmp",
-        "longjmp",       "TNC_UNUSED",
-        "errno",         "NAN",      "INFINITY",
-        "timespec",      "SIZE_MAX", "INT8_MIN",
-        "INT16_MIN",     "INT32_MIN", "INT64_MIN",
+        "alignas",
+        "alignof",
+        "auto",
+        "bool",
+        "break",
+        "case",
+        "char",
+        "const",
+        "constexpr",
+        "continue",
+        "default",
+        "do",
+        "double",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "float",
+        "for",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "nullptr",
+        "register",
+        "restrict",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "struct",
+        "switch",
+        "thread_local",
+        "true",
+        "typedef",
+        "typeof",
+        "typeof_unqual",
+        "union",
+        "unsigned",
+        "void",
+        "volatile",
+        "while",
+        "str_t",
+        "size_t",
+        "ptrdiff_t",
+        "int8_t",
+        "int16_t",
+        "int32_t",
+        "int64_t",
+        "uint8_t",
+        "uint16_t",
+        "uint32_t",
+        "uint64_t",
+        "FILE",
+        "NULL",
+        "stdin",
+        "stdout",
+        "stderr",
+        "fprintf",
+        "printf",
+        "abort",
+        "exit",
+        "memcmp",
+        "memcpy",
+        "memset",
+        "strlen",
+        "va_list",
+        "_Alignas",
+        "_Alignof",
+        "_Atomic",
+        "_BitInt",
+        "_Bool",
+        "_Complex",
+        "_Generic",
+        "_Imaginary",
+        "_Noreturn",
+        "_Static_assert",
+        "_Thread_local",
+        "asm",
+        "jmp_buf",
+        "setjmp",
+        "longjmp",
+        "TNC_UNUSED",
+        "errno",
+        "NAN",
+        "INFINITY",
+        "timespec",
+        "SIZE_MAX",
+        "INT8_MIN",
+        "INT16_MIN",
+        "INT32_MIN",
+        "INT64_MIN",
         "PTRDIFF_MIN",
     };
 
@@ -799,8 +862,12 @@ static i64 trunc_const_int_for_ty(const Type *ty, i64 val)
     }
 }
 
-static bool
-try_eval_const_int(const Node *node, i64 *out_val, bool *out_unsigned, u32 depth)
+static bool try_eval_const_int(
+    const Node *node,
+    i64        *out_val,
+    bool       *out_unsigned,
+    u32         depth
+)
 {
     if (node == nullptr || depth > 64)
     {
@@ -846,7 +913,8 @@ try_eval_const_int(const Node *node, i64 *out_val, bool *out_unsigned, u32 depth
                 {
                     return false;
                 }
-                *out_val = trunc_const_int_for_ty(node->ty, (i64)(0ULL - (u64)v));
+                *out_val =
+                    trunc_const_int_for_ty(node->ty, (i64)(0ULL - (u64)v));
                 *out_unsigned = node->ty != nullptr && ty_is_unsigned(node->ty);
                 return true;
             }
@@ -928,12 +996,12 @@ try_eval_const_int(const Node *node, i64 *out_val, bool *out_unsigned, u32 depth
                 {
                     return false;
                 }
-                bool is_u =
-                    (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
-                    (node->lhs->ty != nullptr && ty_is_unsigned(node->lhs->ty)) ||
-                    lu;
-                u64 l = (u64)lv;
-                u64 r = (u64)rv;
+                bool is_u = (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
+                            (node->lhs->ty != nullptr &&
+                             ty_is_unsigned(node->lhs->ty)) ||
+                            lu;
+                u64 l   = (u64)lv;
+                u64 r   = (u64)rv;
                 i64 res = 0;
                 switch (node->kind)
                 {
@@ -1033,9 +1101,8 @@ try_eval_const_int(const Node *node, i64 *out_val, bool *out_unsigned, u32 depth
                     default:
                         return false;
                 }
-                *out_val = trunc_const_int_for_ty(node->ty, res);
-                *out_unsigned =
-                    node->ty != nullptr && ty_is_unsigned(node->ty);
+                *out_val      = trunc_const_int_for_ty(node->ty, res);
+                *out_unsigned = node->ty != nullptr && ty_is_unsigned(node->ty);
                 return true;
             }
         default:
@@ -1477,11 +1544,10 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 const Type *lhs_ty = node->lhs->ty;
                 const Type *dst_ty = node->ty;
                 bool        lo_s   = node->init != nullptr &&
-                                     node->init->ty != nullptr &&
-                                     ty_is_signed(node->init->ty);
-                bool        hi_s   = node->rhs != nullptr &&
-                                     node->rhs->ty != nullptr &&
-                                     ty_is_signed(node->rhs->ty);
+                            node->init->ty != nullptr &&
+                            ty_is_signed(node->init->ty);
+                bool hi_s = node->rhs != nullptr && node->rhs->ty != nullptr &&
+                            ty_is_signed(node->rhs->ty);
 
                 if (lhs_ty->kind == TY_STR)
                 {
@@ -1494,8 +1560,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         {
                             sb_append_cstr(
                                 sb,
-                                lo_s ? "tinoc_bound_s((int64_t)("
-                                     : "(size_t)("
+                                lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
                             );
                             gen_expr_top(sb, node->init);
                             sb_append_cstr(sb, lo_s ? "))" : ")");
@@ -1506,8 +1571,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         }
                         sb_append_cstr(
                             sb,
-                            hi_s ? ", tinoc_bound_s((int64_t)("
-                                 : ", (size_t)("
+                            hi_s ? ", tinoc_bound_s((int64_t)(" : ", (size_t)("
                         );
                         gen_expr_top(sb, node->rhs);
                         sb_append_cstr(sb, hi_s ? ")))" : "))");
@@ -1941,7 +2005,12 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     if (fn_prefix != nullptr)
                     {
-                        sb_append_fmt(sb, "%s%s(", fn_prefix, ty_name(node->ty));
+                        sb_append_fmt(
+                            sb,
+                            "%s%s(",
+                            fn_prefix,
+                            ty_name(node->ty)
+                        );
                         gen_expr_opt(sb, node->lhs, false, false);
                         sb_append_cstr(sb, is_shift ? ", (uint64_t)(" : ", ");
                         gen_expr_opt(sb, node->rhs, false, false);
@@ -2175,10 +2244,10 @@ typedef struct
 
 typedef struct
 {
-    const Proc     *cur_proc;
-    DeferScope      scopes[MAX_DEFER_SCOPES];
-    u32             depth;
-    bool            next_is_loop;
+    const Proc *cur_proc;
+    DeferScope  scopes[MAX_DEFER_SCOPES];
+    u32         depth;
+    bool        next_is_loop;
     Vec(HoistEntry) hoists;
 } DeferCtx;
 
@@ -2540,12 +2609,7 @@ static void gen_assign_inline(StrBuilder *sb, const Node *node)
         }
         if (fn_prefix != nullptr)
         {
-            sb_append_fmt(
-                sb,
-                "%s%s(&(",
-                fn_prefix,
-                ty_name(node->lhs->ty)
-            );
+            sb_append_fmt(sb, "%s%s(&(", fn_prefix, ty_name(node->lhs->ty));
             gen_expr_top(sb, node->lhs);
             sb_append_cstr(sb, is_shift ? "), (uint64_t)(" : "), ");
             gen_expr_top(sb, node->rhs);
@@ -3588,7 +3652,8 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     {
         sb_append_cstr(sb, "extern ");
     }
-    else if (!fn->is_exported && (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
+    else if (!fn->is_exported &&
+             (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
     {
         sb_append_cstr(sb, "TNC_UNUSED static ");
     }
@@ -3750,8 +3815,7 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         return;
     }
 
-    if (node->kind == ND_FLOAT &&
-        (isnan(node->fval) || isinf(node->fval)))
+    if (node->kind == ND_FLOAT && (isnan(node->fval) || isinf(node->fval)))
     {
         needs->need_math = true;
     }
@@ -4065,11 +4129,11 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
 
         if (ty_is_integer(ty))
         {
-            const char *ut_str   = "uint32_t";
-            const char *wu_str   = "uint32_t";
-            const char *min_str  = "((int32_t)(-2147483647 - 1))";
-            const char *w_str    = "32U";
-            bool        is_sig   = ty_is_signed(ty);
+            const char *ut_str  = "uint32_t";
+            const char *wu_str  = "uint32_t";
+            const char *min_str = "((int32_t)(-2147483647 - 1))";
+            const char *w_str   = "32U";
+            bool        is_sig  = ty_is_signed(ty);
             switch ((TypeKind)k)
             {
                 case TY_CHAR:
@@ -4215,7 +4279,8 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         " tinoc_div_%s(" STR_FMT " a, " STR_FMT " b) {\n"
                         "#ifndef TINOC_RELEASE\n"
                         "    if (b == 0) tinoc_trap(\"division by zero\");\n"
-                        "    if (a == %s && b == -1) tinoc_trap(\"signed division overflow\");\n"
+                        "    if (a == %s && b == -1) tinoc_trap(\"signed "
+                        "division overflow\");\n"
                         "#else\n"
                         "    if (b == 0) return 0;\n"
                         "    if (a == %s && b == -1) return %s;\n"
@@ -4261,7 +4326,8 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         " tinoc_mod_%s(" STR_FMT " a, " STR_FMT " b) {\n"
                         "#ifndef TINOC_RELEASE\n"
                         "    if (b == 0) tinoc_trap(\"modulo by zero\");\n"
-                        "    if (a == %s && b == -1) tinoc_trap(\"signed modulo overflow\");\n"
+                        "    if (a == %s && b == -1) tinoc_trap(\"signed "
+                        "modulo overflow\");\n"
                         "#else\n"
                         "    if (b == 0) return 0;\n"
                         "    if (a == %s && b == -1) return 0;\n"
@@ -4300,10 +4366,11 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
             {
                 sb_append_fmt(
                     sb,
-                    "TNC_UNUSED static inline " STR_FMT
-                    " tinoc_shl_%s(" STR_FMT " a, uint64_t b) {\n"
+                    "TNC_UNUSED static inline " STR_FMT " tinoc_shl_%s(" STR_FMT
+                    " a, uint64_t b) {\n"
                     "#ifndef TINOC_RELEASE\n"
-                    "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
+                    "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out "
+                    "of bounds\");\n"
                     "#else\n"
                     "    b &= (uint64_t)(%s - 1U);\n"
                     "#endif\n"
@@ -4327,7 +4394,8 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         "TNC_UNUSED static inline " STR_FMT
                         " tinoc_shr_%s(" STR_FMT " a, uint64_t b) {\n"
                         "#ifndef TINOC_RELEASE\n"
-                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
+                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count "
+                        "out of bounds\");\n"
                         "#else\n"
                         "    b &= (uint64_t)(%s - 1U);\n"
                         "#endif\n"
@@ -4347,11 +4415,13 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         "TNC_UNUSED static inline " STR_FMT
                         " tinoc_shr_%s(" STR_FMT " a, uint64_t b) {\n"
                         "#ifndef TINOC_RELEASE\n"
-                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count out of bounds\");\n"
+                        "    if (b >= (uint64_t)%s) tinoc_trap(\"shift count "
+                        "out of bounds\");\n"
                         "#else\n"
                         "    b &= (uint64_t)(%s - 1U);\n"
                         "#endif\n"
-                        "    return (" STR_FMT ")((%s)(%s)a >> (unsigned)b);\n}\n",
+                        "    return (" STR_FMT
+                        ")((%s)(%s)a >> (unsigned)b);\n}\n",
                         STR_ARG(c_ty),
                         tnm,
                         STR_ARG(c_ty),
@@ -4723,11 +4793,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
 
         if (is_eu)
         {
-            sb_append_fmt(
-                sb,
-                "        if (!jumped && err_%zu == 0)\n",
-                idx
-            );
+            sb_append_fmt(sb, "        if (!jumped && err_%zu == 0)\n", idx);
         }
         else
         {
@@ -4863,6 +4929,186 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
     );
 }
 
+typedef struct
+{
+    StrMap by_cname;
+    Proc **queue;
+    usize  q_len;
+    usize  q_cap;
+    Arena *arena;
+} LiveCtx;
+
+static void live_mark_proc(LiveCtx *lc, Proc *fn)
+{
+    if (fn == nullptr || fn->is_live)
+    {
+        return;
+    }
+    fn->is_live = true;
+    if (lc->q_len >= lc->q_cap)
+    {
+        usize  new_cap = lc->q_cap == 0 ? 64 : lc->q_cap * 2;
+        Proc **new_q   = arena_push_array(lc->arena, Proc *, new_cap);
+        for (usize i = 0; i < lc->q_len; i++)
+        {
+            new_q[i] = lc->queue[i];
+        }
+        lc->queue = new_q;
+        lc->q_cap = new_cap;
+    }
+    lc->queue[lc->q_len++] = fn;
+}
+
+static void live_walk_node(LiveCtx *lc, const Node *n)
+{
+    for (; n != nullptr; n = n->next)
+    {
+        if (n->callee != nullptr)
+        {
+            live_mark_proc(lc, n->callee);
+        }
+        if (n->kind == ND_IDENT || n->kind == ND_CALL || n->kind == ND_FIELD)
+        {
+            u64 raw = 0;
+            if (n->c_name.len > 0)
+            {
+                if (strmap_get(&lc->by_cname, n->c_name, &raw) && raw != 0)
+                {
+                    live_mark_proc(lc, (Proc *)(uintptr_t)raw);
+                }
+            }
+            else if (n->name.len > 0 &&
+                     ((n->ty != nullptr && n->ty->kind == TY_FN) ||
+                      (n->kind == ND_CALL && n->callee == nullptr)))
+            {
+                if (strmap_get(&lc->by_cname, n->name, &raw) && raw != 0)
+                {
+                    live_mark_proc(lc, (Proc *)(uintptr_t)raw);
+                }
+            }
+        }
+        if (n->lhs != nullptr)
+        {
+            live_walk_node(lc, n->lhs);
+        }
+        if (n->rhs != nullptr)
+        {
+            live_walk_node(lc, n->rhs);
+        }
+        if (n->body != nullptr)
+        {
+            live_walk_node(lc, n->body);
+        }
+        if (n->init != nullptr)
+        {
+            live_walk_node(lc, n->init);
+        }
+        if (n->args != nullptr)
+        {
+            live_walk_node(lc, n->args);
+        }
+        if (n->cond != nullptr)
+        {
+            live_walk_node(lc, n->cond);
+        }
+        if (n->step != nullptr)
+        {
+            live_walk_node(lc, n->step);
+        }
+        if (n->then_branch != nullptr)
+        {
+            live_walk_node(lc, n->then_branch);
+        }
+        if (n->else_branch != nullptr)
+        {
+            live_walk_node(lc, n->else_branch);
+        }
+    }
+}
+
+void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts)
+{
+    if (prog == nullptr)
+    {
+        return;
+    }
+
+    LiveCtx lc = {
+        .by_cname = strmap_init(arena),
+        .arena    = arena,
+    };
+
+    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        fn->is_live  = false;
+        Str key      = fn->c_name.len > 0 ? fn->c_name : fn->name;
+        u64 existing = 0;
+        if (key.len > 0 && !strmap_get(&lc.by_cname, key, &existing))
+        {
+            strmap_put(&lc.by_cname, key, (u64)(uintptr_t)fn);
+        }
+    }
+
+    // Seed roots from entry points and exports
+    for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (opts.test_mode)
+        {
+            if (fn->is_test && !fn->is_extern &&
+                (opts.test_all_mods || fn->is_entry_mod))
+            {
+                live_mark_proc(&lc, fn);
+            }
+            if (!fn->is_extern && fn->is_exported)
+            {
+                live_mark_proc(&lc, fn);
+            }
+        }
+        else
+        {
+            if ((!fn->is_assoc && str_eq_cstr(fn->name, "main")) ||
+                (!fn->is_extern && fn->is_exported))
+            {
+                live_mark_proc(&lc, fn);
+            }
+        }
+    }
+
+    // Walk top-level global initializers (e.g., function pointer tables)
+    for (const Node *g = prog->globals; g != nullptr; g = g->next)
+    {
+        if (g->init != nullptr)
+        {
+            live_walk_node(&lc, g->init);
+        }
+    }
+
+    // Fallback: if a library has no main / #export / #test roots, keep all
+    // non-test procs
+    if (lc.q_len == 0)
+    {
+        for (Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+        {
+            if (!opts.test_mode && fn->is_test)
+            {
+                continue;
+            }
+            fn->is_live = true;
+        }
+        return;
+    }
+
+    // BFS transitive closure over reachable procedure bodies
+    for (usize i = 0; i < lc.q_len; i++)
+    {
+        Proc *fn = lc.queue[i];
+        if (fn->body != nullptr)
+        {
+            live_walk_node(&lc, fn->body);
+        }
+    }
+}
+
 Str codegen(Arena *arena, const Program *prog)
 {
     return codegen_with_opts(arena, prog, (CodegenOpts){});
@@ -4878,8 +5124,21 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         needs.arr_needs_fill =
             arena_push_array(arena, bool, (usize)prog->anon_count + 1);
     }
+    bool has_live_info = false;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (fn->is_live)
+        {
+            has_live_info = true;
+            break;
+        }
+    }
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (has_live_info && !fn->is_live)
+        {
+            continue;
+        }
         if (!opts.test_mode && fn->is_test)
         {
             continue;
@@ -4937,7 +5196,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     {
         sb_append_cstr(
             &sb,
-            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && !defined(_GNU_SOURCE)\n"
+            "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && "
+            "!defined(_GNU_SOURCE)\n"
             "#define _XOPEN_SOURCE 700\n"
             "#endif\n"
         );
@@ -5027,13 +5287,15 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "TNC_UNUSED static inline size_t tinoc_idx_s(int64_t idx, size_t len)\n"
         "{\n"
         "#ifndef TINOC_RELEASE\n"
-        "    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) tinoc_trap(\"index out of bounds\");\n"
+        "    if (idx < 0 || (uint64_t)idx >= (uint64_t)len) tinoc_trap(\"index "
+        "out of bounds\");\n"
         "#else\n"
         "    (void)len;\n"
         "#endif\n"
         "    return (size_t)idx;\n"
         "}\n"
-        "TNC_UNUSED static inline size_t tinoc_idx_u(uint64_t idx, size_t len)\n"
+        "TNC_UNUSED static inline size_t tinoc_idx_u(uint64_t idx, size_t "
+        "len)\n"
         "{\n"
         "#ifndef TINOC_RELEASE\n"
         "    if (idx >= (uint64_t)len) tinoc_trap(\"index out of bounds\");\n"
@@ -5051,22 +5313,26 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
-        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_s(str_t s, int64_t idx)\n"
+        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_s(str_t s, "
+        "int64_t idx)\n"
         "{ return s.ptr + tinoc_idx_s(idx, s.len); }\n"
-        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_u(str_t s, uint64_t idx)\n"
+        "TNC_UNUSED static inline const uint8_t *tinoc_str_at_u(str_t s, "
+        "uint64_t idx)\n"
         "{ return s.ptr + tinoc_idx_u(idx, s.len); }\n"
         "TNC_UNUSED static inline str_t tinoc_str_slice("
         "str_t s, size_t lo, size_t hi)\n"
         "{\n"
         "    if (hi > s.len) hi = s.len;\n"
         "    if (lo > hi) lo = hi;\n"
-        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = hi - lo };\n"
+        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = hi - lo "
+        "};\n"
         "}\n"
         "TNC_UNUSED static inline str_t tinoc_str_tail("
         "str_t s, size_t lo)\n"
         "{\n"
         "    if (lo > s.len) lo = s.len;\n"
-        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = s.len - lo };\n"
+        "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = s.len - lo "
+        "};\n"
         "}\n\n"
     );
 
@@ -5231,12 +5497,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         else if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
         {
             has_anon_fwd = true;
-            sb_append_fmt(
-                &sb,
-                "typedef struct %s %s;\n",
-                t->c_name,
-                t->c_name
-            );
+            sb_append_fmt(&sb, "typedef struct %s %s;\n", t->c_name, t->c_name);
         }
     }
     if (has_anon_fwd)
@@ -5319,20 +5580,17 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         scount++;
     }
     TypeEmitCtx emit_ctx = {
-        .sdecls       = scount > 0
-                            ? arena_push_array(arena, const StructDecl *, scount)
-                            : nullptr,
-        .scount       = scount,
-        .struct_state = scount > 0 ? arena_push_array(arena, u8, scount)
-                                   : nullptr,
-        .anon_state   = prog->anon_count > 0
-                            ? arena_push_array(
-                                  arena,
-                                  u8,
-                                  (usize)prog->anon_count + 1
-                              )
-                            : nullptr,
-        .anon_count   = prog->anon_count,
+        .sdecls = scount > 0
+                      ? arena_push_array(arena, const StructDecl *, scount)
+                      : nullptr,
+        .scount = scount,
+        .struct_state =
+            scount > 0 ? arena_push_array(arena, u8, scount) : nullptr,
+        .anon_state =
+            prog->anon_count > 0
+                ? arena_push_array(arena, u8, (usize)prog->anon_count + 1)
+                : nullptr,
+        .anon_count = prog->anon_count,
     };
     {
         usize si = 0;
@@ -5387,7 +5645,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
                 "%sptr, size_t len, size_t lo, size_t hi) {\n"
                 "    if (hi > len) hi = len;\n"
                 "    if (lo > hi) lo = hi;\n"
-                "    return (%s){ .ptr = lo ? ptr + lo : ptr, .len = hi - lo };\n"
+                "    return (%s){ .ptr = lo ? ptr + lo : ptr, .len = hi - lo "
+                "};\n"
                 "}\n",
                 t->is_mut ? " *" : " const *",
                 t->c_name
@@ -5491,7 +5750,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
-    // Enum name helpers (`@enum_name(e)` for all enums, `@error_name(e)` for error enums)
+    // Enum name helpers (`@enum_name(e)` for all enums, `@error_name(e)` for
+    // error enums)
     for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
     {
         if (ed->ty == nullptr)
@@ -5596,11 +5856,16 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     bool has_protos = false;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (has_live_info && !fn->is_live)
+        {
+            continue;
+        }
         if (!opts.test_mode && fn->is_test)
         {
             continue;
         }
-        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) && !fn->is_header_extern)
+        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) &&
+            !fn->is_header_extern)
         {
             gen_proc_sig(&sb, fn);
             sb_append_cstr(&sb, ";\n");
@@ -5615,6 +5880,10 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     bool first_body = true;
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
+        if (has_live_info && !fn->is_live)
+        {
+            continue;
+        }
         if (fn->is_extern)
         {
             continue;

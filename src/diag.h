@@ -38,11 +38,11 @@ typedef struct
 typedef struct
 {
     DiagStage    stage;
-    DiagSeverity severity;   // 0 defaults to DIAG_SEV_ERROR
-    u32          tags;       // Bitmask of DiagTag (0 = DIAG_TAG_NONE)
-    const char  *code;       // Optional diagnostic code (e.g. "W001")
-    const char  *title;      // Optional header message (falls back to primary_msg)
-    Span         primary;    // Red ^^^^ span
+    DiagSeverity severity; // 0 defaults to DIAG_SEV_ERROR
+    u32          tags;     // Bitmask of DiagTag (0 = DIAG_TAG_NONE)
+    const char  *code;     // Optional diagnostic code (e.g. "W001")
+    const char  *title;   // Optional header message (falls back to primary_msg)
+    Span         primary; // Red ^^^^ span
     const char  *primary_msg;   // Inline label next to ^^^^
     Span         secondary;     // Optional cyan ───┬─ span (len == 0 if unused)
     const char  *secondary_msg; // Label on ╰── connector
@@ -86,7 +86,8 @@ void diag_set_source(const char *path, const char *source);
 // Clears registered source file buffers (used between LSP check cycles).
 void diag_reset_files(void);
 
-// Removes a single registered source buffer from diag_files[] (freeing its line table).
+// Removes a single registered source buffer from diag_files[] (freeing its line
+// table).
 void diag_unregister_source(const char *source);
 
 typedef struct
