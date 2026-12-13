@@ -20,7 +20,7 @@
 pub const STD_VERSION: str = "0.3.5-p1";
 
 pub import .option : self, Option;
-pub import .mem : self, Arena, ArenaTemp, MemErr;
+pub import .mem : self, Arena, ArenaTemp, MemErr, Allocator, FixedBufferAllocator, PoolAllocator, TrackingAllocator, heap_allocator;
 pub import .collections : self, Vec, String, HashMap, HashSet, Deque, BitSet, StrPool;
 
 pub import .math;

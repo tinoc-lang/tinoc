@@ -12,27 +12,20 @@
 //!     nums.push(10);
 //!     nums.push(20);
 
+import std.mem : Allocator, heap_allocator;
 import std.option : Option;
-
-extern <stdlib.h> {
-    #cname "malloc"
-    proc c_malloc(size: usize): *mut void;
-    #cname "realloc"
-    proc c_realloc(ptr: *mut void, size: usize): *mut void;
-    #cname "free"
-    proc c_free(ptr: *mut void): void;
-}
 
 extern <string.h> {
     #cname "memcpy"
     proc c_memcpy(dst: *mut void, src: *void, n: usize): *mut void;
 }
 
-/// Heap-allocated dynamic array of `$T`.
+/// Dynamic growable array of `$T` backed by an explicit `Allocator`.
 pub struct Vec($T) {
     data: [*]mut $T;
     count: usize;
     capacity: usize;
+    alloc: Allocator;
 }
 
 proc elem_eq(a: $T, b: $T): bool {
@@ -53,30 +46,44 @@ proc elem_eq(a: $T, b: $T): bool {
     }
 }
 
-/// Creates an empty `Vec($T)` without allocating.
-pub proc Vec($T).init(): Vec($T) {
-    return .{ .data = nullptr, .count = 0, .capacity = 0 };
+/// Creates an empty `Vec($T)` using `alloc` without allocating yet.
+pub proc Vec($T).init_in(alloc: Allocator): Vec($T) {
+    return .{ .data = nullptr, .count = 0, .capacity = 0, .alloc = alloc };
 }
 
-/// Creates an empty `Vec($T)` with room for at least `cap` elements.
-pub proc Vec($T).with_capacity(cap: usize): Vec($T) {
+/// Creates an empty `Vec($T)` backed by the system heap without allocating.
+pub proc Vec($T).init(): Vec($T) {
+    return Vec($T).init_in(heap_allocator());
+}
+
+/// Creates an empty `Vec($T)` using `alloc` with room for at least `cap` elements.
+pub proc Vec($T).with_capacity_in(alloc: Allocator, cap: usize): Vec($T) {
     if cap == 0 {
-        return Vec($T).init();
+        return Vec($T).init_in(alloc);
     }
     let elem_sz: usize = @size_of($T);
-    let raw: *mut void = c_malloc(cap * elem_sz);
-    @assert(raw != nullptr);
+    let raw: *mut void = alloc.alloc(cap * elem_sz, @align_of($T));
     return .{
         .data = @cast([*]mut $T, raw),
         .count = 0,
         .capacity = cap,
+        .alloc = alloc,
     };
 }
 
-/// Frees the backing buffer and resets the vector to empty.
+/// Creates an empty `Vec($T)` backed by the system heap with room for `cap` elements.
+pub proc Vec($T).with_capacity(cap: usize): Vec($T) {
+    return Vec($T).with_capacity_in(heap_allocator(), cap);
+}
+
+/// Frees the backing buffer through the vector's allocator and resets to empty.
 pub proc (v: &mut Vec($T)) deinit(): void {
     if v.&.data != nullptr {
-        c_free(@cast(*mut void, v.&.data));
+        v.&.alloc.free(
+            @cast(*mut void, v.&.data),
+            v.&.capacity * @size_of($T),
+            @align_of($T)
+        );
     }
     v.&.data = nullptr;
     v.&.count = 0;
@@ -112,9 +119,14 @@ pub proc (v: &mut Vec($T)) reserve(extra: usize): void {
         new_cap = needed;
     }
     let elem_sz: usize = @size_of($T);
-    let bytes: usize = new_cap * elem_sz;
-    let raw: *mut void = c_realloc(@cast(*mut void, v.&.data), bytes);
-    @assert(raw != nullptr);
+    let old_bytes: usize = v.&.capacity * elem_sz;
+    let new_bytes: usize = new_cap * elem_sz;
+    let raw: *mut void = v.&.alloc.realloc(
+        @cast(*mut void, v.&.data),
+        old_bytes,
+        new_bytes,
+        @align_of($T)
+    );
     v.&.data = @cast([*]mut $T, raw);
     v.&.capacity = new_cap;
 }
@@ -128,9 +140,15 @@ pub proc (v: &mut Vec($T)) shrink_to_fit(): void {
         v.deinit();
         return;
     }
-    let bytes: usize = v.&.count * @size_of($T);
-    let raw: *mut void = c_realloc(@cast(*mut void, v.&.data), bytes);
-    @assert(raw != nullptr);
+    let elem_sz: usize = @size_of($T);
+    let old_bytes: usize = v.&.capacity * elem_sz;
+    let new_bytes: usize = v.&.count * elem_sz;
+    let raw: *mut void = v.&.alloc.realloc(
+        @cast(*mut void, v.&.data),
+        old_bytes,
+        new_bytes,
+        @align_of($T)
+    );
     v.&.data = @cast([*]mut $T, raw);
     v.&.capacity = v.&.count;
 }
@@ -324,7 +342,7 @@ pub proc (v: &Vec($T)) clone(): Vec($T) {
     if v.&.count == 0 {
         return Vec($T).init();
     }
-    mut out: Vec($T) = Vec($T).with_capacity(v.&.count);
+    mut out: Vec($T) = Vec($T).with_capacity_in(v.&.alloc, v.&.count);
     let bytes: usize = v.&.count * @size_of($T);
     c_memcpy(@cast(*mut void, out.data), @cast(*void, v.&.data), bytes);
     out.count = v.&.count;
@@ -702,4 +720,47 @@ proc test_vec_32(): void {
     v.push(30);
     @assert_eq(v.len(), 1);
     @assert_eq(v.at(0), 30);
+}
+
+import std.mem as mem_util;
+
+#test "vec: init_in with Arena allocator"
+proc test_vec_alloc_01(): void {
+    mut arena: mem_util.Arena = mem_util.Arena.create(mem_util.kb(4));
+    defer arena.destroy();
+    mut v: Vec(i32) = Vec(i32).init_in(arena.allocator());
+    for 0..50 -> i {
+        v.push(@cast(i32, i));
+    }
+    @assert_eq(v.len(), 50);
+    @assert_eq(v.at(0), 0);
+    @assert_eq(v.at(49), 49);
+    @assert(arena.used() > 0);
+}
+
+#test "vec: init_in with FixedBufferAllocator (zero heap)"
+proc test_vec_alloc_02(): void {
+    mut buf: [512]u8 = [];
+    mut fba: mem_util.FixedBufferAllocator = mem_util.FixedBufferAllocator.init(buf[0..512]);
+    mut v: Vec(i32) = Vec(i32).with_capacity_in(fba.allocator(), 16);
+    for 1..17 -> i {
+        v.push(@cast(i32, i * 10));
+    }
+    @assert_eq(v.len(), 16);
+    @assert_eq(v.at(15), 160);
+}
+
+#test "vec: init_in with TrackingAllocator has zero leaks after deinit"
+proc test_vec_alloc_03(): void {
+    mut tracker: mem_util.TrackingAllocator = mem_util.TrackingAllocator.init(mem_util.heap_allocator());
+    mut v: Vec(i64) = Vec(i64).init_in(tracker.allocator());
+    for 0..100 -> i {
+        v.push(@cast(i64, i));
+    }
+    @assert(tracker.has_leaks());
+    v.shrink_to_fit();
+    @assert_eq(tracker.leaked_bytes(), 800);
+    v.deinit();
+    @assert(!tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 0);
 }

@@ -326,7 +326,7 @@ pub proc (a: &mut Arena) try_realloc_aligned(
     old_ptr: *mut void,
     old_size: usize,
     new_size: usize,
-    align: usize,
+    align: usize
 ): MemErr!*mut void {
     if !is_power_of_two(align) {
         return MemErr.InvalidAlign;
@@ -452,7 +452,621 @@ pub proc (t: ArenaTemp) end(): void {
 }
 
 // -----------------------------------------------------------------------------
-// Built-in tests (35 tests)
+// Explicit Allocator Interface & Concrete Allocators
+// -----------------------------------------------------------------------------
+
+/// Explicit memory allocator interface (zero hidden globals).
+///
+/// Pass an `Allocator` to any data structure or helper so the caller decides
+/// where memory comes from (heap, arena, stack buffer, pool, or leak tracker).
+pub struct Allocator {
+    /// Opaque state pointer for the backing allocator (nullptr for stateless).
+    pub ctx: *mut void;
+    /// Allocates `size` bytes aligned to `align`. Returns `nullptr` on OOM.
+    pub alloc_fn: proc(ctx: *mut void, size: usize, align: usize): *mut void;
+    /// Resizes `ptr` from `old_size` to `new_size` bytes. Returns `nullptr` on OOM.
+    pub realloc_fn: proc(
+        ctx: *mut void,
+        ptr: *mut void,
+        old_size: usize,
+        new_size: usize,
+        align: usize
+    ): *mut void;
+    /// Frees `ptr` of `old_size` bytes. Must accept `nullptr` safely.
+    pub free_fn: proc(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void;
+}
+
+/// Fallible raw allocation through `a`.
+pub proc (a: Allocator) try_alloc(size: usize, align: usize): MemErr!*mut void {
+    if align != 0 and !is_power_of_two(align) {
+        return MemErr.InvalidAlign;
+    }
+    mut req_align: usize = align;
+    if req_align == 0 {
+        req_align = DEFAULT_ALIGN;
+    }
+    let p: *mut void = a.alloc_fn(a.ctx, size, req_align);
+    if p == nullptr {
+        return MemErr.OutOfMemory;
+    }
+    return p;
+}
+
+/// Raw allocation through `a`. Aborts on OOM.
+pub proc (a: Allocator) alloc(size: usize, align: usize): *mut void {
+    return a.try_alloc(size, align) catch {
+        oom_panic("std.mem: Allocator.alloc out of memory\n");
+        return nullptr;
+    };
+}
+
+/// Fallible raw reallocation through `a`.
+pub proc (a: Allocator) try_realloc(
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): MemErr!*mut void {
+    if align != 0 and !is_power_of_two(align) {
+        return MemErr.InvalidAlign;
+    }
+    mut req_align: usize = align;
+    if req_align == 0 {
+        req_align = DEFAULT_ALIGN;
+    }
+    let p: *mut void = a.realloc_fn(a.ctx, ptr, old_size, new_size, req_align);
+    if p == nullptr {
+        return MemErr.OutOfMemory;
+    }
+    return p;
+}
+
+/// Raw reallocation through `a`. Aborts on OOM.
+pub proc (a: Allocator) realloc(
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    return a.try_realloc(ptr, old_size, new_size, align) catch {
+        oom_panic("std.mem: Allocator.realloc out of memory\n");
+        return nullptr;
+    };
+}
+
+/// Frees a raw allocation through `a`. Safe to call with `nullptr`.
+pub proc (a: Allocator) free(ptr: *mut void, old_size: usize, align: usize): void {
+    if ptr == nullptr {
+        return;
+    }
+    mut req_align: usize = align;
+    if req_align == 0 {
+        req_align = DEFAULT_ALIGN;
+    }
+    a.free_fn(a.ctx, ptr, old_size, req_align);
+}
+
+/// Allocates a single zero-initialized `$T`, returning `MemErr` on failure.
+pub proc (a: Allocator) try_alloc_one($T): MemErr!*mut $T {
+    let sz: usize = @size_of($T);
+    let raw: *mut void = try a.try_alloc(sz, @align_of($T));
+    zero(raw, sz);
+    return @cast(*mut $T, raw);
+}
+
+/// Allocates a single zero-initialized `$T`. Aborts on OOM.
+pub proc (a: Allocator) alloc_one($T): *mut $T {
+    let sz: usize = @size_of($T);
+    let raw: *mut void = a.alloc(sz, @align_of($T));
+    zero(raw, sz);
+    return @cast(*mut $T, raw);
+}
+
+/// Frees a single `$T` previously allocated with `alloc_one` / `try_alloc_one`.
+pub proc (a: Allocator) destroy_one(ptr: *mut $T): void {
+    if ptr != nullptr {
+        a.free(@cast(*mut void, ptr), @size_of($T), @align_of($T));
+    }
+}
+
+/// Allocates a zero-initialized mutable slice of `len` elements of `$T`.
+pub proc (a: Allocator) try_alloc_slice($T, len: usize): MemErr![]mut $T {
+    if len == 0 {
+        let empty: [*]mut $T = nullptr;
+        return empty[0..0];
+    }
+    let elem_sz: usize = @size_of($T);
+    if elem_sz != 0 and len > USIZE_MAX / elem_sz {
+        return MemErr.Overflow;
+    }
+    let total: usize = len * elem_sz;
+    let raw: *mut void = try a.try_alloc(total, @align_of($T));
+    zero(raw, total);
+    let typed: [*]mut $T = @cast([*]mut $T, raw);
+    return typed[0..len];
+}
+
+/// Allocates a zero-initialized mutable slice of `len` elements of `$T`. Aborts on OOM.
+pub proc (a: Allocator) alloc_slice($T, len: usize): []mut $T {
+    return a.try_alloc_slice($T, len) catch {
+        oom_panic("std.mem: Allocator.alloc_slice failed\n");
+        let empty: [*]mut $T = nullptr;
+        return empty[0..0];
+    };
+}
+
+/// Frees a slice previously allocated with `alloc_slice` / `dupe`.
+pub proc (a: Allocator) free_slice(s: []mut $T): void {
+    if s.ptr != nullptr and s.len > 0 {
+        a.free(@cast(*mut void, s.ptr), s.len * @size_of($T), @align_of($T));
+    }
+}
+
+/// Duplicates `src` into a newly allocated mutable slice.
+pub proc (a: Allocator) dupe($T, src: []$T): []mut $T {
+    if src.len == 0 {
+        let empty: [*]mut $T = nullptr;
+        return empty[0..0];
+    }
+    let dst: []mut $T = a.alloc_slice($T, src.len);
+    copy(@cast(*mut void, dst.ptr), @cast(*void, src.ptr), src.len * @size_of($T));
+    return dst;
+}
+
+/// Duplicates a `str` slice into memory owned by `a`.
+pub proc (a: Allocator) dupe_str(s: str): str {
+    if s.len == 0 {
+        return "";
+    }
+    let raw: *mut void = a.alloc(s.len, 1);
+    copy(raw, @cast(*void, s.ptr), s.len);
+    let bytes: [*]u8 = @cast([*]u8, raw);
+    return @cast(str, bytes[0..s.len]);
+}
+
+/// Frees a `str` previously created with `dupe_str`.
+pub proc (a: Allocator) free_str(s: str): void {
+    if s.ptr != nullptr and s.len > 0 {
+        a.free(@cast(*mut void, @cast(usize, s.ptr)), s.len, 1);
+    }
+}
+
+// --- 1. System Heap Allocator (libc malloc/realloc/free) ---
+
+proc heap_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
+    mut req: usize = size;
+    if req == 0 {
+        req = 1;
+    }
+    return malloc(req);
+}
+
+proc heap_realloc_impl(
+    ctx: *mut void,
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    mut req: usize = new_size;
+    if req == 0 {
+        req = 1;
+    }
+    return realloc(ptr, req);
+}
+
+proc heap_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
+    if ptr != nullptr {
+        free(ptr);
+    }
+}
+
+/// Returns a stateless `Allocator` backed by the C heap (`malloc`/`realloc`/`free`).
+pub proc heap_allocator(): Allocator {
+    return .{
+        .ctx = nullptr,
+        .alloc_fn = heap_alloc_impl,
+        .realloc_fn = heap_realloc_impl,
+        .free_fn = heap_free_impl,
+    };
+}
+
+// --- 2. Arena Allocator Adapter ---
+
+proc arena_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
+    let a: *mut Arena = @cast(*mut Arena, ctx);
+    return a.*.try_alloc_uninit(size, align) catch nullptr;
+}
+
+proc arena_realloc_impl(
+    ctx: *mut void,
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    let a: *mut Arena = @cast(*mut Arena, ctx);
+    return a.*.try_realloc_aligned(ptr, old_size, new_size, align) catch nullptr;
+}
+
+proc arena_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
+    // Bump arenas release memory in bulk via `reset()` or `destroy()`.
+}
+
+/// Returns an `Allocator` view over `a`. The arena must outlive the allocator.
+pub proc (a: &mut Arena) allocator(): Allocator {
+    return .{
+        .ctx = @cast(*mut void, a),
+        .alloc_fn = arena_alloc_impl,
+        .realloc_fn = arena_realloc_impl,
+        .free_fn = arena_free_impl,
+    };
+}
+
+// --- 3. FixedBufferAllocator (zero-syscall stack/static bump allocator) ---
+
+/// Stack- or static-buffer bump allocator with zero heap syscalls.
+pub struct FixedBufferAllocator {
+    /// Backing mutable byte buffer.
+    pub buf: []mut u8;
+    /// Current bump offset in bytes.
+    pub offset: usize;
+    /// Start offset of the last allocation (for in-place realloc).
+    pub last_offset: usize;
+}
+
+/// Creates a `FixedBufferAllocator` over `backing`.
+pub proc FixedBufferAllocator.init(backing: []mut u8): FixedBufferAllocator {
+    return .{ .buf = backing, .offset = 0, .last_offset = 0 };
+}
+
+/// Resets the buffer offset back to zero for reuse.
+pub proc (f: &mut FixedBufferAllocator) reset(): void {
+    f.&.offset = 0;
+    f.&.last_offset = 0;
+}
+
+/// Returns bytes currently used.
+pub proc (f: &FixedBufferAllocator) used(): usize {
+    return f.&.offset;
+}
+
+/// Returns total buffer capacity in bytes.
+pub proc (f: &FixedBufferAllocator) cap(): usize {
+    return f.&.buf.len;
+}
+
+/// Returns remaining free bytes in the buffer.
+pub proc (f: &FixedBufferAllocator) remaining(): usize {
+    return f.&.buf.len - f.&.offset;
+}
+
+proc fba_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
+    let f: *mut FixedBufferAllocator = @cast(*mut FixedBufferAllocator, ctx);
+    if !is_power_of_two(align) {
+        return nullptr;
+    }
+    let mask: usize = align - 1;
+    if f.*.offset > USIZE_MAX - mask {
+        return nullptr;
+    }
+    let aligned: usize = (f.*.offset + mask) & ~mask;
+    if size > f.*.buf.len or aligned > f.*.buf.len - size {
+        return nullptr;
+    }
+    f.*.last_offset = aligned;
+    f.*.offset = aligned + size;
+    return @cast(*mut void, &raw mut f.*.buf[aligned]);
+}
+
+proc fba_realloc_impl(
+    ctx: *mut void,
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    let f: *mut FixedBufferAllocator = @cast(*mut FixedBufferAllocator, ctx);
+    if ptr == nullptr {
+        return fba_alloc_impl(ctx, new_size, align);
+    }
+    if new_size <= old_size {
+        return ptr;
+    }
+    // In-place resize when `ptr` is the most recent allocation
+    let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
+    if ptr == last_ptr and f.*.last_offset + old_size == f.*.offset {
+        if new_size <= f.*.buf.len and f.*.last_offset <= f.*.buf.len - new_size {
+            f.*.offset = f.*.last_offset + new_size;
+            return ptr;
+        }
+        return nullptr;
+    }
+    let dst: *mut void = fba_alloc_impl(ctx, new_size, align);
+    if dst == nullptr {
+        return nullptr;
+    }
+    copy(dst, @cast(*void, ptr), old_size);
+    return dst;
+}
+
+proc fba_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
+    // FixedBufferAllocator frees in bulk via `reset()`.
+}
+
+/// Returns an `Allocator` backed by `f`.
+pub proc (f: &mut FixedBufferAllocator) allocator(): Allocator {
+    return .{
+        .ctx = @cast(*mut void, f),
+        .alloc_fn = fba_alloc_impl,
+        .realloc_fn = fba_realloc_impl,
+        .free_fn = fba_free_impl,
+    };
+}
+
+// --- 4. PoolAllocator (O(1) fixed-size block freelist) ---
+
+struct PoolNode {
+    next: *mut PoolNode;
+}
+
+/// Fixed-size O(1) freelist pool allocator over a caller-provided byte buffer.
+pub struct PoolAllocator {
+    /// Backing byte slice.
+    pub buf: []mut u8;
+    /// Aligned block stride in bytes (at least `@size_of(*mut void)`).
+    pub stride: usize;
+    /// Total number of blocks carved from `buf`.
+    pub total: usize;
+    /// Number of blocks currently allocated.
+    pub used: usize;
+    /// Head of intrusive freelist.
+    free_head: *mut PoolNode;
+}
+
+/// Initializes a `PoolAllocator` over `backing` with blocks of at least `block_size` bytes.
+pub proc PoolAllocator.init(backing: []mut u8, block_size: usize): PoolAllocator {
+    mut min_sz: usize = @size_of(PoolNode);
+    if block_size > min_sz {
+        min_sz = block_size;
+    }
+    let node_align: usize = @align_of(PoolNode);
+    let stride: usize = align_up(min_sz, node_align);
+    let base_addr: usize = @cast(usize, backing.ptr);
+    let aligned_addr: usize = align_up(base_addr, node_align);
+    let pad: usize = aligned_addr - base_addr;
+    mut aligned_buf: []mut u8 = backing;
+    if pad >= backing.len {
+        aligned_buf = backing[0..0];
+    } else if pad > 0 {
+        aligned_buf = backing[pad..backing.len];
+    }
+    mut pool: PoolAllocator = .{
+        .buf = aligned_buf,
+        .stride = stride,
+        .total = aligned_buf.len / stride,
+        .used = 0,
+        .free_head = nullptr,
+    };
+    pool.reset();
+    return pool;
+}
+
+/// Rebuilds the freelist and marks all blocks as free.
+pub proc (p: &mut PoolAllocator) reset(): void {
+    p.&.used = 0;
+    p.&.free_head = nullptr;
+    mut i: usize = p.&.total;
+    while i > 0 {
+        i = i - 1;
+        let off: usize = i * p.&.stride;
+        let node: *mut PoolNode = @cast(*mut PoolNode, &raw mut p.&.buf[off]);
+        node.*.next = p.&.free_head;
+        p.&.free_head = node;
+    }
+}
+
+/// Returns the number of currently allocated blocks.
+pub proc (p: &PoolAllocator) used_blocks(): usize {
+    return p.&.used;
+}
+
+/// Returns the total number of blocks in the pool.
+pub proc (p: &PoolAllocator) total_blocks(): usize {
+    return p.&.total;
+}
+
+/// Returns the byte stride of each pool block.
+pub proc (p: &PoolAllocator) block_size(): usize {
+    return p.&.stride;
+}
+
+proc pool_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
+    let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
+    if size > p.*.stride or p.*.free_head == nullptr {
+        return nullptr;
+    }
+    let node: *mut PoolNode = p.*.free_head;
+    p.*.free_head = node.*.next;
+    p.*.used = p.*.used + 1;
+    return @cast(*mut void, node);
+}
+
+proc pool_realloc_impl(
+    ctx: *mut void,
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
+    if ptr == nullptr {
+        return pool_alloc_impl(ctx, new_size, align);
+    }
+    if new_size <= p.*.stride {
+        return ptr;
+    }
+    return nullptr;
+}
+
+proc pool_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
+    let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
+    if ptr == nullptr {
+        return;
+    }
+    let node: *mut PoolNode = @cast(*mut PoolNode, ptr);
+    node.*.next = p.*.free_head;
+    p.*.free_head = node;
+    if p.*.used > 0 {
+        p.*.used = p.*.used - 1;
+    }
+}
+
+/// Returns an `Allocator` view over `p`.
+pub proc (p: &mut PoolAllocator) allocator(): Allocator {
+    return .{
+        .ctx = @cast(*mut void, p),
+        .alloc_fn = pool_alloc_impl,
+        .realloc_fn = pool_realloc_impl,
+        .free_fn = pool_free_impl,
+    };
+}
+
+// --- 5. TrackingAllocator (debug leak & byte-usage instrumentation) ---
+
+/// Wraps any parent `Allocator` to track allocation counts, live bytes, peak
+/// bytes, and memory leaks.
+pub struct TrackingAllocator {
+    /// Underlying allocator that performs actual allocations.
+    pub parent: Allocator;
+    /// Total number of successful `alloc` calls.
+    pub alloc_count: usize;
+    /// Total number of `free` calls.
+    pub free_count: usize;
+    /// Total number of successful `realloc` calls.
+    pub realloc_count: usize;
+    /// Currently live allocated bytes.
+    pub live_bytes: usize;
+    /// Maximum `live_bytes` observed.
+    pub peak_bytes: usize;
+    /// Cumulative bytes requested across all allocations.
+    pub total_bytes: usize;
+}
+
+/// Wraps `parent` in a fresh `TrackingAllocator`.
+pub proc TrackingAllocator.init(parent: Allocator): TrackingAllocator {
+    return .{
+        .parent = parent,
+        .alloc_count = 0,
+        .free_count = 0,
+        .realloc_count = 0,
+        .live_bytes = 0,
+        .peak_bytes = 0,
+        .total_bytes = 0,
+    };
+}
+
+/// Returns `true` if any allocated bytes or blocks have not been freed.
+pub proc (t: &TrackingAllocator) has_leaks(): bool {
+    return t.&.live_bytes != 0 or t.&.alloc_count != t.&.free_count;
+}
+
+/// Returns currently unfreed bytes.
+pub proc (t: &TrackingAllocator) leaked_bytes(): usize {
+    return t.&.live_bytes;
+}
+
+/// Returns number of unfreed allocations (`alloc_count - free_count`).
+pub proc (t: &TrackingAllocator) leaked_count(): usize {
+    if t.&.alloc_count >= t.&.free_count {
+        return t.&.alloc_count - t.&.free_count;
+    }
+    return 0;
+}
+
+/// Resets all counters to zero.
+pub proc (t: &mut TrackingAllocator) reset_stats(): void {
+    t.&.alloc_count = 0;
+    t.&.free_count = 0;
+    t.&.realloc_count = 0;
+    t.&.live_bytes = 0;
+    t.&.peak_bytes = 0;
+    t.&.total_bytes = 0;
+}
+
+proc tracking_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
+    let t: *mut TrackingAllocator = @cast(*mut TrackingAllocator, ctx);
+    let p: *mut void = t.*.parent.alloc_fn(t.*.parent.ctx, size, align);
+    if p != nullptr {
+        t.*.alloc_count = t.*.alloc_count + 1;
+        t.*.live_bytes = t.*.live_bytes + size;
+        t.*.total_bytes = t.*.total_bytes + size;
+        if t.*.live_bytes > t.*.peak_bytes {
+            t.*.peak_bytes = t.*.live_bytes;
+        }
+    }
+    return p;
+}
+
+proc tracking_realloc_impl(
+    ctx: *mut void,
+    ptr: *mut void,
+    old_size: usize,
+    new_size: usize,
+    align: usize
+): *mut void {
+    let t: *mut TrackingAllocator = @cast(*mut TrackingAllocator, ctx);
+    if ptr == nullptr {
+        return tracking_alloc_impl(ctx, new_size, align);
+    }
+    let p: *mut void = t.*.parent.realloc_fn(t.*.parent.ctx, ptr, old_size, new_size, align);
+    if p != nullptr {
+        t.*.realloc_count = t.*.realloc_count + 1;
+        if new_size >= old_size {
+            let delta: usize = new_size - old_size;
+            t.*.live_bytes = t.*.live_bytes + delta;
+            t.*.total_bytes = t.*.total_bytes + delta;
+        } else {
+            let delta: usize = old_size - new_size;
+            if t.*.live_bytes >= delta {
+                t.*.live_bytes = t.*.live_bytes - delta;
+            } else {
+                t.*.live_bytes = 0;
+            }
+        }
+        if t.*.live_bytes > t.*.peak_bytes {
+            t.*.peak_bytes = t.*.live_bytes;
+        }
+    }
+    return p;
+}
+
+proc tracking_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
+    let t: *mut TrackingAllocator = @cast(*mut TrackingAllocator, ctx);
+    if ptr == nullptr {
+        return;
+    }
+    t.*.parent.free_fn(t.*.parent.ctx, ptr, old_size, align);
+    t.*.free_count = t.*.free_count + 1;
+    if t.*.live_bytes >= old_size {
+        t.*.live_bytes = t.*.live_bytes - old_size;
+    } else {
+        t.*.live_bytes = 0;
+    }
+}
+
+/// Returns an `Allocator` view over `t`.
+pub proc (t: &mut TrackingAllocator) allocator(): Allocator {
+    return .{
+        .ctx = @cast(*mut void, t),
+        .alloc_fn = tracking_alloc_impl,
+        .realloc_fn = tracking_realloc_impl,
+        .free_fn = tracking_free_impl,
+    };
+}
+
+// -----------------------------------------------------------------------------
+// Built-in tests (46 tests)
 // -----------------------------------------------------------------------------
 
 #test "mem: kb mb gb constants"
@@ -816,4 +1430,160 @@ proc test_mem_35(): void {
     let p: *mut void = a.alloc_aligned(8, 16);
     let addr: usize = @cast(usize, p);
     @assert_eq(addr % 16, 0);
+}
+
+#test "mem: heap_allocator alloc_one and destroy_one"
+proc test_mem_36(): void {
+    let a: Allocator = heap_allocator();
+    let p: *mut i64 = a.alloc_one(i64);
+    @assert_eq(p.*, 0);
+    p.* = 123456;
+    @assert_eq(p.*, 123456);
+    a.destroy_one(p);
+}
+
+#test "mem: heap_allocator alloc_slice dupe and free_slice"
+proc test_mem_37(): void {
+    let a: Allocator = heap_allocator();
+    let s: []mut i32 = a.alloc_slice(i32, 4);
+    defer a.free_slice(s);
+    s[0] = 10;
+    s[3] = 40;
+    let copy_s: []mut i32 = a.dupe(i32, s);
+    defer a.free_slice(copy_s);
+    @assert_eq(copy_s[0], 10);
+    @assert_eq(copy_s[3], 40);
+}
+
+#test "mem: heap_allocator dupe_str and free_str"
+proc test_mem_38(): void {
+    let a: Allocator = heap_allocator();
+    let s: str = a.dupe_str("tinoc-alloc");
+    defer a.free_str(s);
+    @assert_eq(s.len, 11);
+    @assert(eql(@cast(*void, s.ptr), @cast(*void, "tinoc-alloc".ptr), 11));
+}
+
+#test "mem: Arena.allocator bump alloc and realloc"
+proc test_mem_39(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let a: Allocator = arena.allocator();
+    let p: *mut i32 = a.alloc_one(i32);
+    p.* = 99;
+    let s: []mut u8 = a.alloc_slice(u8, 16);
+    s[0] = 7;
+    s[15] = 8;
+    let grown: *mut void = a.realloc(@cast(*mut void, s.ptr), 16, 32, 1);
+    let gbytes: [*]mut u8 = @cast([*]mut u8, grown);
+    @assert_eq(p.*, 99);
+    @assert_eq(gbytes[0], 7);
+    @assert_eq(gbytes[15], 8);
+    a.free(grown, 32, 1);
+}
+
+#test "mem: FixedBufferAllocator stack allocation and reset"
+proc test_mem_40(): void {
+    mut buf: [128]u8 = [];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..128]);
+    let a: Allocator = fba.allocator();
+    let nums: []mut i32 = a.alloc_slice(i32, 8);
+    nums[0] = 5;
+    nums[7] = 55;
+    @assert_eq(nums[0], 5);
+    @assert_eq(nums[7], 55);
+    @assert(fba.used() >= 32);
+    fba.reset();
+    @assert_eq(fba.used(), 0);
+    @assert_eq(fba.remaining(), 128);
+}
+
+#test "mem: FixedBufferAllocator OOM returns MemErr.OutOfMemory"
+proc test_mem_41(): void {
+    mut buf: [16]u8 = [];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..16]);
+    let a: Allocator = fba.allocator();
+    let _p: *mut void = a.try_alloc(64, 8) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "mem: FixedBufferAllocator in-place realloc"
+proc test_mem_42(): void {
+    mut buf: [128]u8 = [];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..128]);
+    let a: Allocator = fba.allocator();
+    let p1: *mut void = a.alloc(16, 8);
+    let p2: *mut void = a.realloc(p1, 16, 48, 8);
+    @assert(p1 == p2);
+    @assert_eq(fba.used(), 48);
+}
+
+#test "mem: PoolAllocator alloc free reuse and exhaustion"
+proc test_mem_43(): void {
+    mut buf: [128]u8 = [];
+    mut pool: PoolAllocator = PoolAllocator.init(buf[0..128], 32);
+    @assert_eq(pool.total_blocks(), 4);
+    @assert_eq(pool.used_blocks(), 0);
+    let a: Allocator = pool.allocator();
+    let b1: *mut i64 = a.alloc_one(i64);
+    let b2: *mut i64 = a.alloc_one(i64);
+    let b3: *mut i64 = a.alloc_one(i64);
+    let b4: *mut i64 = a.alloc_one(i64);
+    b1.* = 1;
+    b4.* = 4;
+    @assert_eq(pool.used_blocks(), 4);
+    mut oom: bool = false;
+    let _b5: *mut i64 = a.try_alloc_one(i64) catch {
+        oom = true;
+        return;
+    };
+    @assert(oom);
+}
+
+#test "mem: PoolAllocator frees and reuses slot in O(1)"
+proc test_mem_44(): void {
+    mut buf: [128]u8 = [];
+    mut pool: PoolAllocator = PoolAllocator.init(buf[0..128], 32);
+    let a: Allocator = pool.allocator();
+    let b1: *mut i64 = a.alloc_one(i64);
+    let b2: *mut i64 = a.alloc_one(i64);
+    a.destroy_one(b2);
+    @assert_eq(pool.used_blocks(), 1);
+    let b3: *mut i64 = a.alloc_one(i64);
+    @assert(b3 == b2);
+    @assert_eq(pool.used_blocks(), 2);
+    a.destroy_one(b1);
+    a.destroy_one(b3);
+    @assert_eq(pool.used_blocks(), 0);
+}
+
+#test "mem: TrackingAllocator detects zero leaks when freed"
+proc test_mem_45(): void {
+    mut tracker: TrackingAllocator = TrackingAllocator.init(heap_allocator());
+    let a: Allocator = tracker.allocator();
+    let s: []mut i32 = a.alloc_slice(i32, 10);
+    @assert(tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 40);
+    @assert_eq(tracker.leaked_count(), 1);
+    @assert_eq(tracker.peak_bytes, 40);
+    a.free_slice(s);
+    @assert(!tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 0);
+    @assert_eq(tracker.leaked_count(), 0);
+    @assert_eq(tracker.peak_bytes, 40);
+}
+
+#test "mem: TrackingAllocator tracks realloc growth and peak"
+proc test_mem_46(): void {
+    mut tracker: TrackingAllocator = TrackingAllocator.init(heap_allocator());
+    let a: Allocator = tracker.allocator();
+    let p1: *mut void = a.alloc(16, 8);
+    let p2: *mut void = a.realloc(p1, 16, 64, 8);
+    @assert_eq(tracker.live_bytes, 64);
+    @assert_eq(tracker.peak_bytes, 64);
+    @assert_eq(tracker.realloc_count, 1);
+    a.free(p2, 64, 8);
+    @assert(!tracker.has_leaks());
 }

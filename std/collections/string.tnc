@@ -11,18 +11,10 @@
 //!     defer s.deinit();
 //!     s.push_i64(42);
 
+import std.mem : Allocator, Arena, FixedBufferAllocator, TrackingAllocator, heap_allocator, kb;
 import std.option : Option;
 import std.string as str_util;
 import std.utf8;
-
-extern <stdlib.h> {
-    #cname "malloc"
-    proc c_malloc(size: usize): *mut void;
-    #cname "realloc"
-    proc c_realloc(ptr: *mut void, size: usize): *mut void;
-    #cname "free"
-    proc c_free(ptr: *mut void): void;
-}
 
 extern <stdio.h> {
     #cname "snprintf"
@@ -34,36 +26,51 @@ pub struct String {
     data: [*]mut u8;
     count: usize;
     capacity: usize;
+    alloc: Allocator;
 }
 
-/// Creates an empty `String` without allocating.
+/// Creates an empty `String` backed by `alloc` without allocating yet.
+pub proc String.init_in(alloc: Allocator): String {
+    return .{ .data = nullptr, .count = 0, .capacity = 0, .alloc = alloc };
+}
+
+/// Creates an empty `String` backed by the system heap without allocating yet.
 pub proc String.init(): String {
-    return .{ .data = nullptr, .count = 0, .capacity = 0 };
+    return String.init_in(heap_allocator());
 }
 
-/// Creates an empty `String` with space for at least `cap` bytes plus NUL.
-pub proc String.with_capacity(cap: usize): String {
+/// Creates an empty `String` backed by `alloc` with space for at least `cap` bytes plus NUL.
+pub proc String.with_capacity_in(alloc: Allocator, cap: usize): String {
     if cap == 0 {
-        return String.init();
+        return String.init_in(alloc);
     }
-    let raw: *mut void = c_malloc(cap + 1);
-    @assert(raw != nullptr);
+    let raw: *mut void = alloc.alloc(cap + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     buf[0] = 0;
-    return .{ .data = buf, .count = 0, .capacity = cap };
+    return .{ .data = buf, .count = 0, .capacity = cap, .alloc = alloc };
 }
 
-/// Creates a new `String` copied from `s`.
-pub proc String.from_str(s: str): String {
-    mut out: String = String.with_capacity(s.len);
+/// Creates an empty `String` backed by the system heap with space for at least `cap` bytes plus NUL.
+pub proc String.with_capacity(cap: usize): String {
+    return String.with_capacity_in(heap_allocator(), cap);
+}
+
+/// Creates a new `String` copied from `s` using `alloc`.
+pub proc String.from_str_in(alloc: Allocator, s: str): String {
+    mut out: String = String.with_capacity_in(alloc, s.len);
     out.push_str(s);
     return out;
 }
 
-/// Frees the backing buffer and resets the string to empty.
+/// Creates a new `String` copied from `s` using the system heap.
+pub proc String.from_str(s: str): String {
+    return String.from_str_in(heap_allocator(), s);
+}
+
+/// Frees the backing buffer through the string's allocator and resets to empty.
 pub proc (s: &mut String) deinit(): void {
     if s.&.data != nullptr {
-        c_free(@cast(*mut void, s.&.data));
+        s.&.alloc.free(@cast(*mut void, s.&.data), s.&.capacity + 1, 1);
     }
     s.&.data = nullptr;
     s.&.count = 0;
@@ -98,8 +105,11 @@ pub proc (s: &mut String) reserve(extra: usize): void {
     if new_cap < needed {
         new_cap = needed;
     }
-    let raw: *mut void = c_realloc(@cast(*mut void, s.&.data), new_cap + 1);
-    @assert(raw != nullptr);
+    mut old_bytes: usize = 0;
+    if s.&.data != nullptr {
+        old_bytes = s.&.capacity + 1;
+    }
+    let raw: *mut void = s.&.alloc.realloc(@cast(*mut void, s.&.data), old_bytes, new_cap + 1, 1);
     s.&.data = @cast([*]mut u8, raw);
     s.&.data[s.&.count] = 0;
     s.&.capacity = new_cap;
@@ -349,7 +359,7 @@ pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
     if old_s.len == 0 or old_s.len > cur.len {
         return;
     }
-    mut rebuilt: String = String.with_capacity(cur.len);
+    mut rebuilt: String = String.with_capacity_in(s.&.alloc, cur.len);
     mut i: usize = 0;
     while i < cur.len {
         if i + old_s.len <= cur.len and str_util.eq(cur[i..(i + old_s.len)], old_s) {
@@ -366,9 +376,9 @@ pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
     s.&.capacity = rebuilt.capacity;
 }
 
-/// Returns an independent copy of this `String`.
+/// Returns an independent copy of this `String` using the same allocator.
 pub proc (s: &String) clone(): String {
-    return String.from_str(s.as_str());
+    return String.from_str_in(s.&.alloc, s.as_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -658,4 +668,39 @@ proc test_ostring_30(): void {
     mut s: String = String.init();
     defer s.deinit();
     @assert_eq(s.as_cstr()[0], 0);
+}
+
+#test "String: init_in with Arena allocator"
+proc test_ostring_31(): void {
+    mut arena = Arena.create(kb(4));
+    defer arena.destroy();
+    mut s: String = String.from_str_in(arena.allocator(), "hello");
+    defer s.deinit();
+    s.push_str(", arena!");
+    @assert(s.eq("hello, arena!"));
+    @assert(arena.used() > 0);
+}
+
+#test "String: init_in with FixedBufferAllocator (zero heap)"
+proc test_ostring_32(): void {
+    mut buf: [256]u8 = [];
+    mut fba = FixedBufferAllocator.init(buf[0..256]);
+    mut s: String = String.init_in(fba.allocator());
+    defer s.deinit();
+    s.push_str("stack-only ");
+    s.push_i64(42);
+    @assert(s.eq("stack-only 42"));
+    @assert(fba.used() > 0);
+}
+
+#test "String: init_in with TrackingAllocator has zero leaks after deinit"
+proc test_ostring_33(): void {
+    mut tracker = TrackingAllocator.init(heap_allocator());
+    mut s: String = String.from_str_in(tracker.allocator(), "one-two-one");
+    s.replace_all("one", "111");
+    @assert(s.eq("111-two-111"));
+    @assert(tracker.has_leaks());
+    s.deinit();
+    @assert(!tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 0);
 }
