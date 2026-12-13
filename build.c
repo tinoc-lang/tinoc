@@ -374,7 +374,8 @@ static LibTccInfo detect_libtcc(void)
     {
         info.enabled     = true;
         info.is_path_arg = true;
-        (void
+        (
+            void
         )snprintf(info.inc_dir, sizeof(info.inc_dir), "third_party/tinycc");
         (void)snprintf(
             info.lib_arg,
@@ -427,7 +428,8 @@ static LibTccInfo detect_libtcc(void)
          file_exists("/opt/homebrew/lib/libtcc.so")))
     {
         info.enabled = true;
-        (void
+        (
+            void
         )snprintf(info.inc_dir, sizeof(info.inc_dir), "/opt/homebrew/include");
         if (file_exists("/opt/homebrew/lib/libtcc.a"))
         {
@@ -1379,20 +1381,21 @@ static int cmd_help(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    (void
-    )printf("Usage: ./build [command]\n\n"
-            "Commands:\n"
-            "  debug     Build with ASan + UBSan and debug symbols (default)\n"
-            "  fast      Build with -O1 and debug symbols (no sanitizers)\n"
-            "  release   Build optimized binary with -O3 and -DNDEBUG\n"
-            "  rebuild   Force full rebuild (optional: debug|fast|release)\n"
-            "  run       Build debug binary and run it (forwards extra args)\n"
-            "  test      Build and run core data-structure tests\n"
-            "  check     Syntax-check every .c file standalone\n"
-            "  fmt       Format build.c and all src/ files with clang-format\n"
-            "  tidy      Run clang-tidy with compile_commands.json\n"
-            "  compdb    Regenerate compile_commands.json for clangd\n"
-            "  clean     Remove build artifacts and compile_commands.json\n");
+    (void)printf(
+        "Usage: ./build [command]\n\n"
+        "Commands:\n"
+        "  debug     Build with ASan + UBSan and debug symbols (default)\n"
+        "  fast      Build with -O1 and debug symbols (no sanitizers)\n"
+        "  release   Build optimized binary with -O3 and -DNDEBUG\n"
+        "  rebuild   Force full rebuild (optional: debug|fast|release)\n"
+        "  run       Build debug binary and run it (forwards extra args)\n"
+        "  test      Build and run core data-structure tests\n"
+        "  check     Syntax-check every .c file standalone\n"
+        "  fmt       Format build.c and all src/ files with clang-format\n"
+        "  tidy      Run clang-tidy with compile_commands.json\n"
+        "  compdb    Regenerate compile_commands.json for clangd\n"
+        "  clean     Remove build artifacts and compile_commands.json\n"
+    );
     return 0;
 }
 

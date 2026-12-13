@@ -46,7 +46,8 @@ NODISCARD static inline ArenaChunk *arena_chunk_alloc(usize cap)
     usize hdr_size = align_up(sizeof(ArenaChunk), ARENA_DEFAULT_ALIGN);
     if (cap > USIZE_MAX_VAL - hdr_size)
     {
-        (void
+        (
+            void
         )fprintf(stderr, "Arena error: chunk size overflow (%zu bytes)\n", cap);
         abort();
     }

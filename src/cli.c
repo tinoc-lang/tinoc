@@ -507,7 +507,8 @@ static void write_file_bytes(const char *path, const char *data, usize len)
     if (fd < 0)
     {
         char title_buf[512] = {};
-        (void
+        (
+            void
         )snprintf(title_buf, sizeof(title_buf), "cannot write file '%s'", path);
         Diag d = {
             .stage = DIAG_BUILD,
@@ -1431,7 +1432,8 @@ static BuildPlan parse_cli(int argc, char **argv)
         if (arg[0] == '-')
         {
             char title_buf[96] = {};
-            (void
+            (
+                void
             )snprintf(title_buf, sizeof(title_buf), "unknown flag '%s'", arg);
             Diag d = {
                 .stage = DIAG_BUILD,
@@ -2559,7 +2561,8 @@ static void resolve_import_target(
             {
                 sb_append_char(&sb2, tail.ptr[i] == '.' ? '/' : tail.ptr[i]);
             }
-            (void
+            (
+                void
             )try_module_file_candidates(arena, sb_as_str(&sb2), out, out_cap);
             return;
         }
@@ -4113,7 +4116,8 @@ static const char *build_native_binary(
     if (plan->verbose && !plan->quiet)
     {
         UiTheme t = ui_theme();
-        (void
+        (
+            void
         )fprintf(stderr, "  %s├─%s %scmd:%s", t.dim, t.reset, t.dim, t.reset);
         for (usize i = 0; i < ac; i++)
         {
@@ -6585,7 +6589,8 @@ static int run_pkg_command(const BuildPlan *plan)
         );
         if (plan->config_deps == nullptr)
         {
-            (void
+            (
+                void
             )fprintf(stderr, "  %s╰─%s (no dependencies)\n", t.dim, t.reset);
             arena_destroy(&arena);
             return 0;
@@ -6739,7 +6744,8 @@ static int run_pkg_command(const BuildPlan *plan)
     if (!is_valid_dep_name(target_name))
     {
         char bad_name[128] = {};
-        (void
+        (
+            void
         )snprintf(bad_name, sizeof(bad_name), STR_FMT, STR_ARG(target_name));
         arena_destroy(&arena);
         diag_fatal(
@@ -6808,7 +6814,8 @@ static int run_pkg_command(const BuildPlan *plan)
              has_unsafe_git_protocol(plan->pkg_git)))
         {
             char dep_buf[128] = {};
-            (void
+            (
+                void
             )snprintf(dep_buf, sizeof(dep_buf), STR_FMT, STR_ARG(target_name));
             const char *bad_url = plan->pkg_git;
             arena_destroy(&arena);
@@ -7208,7 +7215,8 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_CHECK)
     {
-        (void
+        (
+            void
         )run_frontend(&arena, &plan, diag_file, source, false, nullptr, &times);
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);

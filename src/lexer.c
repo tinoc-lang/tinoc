@@ -615,8 +615,8 @@ Token *lexme(Arena *arena, const char *p)
                     p++;
                 }
                 const char *line_raw_end = p;
-                while (line_raw_end > line_raw_start && line_raw_end[-1] == '\r'
-                )
+                while (line_raw_end > line_raw_start &&
+                       line_raw_end[-1] == '\r')
                 {
                     line_raw_end--;
                 }
