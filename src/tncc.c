@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -980,12 +981,267 @@ static void tncc_read_str_array(
     }
 }
 
+static bool
+tncc_parse_u32_part(const char *p, const char *end, const char **next, u32 *out)
+{
+    if (p >= end || *p < '0' || *p > '9')
+    {
+        return false;
+    }
+    u64 val = 0;
+    while (p < end && *p >= '0' && *p <= '9')
+    {
+        val = (val * 10) + (u64)(*p - '0');
+        if (val > 999999999ULL)
+        {
+            return false;
+        }
+        p++;
+    }
+    *next = p;
+    *out  = (u32)val;
+    return true;
+}
+
+static bool tncc_has_prerelease_tag(const char *p, const char *end)
+{
+    usize len = (usize)(end - p);
+    for (usize i = 0; i < len; i++)
+    {
+        if (i + 5 <= len && memcmp(p + i, "alpha", 5) == 0)
+        {
+            return true;
+        }
+        if (i + 4 <= len && memcmp(p + i, "beta", 4) == 0)
+        {
+            return true;
+        }
+        if (i + 3 <= len && memcmp(p + i, "pre", 3) == 0)
+        {
+            return true;
+        }
+        if (i + 2 <= len && memcmp(p + i, "rc", 2) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool tncc_parse_version(
+    Str   text,
+    u32  *out_major,
+    u32  *out_minor,
+    u32  *out_patch,
+    bool *out_prerelease
+)
+{
+    if (text.len == 0 || text.ptr == nullptr)
+    {
+        return false;
+    }
+    const char *p   = text.ptr;
+    const char *end = text.ptr + text.len;
+    bool        pre = false;
+
+    if ((usize)(end - p) >= 5 && memcmp(p, "beta-", 5) == 0)
+    {
+        pre = true;
+        p += 5;
+    }
+    else if ((usize)(end - p) >= 6 && memcmp(p, "alpha-", 6) == 0)
+    {
+        pre = true;
+        p += 6;
+    }
+    else if ((usize)(end - p) >= 3 && memcmp(p, "rc-", 3) == 0)
+    {
+        pre = true;
+        p += 3;
+    }
+
+    if (p < end && (*p == 'v' || *p == 'V'))
+    {
+        p++;
+    }
+
+    u32 major = 0;
+    u32 minor = 0;
+    u32 patch = 0;
+    if (!tncc_parse_u32_part(p, end, &p, &major))
+    {
+        return false;
+    }
+    if (p < end && *p == '.')
+    {
+        p++;
+        if (!tncc_parse_u32_part(p, end, &p, &minor))
+        {
+            return false;
+        }
+        if (p < end && *p == '.')
+        {
+            p++;
+            if (!tncc_parse_u32_part(p, end, &p, &patch))
+            {
+                return false;
+            }
+        }
+    }
+
+    if (p < end)
+    {
+        if (*p != '-' || (p + 1) >= end)
+        {
+            return false;
+        }
+        if (tncc_has_prerelease_tag(p + 1, end))
+        {
+            pre = true;
+        }
+    }
+
+    if (out_major != nullptr)
+    {
+        *out_major = major;
+    }
+    if (out_minor != nullptr)
+    {
+        *out_minor = minor;
+    }
+    if (out_patch != nullptr)
+    {
+        *out_patch = patch;
+    }
+    if (out_prerelease != nullptr)
+    {
+        *out_prerelease = pre;
+    }
+    return true;
+}
+
+int tncc_compare_versions(Str a, Str b, bool *ok)
+{
+    u32  a_maj = 0, a_min = 0, a_pat = 0;
+    u32  b_maj = 0, b_min = 0, b_pat = 0;
+    bool a_pre = false, b_pre = false;
+    bool valid = tncc_parse_version(a, &a_maj, &a_min, &a_pat, &a_pre) &&
+                 tncc_parse_version(b, &b_maj, &b_min, &b_pat, &b_pre);
+    if (ok != nullptr)
+    {
+        *ok = valid;
+    }
+    if (!valid)
+    {
+        return 0;
+    }
+    if (a_maj != b_maj)
+    {
+        return a_maj < b_maj ? -1 : 1;
+    }
+    if (a_min != b_min)
+    {
+        return a_min < b_min ? -1 : 1;
+    }
+    if (a_pat != b_pat)
+    {
+        return a_pat < b_pat ? -1 : 1;
+    }
+    if (a_pre != b_pre)
+    {
+        return a_pre ? -1 : 1;
+    }
+    return 0;
+}
+
+static int tncc_hex_digit(char c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return 10 + (c - 'a');
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return 10 + (c - 'A');
+    }
+    return -1;
+}
+
+bool tncc_parse_fingerprint(Str text, u64 *out)
+{
+    if (text.ptr == nullptr || text.len != 18)
+    {
+        return false;
+    }
+    if (text.ptr[0] != '0' || (text.ptr[1] != 'x' && text.ptr[1] != 'X'))
+    {
+        return false;
+    }
+    u64 val = 0;
+    for (usize i = 2; i < 18; i++)
+    {
+        int d = tncc_hex_digit(text.ptr[i]);
+        if (d < 0)
+        {
+            return false;
+        }
+        val = (val << 4) | (u64)d;
+    }
+    if (val == 0)
+    {
+        return false;
+    }
+    if (out != nullptr)
+    {
+        *out = val;
+    }
+    return true;
+}
+
+u64 tncc_generate_fingerprint(Str pkg_name)
+{
+    u64   entropy = 0;
+    FILE *urand   = fopen("/dev/urandom", "rb");
+    if (urand != nullptr)
+    {
+        (void)fread(&entropy, sizeof(entropy), 1, urand);
+        (void)fclose(urand);
+    }
+    if (entropy == 0)
+    {
+        struct timespec ts = {};
+        (void)clock_gettime(CLOCK_REALTIME, &ts);
+        entropy = ((u64)ts.tv_sec * 1000000007ULL) ^
+                  ((u64)ts.tv_nsec * 2654435761ULL) ^
+                  ((u64)(u32)getpid() << 32);
+    }
+
+    u64 h = 14695981039346656037ULL;
+    for (usize i = 0; i < pkg_name.len; i++)
+    {
+        h ^= (u64)(u8)pkg_name.ptr[i];
+        h *= 1099511628211ULL;
+    }
+
+    // Mix random entropy with package name hash (SplitMix64 finalizer).
+    u64 z = entropy ^ h;
+    z     = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z     = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z     = z ^ (z >> 31);
+    return z == 0 ? 0x1a2b3c4d5e6f7a8bULL : z;
+}
+
 static void
 tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "package");
     static const char *const ALLOWED[] = {
-        "name", "version", "kind", "entry", "description", "license",
+        "name",  "version",     "min_tinoc_version", "kind",
+        "entry", "description", "license",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -999,6 +1255,50 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "package.version");
             cfg->version = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "min_tinoc_version"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.min_tinoc_version");
+            cfg->min_tinoc_version = arena_push_str(arena, f->val->sval);
+            bool ver_ok            = false;
+            int  cmp               = tncc_compare_versions(
+                STR_LIT(TINOC_VERSION),
+                cfg->min_tinoc_version,
+                &ver_ok
+            );
+            if (!ver_ok)
+            {
+                Diag d = {
+                    .stage = DIAG_BUILD,
+                    .title =
+                        "invalid 'package.min_tinoc_version' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected a version like \"0.3.5-p1\", "
+                                   "\"beta-v1.0-p1\", or \"1.0.0\"",
+                };
+                diag_emit(&d);
+            }
+            else if (cmp < 0)
+            {
+                char msg[256] = {};
+                (void)snprintf(
+                    msg,
+                    sizeof(msg),
+                    "requires tinoc >= " STR_FMT ", but this compiler is %s",
+                    STR_ARG(cfg->min_tinoc_version),
+                    TINOC_VERSION
+                );
+                Diag d = {
+                    .stage = DIAG_BUILD,
+                    .title =
+                        "tinoc compiler version is too old for this project",
+                    .primary     = f->val->span,
+                    .primary_msg = msg,
+                    .help        = "upgrade tinoc or lower "
+                                   "'package.min_tinoc_version' in tinoc.tncc",
+                };
+                diag_emit(&d);
+            }
         }
         else if (str_eq_cstr(f->key, "kind"))
         {
@@ -1041,6 +1341,28 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "package.license");
             cfg->license = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "fingerprint"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.fingerprint");
+            u64 fp = 0;
+            if (!tncc_parse_fingerprint(f->val->sval, &fp))
+            {
+                Diag d = {
+                    .stage   = DIAG_BUILD,
+                    .title   = "invalid 'package.fingerprint' in tinoc.tncc",
+                    .primary = f->val->span,
+                    .primary_msg = "expected a non-zero 64-bit hex ID like "
+                                   "\"0x1a2b3c4d5e6f7a8b\"",
+                };
+                diag_emit(&d);
+            }
+            else
+            {
+                cfg->fingerprint_str = arena_push_str(arena, f->val->sval);
+                cfg->fingerprint     = fp;
+                cfg->has_fingerprint = true;
+            }
         }
         else
         {
@@ -1600,6 +1922,10 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
                 else if (str_eq_cstr(df->key, "rev"))
                 {
                     lp->rev = df->val->sval;
+                }
+                else if (str_eq_cstr(df->key, "fingerprint"))
+                {
+                    lp->fingerprint = df->val->sval;
                 }
             }
             tail = tail->next = lp;

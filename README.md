@@ -98,6 +98,8 @@ Tinoc projects use a `tinoc.tncc` file for settings. It looks like JSON, but it 
     package: {
         name: "hello_tinoc",
         version: "0.1.0",
+        min_tinoc_version: "beta-v1.0-p1",
+        fingerprint: "0x1a2b3c4d5e6f7a8b",
         kind: "bin",              // "bin" | "lib" | "workspace"
         entry: "src/main.tnc",
     },

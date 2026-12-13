@@ -1,5 +1,7 @@
 #pragma once
 
+#define TINOC_VERSION "beta-v1.0-p1"
+
 #include <float.h>
 #include <stddef.h>
 #include <stdint.h>

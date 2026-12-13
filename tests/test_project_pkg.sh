@@ -686,6 +686,148 @@ if command -v git > /dev/null 2>&1; then
     assert_file_missing "$WORK_DIR/git_switch/tinoc.lock" "switching last git dep to --path removes tinoc.lock"
 fi
 
+
+# ---------------------------------------------------------------------------
+# 10. package.min_tinoc_version check
+# ---------------------------------------------------------------------------
+"$BIN" new "$WORK_DIR/minver_proj" > /dev/null 2>&1
+assert_contains "$WORK_DIR/minver_proj/tinoc.tncc" "min_tinoc_version" "tinoc new includes min_tinoc_version"
+
+# Older required version passes
+printf '{ package: { name: "mv_ok", min_tinoc_version: "0.3.5-p1", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/minver_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/minver_proj"
+    "$BIN" check > "$WORK_DIR/mv_old.log" 2>&1
+); then
+    pass
+else
+    fail "min_tinoc_version 0.3.5-p1 should pass on current compiler" "$WORK_DIR/mv_old.log"
+fi
+
+# Exact current beta version passes
+printf '{ package: { name: "mv_eq", min_tinoc_version: "beta-v1.0-p1", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/minver_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/minver_proj"
+    "$BIN" check > "$WORK_DIR/mv_eq.log" 2>&1
+); then
+    pass
+else
+    fail "min_tinoc_version beta-v1.0-p1 should pass on beta-v1.0-p1" "$WORK_DIR/mv_eq.log"
+fi
+
+# Stable 1.0.0 > beta-v1.0-p1 must fail
+printf '{ package: { name: "mv_stable", min_tinoc_version: "1.0.0", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/minver_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/minver_proj"
+    "$BIN" check > "$WORK_DIR/mv_stable.log" 2>&1
+); then
+    fail "min_tinoc_version 1.0.0 should fail on beta-v1.0-p1"
+else
+    assert_contains "$WORK_DIR/minver_proj/tinoc.tncc" "1.0.0" "min_tinoc_version file written"
+    assert_contains "$WORK_DIR/mv_stable.log" "too old" "stable 1.0.0 rejected on beta compiler"
+fi
+
+# Future major version 2.0.0 must fail
+printf '{ package: { name: "mv_future", min_tinoc_version: "2.0.0", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/minver_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/minver_proj"
+    "$BIN" check > "$WORK_DIR/mv_future.log" 2>&1
+); then
+    fail "min_tinoc_version 2.0.0 should fail"
+else
+    assert_contains "$WORK_DIR/mv_future.log" "requires tinoc >= 2.0.0" "reports required vs current compiler version"
+fi
+
+# Malformed version string must fail
+printf '{ package: { name: "mv_bad", min_tinoc_version: "not-a-version", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/minver_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/minver_proj"
+    "$BIN" check > "$WORK_DIR/mv_bad.log" 2>&1
+); then
+    fail "malformed min_tinoc_version should fail"
+else
+    assert_contains "$WORK_DIR/mv_bad.log" "invalid 'package.min_tinoc_version'" "reports invalid min_tinoc_version syntax"
+fi
+
+
+# ---------------------------------------------------------------------------
+# 11. package.fingerprint generation, validation, and tinoc.lock recording
+# ---------------------------------------------------------------------------
+"$BIN" new "$WORK_DIR/fp_proj" > /dev/null 2>&1
+assert_contains "$WORK_DIR/fp_proj/tinoc.tncc" "fingerprint: \"0x" "tinoc new generates hex fingerprint"
+
+if (
+    cd "$WORK_DIR/fp_proj"
+    "$BIN" check > "$WORK_DIR/fp_gen.log" 2>&1
+); then
+    pass
+else
+    fail "generated fingerprint should pass tinoc check" "$WORK_DIR/fp_gen.log"
+fi
+
+# Valid explicit fingerprint passes
+printf '{ package: { name: "fp_ok", fingerprint: "0x1a2b3c4d5e6f7a8b", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/fp_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/fp_proj"
+    "$BIN" check > "$WORK_DIR/fp_ok.log" 2>&1
+); then
+    pass
+else
+    fail "valid 64-bit hex fingerprint should pass" "$WORK_DIR/fp_ok.log"
+fi
+
+# Malformed fingerprint fails
+printf '{ package: { name: "fp_bad", fingerprint: "not-hex", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/fp_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/fp_proj"
+    "$BIN" check > "$WORK_DIR/fp_bad.log" 2>&1
+); then
+    fail "malformed fingerprint should fail"
+else
+    assert_contains "$WORK_DIR/fp_bad.log" "invalid 'package.fingerprint'" "reports invalid fingerprint format"
+fi
+
+# Zero fingerprint fails
+printf '{ package: { name: "fp_zero", fingerprint: "0x0000000000000000", kind: "bin", entry: "src/main.tnc" } }\n' \
+    > "$WORK_DIR/fp_proj/tinoc.tncc"
+if (
+    cd "$WORK_DIR/fp_proj"
+    "$BIN" check > "$WORK_DIR/fp_zero.log" 2>&1
+); then
+    fail "all-zero fingerprint should fail"
+else
+    assert_contains "$WORK_DIR/fp_zero.log" "invalid 'package.fingerprint'" "rejects zero fingerprint"
+fi
+
+# Git dependency with fingerprint records it in tinoc.lock
+if command -v git > /dev/null 2>&1; then
+    mkdir -p "$WORK_DIR/fp_dep/src"
+    printf '{ package: { name: "fp_dep", version: "0.1.0", fingerprint: "0xdeadbeefcafebabe", kind: "lib", entry: "src/mod.tnc" } }\n' \
+        > "$WORK_DIR/fp_dep/tinoc.tncc"
+    printf 'pub proc id(): i32 { return 7; }\n' > "$WORK_DIR/fp_dep/src/mod.tnc"
+    (
+        cd "$WORK_DIR/fp_dep"
+        git init -q
+        git config user.email "test@tinoc.dev"
+        git config user.name "Tinoc Test"
+        git add .
+        git commit -q -m "init"
+    )
+    "$BIN" new "$WORK_DIR/fp_consumer" > /dev/null 2>&1
+    (
+        cd "$WORK_DIR/fp_consumer"
+        "$BIN" pkg add fp_dep --git "$WORK_DIR/fp_dep" > "$WORK_DIR/fp_add.log" 2>&1
+    )
+    assert_contains "$WORK_DIR/fp_consumer/tinoc.lock" "0xdeadbeefcafebabe" "tinoc.lock records dependency fingerprint"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

@@ -37,8 +37,6 @@
 #define PATH_MAX 4096
 #endif
 
-#define TINOC_VERSION "beta-v1.0-p1"
-
 // === timing & hashing ===
 
 static double now_ms(void)
@@ -5072,6 +5070,7 @@ static int scaffold_project(
     sb_append_escaped_str(&esc_name_sb, str_from_cstr(proj_name));
     const char *esc_proj_name = sb_to_cstr(&esc_name_sb, &arena);
 
+    u64        fp  = tncc_generate_fingerprint(str_from_cstr(proj_name));
     StrBuilder cfg = sb_init(&arena);
     sb_append_fmt(
         &cfg,
@@ -5080,6 +5079,8 @@ static int scaffold_project(
         "    package: {\n"
         "        name: \"%s\",\n"
         "        version: \"0.1.0\",\n"
+        "        min_tinoc_version: \"" TINOC_VERSION "\",\n"
+        "        fingerprint: \"0x%016llx\",\n"
         "        kind: \"%s\",              // \"bin\" | \"lib\" | "
         "\"workspace\"\n"
         "        entry: \"%s\",    // \"src/mod.tnc\" for libraries\n"
@@ -5111,6 +5112,7 @@ static int scaffold_project(
         "    deps: {},\n"
         "}\n",
         esc_proj_name,
+        (unsigned long long)fp,
         is_lib ? "lib" : "bin",
         is_lib ? "src/mod.tnc" : "src/main.tnc"
     );
@@ -6007,6 +6009,12 @@ save_lockfile(Arena *arena, const char *lock_path, const TnccLockEntry *pkgs)
         sb_append_cstr(&sb, "            rev: \"");
         sb_append_escaped_str(&sb, p->rev);
         sb_append_cstr(&sb, "\",\n");
+        if (p->fingerprint.len > 0)
+        {
+            sb_append_cstr(&sb, "            fingerprint: \"");
+            sb_append_escaped_str(&sb, p->fingerprint);
+            sb_append_cstr(&sb, "\",\n");
+        }
         sb_append_cstr(&sb, "        },\n");
     }
 
@@ -6428,19 +6436,55 @@ static void sync_all_git_deps(
                 git_fetch_dep(arena, root, d, locked_rev, do_update, quiet);
         }
 
+        Str  dep_fp                 = {};
+        char dep_cfg_path[PATH_MAX] = {};
+        if (path_fmt_checked(
+                dep_cfg_path,
+                sizeof(dep_cfg_path),
+                "%s/.tinoc/pkgs/" STR_FMT "/tinoc.tncc",
+                root,
+                STR_ARG(d->name)
+            ) &&
+            file_exists(dep_cfg_path))
+        {
+            TinocConfig dep_cfg = {};
+            if (tncc_load_file(arena, dep_cfg_path, &dep_cfg) &&
+                dep_cfg.has_fingerprint)
+            {
+                dep_fp = dep_cfg.fingerprint_str;
+            }
+        }
+
+        if (!do_update && prev != nullptr && lock_matches_dep(prev, d) &&
+            prev->fingerprint.len > 0 && dep_fp.len > 0 &&
+            !str_eq(prev->fingerprint, dep_fp))
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "fingerprint mismatch for dependency '" STR_FMT
+                "' (locked " STR_FMT ", got " STR_FMT
+                "); run 'tinoc pkg update' if the package identity changed "
+                "intentionally",
+                STR_ARG(d->name),
+                STR_ARG(prev->fingerprint),
+                STR_ARG(dep_fp)
+            );
+        }
+
         if (prev == nullptr || !str_eq(prev->rev, resolved_rev) ||
-            !lock_matches_dep(prev, d))
+            !str_eq(prev->fingerprint, dep_fp) || !lock_matches_dep(prev, d))
         {
             lock_changed = true;
         }
 
         TnccLockEntry *entry = arena_push(arena, TnccLockEntry);
         *entry               = (TnccLockEntry){
-                          .name   = d->name,
-                          .git    = d->git,
-                          .tag    = d->tag,
-                          .branch = d->branch,
-                          .rev    = resolved_rev,
+                          .name        = d->name,
+                          .git         = d->git,
+                          .tag         = d->tag,
+                          .branch      = d->branch,
+                          .rev         = resolved_rev,
+                          .fingerprint = dep_fp,
         };
         new_tail = new_tail->next = entry;
     }

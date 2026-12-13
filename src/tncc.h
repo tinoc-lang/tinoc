@@ -29,11 +29,15 @@ struct TnccDep
 
 typedef struct
 {
-    Str      root_dir;    // Directory containing `tinoc.tncc`
-    Str      config_path; // Full path to `tinoc.tncc`
-    Str      name;        // package.name (required)
-    Str      version;     // package.version (default "0.1.0")
-    TnccKind kind;        // package.kind (default bin)
+    Str      root_dir;          // Directory containing `tinoc.tncc`
+    Str      config_path;       // Full path to `tinoc.tncc`
+    Str      name;              // package.name (required)
+    Str      version;           // package.version (default "0.1.0")
+    Str      min_tinoc_version; // package.min_tinoc_version (optional)
+    Str      fingerprint_str;   // package.fingerprint raw hex string (optional)
+    u64      fingerprint;       // parsed 64-bit package fingerprint
+    bool     has_fingerprint;   // true if package.fingerprint was specified
+    TnccKind kind;              // package.kind (default bin)
     Str      entry;       // package.entry (default src/main.tnc or src/mod.tnc)
     Str      description; // package.description
     Str      license;     // package.license
@@ -73,6 +77,7 @@ struct TnccLockEntry
     Str            tag;
     Str            branch;
     Str            rev;
+    Str            fingerprint;
 };
 
 // Finds the nearest `tinoc.tncc` walking upward from `start_dir` and loads it.
@@ -85,3 +90,23 @@ bool tncc_discover_and_load(
 
 // Parses `tinoc.lock` into a linked list of pinned package entries.
 TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path);
+
+// Parses a Tinoc/SemVer version string (e.g. "0.3.5-p1", "beta-v1.0-p1",
+// "1.0.0", "1.2.3-beta.1") into (major, minor, patch, is_prerelease).
+bool tncc_parse_version(
+    Str   text,
+    u32  *out_major,
+    u32  *out_minor,
+    u32  *out_patch,
+    bool *out_prerelease
+);
+
+// Compares two version strings. Returns <0 if a < b, 0 if equal, >0 if a > b.
+// Sets *ok = false if either version string is invalid.
+int tncc_compare_versions(Str a, Str b, bool *ok);
+
+// Parses a 64-bit package fingerprint ("0x" + 16 hex digits, non-zero).
+bool tncc_parse_fingerprint(Str text, u64 *out);
+
+// Generates a fresh non-zero 64-bit package fingerprint for `pkg_name`.
+u64 tncc_generate_fingerprint(Str pkg_name);
