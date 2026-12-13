@@ -13,11 +13,11 @@
 //!     import std.io;
 //!
 //!     proc main(): void {
-//!         io.println("Tinoc v0.3.5-p1");
+//!         io.println("Tinoc beta-v1.0-p1");
 //!     }
 
 /// Standard library version string matching the Tinoc compiler release.
-pub const STD_VERSION: str = "0.3.5-p1";
+pub const STD_VERSION: str = "beta-v1.0-p1";
 
 pub import .option : self, Option;
 pub import .mem : self, Arena, ArenaTemp, MemErr, Allocator, FixedBufferAllocator, PoolAllocator, TrackingAllocator, heap_allocator;
@@ -42,9 +42,9 @@ pub import .os;
 // Built-in tests (top-level std facade & cross-module integration)
 // ---------------------------------------------------------------------------
 
-#test "std: STD_VERSION matches 0.3.5-p1"
+#test "std: STD_VERSION matches beta-v1.0-p1"
 proc test_std_01(): void {
-    testing.expect_str_eq(STD_VERSION, "0.3.5-p1");
+    testing.expect_str_eq(STD_VERSION, "beta-v1.0-p1");
 }
 
 #test "std: Option re-export"
@@ -184,7 +184,7 @@ proc test_std_19(): void {
 proc test_std_20(): void {
     mut s: String = fmt.format("v{} ({})", STD_VERSION, true);
     defer s.deinit();
-    testing.expect_str_eq(s.as_str(), "v0.3.5-p1 (true)");
+    testing.expect_str_eq(s.as_str(), "vbeta-v1.0-p1 (true)");
 }
 
 #test "std: io constants integration"

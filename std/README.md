@@ -1,4 +1,4 @@
-# Tinoc Standard Library (`std`) — v0.3.5-p1
+# Tinoc Standard Library (`std`) — beta-v1.0-p1
 
 This folder holds the standard library for Tinoc. It gives you the tools you need to write everyday CLI apps and even a self-hosted Tinoc compiler, without pulling in extra dependencies.
 
@@ -14,7 +14,7 @@ import std.collections : Vec, String, HashMap;
 
 proc main(): void {
     // Variadic print and printlnf work on primitives, enums, slices, Option, and structs
-    io.println("Hello from Tinoc ", "v0.3.5-p1!");
+    io.println("Hello from Tinoc ", "beta-v1.0-p1!");
     io.println(42);
     io.printlnf("x={}, ok={}", 10, true);
 

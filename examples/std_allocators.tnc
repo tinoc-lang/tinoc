@@ -1,0 +1,48 @@
+//! Explicit allocators in Tinoc (`std.mem`).
+//!
+//! Run with:
+//!     tinoc run examples/std_allocators.tnc
+
+import std;
+import std.collections : String, Vec;
+import std.mem : Arena, FixedBufferAllocator, PoolAllocator, TrackingAllocator, heap_allocator, kb;
+
+proc main(): c_int {
+    // 1. Arena allocator: fast bump allocation, free everything in one call.
+    mut arena = Arena.create(kb(16));
+    defer arena.destroy();
+
+    mut nums = Vec(i32).init_in(arena.allocator());
+    for 0..10 -> i {
+        nums.push(@cast(i32, i * i));
+    }
+    std.io.printlnf("arena vec len={}, last={}, used={} bytes", nums.len(), nums.at(9), arena.used());
+
+    // 2. FixedBufferAllocator: stack buffer only, zero heap syscalls.
+    mut stack_buf: [256]u8 = [];
+    mut fba = FixedBufferAllocator.init(stack_buf[0..256]);
+
+    mut label = String.init_in(fba.allocator());
+    label.push_str("tinoc ");
+    label.push_str(std.STD_VERSION);
+    std.io.printlnf("stack string='{}', used={}/{} bytes", label.as_str(), fba.used(), fba.cap());
+
+    // 3. PoolAllocator: O(1) fixed-size block reuse.
+    mut pool_buf: [128]u8 = [];
+    mut pool = PoolAllocator.init(pool_buf[0..128], 32);
+    let pool_alloc = pool.allocator();
+    let slot_a: *mut i64 = pool_alloc.alloc_one(i64);
+    slot_a.* = 42;
+    std.io.printlnf("pool slot={}, used={}/{} blocks", slot_a.*, pool.used_blocks(), pool.total_blocks());
+    pool_alloc.destroy_one(slot_a);
+
+    // 4. TrackingAllocator: wrap any allocator to check peak usage and leaks.
+    mut tracker = TrackingAllocator.init(heap_allocator());
+    mut msg = String.from_str_in(tracker.allocator(), "explicit memory");
+    msg.push_str(" with zero leaks");
+    std.io.printlnf("tracked='{}', peak={} bytes", msg.as_str(), tracker.peak_bytes);
+    msg.deinit();
+    std.io.printlnf("leaks after deinit: {}", tracker.has_leaks());
+
+    return 0;
+}

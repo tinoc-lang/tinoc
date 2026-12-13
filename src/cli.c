@@ -37,7 +37,7 @@
 #define PATH_MAX 4096
 #endif
 
-#define TINOC_VERSION "0.3.5-p1"
+#define TINOC_VERSION "beta-v1.0-p1"
 
 // === timing & hashing ===
 

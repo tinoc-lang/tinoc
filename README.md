@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-# tinoc · v0.3.5-p1
+# tinoc · beta-v1.0-p1
 
 Tinoc is a procedural programming language for fast, small, and easy-to-maintain software.
 
@@ -16,7 +16,7 @@ This is the `p1` compiler for Tinoc, written in C with zero external dependencie
 
 Meaningful. Accurate. Small. Performance.
 
-- **Explicit code**: Nothing happens behind your back. Mutable borrows use `&mut`, and pointer dereferencing uses `.&`.
+- **Explicit code**: Nothing happens behind your back. Mutable borrows use `&mut`, reference dereferencing uses `.&`, and raw pointer dereferencing uses `.*`.
 - **Data-driven**: `struct` holds plain data, and standalone `proc` functions work on that data.
 - **Direct C interop**: You can call C functions directly using `extern <header>` blocks.
 - **One binary**: The compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), and package manager (`tinoc pkg`) are all in one tool.
@@ -153,10 +153,16 @@ tinoc pkg remove json
 ```sh
 ./build.sh
 ./test.sh
+sh tests/test_module_system.sh
 sh tests/test_project_pkg.sh
 python3 tests/test_lsp.py --bin ./out/tinoc
+python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 ```
+
+## Public Beta
+
+This is the `beta-v1.0-p1` public beta, so you can try Tinoc on real code and report bugs before `v1.0-p1`. See [CONTRIBUTING.md](CONTRIBUTING.md) if you find an issue or want to send a fix.
 
 ## License
 
-Tinoc is licensed under the [MIT License](LICENSE).
+Tinoc is dual-licensed under the [MIT License](LICENSE) and the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

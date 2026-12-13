@@ -216,7 +216,7 @@ proc main(): i32 {
     return 0;
 }
 EOF
-run_tnc_ok "std.STD_VERSION via import std" "$D/main.tnc" "0.3.5-p1"
+run_tnc_ok "std.STD_VERSION via import std" "$D/main.tnc" "beta-v1.0-p1"
 
 # 1.2 std.io.println + STDOUT_FD + STDERR_FD
 mk_dir
