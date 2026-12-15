@@ -955,7 +955,8 @@ NORETURN static void tncc_unknown_key(
         diag_find_closest_cstr(f->key, allowed, allowed_count, 2);
     if (closest != nullptr)
     {
-        (void
+        (
+            void
         )snprintf(help_buf, sizeof(help_buf), "did you mean '%s'?", closest);
     }
 

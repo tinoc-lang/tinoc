@@ -2045,7 +2045,8 @@ static void doc_remove(LspState *st, Str uri)
     if (i != last)
     {
         st->docs[i] = st->docs[last];
-        (void
+        (
+            void
         )strmap_put(&st->docs_by_uri, str_from_cstr(st->docs[i].uri), (u64)i);
         if (st->docs[i].path != nullptr)
         {
@@ -5540,8 +5541,8 @@ static void lsp_emit_module_pub_exports(
                         p++;
                     }
                     usize mstart = p;
-                    while (p < nread && (is_ident_char(buf[p]) || buf[p] == '.')
-                    )
+                    while (p < nread &&
+                           (is_ident_char(buf[p]) || buf[p] == '.'))
                     {
                         p++;
                     }
@@ -9153,8 +9154,8 @@ static void lsp_handle_completion(
                                         (type_def->kind == LSP_SYM_ENUM &&
                                          e->kind == LSP_SYM_ENUM_VARIANT);
                                     bool is_method =
-                                        (e->kind == LSP_SYM_PROC && e->is_assoc
-                                        );
+                                        (e->kind == LSP_SYM_PROC &&
+                                         e->is_assoc);
                                     if (!is_variant && !is_method)
                                     {
                                         continue;
@@ -9457,8 +9458,8 @@ static void lsp_handle_completion(
                         {
                             continue;
                         }
-                        if ((e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM
-                            ) &&
+                        if ((e->kind == LSP_SYM_VAR ||
+                             e->kind == LSP_SYM_PARAM) &&
                             e->scope_end_line > 0 &&
                             (line < e->scope_start_line ||
                              line > e->scope_end_line))
@@ -10925,7 +10926,8 @@ static void ws_remove_file(LspState *st, const char *filepath)
         return;
     }
     usize i = (usize)idx;
-    (void
+    (
+        void
     )strmap_remove(&st->ws_files_by_path, str_from_cstr(st->ws_files[i].path));
     free(st->ws_files[i].path);
     free(st->ws_files[i].mod_path);
@@ -17656,8 +17658,10 @@ static void supervisor_enqueue_post_init(SupervisorState *sup)
 {
     if (sup->saw_initialized)
     {
-        Str notif = STR_LIT("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
-                            "\"params\":{}}");
+        Str notif = STR_LIT(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
+            "\"params\":{}}"
+        );
         (void)lsp_wq_enqueue_frame(&sup->to_worker_q, notif);
     }
     for (usize i = 0; i < sup->ws_folder_count; i++)
@@ -18252,9 +18256,10 @@ supervisor_emit_quarantine_diag(SupervisorState *sup, const char *uri_cstr)
 
 static void supervisor_replay_advance_doc(SupervisorState *sup)
 {
-    Str sync_req =
-        STR_LIT("{\"jsonrpc\":\"2.0\",\"id\":\"__tinoc_replay_sync__\","
-                "\"method\":\"$/tinoc/sync\",\"params\":{}}");
+    Str sync_req = STR_LIT(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"__tinoc_replay_sync__\","
+        "\"method\":\"$/tinoc/sync\",\"params\":{}}"
+    );
     usize sync_bytes = lsp_wq_frame_bytes(sync_req.len);
 
     while (sup->replay_doc_idx < sup->mirror.count)

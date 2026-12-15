@@ -12,6 +12,7 @@ typedef struct
     bool test_mode; // true for `tinoc test`: skip user `main`, emit test runner
     bool test_all_mods; // include `#test` procs from imported non-std modules
     bool test_include_std; // include `#test` procs from imported std modules
+    bool test_only_fail;   // only print failing `#test` cases
     Str  test_suite_name;  // Display path shown in `tinoc[TEST]: <suite>`
     Str  test_filter;      // Optional substring filter on test name
     bool use_color;        // Emit ANSI colors matching Tinoc CLI theme

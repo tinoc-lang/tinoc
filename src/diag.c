@@ -1466,7 +1466,8 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
                 cap->fix_line = floc.line;
             }
         }
-        (void
+        (
+            void
         )snprintf(cap->fix_text, sizeof(cap->fix_text), "%s", diag->fix_text);
     }
 }

@@ -65,6 +65,7 @@ typedef struct
     bool test_all; // Include `#test` procs from imported non-std modules /
                    // clean --all
     bool test_include_std;    // Include `#test` procs from imported std modules
+    bool test_only_fail;      // Only print failing `#test` cases
     bool init_lib;            // `tinoc init/new --lib`
     bool init_force;          // `tinoc init --force`
     const char    *init_name; // `tinoc init --name <name>`

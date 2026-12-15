@@ -1355,8 +1355,8 @@ static bool try_eval_const_int(
             }
         case ND_BUILTIN:
             {
-                if ((node->builtin == BLT_CAST || node->builtin == BLT_BIT_CAST
-                    ) &&
+                if ((node->builtin == BLT_CAST ||
+                     node->builtin == BLT_BIT_CAST) &&
                     node->args != nullptr && node->ty != nullptr &&
                     (ty_is_integer(node->ty) || node->ty->kind == TY_BOOL))
                 {
@@ -1675,8 +1675,8 @@ static bool is_array_lvalue(const Node *node)
             return true;
         case ND_FIELD:
             if (node->lhs != nullptr && node->lhs->ty != nullptr &&
-                (node->lhs->ty->kind == TY_PTR || node->lhs->ty->kind == TY_REF
-                ))
+                (node->lhs->ty->kind == TY_PTR ||
+                 node->lhs->ty->kind == TY_REF))
             {
                 return true;
             }
@@ -5760,21 +5760,25 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         }
 
         sb_append_cstr(sb, "        {\n            passed++;\n");
-        sb_append_cstr(sb, "            (void)fprintf(stderr, \"  ");
-        sb_append_cstr(sb, dim);
-        sb_append_cstr(sb, "├─");
-        sb_append_cstr(sb, reset);
-        sb_append_cstr(sb, " ");
-        sb_append_cstr(sb, green);
-        sb_append_cstr(sb, "✓");
-        sb_append_cstr(sb, reset);
-        sb_append_cstr(sb, " %-36s ");
-        sb_append_cstr(sb, dim);
-        sb_append_cstr(sb, "%6.2f ms");
-        sb_append_cstr(sb, reset);
-        sb_append_cstr(sb, "\\n\", ");
-        sb_append_escaped_cstr(sb, label);
-        sb_append_cstr(sb, ", dt);\n        }\n        else\n        {\n");
+        if (!opts.test_only_fail)
+        {
+            sb_append_cstr(sb, "            (void)fprintf(stderr, \"  ");
+            sb_append_cstr(sb, dim);
+            sb_append_cstr(sb, "├─");
+            sb_append_cstr(sb, reset);
+            sb_append_cstr(sb, " ");
+            sb_append_cstr(sb, green);
+            sb_append_cstr(sb, "✓");
+            sb_append_cstr(sb, reset);
+            sb_append_cstr(sb, " %-36s ");
+            sb_append_cstr(sb, dim);
+            sb_append_cstr(sb, "%6.2f ms");
+            sb_append_cstr(sb, reset);
+            sb_append_cstr(sb, "\\n\", ");
+            sb_append_escaped_cstr(sb, label);
+            sb_append_cstr(sb, ", dt);\n");
+        }
+        sb_append_cstr(sb, "        }\n        else\n        {\n");
         sb_append_cstr(sb, "            failed++;\n");
         sb_append_cstr(sb, "            (void)fprintf(stderr, \"  ");
         sb_append_cstr(sb, dim);

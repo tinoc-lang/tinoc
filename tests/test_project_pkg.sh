@@ -851,6 +851,23 @@ assert_contains "$WORK_DIR/test_all_with_std.log" "entry_ok" "tinoc test --all -
 assert_contains "$WORK_DIR/test_all_with_std.log" "helper_ok" "tinoc test --all --include-std runs local module tests"
 assert_contains "$WORK_DIR/test_all_with_std.log" "hash:" "tinoc test --all --include-std includes std.hash tests"
 
+# --only-fail hides passing cases and shows failing cases
+assert_contains "$WORK_DIR/help.txt" "--only-fail" "help lists --only-fail"
+(
+    cd "$WORK_DIR/test_std_filter"
+    "$BIN" test --all --only-fail -std="$REPO_ROOT/std" > "$WORK_DIR/test_only_fail_pass.log" 2>&1
+)
+assert_contains "$WORK_DIR/test_only_fail_pass.log" "2/2 passed" "tinoc test --only-fail still prints summary on pass"
+assert_not_contains "$WORK_DIR/test_only_fail_pass.log" "entry_ok" "tinoc test --only-fail hides passing entry test"
+assert_not_contains "$WORK_DIR/test_only_fail_pass.log" "helper_ok" "tinoc test --only-fail hides passing helper test"
+if "$BIN" test --only-fail "$REPO_ROOT/tests/unit_fail_suite.tnc" > "$WORK_DIR/test_only_fail_err.log" 2>&1; then
+    fail "unit_fail_suite.tnc with --only-fail should exit non-zero"
+else
+    assert_contains "$WORK_DIR/test_only_fail_err.log" "1/4 passed, 3 failed" "tinoc test --only-fail reports fail summary"
+    assert_not_contains "$WORK_DIR/test_only_fail_err.log" "✓" "tinoc test --only-fail suppresses passing checkmarks"
+    assert_contains "$WORK_DIR/test_only_fail_err.log" "✗" "tinoc test --only-fail prints failing cases"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1
