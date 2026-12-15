@@ -9,8 +9,8 @@
 
 typedef struct
 {
-    bool test_mode;     // true for `tinoc test`: skip user `main`, emit test runner
-    bool test_all_mods; // include `#test` procs from imported modules
+    bool test_mode; // true for `tinoc test`: skip user `main`, emit test runner
+    bool test_all_mods;   // include `#test` procs from imported modules
     Str  test_suite_name; // Display path shown in `tinoc[TEST]: <suite>`
     Str  test_filter;     // Optional substring filter on test name
     bool use_color;       // Emit ANSI colors matching Tinoc CLI theme

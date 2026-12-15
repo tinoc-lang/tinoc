@@ -21,7 +21,8 @@
 #define ANSI_YELLOW "\033[33m"
 #define ANSI_CYAN   "\033[36m"
 
-// Returns true if `fd` is a TTY and colors are not disabled by `NO_COLOR` or `TERM=dumb`.
+// Returns true if `fd` is a TTY and colors are not disabled by `NO_COLOR` or
+// `TERM=dumb`.
 NODISCARD static inline bool term_has_color(int fd)
 {
     const char *no_color = getenv("NO_COLOR");

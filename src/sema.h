@@ -173,7 +173,8 @@ NODISCARD const LspEntry *
 lsp_index_find_at(const LspIndex *idx, Str path, u32 line, u32 col);
 
 // Type-checks a single-module `Program` in place.
-void    sema_analyze(Arena *arena, Program *prog);
+void sema_analyze(Arena *arena, Program *prog);
 
-// Resolves imports and type-checks a multi-module program starting at `entry_mod`.
+// Resolves imports and type-checks a multi-module program starting at
+// `entry_mod`.
 Program sema_analyze_modules(Arena *arena, Module *entry_mod);
