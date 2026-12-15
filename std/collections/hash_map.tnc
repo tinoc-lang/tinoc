@@ -53,12 +53,21 @@ pub struct HashMapIter($K, $V) {
     idx: usize;
 }
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+const MAX_POW2_CAP: usize = (USIZE_MAX / 2) + 1;
+
 proc next_pow2_min(n: usize): usize {
+    @assert(n <= MAX_POW2_CAP);
     mut cap: usize = 16;
     while cap < n {
         cap = cap * 2;
     }
     return cap;
+}
+
+proc capacity_for_entries(entries: usize): usize {
+    @assert(entries <= (MAX_POW2_CAP / 10) * 7);
+    return next_pow2_min((entries * 10) / 7 + 1);
 }
 
 /// Creates an empty `HashMap($K, $V)` without allocating.
@@ -76,7 +85,7 @@ pub proc HashMap($K, $V).with_capacity(expected: usize): HashMap($K, $V) {
     if expected == 0 {
         return HashMap($K, $V).init();
     }
-    let cap: usize = next_pow2_min((expected * 10) / 7 + 1);
+    let cap: usize = capacity_for_entries(expected);
     let raw: *mut void = c_calloc(cap, @size_of(MapSlot($K, $V)));
     @assert(raw != nullptr);
     return .{
@@ -156,21 +165,52 @@ proc (m: &mut HashMap($K, $V)) rehash(new_cap: usize): void {
 
 /// Ensures space for at least `additional` new entries without rehashing.
 pub proc (m: &mut HashMap($K, $V)) reserve(additional: usize): void {
+    @assert(additional <= USIZE_MAX - m.&.count - m.&.tombstones);
     let needed: usize = m.&.count + m.&.tombstones + additional;
-    if m.&.capacity > 0 and needed * 10 <= m.&.capacity * 7 {
+    if m.&.capacity > 0 and needed <= (m.&.capacity / 10) * 7 + ((m.&.capacity % 10) * 7) / 10 {
         return;
     }
-    let target: usize = next_pow2_min(((m.&.count + additional) * 10) / 7 + 1);
+    mut target: usize = capacity_for_entries(m.&.count + additional);
+    if target < m.&.capacity {
+        target = m.&.capacity;
+    }
     m.rehash(target);
 }
 
 /// Inserts or updates `key -> val`. Returns the previous value if `key`
 /// already existed, or `Option.none()`.
 pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
-    if m.&.capacity == 0 or (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
-        let next_cap: usize = next_pow2_min((m.&.count + 1) * 2);
+    // Check for existing key first so updates never trigger unnecessary rehashes.
+    if m.&.capacity > 0 and m.&.count > 0 {
+        let mask: usize = m.&.capacity - 1;
+        mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
+        mut probes: usize = 0;
+        while probes < m.&.capacity {
+            let st: u8 = m.&.slots[idx].state;
+            if st == SLOT_EMPTY {
+                break;
+            }
+            if st == SLOT_OCCUPIED and hash.key_eq(m.&.slots[idx].key, key) {
+                let prev: $V = m.&.slots[idx].val;
+                m.&.slots[idx].val = val;
+                return Option($V).some(prev);
+            }
+            idx = (idx + 1) & mask;
+            probes = probes + 1;
+        }
+    }
+
+    if m.&.capacity == 0 {
+        m.rehash(16);
+    } else if (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
+        mut next_cap: usize = m.&.capacity;
+        if (m.&.count + 1) * 10 > m.&.capacity * 7 {
+            @assert(m.&.capacity <= MAX_POW2_CAP / 2);
+            next_cap = m.&.capacity * 2;
+        }
         m.rehash(next_cap);
     }
+
     let mask: usize = m.&.capacity - 1;
     mut idx: usize = @cast(usize, hash.hash_value(key)) & mask;
     mut first_tomb: usize = m.&.capacity;
@@ -677,4 +717,41 @@ proc test_hmap_30(): void {
     m.put(999, 1234);
     @assert_eq(m.len(), 1);
     @assert_eq(m.get(999).unwrap(), 1234);
+}
+
+#test "HashMap: put existing key at threshold does not grow"
+proc test_hmap_no_rehash_on_update(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).with_capacity(10);
+    defer m.deinit();
+    let initial_cap: usize = m.cap();
+    // Fill to 70% load (11 of 16)
+    mut i: i32 = 0;
+    while i < 11 {
+        m.put(i, i);
+        i = i + 1;
+    }
+    @assert_eq(m.cap(), initial_cap);
+    // Updating existing key must not grow capacity
+    let prev: Option(i32) = m.put(5, 500);
+    @assert_eq(prev.unwrap(), 5);
+    @assert_eq(m.cap(), initial_cap);
+    @assert_eq(m.get(5).unwrap(), 500);
+}
+
+#test "HashMap: tombstone rehash never shrinks pre-sized capacity"
+proc test_hmap_no_shrink(): void {
+    mut m: HashMap(i32, i32) = HashMap(i32, i32).with_capacity(100);
+    defer m.deinit();
+    let pre_cap: usize = m.cap();
+    @assert(pre_cap >= 128);
+    // Create many tombstones with small active count
+    mut i: i32 = 0;
+    while i < 200 {
+        m.put(i, i);
+        m.remove(i);
+        i = i + 1;
+    }
+    m.put(999, 1);
+    @assert(m.cap() >= pre_cap);
+    @assert_eq(m.get(999).unwrap(), 1);
 }

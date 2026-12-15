@@ -14,6 +14,7 @@
 //!     let full = path.join(&mut arena, "src/std", "math.tnc");
 
 import std.mem : Arena;
+import std.collections.vec : Vec;
 import std.option : Option;
 import std.string;
 
@@ -174,18 +175,64 @@ pub proc join(a: &mut Arena, left: str, right: str): str {
     return @cast(str, buf[0..total]);
 }
 
-/// Joins a slice of path segments from left to right in `arena`.
+/// Joins a slice of path segments from left to right in `arena` with a single
+/// allocation (no intermediate arena garbage).
 pub proc join_many(a: &mut Arena, parts: []str): str {
     if parts.len == 0 {
         return "";
     }
-    mut acc: str = string.clone(a, parts[0]);
-    mut i: usize = 1;
+    // Find last absolute segment (earlier segments are discarded by POSIX join)
+    mut start: usize = 0;
+    mut i: usize = 0;
     while i < parts.len {
-        acc = join(a, acc, parts[i]);
+        if parts[i].len > 0 and is_abs(parts[i]) {
+            start = i;
+        }
         i = i + 1;
     }
-    return acc;
+    // Compute exact final length in one pass
+    mut total: usize = 0;
+    mut prev_non_empty: bool = false;
+    mut prev_ended_sep: bool = false;
+    i = start;
+    while i < parts.len {
+        let seg: str = parts[i];
+        if seg.len > 0 {
+            if prev_non_empty and !prev_ended_sep {
+                total = total + 1;
+            }
+            total = total + seg.len;
+            prev_non_empty = true;
+            prev_ended_sep = seg.ptr[seg.len - 1] == SEP;
+        }
+        i = i + 1;
+    }
+    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    mut pos: usize = 0;
+    prev_non_empty = false;
+    prev_ended_sep = false;
+    i = start;
+    while i < parts.len {
+        let seg: str = parts[i];
+        if seg.len > 0 {
+            if prev_non_empty and !prev_ended_sep {
+                buf[pos] = SEP;
+                pos = pos + 1;
+            }
+            mut k: usize = 0;
+            while k < seg.len {
+                buf[pos] = seg.ptr[k];
+                pos = pos + 1;
+                k = k + 1;
+            }
+            prev_non_empty = true;
+            prev_ended_sep = seg.ptr[seg.len - 1] == SEP;
+        }
+        i = i + 1;
+    }
+    buf[total] = 0;
+    return @cast(str, buf[0..total]);
 }
 
 /// Returns a copy of `p` in `arena` with its extension replaced by `ext`.
@@ -199,19 +246,37 @@ pub proc with_ext(a: &mut Arena, p: str, ext: str): str {
     if clean_ext.len == 0 {
         return string.clone(a, sp.stem);
     }
-    let with_dot: str = string.concat(a, sp.stem, ".");
-    return string.concat(a, with_dot, clean_ext);
+    let total: usize = sp.stem.len + 1 + clean_ext.len;
+    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    mut pos: usize = 0;
+    mut i: usize = 0;
+    while i < sp.stem.len {
+        buf[pos] = sp.stem.ptr[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    buf[pos] = 46;
+    pos = pos + 1;
+    i = 0;
+    while i < clean_ext.len {
+        buf[pos] = clean_ext.ptr[i];
+        pos = pos + 1;
+        i = i + 1;
+    }
+    buf[total] = 0;
+    return @cast(str, buf[0..total]);
 }
 
-/// Normalizes redundant slashes, `.`, and `..` segments in `p`.
+/// Normalizes redundant slashes, `.`, and `..` segments in `p` with a single
+/// final allocation in `arena` (no intermediate arena leaks).
 pub proc normalize(a: &mut Arena, p: str): str {
     if p.len == 0 {
         return ".";
     }
     let abs: bool = is_abs(p);
-    let max_segs: usize = p.len + 1;
-    let segs: []mut str = a.alloc_slice(str, max_segs);
-    mut seg_count: usize = 0;
+    mut segs: Vec(str) = Vec(str).init();
+    defer segs.deinit();
 
     mut i: usize = 0;
     while i < p.len {
@@ -229,30 +294,60 @@ pub proc normalize(a: &mut Arena, p: str): str {
         if string.eq(seg, ".") {
             // Skip current-directory markers.
         } else if string.eq(seg, "..") {
-            if seg_count > 0 and !string.eq(segs[seg_count - 1], "..") {
-                seg_count = seg_count - 1;
+            if segs.len() > 0 and !string.eq(segs.at(segs.len() - 1), "..") {
+                segs.pop();
             } else if !abs {
-                segs[seg_count] = seg;
-                seg_count = seg_count + 1;
+                segs.push(seg);
             }
         } else {
-            segs[seg_count] = seg;
-            seg_count = seg_count + 1;
+            segs.push(seg);
         }
     }
 
-    if seg_count == 0 {
+    if segs.is_empty() {
         if abs {
             return "/";
         }
         return ".";
     }
 
-    let joined: str = string.join(a, segs[0..seg_count], "/");
+    mut total: usize = 0;
     if abs {
-        return string.concat(a, "/", joined);
+        total = 1;
     }
-    return joined;
+    mut k: usize = 0;
+    while k < segs.len() {
+        if k > 0 {
+            total = total + 1;
+        }
+        total = total + segs.at(k).len;
+        k = k + 1;
+    }
+
+    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    mut pos: usize = 0;
+    if abs {
+        buf[pos] = SEP;
+        pos = pos + 1;
+    }
+    k = 0;
+    while k < segs.len() {
+        if k > 0 {
+            buf[pos] = SEP;
+            pos = pos + 1;
+        }
+        let seg: str = segs.at(k);
+        mut j: usize = 0;
+        while j < seg.len {
+            buf[pos] = seg.ptr[j];
+            pos = pos + 1;
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    buf[total] = 0;
+    return @cast(str, buf[0..total]);
 }
 
 // --- Built-in tests ---
@@ -474,4 +569,21 @@ proc test_path_30(): void {
     let d: str = dirname(p);
     let b: str = basename(p);
     @assert(string.eq(join(&mut a, d, b), p));
+}
+
+#test "path: normalize and join_many make single arena allocation"
+proc test_path_single_arena_alloc(): void {
+    mut a: Arena = Arena.create(256);
+    defer a.destroy();
+    let before1: usize = a.used();
+    let norm: str = normalize(&mut a, "/usr/local/../bin/./tinoc");
+    @assert(string.eq(norm, "/usr/bin/tinoc"));
+    // Exactly norm.len + 1 bytes used in arena (zero intermediate leaks)
+    @assert_eq(a.used() - before1, norm.len + 1);
+
+    let before2: usize = a.used();
+    let parts: [4]str = ["a", "bb", "ccc", "dddd"];
+    let joined: str = join_many(&mut a, parts[0..4]);
+    @assert(string.eq(joined, "a/bb/ccc/dddd"));
+    @assert_eq(a.used() - before2, joined.len + 1);
 }

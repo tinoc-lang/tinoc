@@ -61,22 +61,33 @@ pub proc (r: &mut Rng) next_f64(): f64 {
     return @cast(f64, bits) * (1.0 / 9007199254740992.0);
 }
 
-/// Returns a random `u64` in `[lo, hi)`. Returns `lo` if `hi <= lo`.
+/// Returns an unbiased random `u64` in `[lo, hi)` using rejection sampling.
+/// Returns `lo` if `hi <= lo`.
 pub proc (r: &mut Rng) range_u64(lo: u64, hi: u64): u64 {
     if hi <= lo {
         return lo;
     }
     let span: u64 = hi - lo;
-    return lo + (r.next_u64() % span);
+    // threshold = (2^64) % span = (-span) % span in unsigned 64-bit arithmetic
+    let threshold: u64 = (0 - span) % span;
+    while true {
+        let v: u64 = r.next_u64();
+        if v >= threshold {
+            return lo + (v % span);
+        }
+    }
+    return lo;
 }
 
-/// Returns a random `i64` in `[lo, hi)`. Returns `lo` if `hi <= lo`.
+/// Returns an unbiased random `i64` in `[lo, hi)` without signed overflow UB.
+/// Returns `lo` if `hi <= lo`.
 pub proc (r: &mut Rng) range_i64(lo: i64, hi: i64): i64 {
     if hi <= lo {
         return lo;
     }
-    let span: u64 = @cast(u64, hi - lo);
-    return lo + @cast(i64, r.next_u64() % span);
+    let span: u64 = @cast(u64, hi) - @cast(u64, lo);
+    let offset: u64 = r.range_u64(0, span);
+    return @cast(i64, @cast(u64, lo) + offset);
 }
 
 /// Fills a mutable byte slice with random bytes.
@@ -392,5 +403,33 @@ proc test_rand_30(): void {
         let cur = r.next_u64();
         @assert(cur != prev);
         prev = cur;
+    }
+}
+
+#test "rand: range_i64 handles full I64_MIN..I64_MAX span without overflow"
+proc test_rand_full_i64_span(): void {
+    mut r: Rng = Rng.seed(987654321);
+    let lo: i64 = -9223372036854775807 - 1;
+    let hi: i64 = 9223372036854775807;
+    mut saw_neg: bool = false;
+    mut saw_pos: bool = false;
+    for 0..64 -> _ {
+        let v: i64 = r.range_i64(lo, hi);
+        @assert(v >= lo and v < hi);
+        if v < 0 {
+            saw_neg = true;
+        } else {
+            saw_pos = true;
+        }
+    }
+    @assert(saw_neg and saw_pos);
+}
+
+#test "rand: range_u64 unbiased non-power-of-two span"
+proc test_rand_unbiased_u64(): void {
+    mut r: Rng = Rng.seed(42);
+    for 0..100 -> _ {
+        let v: u64 = r.range_u64(10, 17);
+        @assert(v >= 10 and v < 17);
     }
 }

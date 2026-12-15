@@ -238,7 +238,7 @@ static bool json_parse_string(JsonParser *jp, Str *out)
                             cp = 0xFFFDU;
                         }
                     }
-                    else if (cp >= 0xDC00U && cp <= 0xDFFFU)
+                    else if (cp == 0U || (cp >= 0xDC00U && cp <= 0xDFFFU))
                     {
                         cp = 0xFFFDU;
                     }
@@ -457,8 +457,10 @@ static JsonVal *json_parse_val_depth(JsonParser *jp, int depth)
                 jp->p++;
             }
         }
+        bool has_frac_or_exp = false;
         if (jp->p < jp->end && *jp->p == '.')
         {
+            has_frac_or_exp = true;
             jp->p++;
             if (jp->p >= jp->end || !isdigit((unsigned char)*jp->p))
             {
@@ -471,6 +473,7 @@ static JsonVal *json_parse_val_depth(JsonParser *jp, int depth)
         }
         if (jp->p < jp->end && (*jp->p == 'e' || *jp->p == 'E'))
         {
+            has_frac_or_exp = true;
             jp->p++;
             if (jp->p < jp->end && (*jp->p == '+' || *jp->p == '-'))
             {
@@ -485,7 +488,39 @@ static JsonVal *json_parse_val_depth(JsonParser *jp, int depth)
                 jp->p++;
             }
         }
-        if (neg)
+        usize nlen = (usize)(jp->p - start);
+        if (has_frac_or_exp)
+        {
+            char num_buf[128] = {};
+            if (nlen < sizeof(num_buf))
+            {
+                memcpy(num_buf, start, nlen);
+                num_buf[nlen] = '\0';
+                char  *ep     = nullptr;
+                double dv     = strtod(num_buf, &ep);
+                if (dv >= 9223372036854775808.0)
+                {
+                    v->ival = INT64_MAX;
+                }
+                else if (dv <= -9223372036854775808.0)
+                {
+                    v->ival = INT64_MIN;
+                }
+                else if (dv == dv)
+                {
+                    v->ival = (i64)dv;
+                }
+                else
+                {
+                    v->ival = 0;
+                }
+            }
+            else
+            {
+                v->ival = neg ? INT64_MIN : INT64_MAX;
+            }
+        }
+        else if (neg)
         {
             v->ival = (num >= (u64)INT64_MAX + 1ULL) ? INT64_MIN : -(i64)num;
         }
@@ -493,7 +528,7 @@ static JsonVal *json_parse_val_depth(JsonParser *jp, int depth)
         {
             v->ival = (i64)num;
         }
-        v->raw = str_from_parts(start, (usize)(jp->p - start));
+        v->raw = str_from_parts(start, nlen);
         return v;
     }
 
@@ -694,16 +729,25 @@ constexpr usize LSP_MAX_HEADER_LINES = 32;
 constexpr usize LSP_WQ_MAX_BYTES     = 64ULL * 1024ULL * 1024ULL;
 constexpr int   LSP_DEBOUNCE_MS      = 40;
 
-static void lsp_set_nonblock(int fd)
+static int lsp_set_nonblock(int fd)
 {
     if (fd < 0)
     {
-        return;
+        return -1;
     }
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0 && (flags & O_NONBLOCK) == 0)
     {
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+    return flags;
+}
+
+static void lsp_restore_fd_flags(int fd, int orig_flags)
+{
+    if (fd >= 0 && orig_flags >= 0)
+    {
+        (void)fcntl(fd, F_SETFL, orig_flags);
     }
 }
 
@@ -1453,26 +1497,46 @@ static usize lsp_utf8_step(const char *text, usize len, usize i, u32 *out_u16)
         *out_u16 = 1;
         return 1;
     }
-    if ((c & 0xE0U) == 0xC0U && rem >= 2 &&
-        (((unsigned char)text[i + 1] & 0xC0U) == 0x80U))
+    if (c >= 0xC2U && c <= 0xDFU && rem >= 2)
     {
-        *out_u16 = 1;
-        return 2;
+        unsigned char c1 = (unsigned char)text[i + 1];
+        if ((c1 & 0xC0U) == 0x80U)
+        {
+            *out_u16 = 1;
+            return 2;
+        }
     }
-    if ((c & 0xF0U) == 0xE0U && rem >= 3 &&
-        (((unsigned char)text[i + 1] & 0xC0U) == 0x80U) &&
-        (((unsigned char)text[i + 2] & 0xC0U) == 0x80U))
+    if ((c & 0xF0U) == 0xE0U && rem >= 3)
     {
-        *out_u16 = 1;
-        return 3;
+        unsigned char c1 = (unsigned char)text[i + 1];
+        unsigned char c2 = (unsigned char)text[i + 2];
+        if ((c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U)
+        {
+            u32 cp = ((u32)(c & 0x0FU) << 12) | ((u32)(c1 & 0x3FU) << 6) |
+                     (u32)(c2 & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU))
+            {
+                *out_u16 = 1;
+                return 3;
+            }
+        }
     }
-    if ((c & 0xF8U) == 0xF0U && rem >= 4 &&
-        (((unsigned char)text[i + 1] & 0xC0U) == 0x80U) &&
-        (((unsigned char)text[i + 2] & 0xC0U) == 0x80U) &&
-        (((unsigned char)text[i + 3] & 0xC0U) == 0x80U))
+    if (c >= 0xF0U && c <= 0xF4U && rem >= 4)
     {
-        *out_u16 = 2;
-        return 4;
+        unsigned char c1 = (unsigned char)text[i + 1];
+        unsigned char c2 = (unsigned char)text[i + 2];
+        unsigned char c3 = (unsigned char)text[i + 3];
+        if ((c1 & 0xC0U) == 0x80U && (c2 & 0xC0U) == 0x80U &&
+            (c3 & 0xC0U) == 0x80U)
+        {
+            u32 cp = ((u32)(c & 0x07U) << 18) | ((u32)(c1 & 0x3FU) << 12) |
+                     ((u32)(c2 & 0x3FU) << 6) | (u32)(c3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU)
+            {
+                *out_u16 = 2;
+                return 4;
+            }
+        }
     }
     *out_u16 = 1;
     return 1;
@@ -1543,8 +1607,13 @@ static void doc_ensure_lines(LspDoc *doc)
                           : (usize)(UINT32_MAX - 1);
     for (usize i = 0; i < scan_len; i++)
     {
-        if (doc->text[i] == '\n')
+        if (doc->text[i] == '\r' || doc->text[i] == '\n')
         {
+            if (doc->text[i] == '\r' && i + 1 < scan_len &&
+                doc->text[i + 1] == '\n')
+            {
+                i++;
+            }
             if (count >= cap)
             {
                 if (cap == UINT32_MAX)
@@ -1589,15 +1658,14 @@ static usize doc_pos_to_offset(LspDoc *doc, u32 line, u32 col)
                          ? (usize)doc->line_starts[line + 1] - 1
                          : doc->text_len;
     if (line + 1 < doc->line_count && line_end > i &&
-        doc->text[line_end - 1] == '\r')
+        doc->text[line_end] == '\n' && doc->text[line_end - 1] == '\r')
     {
         line_end--;
     }
     u32 cur_col = 0;
     while (i < line_end && cur_col < col)
     {
-        if (doc->text[i] == '\r' && i + 1 < doc->text_len &&
-            doc->text[i + 1] == '\n')
+        if (doc->text[i] == '\r' || doc->text[i] == '\n')
         {
             break;
         }
@@ -4048,7 +4116,15 @@ static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col)
     usize i        = 0;
     while (i < len && cur_line < line)
     {
-        if (text[i] == '\n')
+        if (text[i] == '\r')
+        {
+            if (i + 1 < len && text[i + 1] == '\n')
+            {
+                i++;
+            }
+            cur_line++;
+        }
+        else if (text[i] == '\n')
         {
             cur_line++;
         }
@@ -4056,12 +4132,8 @@ static usize lsp_pos_to_offset(const char *text, usize len, u32 line, u32 col)
     }
 
     u32 cur_col = 0;
-    while (i < len && text[i] != '\n' && cur_col < col)
+    while (i < len && text[i] != '\n' && text[i] != '\r' && cur_col < col)
     {
-        if (text[i] == '\r' && i + 1 < len && text[i + 1] == '\n')
-        {
-            break;
-        }
         u32   u16_units = 0;
         usize step      = lsp_utf8_step(text, len, i, &u16_units);
         cur_col += u16_units;
@@ -17495,6 +17567,11 @@ typedef struct
 {
     char         *init_raw;
     usize         init_len;
+    char         *init_id;
+    char        **ws_folder_msgs;
+    usize        *ws_folder_lens;
+    usize         ws_folder_count;
+    usize         ws_folder_cap;
     PendingIdList pending_ids;
     bool          saw_initialized;
     bool          saw_exit;
@@ -17506,6 +17583,102 @@ typedef struct
     ReplayPhase   replay_phase;
     usize         replay_doc_idx;
 } SupervisorState;
+
+static void pending_ids_free(PendingIdList *list);
+
+static void supervisor_state_free(SupervisorState *sup)
+{
+    lsp_wq_free(&sup->to_worker_q);
+    lsp_wq_free(&sup->to_client_q);
+    free(sup->init_raw);
+    free(sup->init_id);
+    for (usize i = 0; i < sup->ws_folder_count; i++)
+    {
+        free(sup->ws_folder_msgs[i]);
+    }
+    free(sup->ws_folder_msgs);
+    free(sup->ws_folder_lens);
+    pending_ids_free(&sup->pending_ids);
+    state_destroy(&sup->mirror, nullptr);
+    *sup = (SupervisorState){};
+}
+
+static void supervisor_record_ws_folders_msg(
+    SupervisorState *sup,
+    const char      *raw,
+    usize            raw_len
+)
+{
+    if (sup->ws_folder_count >= 128)
+    {
+        free(sup->ws_folder_msgs[0]);
+        memmove(
+            &sup->ws_folder_msgs[0],
+            &sup->ws_folder_msgs[1],
+            (sup->ws_folder_count - 1) * sizeof(char *)
+        );
+        memmove(
+            &sup->ws_folder_lens[0],
+            &sup->ws_folder_lens[1],
+            (sup->ws_folder_count - 1) * sizeof(usize)
+        );
+        sup->ws_folder_count--;
+    }
+    if (sup->ws_folder_count >= sup->ws_folder_cap)
+    {
+        usize  ncap = sup->ws_folder_cap == 0 ? 8 : sup->ws_folder_cap * 2;
+        char **nm =
+            (char **)realloc(sup->ws_folder_msgs, ncap * sizeof(char *));
+        if (nm == nullptr)
+        {
+            return;
+        }
+        sup->ws_folder_msgs = nm;
+        usize *nl =
+            (usize *)realloc(sup->ws_folder_lens, ncap * sizeof(usize));
+        if (nl == nullptr)
+        {
+            return;
+        }
+        sup->ws_folder_lens = nl;
+        sup->ws_folder_cap  = ncap;
+    }
+    char *copy = (char *)malloc(raw_len + 1);
+    if (copy == nullptr)
+    {
+        return;
+    }
+    memcpy(copy, raw, raw_len);
+    copy[raw_len] = '\0';
+    sup->ws_folder_msgs[sup->ws_folder_count] = copy;
+    sup->ws_folder_lens[sup->ws_folder_count] = raw_len;
+    sup->ws_folder_count++;
+}
+
+static void supervisor_enqueue_post_init(SupervisorState *sup)
+{
+    if (sup->saw_initialized)
+    {
+        Str notif = STR_LIT(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
+            "\"params\":{}}"
+        );
+        (void)lsp_wq_enqueue_frame(&sup->to_worker_q, notif);
+    }
+    for (usize i = 0; i < sup->ws_folder_count; i++)
+    {
+        if (sup->ws_folder_msgs[i] != nullptr && sup->ws_folder_lens[i] > 0)
+        {
+            (void)lsp_wq_enqueue_frame(
+                &sup->to_worker_q,
+                (Str){
+                    .ptr = sup->ws_folder_msgs[i],
+                    .len = sup->ws_folder_lens[i],
+                }
+            );
+        }
+    }
+}
 
 static void pending_ids_add(PendingIdList *list, Str id_raw)
 {
@@ -17791,17 +17964,44 @@ static bool supervisor_can_restart(SupervisorState *sup)
     return true;
 }
 
+static bool lsp_json_method_eq(Str raw_method, const char *lit)
+{
+    usize i = 0;
+    usize j = 0;
+    while (i < raw_method.len && lit[j] != '\0')
+    {
+        char ch = raw_method.ptr[i];
+        if (ch == '\\' && i + 1 < raw_method.len &&
+            raw_method.ptr[i + 1] == '/')
+        {
+            ch = '/';
+            i += 2;
+        }
+        else
+        {
+            i++;
+        }
+        if (ch != lit[j])
+        {
+            return false;
+        }
+        j++;
+    }
+    return i == raw_method.len && lit[j] == '\0';
+}
+
 static bool lsp_is_notification_method(Str method)
 {
-    return str_eq_cstr(method, "exit") || str_eq_cstr(method, "initialized") ||
-           str_eq_cstr(method, "textDocument/didOpen") ||
-           str_eq_cstr(method, "textDocument/didChange") ||
-           str_eq_cstr(method, "textDocument/didClose") ||
-           str_eq_cstr(method, "textDocument/didSave") ||
-           str_eq_cstr(method, "workspace/didChangeWorkspaceFolders") ||
-           str_eq_cstr(method, "workspace/didChangeWatchedFiles") ||
-           str_eq_cstr(method, "$/cancelRequest") ||
-           str_eq_cstr(method, "$/setTrace");
+    return lsp_json_method_eq(method, "exit") ||
+           lsp_json_method_eq(method, "initialized") ||
+           lsp_json_method_eq(method, "textDocument/didOpen") ||
+           lsp_json_method_eq(method, "textDocument/didChange") ||
+           lsp_json_method_eq(method, "textDocument/didClose") ||
+           lsp_json_method_eq(method, "textDocument/didSave") ||
+           lsp_json_method_eq(method, "workspace/didChangeWorkspaceFolders") ||
+           lsp_json_method_eq(method, "workspace/didChangeWatchedFiles") ||
+           lsp_json_method_eq(method, "$/cancelRequest") ||
+           lsp_json_method_eq(method, "$/setTrace");
 }
 
 static void supervisor_track_client_msg(
@@ -17826,7 +18026,7 @@ static void supervisor_track_client_msg(
         pending_ids_add(&sup->pending_ids, id_raw);
     }
 
-    if (str_eq_cstr(method, "initialize"))
+    if (lsp_json_method_eq(method, "initialize"))
     {
         free(sup->init_raw);
         sup->init_raw = (char *)malloc(raw_len + 1);
@@ -17836,23 +18036,39 @@ static void supervisor_track_client_msg(
             sup->init_raw[raw_len] = '\0';
             sup->init_len          = raw_len;
         }
+        free(sup->init_id);
+        sup->init_id = nullptr;
+        if (id_raw.len > 0)
+        {
+            sup->init_id = (char *)malloc(id_raw.len + 1);
+            if (sup->init_id != nullptr)
+            {
+                memcpy(sup->init_id, id_raw.ptr, id_raw.len);
+                sup->init_id[id_raw.len] = '\0';
+            }
+        }
         return;
     }
-    if (str_eq_cstr(method, "initialized"))
+    if (lsp_json_method_eq(method, "initialized"))
     {
         sup->saw_initialized = true;
         return;
     }
-    if (str_eq_cstr(method, "exit"))
+    if (lsp_json_method_eq(method, "exit"))
     {
         sup->saw_exit = true;
         return;
     }
+    if (lsp_json_method_eq(method, "workspace/didChangeWorkspaceFolders"))
+    {
+        supervisor_record_ws_folders_msg(sup, raw, raw_len);
+        return;
+    }
 
-    bool is_open   = str_eq_cstr(method, "textDocument/didOpen");
-    bool is_change = str_eq_cstr(method, "textDocument/didChange");
-    bool is_save   = str_eq_cstr(method, "textDocument/didSave");
-    bool is_close  = str_eq_cstr(method, "textDocument/didClose");
+    bool is_open   = lsp_json_method_eq(method, "textDocument/didOpen");
+    bool is_change = lsp_json_method_eq(method, "textDocument/didChange");
+    bool is_save   = lsp_json_method_eq(method, "textDocument/didSave");
+    bool is_close  = lsp_json_method_eq(method, "textDocument/didClose");
     if (!is_open && !is_change && !is_save && !is_close)
     {
         return;
@@ -17951,10 +18167,13 @@ static void supervisor_track_worker_msg(
 }
 
 static bool supervisor_spawn_worker(
-    BuildPlan *plan,
-    pid_t     *out_pid,
-    int       *out_to_worker,
-    int       *out_from_worker
+    BuildPlan       *plan,
+    SupervisorState *sup_to_free,
+    LspFrameReader  *client_reader_to_free,
+    LspFrameReader  *worker_reader_to_free,
+    pid_t           *out_pid,
+    int             *out_to_worker,
+    int             *out_from_worker
 )
 {
     int to_w[2]   = { -1, -1 };
@@ -17988,13 +18207,25 @@ static bool supervisor_spawn_worker(
         (void)close(to_w[1]);
         (void)close(from_w[0]);
         (void)close(from_w[1]);
+        if (sup_to_free != nullptr)
+        {
+            supervisor_state_free(sup_to_free);
+        }
+        if (client_reader_to_free != nullptr)
+        {
+            lsp_fr_free(client_reader_to_free);
+        }
+        if (worker_reader_to_free != nullptr)
+        {
+            lsp_fr_free(worker_reader_to_free);
+        }
         _exit(lsp_worker_main(plan));
     }
 
     (void)close(to_w[0]);
     (void)close(from_w[1]);
-    lsp_set_nonblock(to_w[1]);
-    lsp_set_nonblock(from_w[0]);
+    (void)lsp_set_nonblock(to_w[1]);
+    (void)lsp_set_nonblock(from_w[0]);
     *out_pid         = pid;
     *out_to_worker   = to_w[1];
     *out_from_worker = from_w[0];
@@ -18127,14 +18358,7 @@ static void supervisor_begin_replay(SupervisorState *sup)
         }
     }
 
-    if (sup->saw_initialized)
-    {
-        Str notif = STR_LIT(
-            "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
-            "\"params\":{}}"
-        );
-        (void)lsp_wq_enqueue_frame(&sup->to_worker_q, notif);
-    }
+    supervisor_enqueue_post_init(sup);
     supervisor_replay_advance_doc(sup);
 }
 
@@ -18228,13 +18452,21 @@ int tinoc_lsp_main(BuildPlan *plan)
     bool            client_stdout_broken = false;
     int             final_code           = 0;
 
-    if (!supervisor_spawn_worker(plan, &worker_pid, &to_worker, &from_worker))
+    if (!supervisor_spawn_worker(
+            plan,
+            nullptr,
+            nullptr,
+            nullptr,
+            &worker_pid,
+            &to_worker,
+            &from_worker
+        ))
     {
         return lsp_worker_main(plan);
     }
 
-    lsp_set_nonblock(STDIN_FILENO);
-    lsp_set_nonblock(STDOUT_FILENO);
+    int stdin_orig_flags  = lsp_set_nonblock(STDIN_FILENO);
+    int stdout_orig_flags = lsp_set_nonblock(STDOUT_FILENO);
 
     LspFrameReader client_reader = {};
     LspFrameReader worker_reader = {};
@@ -18313,16 +18545,17 @@ int tinoc_lsp_main(BuildPlan *plan)
             made_progress = true;
             if (sup.replay_phase == REPLAY_WAIT_INIT)
             {
+                Str  id_raw = STR_EMPTY;
+                bool matched =
+                    (sup.init_id == nullptr) ||
+                    (lsp_extract_top_level_id(wmsg, wlen, &id_raw) &&
+                     str_eq_cstr(id_raw, sup.init_id));
                 free(wmsg);
-                if (sup.saw_initialized)
+                if (matched)
                 {
-                    Str notif = STR_LIT(
-                        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\","
-                        "\"params\":{}}"
-                    );
-                    (void)lsp_wq_enqueue_frame(&sup.to_worker_q, notif);
+                    supervisor_enqueue_post_init(&sup);
+                    supervisor_replay_advance_doc(&sup);
                 }
-                supervisor_replay_advance_doc(&sup);
             }
             else if (sup.replay_phase == REPLAY_DOC_SYNC)
             {
@@ -18466,6 +18699,9 @@ int tinoc_lsp_main(BuildPlan *plan)
             }
             if (!supervisor_spawn_worker(
                     plan,
+                    &sup,
+                    &client_reader,
+                    &worker_reader,
                     &worker_pid,
                     &to_worker,
                     &from_worker
@@ -18615,12 +18851,10 @@ int tinoc_lsp_main(BuildPlan *plan)
     {
         (void)supervisor_reap_worker(worker_pid, true);
     }
+    lsp_restore_fd_flags(STDIN_FILENO, stdin_orig_flags);
+    lsp_restore_fd_flags(STDOUT_FILENO, stdout_orig_flags);
     lsp_fr_free(&client_reader);
     lsp_fr_free(&worker_reader);
-    lsp_wq_free(&sup.to_worker_q);
-    lsp_wq_free(&sup.to_client_q);
-    free(sup.init_raw);
-    pending_ids_free(&sup.pending_ids);
-    state_destroy(&sup.mirror, nullptr);
+    supervisor_state_free(&sup);
     return final_code;
 }

@@ -262,19 +262,103 @@ static void sb_append_escaped_str(StrBuilder *sb, Str s)
     }
 }
 
-static bool has_unsafe_git_protocol(const char *url)
+static bool ascii_ieq_n(const char *a, const char *b, usize n)
 {
-    if (url == nullptr)
+    for (usize i = 0; i < n; i++)
+    {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z')
+        {
+            ca = (unsigned char)(ca - 'A' + 'a');
+        }
+        if (cb >= 'A' && cb <= 'Z')
+        {
+            cb = (unsigned char)(cb - 'A' + 'a');
+        }
+        if (ca != cb)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool is_allowed_git_url(const char *url)
+{
+    if (url == nullptr || url[0] == '\0' || url[0] == '-')
     {
         return false;
     }
-    bool is_ext =
-        (url[0] == 'e' || url[0] == 'E') && (url[1] == 'x' || url[1] == 'X') &&
-        (url[2] == 't' || url[2] == 'T') && url[3] == ':' && url[4] == ':';
-    bool is_fd = (url[0] == 'f' || url[0] == 'F') &&
-                 (url[1] == 'd' || url[1] == 'D') && url[2] == ':' &&
-                 url[3] == ':';
-    return is_ext || is_fd;
+    for (const unsigned char *p = (const unsigned char *)url; *p != '\0'; p++)
+    {
+        if (*p < 0x20U || *p == 0x7fU)
+        {
+            return false;
+        }
+    }
+    // Reject git remote-helper syntax (`ext::...`, `fd::...`, etc.)
+    if (strstr(url, "::") != nullptr)
+    {
+        return false;
+    }
+
+    const char *scheme = strstr(url, "://");
+    if (scheme != nullptr)
+    {
+        usize slen = (usize)(scheme - url);
+        if (slen == 5 && ascii_ieq_n(url, "https", 5))
+        {
+            return scheme[3] != '\0';
+        }
+        if (slen == 3 && ascii_ieq_n(url, "ssh", 3))
+        {
+            return scheme[3] != '\0';
+        }
+        if (slen == 4 && ascii_ieq_n(url, "file", 4))
+        {
+            return scheme[3] != '\0';
+        }
+        return false;
+    }
+
+    // Check SCP-like SSH syntax: `[user@]host:path` (colon before any slash)
+    const char *colon = nullptr;
+    for (const char *p = url; *p != '\0'; p++)
+    {
+        if (*p == '/')
+        {
+            break;
+        }
+        if (*p == ':')
+        {
+            colon = p;
+            break;
+        }
+    }
+    if (colon != nullptr)
+    {
+        if (colon == url || colon[1] == '\0')
+        {
+            return false;
+        }
+        bool has_at_or_dot = false;
+        for (const char *p = url; p < colon; p++)
+        {
+            if (*p == ' ' || *p == '\t')
+            {
+                return false;
+            }
+            if (*p == '@' || *p == '.')
+            {
+                has_at_or_dot = true;
+            }
+        }
+        return has_at_or_dot;
+    }
+
+    // Local filesystem path (e.g. `/path/to/repo`, `./repo`, `../repo`)
+    return true;
 }
 
 static bool is_remote_git_url(const char *url)
@@ -364,8 +448,13 @@ static void ensure_parent_dir(const char *filepath)
     (void)mkdir_p(dir);
 }
 
-static bool remove_tree(const char *path)
+static bool remove_tree_depth(const char *path, int depth)
 {
+    if (depth > MAX_WALK_DEPTH)
+    {
+        return false;
+    }
+
     struct stat st = {};
     if (lstat(path, &st) != 0)
     {
@@ -383,6 +472,13 @@ static bool remove_tree(const char *path)
         return false;
     }
 
+    char *child = (char *)malloc(PATH_MAX);
+    if (child == nullptr)
+    {
+        (void)closedir(dir);
+        return false;
+    }
+
     bool           ok  = true;
     struct dirent *ent = nullptr;
     while ((ent = readdir(dir)) != nullptr)
@@ -392,20 +488,25 @@ static bool remove_tree(const char *path)
             continue;
         }
 
-        char child[PATH_MAX] = {};
-        if (!path_fmt_checked(child, sizeof(child), "%s/%s", path, ent->d_name))
+        if (!path_fmt_checked(child, PATH_MAX, "%s/%s", path, ent->d_name))
         {
             ok = false;
             continue;
         }
-        if (!remove_tree(child))
+        if (!remove_tree_depth(child, depth + 1))
         {
             ok = false;
         }
     }
 
+    free(child);
     (void)closedir(dir);
     return rmdir(path) == 0 && ok;
+}
+
+static bool remove_tree(const char *path)
+{
+    return remove_tree_depth(path, 0);
 }
 
 static char *read_file_text(Arena *arena, const char *path)
@@ -426,6 +527,7 @@ static char *read_file_text(Arena *arena, const char *path)
             .note  = strerror(errno),
         };
         diag_emit(&d);
+        return nullptr;
     }
 
     struct stat st = {};
@@ -520,6 +622,7 @@ static void write_file_bytes(const char *path, const char *data, usize len)
             .note  = strerror(errno),
         };
         diag_emit(&d);
+        return;
     }
 
     FILE *fp = fdopen(fd, "wb");
@@ -549,7 +652,9 @@ static void write_file_bytes(const char *path, const char *data, usize len)
         );
     }
 
-    if (ferror(fp) != 0 || fclose(fp) != 0)
+    bool write_err = ferror(fp) != 0;
+    int  close_rc  = fclose(fp);
+    if (write_err || close_rc != 0)
     {
         int saved_errno = errno;
         (void)unlink(tmp_path);
@@ -1940,7 +2045,13 @@ u64 tinoc_compute_export_hash(const char *source)
             {
                 in_proc_sig = true;
             }
-            else if (len == 1 && tok[0] == ';')
+            else if ((len == 1 && tok[0] == ';') ||
+                     export_tok_eq(tok, len, "struct") ||
+                     export_tok_eq(tok, len, "enum") ||
+                     export_tok_eq(tok, len, "union") ||
+                     export_tok_eq(tok, len, "extern") ||
+                     export_tok_eq(tok, len, "import") ||
+                     export_tok_eq(tok, len, "pub"))
             {
                 in_proc_sig = false;
             }
@@ -3690,24 +3801,37 @@ static const char *resolve_tinoc_dir(Arena *arena, const BuildPlan *plan)
     return ".tinoc";
 }
 
-static u64 hash_header_file(u64 h, const char *path)
+static u64 hash_stat_meta(u64 h, const char *path, const struct stat *st)
+{
+    u64 sz     = (u64)st->st_size;
+    u64 mt_sec = (u64)st->st_mtime;
+    u64 mt_ns  = 0;
+#if defined(__APPLE__)
+    mt_ns = (u64)st->st_mtimespec.tv_nsec;
+#else
+    mt_ns = (u64)st->st_mtim.tv_nsec;
+#endif
+    h = fnv1a_cstr(h, path);
+    h = fnv1a_update(h, &sz, sizeof(sz));
+    h = fnv1a_update(h, &mt_sec, sizeof(mt_sec));
+    h = fnv1a_update(h, &mt_ns, sizeof(mt_ns));
+    return h;
+}
+
+static u64 hash_file_stream(u64 h, const char *path, bool hash_contents)
 {
     struct stat st = {};
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode))
     {
         return h;
     }
-    u64 sz = (u64)st.st_size;
-    u64 mt = (u64)st.st_mtime;
-    h      = fnv1a_cstr(h, path);
-    h      = fnv1a_update(h, &sz, sizeof(sz));
-    h      = fnv1a_update(h, &mt, sizeof(mt));
-    if (st.st_size > 0 && (usize)st.st_size <= (usize)(1024U * 1024U))
+    h = hash_stat_meta(h, path, &st);
+    if (hash_contents && st.st_size > 0)
     {
         FILE *fp = fopen(path, "rb");
         if (fp != nullptr)
         {
-            char  buf[4096] = {};
+            char  buf[8192] = {};
             usize rd        = 0;
             while ((rd = fread(buf, 1, sizeof(buf), fp)) > 0)
             {
@@ -3799,6 +3923,172 @@ static bool resolve_local_header(
     return false;
 }
 
+enum
+{
+    MAX_INC_DEPTH   = 16,
+    MAX_INC_VISITED = 256,
+};
+
+typedef struct
+{
+    char *paths[MAX_INC_VISITED];
+    usize count;
+} IncVisited;
+
+static bool inc_visited_add(IncVisited *v, const char *path)
+{
+    char        canon[PATH_MAX] = {};
+    const char *key = realpath(path, canon) != nullptr ? canon : path;
+    for (usize i = 0; i < v->count; i++)
+    {
+        if (strcmp(v->paths[i], key) == 0)
+        {
+            return false;
+        }
+    }
+    if (v->count >= MAX_INC_VISITED)
+    {
+        return false;
+    }
+    usize len  = strlen(key);
+    char *copy = (char *)malloc(len + 1);
+    if (copy == nullptr)
+    {
+        return false;
+    }
+    memcpy(copy, key, len + 1);
+    v->paths[v->count++] = copy;
+    return true;
+}
+
+static void inc_visited_free(IncVisited *v)
+{
+    for (usize i = 0; i < v->count; i++)
+    {
+        free(v->paths[i]);
+    }
+    v->count = 0;
+}
+
+static bool extract_quoted_include(
+    const char *line,
+    usize       line_len,
+    char       *out_name,
+    usize       out_cap
+)
+{
+    usize p = 0;
+    while (p < line_len && (line[p] == ' ' || line[p] == '\t'))
+    {
+        p++;
+    }
+    if (p >= line_len || line[p] != '#')
+    {
+        return false;
+    }
+    p++;
+    while (p < line_len && (line[p] == ' ' || line[p] == '\t'))
+    {
+        p++;
+    }
+    if (line_len - p < 7 || memcmp(line + p, "include", 7) != 0)
+    {
+        return false;
+    }
+    p += 7;
+    while (p < line_len && (line[p] == ' ' || line[p] == '\t'))
+    {
+        p++;
+    }
+    if (p >= line_len || line[p] != '"')
+    {
+        return false;
+    }
+    p++;
+    usize name_start = p;
+    while (p < line_len && line[p] != '"')
+    {
+        p++;
+    }
+    if (p >= line_len || p == name_start)
+    {
+        return false;
+    }
+    usize name_len = p - name_start;
+    if (name_len >= out_cap)
+    {
+        return false;
+    }
+    memcpy(out_name, line + name_start, name_len);
+    out_name[name_len] = '\0';
+    return true;
+}
+
+static u64 hash_header_recursive(
+    u64              h,
+    const char      *header_path,
+    const BuildPlan *plan,
+    IncVisited      *visited,
+    int              depth
+)
+{
+    if (depth > MAX_INC_DEPTH || !inc_visited_add(visited, header_path))
+    {
+        return h;
+    }
+
+    h = hash_file_stream(h, header_path, true);
+
+    if (depth >= MAX_INC_DEPTH)
+    {
+        return h;
+    }
+
+    FILE *fp = fopen(header_path, "rb");
+    if (fp == nullptr)
+    {
+        return h;
+    }
+
+    char *hdr_dir  = (char *)malloc(PATH_MAX);
+    char *inc_name = (char *)malloc(PATH_MAX);
+    char *resolved = (char *)malloc(PATH_MAX);
+    if (hdr_dir == nullptr || inc_name == nullptr || resolved == nullptr)
+    {
+        free(hdr_dir);
+        free(inc_name);
+        free(resolved);
+        (void)fclose(fp);
+        return h;
+    }
+    dir_of_path(header_path, hdr_dir, PATH_MAX);
+
+    char line_buf[4096] = {};
+    while (fgets(line_buf, (int)sizeof(line_buf), fp) != nullptr)
+    {
+        usize llen = strlen(line_buf);
+        if (extract_quoted_include(line_buf, llen, inc_name, PATH_MAX))
+        {
+            if (resolve_local_header(inc_name, hdr_dir, plan, resolved, PATH_MAX))
+            {
+                h = hash_header_recursive(h, resolved, plan, visited, depth + 1);
+            }
+            else
+            {
+                h = fnv1a_cstr(h, "missing:");
+                h = fnv1a_cstr(h, inc_name);
+            }
+            h = fnv1a_cstr(h, ";");
+        }
+    }
+
+    free(hdr_dir);
+    free(inc_name);
+    free(resolved);
+    (void)fclose(fp);
+    return h;
+}
+
 static u64 hash_local_includes(
     u64              h,
     Str              c_src,
@@ -3806,6 +4096,16 @@ static u64 hash_local_includes(
     const BuildPlan *plan
 )
 {
+    IncVisited visited = {};
+    char      *inc_name = (char *)malloc(PATH_MAX);
+    char      *resolved = (char *)malloc(PATH_MAX);
+    if (inc_name == nullptr || resolved == nullptr)
+    {
+        free(inc_name);
+        free(resolved);
+        return h;
+    }
+
     usize i = 0;
     while (i < c_src.len)
     {
@@ -3820,69 +4120,183 @@ static u64 hash_local_includes(
             i++;
         }
 
-        usize p = line_start;
-        while (p < line_end && (c_src.ptr[p] == ' ' || c_src.ptr[p] == '\t'))
-        {
-            p++;
-        }
-        if (p >= line_end || c_src.ptr[p] != '#')
-        {
-            continue;
-        }
-        p++;
-        while (p < line_end && (c_src.ptr[p] == ' ' || c_src.ptr[p] == '\t'))
-        {
-            p++;
-        }
-        if (line_end - p < 7 || memcmp(c_src.ptr + p, "include", 7) != 0)
-        {
-            continue;
-        }
-        p += 7;
-        while (p < line_end && (c_src.ptr[p] == ' ' || c_src.ptr[p] == '\t'))
-        {
-            p++;
-        }
-        if (p >= line_end || c_src.ptr[p] != '"')
-        {
-            continue;
-        }
-        p++;
-        usize name_start = p;
-        while (p < line_end && c_src.ptr[p] != '"')
-        {
-            p++;
-        }
-        if (p >= line_end || p == name_start)
-        {
-            continue;
-        }
-        usize name_len = p - name_start;
-        if (name_len >= PATH_MAX)
-        {
-            continue;
-        }
-        char inc_name[PATH_MAX] = {};
-        memcpy(inc_name, c_src.ptr + name_start, name_len);
-        inc_name[name_len] = '\0';
-
-        char resolved[PATH_MAX] = {};
-        if (resolve_local_header(
+        if (extract_quoted_include(
+                c_src.ptr + line_start,
+                line_end - line_start,
                 inc_name,
-                input_dir,
-                plan,
-                resolved,
-                sizeof(resolved)
+                PATH_MAX
             ))
         {
-            h = hash_header_file(h, resolved);
+            if (resolve_local_header(
+                    inc_name,
+                    input_dir,
+                    plan,
+                    resolved,
+                    PATH_MAX
+                ))
+            {
+                h = hash_header_recursive(h, resolved, plan, &visited, 0);
+            }
+            else
+            {
+                h = fnv1a_cstr(h, "missing:");
+                h = fnv1a_cstr(h, inc_name);
+            }
+            h = fnv1a_cstr(h, ";");
         }
-        else
+    }
+
+    free(inc_name);
+    free(resolved);
+    inc_visited_free(&visited);
+    return h;
+}
+
+static bool str_is_link_archive_path(Str s)
+{
+    if (s.len < 3)
+    {
+        return false;
+    }
+    if ((s.len >= 2 && memcmp(s.ptr + s.len - 2, ".a", 2) == 0) ||
+        (s.len >= 2 && memcmp(s.ptr + s.len - 2, ".o", 2) == 0) ||
+        (s.len >= 3 && memcmp(s.ptr + s.len - 3, ".so", 3) == 0) ||
+        (s.len >= 6 && memcmp(s.ptr + s.len - 6, ".dylib", 6) == 0))
+    {
+        return true;
+    }
+    for (usize i = 0; i + 4 <= s.len; i++)
+    {
+        if (memcmp(s.ptr + i, ".so.", 4) == 0)
         {
-            h = fnv1a_cstr(h, "missing:");
-            h = fnv1a_cstr(h, inc_name);
+            return true;
         }
-        h = fnv1a_cstr(h, ";");
+    }
+    return false;
+}
+
+static u64 hash_named_link_lib(u64 h, Str lib_name, const BuildPlan *plan)
+{
+    if (plan == nullptr || lib_name.len == 0)
+    {
+        return h;
+    }
+    static const char *const EXTS[] = { ".a", ".so", ".dylib" };
+    char                     cand[PATH_MAX] = {};
+    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    {
+        Str fl = plan->config_c_flags.items[i];
+        if (fl.len < 2 || fl.ptr[0] != '-' || fl.ptr[1] != 'L')
+        {
+            continue;
+        }
+        Str dir = STR_EMPTY;
+        if (fl.len > 2)
+        {
+            dir = str_from_parts(fl.ptr + 2, fl.len - 2);
+        }
+        else if (i + 1 < plan->config_c_flags.len)
+        {
+            dir = plan->config_c_flags.items[++i];
+        }
+        if (dir.len == 0)
+        {
+            continue;
+        }
+        for (usize ei = 0; ei < sizeof(EXTS) / sizeof(EXTS[0]); ei++)
+        {
+            if (path_fmt_checked(
+                    cand,
+                    sizeof(cand),
+                    STR_FMT "/lib" STR_FMT "%s",
+                    STR_ARG(dir),
+                    STR_ARG(lib_name),
+                    EXTS[ei]
+                ) &&
+                file_exists(cand))
+            {
+                h = hash_file_stream(h, cand, false);
+                h = fnv1a_cstr(h, ";");
+                return h;
+            }
+            if (dir.ptr[0] != '/' && plan->project_root != nullptr &&
+                plan->project_root[0] != '\0' &&
+                path_fmt_checked(
+                    cand,
+                    sizeof(cand),
+                    "%s/" STR_FMT "/lib" STR_FMT "%s",
+                    plan->project_root,
+                    STR_ARG(dir),
+                    STR_ARG(lib_name),
+                    EXTS[ei]
+                ) &&
+                file_exists(cand))
+            {
+                h = hash_file_stream(h, cand, false);
+                h = fnv1a_cstr(h, ";");
+                return h;
+            }
+        }
+    }
+    return h;
+}
+
+static u64 hash_linked_archives(
+    u64              h,
+    const BuildPlan *plan,
+    const StrVec    *link_libs
+)
+{
+    if (plan != nullptr)
+    {
+        char cand[PATH_MAX] = {};
+        for (usize i = 0; i < plan->config_c_flags.len; i++)
+        {
+            Str fl = plan->config_c_flags.items[i];
+            if (fl.len >= 2 && fl.ptr[0] == '-' && fl.ptr[1] == 'l')
+            {
+                Str lib = STR_EMPTY;
+                if (fl.len > 2)
+                {
+                    lib = str_from_parts(fl.ptr + 2, fl.len - 2);
+                }
+                else if (i + 1 < plan->config_c_flags.len)
+                {
+                    lib = plan->config_c_flags.items[++i];
+                }
+                h = hash_named_link_lib(h, lib, plan);
+            }
+            else if (str_is_link_archive_path(fl))
+            {
+                if (path_fmt_checked(cand, sizeof(cand), STR_FMT, STR_ARG(fl)) &&
+                    file_exists(cand))
+                {
+                    h = hash_file_stream(h, cand, false);
+                    h = fnv1a_cstr(h, ";");
+                }
+                else if (fl.ptr[0] != '/' && plan->project_root != nullptr &&
+                         plan->project_root[0] != '\0' &&
+                         path_fmt_checked(
+                             cand,
+                             sizeof(cand),
+                             "%s/" STR_FMT,
+                             plan->project_root,
+                             STR_ARG(fl)
+                         ) &&
+                         file_exists(cand))
+                {
+                    h = hash_file_stream(h, cand, false);
+                    h = fnv1a_cstr(h, ";");
+                }
+            }
+        }
+    }
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            h = hash_named_link_lib(h, link_libs->items[i], plan);
+        }
     }
     return h;
 }
@@ -3929,10 +4343,21 @@ static const char *build_native_binary(
         out_path = sb_to_cstr(&ob, arena);
     }
 
-    // Content hash: generated C + CC + c_std + profile + c_flags + out + links
+    // Content hash: compiler identity + generated C + CC + c_std + profile +
+    // c_flags + out + links + transitive headers + linked archives
     u64 h = fnv1a_init();
-    h     = fnv1a_update(h, c_src.ptr, c_src.len);
-    h     = fnv1a_cstr(h, cc);
+    h     = fnv1a_cstr(h, "tinoc:" TINOC_VERSION ":" __DATE__ ":" __TIME__ ";");
+#ifdef TINOC_HAS_LIBTCC
+    h = fnv1a_cstr(h, "libtcc=1;");
+#else
+    h = fnv1a_cstr(h, "libtcc=0;");
+#endif
+    h = fnv1a_update(h, c_src.ptr, c_src.len);
+    h = fnv1a_cstr(h, cc);
+    if (strchr(cc, '/') != nullptr)
+    {
+        h = hash_file_stream(h, cc, false);
+    }
     h     = fnv1a_cstr(h, ";");
     h     = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
     h     = fnv1a_cstr(h, ";");
@@ -3965,6 +4390,7 @@ static const char *build_native_binary(
     char inc_input_dir[PATH_MAX] = {};
     dir_of_path(input_path, inc_input_dir, sizeof(inc_input_dir));
     h = hash_local_includes(h, c_src, inc_input_dir, plan);
+    h = hash_linked_archives(h, plan, link_libs);
 
     char hex[17] = {};
     (void)snprintf(hex, sizeof(hex), "%016llx", (unsigned long long)h);
@@ -6031,13 +6457,46 @@ save_lockfile(Arena *arena, const char *lock_path, const TnccLockEntry *pkgs)
     write_file_bytes(lock_path, out.ptr, out.len);
 }
 
+static void git_push_hardened_prefix(
+    Arena *arena,
+    char **argv,
+    usize *idx,
+    bool   allow_transport,
+    bool   allow_file_proto
+)
+{
+    argv[(*idx)++] = arena_strdup_mut(arena, "git");
+    argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+    argv[(*idx)++] = arena_strdup_mut(arena, "core.hooksPath=/dev/null");
+    argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+    argv[(*idx)++] = arena_strdup_mut(arena, "core.fsmonitor=false");
+    if (allow_transport)
+    {
+        argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+        argv[(*idx)++] = arena_strdup_mut(arena, "protocol.allow=never");
+        argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+        argv[(*idx)++] = arena_strdup_mut(arena, "protocol.https.allow=always");
+        argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+        argv[(*idx)++] = arena_strdup_mut(arena, "protocol.ssh.allow=always");
+        if (allow_file_proto)
+        {
+            argv[(*idx)++] = arena_strdup_mut(arena, "-c");
+            argv[(*idx)++] =
+                arena_strdup_mut(arena, "protocol.file.allow=always");
+        }
+    }
+}
+
 static Str git_read_head_rev(Arena *arena, const char *pkg_dir)
 {
-    char *argv[] = {
-        arena_strdup_mut(arena, "git"),   arena_strdup_mut(arena, "-C"),
-        arena_strdup_mut(arena, pkg_dir), arena_strdup_mut(arena, "rev-parse"),
-        arena_strdup_mut(arena, "HEAD"),  nullptr,
-    };
+    char *argv[16] = {};
+    usize n        = 0;
+    git_push_hardened_prefix(arena, argv, &n, false, false);
+    argv[n++] = arena_strdup_mut(arena, "-C");
+    argv[n++] = arena_strdup_mut(arena, pkg_dir);
+    argv[n++] = arena_strdup_mut(arena, "rev-parse");
+    argv[n++] = arena_strdup_mut(arena, "HEAD");
+    argv[n]   = nullptr;
     char buf[128] = {};
     int  rc       = 0;
     if (run_process_capture(argv, buf, sizeof(buf), &rc) && rc == 0 &&
@@ -6050,15 +6509,15 @@ static Str git_read_head_rev(Arena *arena, const char *pkg_dir)
 
 static Str git_read_origin_url(Arena *arena, const char *pkg_dir)
 {
-    char *argv[] = {
-        arena_strdup_mut(arena, "git"),
-        arena_strdup_mut(arena, "-C"),
-        arena_strdup_mut(arena, pkg_dir),
-        arena_strdup_mut(arena, "remote"),
-        arena_strdup_mut(arena, "get-url"),
-        arena_strdup_mut(arena, "origin"),
-        nullptr,
-    };
+    char *argv[16] = {};
+    usize n        = 0;
+    git_push_hardened_prefix(arena, argv, &n, false, false);
+    argv[n++] = arena_strdup_mut(arena, "-C");
+    argv[n++] = arena_strdup_mut(arena, pkg_dir);
+    argv[n++] = arena_strdup_mut(arena, "remote");
+    argv[n++] = arena_strdup_mut(arena, "get-url");
+    argv[n++] = arena_strdup_mut(arena, "origin");
+    argv[n]   = nullptr;
     char buf[PATH_MAX] = {};
     int  rc            = 0;
     if (run_process_capture(argv, buf, sizeof(buf), &rc) && rc == 0 &&
@@ -6072,18 +6531,9 @@ static Str git_read_origin_url(Arena *arena, const char *pkg_dir)
 static void
 git_run_fetch(Arena *arena, const char *pkg_dir, Str dep_name, bool is_remote)
 {
-    char *fetch_argv[16] = {};
+    char *fetch_argv[32] = {};
     usize fa             = 0;
-    fetch_argv[fa++]     = arena_strdup_mut(arena, "git");
-    fetch_argv[fa++]     = arena_strdup_mut(arena, "-c");
-    fetch_argv[fa++]     = arena_strdup_mut(arena, "protocol.ext.allow=never");
-    fetch_argv[fa++]     = arena_strdup_mut(arena, "-c");
-    fetch_argv[fa++]     = arena_strdup_mut(arena, "protocol.fd.allow=never");
-    if (is_remote)
-    {
-        fetch_argv[fa++] = arena_strdup_mut(arena, "-c");
-        fetch_argv[fa++] = arena_strdup_mut(arena, "protocol.file.allow=never");
-    }
+    git_push_hardened_prefix(arena, fetch_argv, &fa, true, !is_remote);
     fetch_argv[fa++] = arena_strdup_mut(arena, "-C");
     fetch_argv[fa++] = arena_strdup_mut(arena, pkg_dir);
     fetch_argv[fa++] = arena_strdup_mut(arena, "fetch");
@@ -6152,8 +6602,7 @@ static Str git_fetch_dep(
     }
 
     const char *git_url = arena_push_cstr(arena, dep->git);
-    if (git_url[0] == '\0' || git_url[0] == '-' ||
-        has_unsafe_git_protocol(git_url))
+    if (!is_allowed_git_url(git_url))
     {
         diag_fatal(
             DIAG_BUILD,
@@ -6200,19 +6649,9 @@ static Str git_fetch_dep(
             );
         }
 
-        char *clone_argv[16] = {};
+        char *clone_argv[32] = {};
         usize ca             = 0;
-        clone_argv[ca++]     = arena_strdup_mut(arena, "git");
-        clone_argv[ca++]     = arena_strdup_mut(arena, "-c");
-        clone_argv[ca++] = arena_strdup_mut(arena, "protocol.ext.allow=never");
-        clone_argv[ca++] = arena_strdup_mut(arena, "-c");
-        clone_argv[ca++] = arena_strdup_mut(arena, "protocol.fd.allow=never");
-        if (is_remote)
-        {
-            clone_argv[ca++] = arena_strdup_mut(arena, "-c");
-            clone_argv[ca++] =
-                arena_strdup_mut(arena, "protocol.file.allow=never");
-        }
+        git_push_hardened_prefix(arena, clone_argv, &ca, true, !is_remote);
         clone_argv[ca++] = arena_strdup_mut(arena, "clone");
         clone_argv[ca++] = arena_strdup_mut(arena, "--quiet");
         clone_argv[ca++] = arena_strdup_mut(arena, "--no-recurse-submodules");
@@ -6293,15 +6732,15 @@ static Str git_fetch_dep(
                 STR_ARG(dep->name)
             );
         }
-        char *co_argv[] = {
-            arena_strdup_mut(arena, "git"),
-            arena_strdup_mut(arena, "-C"),
-            arena_strdup_mut(arena, pkg_dir),
-            arena_strdup_mut(arena, "checkout"),
-            arena_strdup_mut(arena, "--quiet"),
-            arena_strdup_mut(arena, target_ref),
-            nullptr,
-        };
+        char *co_argv[16] = {};
+        usize coa         = 0;
+        git_push_hardened_prefix(arena, co_argv, &coa, false, false);
+        co_argv[coa++] = arena_strdup_mut(arena, "-C");
+        co_argv[coa++] = arena_strdup_mut(arena, pkg_dir);
+        co_argv[coa++] = arena_strdup_mut(arena, "checkout");
+        co_argv[coa++] = arena_strdup_mut(arena, "--quiet");
+        co_argv[coa++] = arena_strdup_mut(arena, target_ref);
+        co_argv[coa]   = nullptr;
         int rc = 0;
         if (!run_process(co_argv, &rc) || rc != 0)
         {
@@ -6421,11 +6860,11 @@ static void sync_all_git_deps(
 
         Str locked_rev = lock_matches_dep(prev, d) ? prev->rev : STR_EMPTY;
 
-        char git_meta[PATH_MAX] = {};
+        char pkg_dir[PATH_MAX] = {};
         if (!path_fmt_checked(
-                git_meta,
-                sizeof(git_meta),
-                "%s/.tinoc/pkgs/" STR_FMT "/.git",
+                pkg_dir,
+                sizeof(pkg_dir),
+                "%s/.tinoc/pkgs/" STR_FMT,
                 root,
                 STR_ARG(d->name)
             ))
@@ -6436,12 +6875,44 @@ static void sync_all_git_deps(
                 STR_ARG(d->name)
             );
         }
+        char git_meta[PATH_MAX] = {};
+        if (!path_fmt_checked(git_meta, sizeof(git_meta), "%s/.git", pkg_dir))
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "package path too long for dependency '" STR_FMT "'",
+                STR_ARG(d->name)
+            );
+        }
+
+        bool needs_sync = do_update || !dir_exists(git_meta) || locked_rev.len == 0;
+        if (!needs_sync)
+        {
+            Str cur_url  = git_read_origin_url(arena, pkg_dir);
+            Str cur_head = git_read_head_rev(arena, pkg_dir);
+            if (!str_eq(cur_url, d->git) || !str_eq(cur_head, locked_rev))
+            {
+                needs_sync = true;
+            }
+        }
 
         Str resolved_rev = locked_rev;
-        if (do_update || !dir_exists(git_meta) || locked_rev.len == 0)
+        if (needs_sync)
         {
             resolved_rev =
                 git_fetch_dep(arena, root, d, locked_rev, do_update, quiet);
+            if (!do_update && locked_rev.len > 0 &&
+                !str_eq(resolved_rev, locked_rev))
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "lockfile revision mismatch for dependency '" STR_FMT
+                    "' (locked " STR_FMT ", got " STR_FMT ")",
+                    STR_ARG(d->name),
+                    STR_ARG(locked_rev),
+                    STR_ARG(resolved_rev)
+                );
+            }
         }
 
         Str  dep_fp                 = {};
@@ -6464,9 +6935,20 @@ static void sync_all_git_deps(
         }
 
         if (!do_update && prev != nullptr && lock_matches_dep(prev, d) &&
-            prev->fingerprint.len > 0 && dep_fp.len > 0 &&
-            !str_eq(prev->fingerprint, dep_fp))
+            prev->fingerprint.len > 0 && !str_eq(prev->fingerprint, dep_fp))
         {
+            if (dep_fp.len == 0)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "fingerprint missing for dependency '" STR_FMT
+                    "' (locked " STR_FMT
+                    ", but package.fingerprint was removed); run 'tinoc pkg "
+                    "update' if the package identity changed intentionally",
+                    STR_ARG(d->name),
+                    STR_ARG(prev->fingerprint)
+                );
+            }
             diag_fatal(
                 DIAG_BUILD,
                 "fingerprint mismatch for dependency '" STR_FMT
@@ -6815,7 +7297,7 @@ static int run_pkg_command(const BuildPlan *plan)
 
         if (plan->pkg_git != nullptr &&
             (plan->pkg_git[0] == '\0' || plan->pkg_git[0] == '-' ||
-             has_unsafe_git_protocol(plan->pkg_git)))
+             !is_allowed_git_url(plan->pkg_git)))
         {
             char dep_buf[128] = {};
             (
@@ -7309,9 +7791,18 @@ int tinoc_cli_main(int argc, char **argv)
         print_build_report("RUN", input_path, bin_path, &plan, &times);
     }
 
+    const char *exec_path = bin_path;
+    if (strchr(bin_path, '/') == nullptr)
+    {
+        StrBuilder eb = sb_init(&arena);
+        sb_append_cstr(&eb, "./");
+        sb_append_cstr(&eb, bin_path);
+        exec_path = sb_to_cstr(&eb, &arena);
+    }
+
     usize  run_total = (usize)plan.run_argc + 2;
     char **run_argv  = arena_push_array(&arena, char *, run_total);
-    run_argv[0]      = arena_strdup_mut(&arena, bin_path);
+    run_argv[0]      = arena_strdup_mut(&arena, exec_path);
     for (int i = 0; i < plan.run_argc; i++)
     {
         run_argv[i + 1] = plan.run_argv[i];

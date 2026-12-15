@@ -28,11 +28,13 @@ pub struct BitSet {
     word_count: usize;
 }
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
 proc words_for_bits(bits: usize): usize {
     if bits == 0 {
         return 0;
     }
-    return (bits + 63) / 64;
+    return (bits - 1) / 64 + 1;
 }
 
 /// Creates an empty `BitSet` without allocating.
@@ -64,7 +66,16 @@ proc (b: &mut BitSet) ensure_words(needed: usize): void {
     if needed <= b.&.word_count {
         return;
     }
-    let raw: *mut void = c_calloc(needed, @size_of(u64));
+    let max_words: usize = USIZE_MAX / @size_of(u64);
+    @assert(needed <= max_words);
+    mut new_wc: usize = needed;
+    if b.&.word_count > 0 and b.&.word_count <= max_words / 2 {
+        let doubled: usize = b.&.word_count * 2;
+        if doubled > new_wc {
+            new_wc = doubled;
+        }
+    }
+    let raw: *mut void = c_calloc(new_wc, @size_of(u64));
     @assert(raw != nullptr);
     let next: [*]mut u64 = @cast([*]mut u64, raw);
     mut i: usize = 0;
@@ -76,7 +87,7 @@ proc (b: &mut BitSet) ensure_words(needed: usize): void {
         c_free(@cast(*mut void, b.&.words));
     }
     b.&.words = next;
-    b.&.word_count = needed;
+    b.&.word_count = new_wc;
 }
 
 /// Returns the current bit capacity (always a multiple of 64).
@@ -594,4 +605,19 @@ proc test_bset_30(): void {
     @assert_eq(b.count_ones(), 200);
     @assert(b.test(199));
     @assert(!b.test(200));
+}
+
+#test "BitSet: geometric 2x growth"
+proc test_bitset_geometric_growth(): void {
+    mut b: BitSet = BitSet.with_bits(64);
+    defer b.deinit();
+    @assert_eq(b.bit_cap(), 64);
+    // Growing past 1 word -> 2 words (128 bits)
+    b.set(64);
+    @assert_eq(b.bit_cap(), 128);
+    // Growing past 2 words -> 4 words (256 bits), not linear 3 words (192)
+    b.set(128);
+    @assert_eq(b.bit_cap(), 256);
+    @assert(b.test(64));
+    @assert(b.test(128));
 }

@@ -2083,7 +2083,7 @@ static Node *unary_inner(Arena *arena, Token **rest, Token *tok)
         bool is_raw = false;
         if (tok->kind == TK_IDENT && equal(tok, "raw") &&
             (equal(tok->next, "mut") || tok->next->kind == TK_IDENT ||
-             equal(tok->next, "(")))
+             equal(tok->next, "(") || equal(tok->next, "@")))
         {
             is_raw = true;
             tok    = tok->next;
@@ -3629,9 +3629,9 @@ static Token *parse_import_stmt(
     tok           = expect_punct(tok, "import");
 
     u32 rel_depth = 0;
-    while (equal(tok, ".") || equal(tok, ".."))
+    while (equal(tok, ".") || equal(tok, "..") || equal(tok, "..."))
     {
-        rel_depth += equal(tok, "..") ? 2U : 1U;
+        rel_depth += equal(tok, "...") ? 3U : (equal(tok, "..") ? 2U : 1U);
         tok = tok->next;
     }
 

@@ -20,32 +20,54 @@ import std.string;
 import std.collections.vec : Vec;
 import std.collections.hash_map : HashMap;
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
 /// Deduplicated string pool mapping unique strings to dense `u32` IDs.
+/// Automatically chains additional backing arenas when the initial block fills,
+/// keeping all previously interned `str` slices valid until `deinit()`.
 pub struct StrPool {
     arena: Arena;
+    old_arenas: Vec(Arena);
+    block_size: usize;
+    old_used: usize;
     index: HashMap(str, u32);
     strings: Vec(str);
 }
 
-/// Creates a `StrPool` with a default 64 KiB backing arena.
+/// Creates a `StrPool` with a default 64 KiB initial backing arena block.
 pub proc StrPool.init(): StrPool {
     return StrPool.with_arena_bytes(65536);
 }
 
-/// Creates a `StrPool` with an explicit arena size in bytes.
+/// Creates a `StrPool` with an explicit initial arena block size in bytes.
 pub proc StrPool.with_arena_bytes(bytes: usize): StrPool {
+    mut init_bytes: usize = bytes;
+    if init_bytes < 64 {
+        init_bytes = 64;
+    }
     return .{
-        .arena = Arena.create(bytes),
+        .arena = Arena.create(init_bytes),
+        .old_arenas = Vec(Arena).init(),
+        .block_size = init_bytes,
+        .old_used = 0,
         .index = HashMap(str, u32).init(),
         .strings = Vec(str).init(),
     };
 }
 
-/// Frees the arena, hash map, and ID table.
+/// Frees all backing arenas, the hash map, and the ID table.
 pub proc (p: &mut StrPool) deinit(): void {
     p.&.strings.deinit();
     p.&.index.deinit();
     p.&.arena.destroy();
+    mut i: usize = 0;
+    while i < p.&.old_arenas.len() {
+        mut a: Arena = p.&.old_arenas.at(i);
+        a.destroy();
+        i = i + 1;
+    }
+    p.&.old_arenas.deinit();
+    p.&.old_used = 0;
 }
 
 /// Returns how many unique strings are interned.
@@ -64,6 +86,21 @@ pub proc (p: &mut StrPool) intern(s: str): u32 {
     let existing: Option(u32) = p.&.index.get(s);
     if existing.is_some() {
         return existing.unwrap();
+    }
+    @assert(s.len < USIZE_MAX);
+    let needed: usize = s.len + 1;
+    if p.&.arena.remaining() < needed {
+        p.&.old_used = p.&.old_used + p.&.arena.used();
+        p.&.old_arenas.push(p.&.arena);
+        mut next_size: usize = p.&.block_size;
+        if next_size <= USIZE_MAX / 2 {
+            next_size = next_size * 2;
+        }
+        if next_size < needed {
+            next_size = needed;
+        }
+        p.&.block_size = next_size;
+        p.&.arena = Arena.create(next_size);
     }
     let copied: str = string.clone(&mut p.&.arena, s);
     let id: u32 = @cast(u32, p.&.strings.len());
@@ -89,7 +126,7 @@ pub proc (p: &StrPool) get(id: u32): Option(str) {
 
 /// Returns how many bytes are currently used inside the backing arena.
 pub proc (p: &StrPool) arena_used(): usize {
-    return p.&.arena.used();
+    return p.&.old_used + p.&.arena.used();
 }
 
 // --- Built-in tests ---
@@ -422,4 +459,22 @@ proc test_pool_30(): void {
     p.intern("bye");
     p.deinit();
     @assert(p.is_empty());
+}
+
+#test "StrPool: grows seamlessly past initial arena block"
+proc test_pool_chained_growth(): void {
+    mut p: StrPool = StrPool.with_arena_bytes(64);
+    defer p.deinit();
+    // Intern > 200 bytes across multiple chained blocks
+    let id0: u32 = p.intern("first_long_string_exceeding_half_block_0123456789");
+    let id1: u32 = p.intern("second_long_string_forcing_new_block_abcdefghij");
+    let id2: u32 = p.intern("third_long_string_also_valid_klmnopqrstuvwxyz0123456789");
+    @assert_eq(id0, 0);
+    @assert_eq(id1, 1);
+    @assert_eq(id2, 2);
+    // All earlier pointers remain valid and deduplicatable
+    @assert(string.eq(p.get(id0).unwrap(), "first_long_string_exceeding_half_block_0123456789"));
+    @assert(string.eq(p.get(id1).unwrap(), "second_long_string_forcing_new_block_abcdefghij"));
+    @assert(string.eq(p.get(id2).unwrap(), "third_long_string_also_valid_klmnopqrstuvwxyz0123456789"));
+    @assert_eq(p.intern("first_long_string_exceeding_half_block_0123456789"), id0);
 }

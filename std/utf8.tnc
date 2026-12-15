@@ -39,13 +39,21 @@ pub proc CodepointIter.init(s: str): CodepointIter {
     return .{ .rest = s };
 }
 
-/// Decodes the next codepoint into `out`. Returns `false` at end or invalid UTF-8.
+/// Unicode replacement character (`U+FFFD`) emitted for invalid UTF-8 bytes.
+pub const REPLACEMENT_CHAR: u32 = 0xFFFD;
+
+/// Decodes the next codepoint into `out`.
+/// On invalid UTF-8 bytes, emits `U+FFFD` (`REPLACEMENT_CHAR`) and advances
+/// by 1 byte instead of silently truncating the rest of the string.
+/// Returns `false` only when all bytes have been consumed.
 pub proc (it: &mut CodepointIter) next(out: &mut u32): bool {
     if it.&.rest.len == 0 {
         return false;
     }
     let dec = decode_first(it.&.rest) catch {
-        return false;
+        out.& = REPLACEMENT_CHAR;
+        it.&.rest = it.&.rest[1..];
+        return true;
     };
     out.& = dec.cp;
     it.&.rest = it.&.rest[dec.len..];
@@ -685,5 +693,21 @@ proc test_utf8_35(): void {
     @assert_eq(cp, 0x00E9);
     @assert(it.next(&mut cp));
     @assert_eq(cp, 0x1F600);
+    @assert(!it.next(&mut cp));
+}
+
+#test "utf8: CodepointIter emits U+FFFD on invalid byte and continues"
+proc test_utf8_36(): void {
+    // 'A', invalid 0xFF byte, 'B'
+    let raw: [3]u8 = [65, 0xFF, 66];
+    let s: str = @cast(str, raw[0..3]);
+    mut it = CodepointIter.init(s);
+    mut cp: u32 = 0;
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 'A');
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, REPLACEMENT_CHAR);
+    @assert(it.next(&mut cp));
+    @assert_eq(cp, 'B');
     @assert(!it.next(&mut cp));
 }

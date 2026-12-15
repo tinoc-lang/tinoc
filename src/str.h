@@ -390,6 +390,11 @@ static inline void sb_append_fmt(StrBuilder *sb, const char *fmt, ...)
     }
 
     usize add_len = (usize)needed;
+    if (add_len == 0)
+    {
+        va_end(args);
+        return;
+    }
     if (add_len > USIZE_MAX_VAL - 1 || sb->len > USIZE_MAX_VAL - 1 - add_len)
     {
         va_end(args);
@@ -397,12 +402,27 @@ static inline void sb_append_fmt(StrBuilder *sb, const char *fmt, ...)
         abort();
     }
 
-    sb_reserve(sb, sb->len + add_len + 1);
-    (void)vsnprintf(sb->items + sb->len, add_len + 1, fmt, args);
-    sb->len += add_len;
-    sb->items[sb->len] = '\0';
+    char  stack_buf[256];
+    char *tmp = stack_buf;
+    if (add_len + 1 > sizeof(stack_buf))
+    {
+        tmp = (char *)malloc(add_len + 1);
+        if (tmp == nullptr)
+        {
+            va_end(args);
+            (void)fprintf(stderr, "StrBuilder error: out of memory\n");
+            abort();
+        }
+    }
 
+    (void)vsnprintf(tmp, add_len + 1, fmt, args);
     va_end(args);
+
+    sb_append_bytes(sb, tmp, add_len);
+    if (tmp != stack_buf)
+    {
+        free(tmp);
+    }
 }
 
 static inline void sb_append_indent(StrBuilder *sb, u32 level)
@@ -470,7 +490,7 @@ static inline void sb_append_escaped_cstr(StrBuilder *sb, Str s)
                 }
             default:
                 {
-                    if (c < 0x20 || c == 0x7F)
+                    if (c < 0x20 || c >= 0x7F)
                     {
                         sb_append_fmt(sb, "\\%03o", (unsigned int)c);
                     }

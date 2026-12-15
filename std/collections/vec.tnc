@@ -56,12 +56,17 @@ pub proc Vec($T).init(): Vec($T) {
     return Vec($T).init_in(heap_allocator());
 }
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
 /// Creates an empty `Vec($T)` using `alloc` with room for at least `cap` elements.
 pub proc Vec($T).with_capacity_in(alloc: Allocator, cap: usize): Vec($T) {
     if cap == 0 {
         return Vec($T).init_in(alloc);
     }
     let elem_sz: usize = @size_of($T);
+    if elem_sz > 0 {
+        @assert(cap <= USIZE_MAX / elem_sz);
+    }
     let raw: *mut void = alloc.alloc(cap * elem_sz, @align_of($T));
     return .{
         .data = @cast([*]mut $T, raw),
@@ -107,18 +112,25 @@ pub proc (v: &Vec($T)) is_empty(): bool {
 
 /// Ensures there is room for at least `extra` more elements.
 pub proc (v: &mut Vec($T)) reserve(extra: usize): void {
+    @assert(extra <= USIZE_MAX - v.&.count);
     let needed: usize = v.&.count + extra;
     if needed <= v.&.capacity {
         return;
     }
-    mut new_cap: usize = v.&.capacity * 2;
-    if new_cap < 8 {
-        new_cap = 8;
-    }
-    if new_cap < needed {
-        new_cap = needed;
+    mut new_cap: usize = needed;
+    if v.&.capacity <= USIZE_MAX / 2 {
+        mut doubled: usize = v.&.capacity * 2;
+        if doubled < 8 {
+            doubled = 8;
+        }
+        if doubled > new_cap {
+            new_cap = doubled;
+        }
     }
     let elem_sz: usize = @size_of($T);
+    if elem_sz > 0 {
+        @assert(new_cap <= USIZE_MAX / elem_sz);
+    }
     let old_bytes: usize = v.&.capacity * elem_sz;
     let new_bytes: usize = new_cap * elem_sz;
     let raw: *mut void = v.&.alloc.realloc(
@@ -226,15 +238,35 @@ pub proc (v: &mut Vec($T)) as_mut_slice(): []mut $T {
 }
 
 /// Appends every element from `items` to the end of the vector.
+/// Safe even when `items` aliases `v`'s own backing buffer.
 pub proc (v: &mut Vec($T)) append_slice(items: []$T): void {
     if items.len == 0 {
         return;
     }
+    let elem_sz: usize = @size_of($T);
+    mut aliased: bool = false;
+    mut alias_offset: usize = 0;
+    if v.&.data != nullptr and elem_sz > 0 {
+        let base: usize = @cast(usize, v.&.data);
+        let end: usize = base + v.&.capacity * elem_sz;
+        let src_addr: usize = @cast(usize, items.ptr);
+        if src_addr >= base and src_addr < end {
+            aliased = true;
+            alias_offset = (src_addr - base) / elem_sz;
+        }
+    }
     v.reserve(items.len);
     mut i: usize = 0;
-    while i < items.len {
-        v.&.data[v.&.count + i] = items[i];
-        i = i + 1;
+    if aliased {
+        while i < items.len {
+            v.&.data[v.&.count + i] = v.&.data[alias_offset + i];
+            i = i + 1;
+        }
+    } else {
+        while i < items.len {
+            v.&.data[v.&.count + i] = items[i];
+            i = i + 1;
+        }
     }
     v.&.count = v.&.count + items.len;
 }
@@ -337,10 +369,10 @@ pub proc (v: &Vec($T)) contains(needle: $T): bool {
     return v.index_of(needle).is_some();
 }
 
-/// Returns an independent heap-allocated copy of the vector.
+/// Returns an independent copy of the vector using the same allocator.
 pub proc (v: &Vec($T)) clone(): Vec($T) {
     if v.&.count == 0 {
-        return Vec($T).init();
+        return Vec($T).init_in(v.&.alloc);
     }
     mut out: Vec($T) = Vec($T).with_capacity_in(v.&.alloc, v.&.count);
     let bytes: usize = v.&.count * @size_of($T);
@@ -761,4 +793,41 @@ proc test_vec_alloc_03(): void {
     v.deinit();
     @assert(!tracker.has_leaks());
     @assert_eq(tracker.leaked_bytes(), 0);
+}
+
+#test "vec: append_slice self-aliasing across reallocation"
+proc test_vec_self_alias(): void {
+    mut v: Vec(i32) = Vec(i32).with_capacity(4);
+    defer v.deinit();
+    v.push(1);
+    v.push(2);
+    v.push(3);
+    v.push(4);
+    // Forces reallocation while appending a slice of itself
+    v.append_slice(v.as_slice());
+    @assert_eq(v.len(), 8);
+    @assert_eq(v.at(0), 1);
+    @assert_eq(v.at(3), 4);
+    @assert_eq(v.at(4), 1);
+    @assert_eq(v.at(7), 4);
+    // Subslice self-alias
+    v.append_slice(v.as_slice()[2..6]);
+    @assert_eq(v.len(), 12);
+    @assert_eq(v.at(8), 3);
+    @assert_eq(v.at(9), 4);
+    @assert_eq(v.at(10), 1);
+    @assert_eq(v.at(11), 2);
+}
+
+#test "vec: clone empty preserves custom allocator"
+proc test_vec_clone_empty_alloc(): void {
+    mut tracker: mem_util.TrackingAllocator = mem_util.TrackingAllocator.init(mem_util.heap_allocator());
+    mut empty: Vec(i32) = Vec(i32).init_in(tracker.allocator());
+    defer empty.deinit();
+    mut cloned: Vec(i32) = empty.clone();
+    cloned.push(42);
+    @assert(tracker.has_leaks());
+    @assert(tracker.leaked_bytes() > 0);
+    cloned.deinit();
+    @assert(!tracker.has_leaks());
 }

@@ -45,7 +45,7 @@ typedef struct
     Str      description; // package.description
     Str      license;     // package.license
 
-    Str    c_std;    // build.c_std ("c23" or "c11", default "c23")
+    Str    c_std;    // build.c_std ("c23" or "c11", default "c11")
     Str    out_dir;  // build.out_dir (default "tinoc-out")
     Str    cc;       // build.cc (optional)
     StrVec links;    // build.links

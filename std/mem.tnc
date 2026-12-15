@@ -18,6 +18,9 @@ extern <stdlib.h> {
     proc abort(): void;
 }
 
+#cname "posix_memalign"
+extern proc c_posix_memalign(memptr: *mut *mut void, alignment: usize, size: usize): c_int;
+
 extern <string.h> {
     proc memcpy(dst: *mut void, src: *void, n: usize): *mut void;
     proc memmove(dst: *mut void, src: *void, n: usize): *mut void;
@@ -293,10 +296,20 @@ pub proc (a: &mut Arena) try_alloc_uninit(size: usize, align: usize): MemErr!*mu
         return MemErr.InvalidAlign;
     }
     let mask: usize = align - 1;
-    if a.&.offset > USIZE_MAX - mask {
+    let base_addr: usize = @cast(usize, a.&.base);
+    if a.&.offset > USIZE_MAX - base_addr {
         return MemErr.Overflow;
     }
-    let aligned: usize = (a.&.offset + mask) & ~mask;
+    let cur_addr: usize = base_addr + a.&.offset;
+    if cur_addr > USIZE_MAX - mask {
+        return MemErr.Overflow;
+    }
+    let aligned_addr: usize = (cur_addr + mask) & ~mask;
+    let pad: usize = aligned_addr - cur_addr;
+    if pad > USIZE_MAX - a.&.offset {
+        return MemErr.Overflow;
+    }
+    let aligned: usize = a.&.offset + pad;
     if size > USIZE_MAX - aligned {
         return MemErr.Overflow;
     }
@@ -335,7 +348,8 @@ pub proc (a: &mut Arena) try_realloc_aligned(
         return a.try_alloc_aligned(new_size, align);
     }
     let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
-    if old_ptr == last_ptr and a.&.last_offset + old_size == a.&.offset {
+    let aligned_ok: bool = (@cast(usize, old_ptr) & (align - 1)) == 0;
+    if aligned_ok and old_ptr == last_ptr and a.&.last_offset + old_size == a.&.offset {
         if new_size > USIZE_MAX - a.&.last_offset {
             return MemErr.Overflow;
         }
@@ -636,7 +650,19 @@ proc heap_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
     if req == 0 {
         req = 1;
     }
-    return malloc(req);
+    if align <= @align_of(u64) {
+        return malloc(req);
+    }
+    mut eff_align: usize = align;
+    let ptr_sz: usize = @size_of(*mut void);
+    if eff_align < ptr_sz {
+        eff_align = ptr_sz;
+    }
+    mut out: *mut void = nullptr;
+    if c_posix_memalign(&raw mut out, eff_align, req) != 0 {
+        return nullptr;
+    }
+    return out;
 }
 
 proc heap_realloc_impl(
@@ -646,11 +672,29 @@ proc heap_realloc_impl(
     new_size: usize,
     align: usize
 ): *mut void {
+    if ptr == nullptr {
+        return heap_alloc_impl(ctx, new_size, align);
+    }
     mut req: usize = new_size;
     if req == 0 {
         req = 1;
     }
-    return realloc(ptr, req);
+    if align <= @align_of(u64) {
+        return realloc(ptr, req);
+    }
+    let dst: *mut void = heap_alloc_impl(ctx, req, align);
+    if dst == nullptr {
+        return nullptr;
+    }
+    mut copy_len: usize = old_size;
+    if new_size < copy_len {
+        copy_len = new_size;
+    }
+    if copy_len > 0 {
+        copy(dst, @cast(*void, ptr), copy_len);
+    }
+    free(ptr);
+    return dst;
 }
 
 proc heap_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
@@ -745,10 +789,20 @@ proc fba_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
         return nullptr;
     }
     let mask: usize = align - 1;
-    if f.*.offset > USIZE_MAX - mask {
+    let base_addr: usize = @cast(usize, f.*.buf.ptr);
+    if f.*.offset > USIZE_MAX - base_addr {
         return nullptr;
     }
-    let aligned: usize = (f.*.offset + mask) & ~mask;
+    let cur_addr: usize = base_addr + f.*.offset;
+    if cur_addr > USIZE_MAX - mask {
+        return nullptr;
+    }
+    let aligned_addr: usize = (cur_addr + mask) & ~mask;
+    let pad: usize = aligned_addr - cur_addr;
+    if pad > USIZE_MAX - f.*.offset {
+        return nullptr;
+    }
+    let aligned: usize = f.*.offset + pad;
     if size > f.*.buf.len or aligned > f.*.buf.len - size {
         return nullptr;
     }
@@ -765,15 +819,19 @@ proc fba_realloc_impl(
     align: usize
 ): *mut void {
     let f: *mut FixedBufferAllocator = @cast(*mut FixedBufferAllocator, ctx);
+    if !is_power_of_two(align) {
+        return nullptr;
+    }
     if ptr == nullptr {
         return fba_alloc_impl(ctx, new_size, align);
     }
-    if new_size <= old_size {
+    let aligned_ok: bool = (@cast(usize, ptr) & (align - 1)) == 0;
+    if aligned_ok and new_size <= old_size {
         return ptr;
     }
-    // In-place resize when `ptr` is the most recent allocation
+    // In-place resize when `ptr` is the most recent allocation and properly aligned
     let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
-    if ptr == last_ptr and f.*.last_offset + old_size == f.*.offset {
+    if aligned_ok and ptr == last_ptr and f.*.last_offset + old_size == f.*.offset {
         if new_size <= f.*.buf.len and f.*.last_offset <= f.*.buf.len - new_size {
             f.*.offset = f.*.last_offset + new_size;
             return ptr;
@@ -784,7 +842,13 @@ proc fba_realloc_impl(
     if dst == nullptr {
         return nullptr;
     }
-    copy(dst, @cast(*void, ptr), old_size);
+    mut copy_len: usize = old_size;
+    if new_size < copy_len {
+        copy_len = new_size;
+    }
+    if copy_len > 0 {
+        copy(dst, @cast(*void, ptr), copy_len);
+    }
     return dst;
 }
 
@@ -881,7 +945,10 @@ pub proc (p: &PoolAllocator) block_size(): usize {
 
 proc pool_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
     let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
-    if size > p.*.stride or p.*.free_head == nullptr {
+    if !is_power_of_two(align) or size > p.*.stride or p.*.free_head == nullptr {
+        return nullptr;
+    }
+    if (@cast(usize, p.*.free_head) & (align - 1)) != 0 {
         return nullptr;
     }
     let node: *mut PoolNode = p.*.free_head;
@@ -898,10 +965,13 @@ proc pool_realloc_impl(
     align: usize
 ): *mut void {
     let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
+    if !is_power_of_two(align) {
+        return nullptr;
+    }
     if ptr == nullptr {
         return pool_alloc_impl(ctx, new_size, align);
     }
-    if new_size <= p.*.stride {
+    if new_size <= p.*.stride and (@cast(usize, ptr) & (align - 1)) == 0 {
         return ptr;
     }
     return nullptr;
@@ -1026,11 +1096,8 @@ proc tracking_realloc_impl(
             t.*.total_bytes = t.*.total_bytes + delta;
         } else {
             let delta: usize = old_size - new_size;
-            if t.*.live_bytes >= delta {
-                t.*.live_bytes = t.*.live_bytes - delta;
-            } else {
-                t.*.live_bytes = 0;
-            }
+            @assert(t.*.live_bytes >= delta);
+            t.*.live_bytes = t.*.live_bytes - delta;
         }
         if t.*.live_bytes > t.*.peak_bytes {
             t.*.peak_bytes = t.*.live_bytes;
@@ -1045,12 +1112,9 @@ proc tracking_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: 
         return;
     }
     t.*.parent.free_fn(t.*.parent.ctx, ptr, old_size, align);
+    @assert(t.*.live_bytes >= old_size);
     t.*.free_count = t.*.free_count + 1;
-    if t.*.live_bytes >= old_size {
-        t.*.live_bytes = t.*.live_bytes - old_size;
-    } else {
-        t.*.live_bytes = 0;
-    }
+    t.*.live_bytes = t.*.live_bytes - old_size;
 }
 
 /// Returns an `Allocator` view over `t`.
@@ -1582,4 +1646,62 @@ proc test_mem_46(): void {
     @assert_eq(tracker.realloc_count, 1);
     a.free(p2, 64, 8);
     @assert(!tracker.has_leaks());
+}
+
+#test "mem: Arena honors over-alignment and realloc alignment"
+proc test_mem_47(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let p1: *mut void = a.alloc_aligned(16, 64);
+    @assert_eq(@cast(usize, p1) & 63, 0);
+    let p2: *mut void = a.alloc_aligned(8, 1);
+    let p3: *mut void = a.try_realloc_aligned(p2, 8, 32, 128) catch nullptr;
+    @assert(p3 != nullptr);
+    @assert_eq(@cast(usize, p3) & 127, 0);
+}
+
+#test "mem: FixedBufferAllocator aligns actual address and shrinks safely"
+proc test_mem_48(): void {
+    mut raw_buf: [512]u8 = [];
+    // Intentionally start at an odd address offset
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(raw_buf[1..512]);
+    let a: Allocator = fba.allocator();
+    let p1: *mut void = a.alloc(16, 64);
+    @assert_eq(@cast(usize, p1) & 63, 0);
+    let p2: *mut void = a.alloc(32, 1);
+    let b2: [*]mut u8 = @cast([*]mut u8, p2);
+    b2[0] = 0xAB;
+    b2[1] = 0xCD;
+    // Shrink while requesting stricter alignment -> must relocate & copy only new_size bytes
+    let p3: *mut void = a.realloc(p2, 32, 2, 64);
+    @assert_eq(@cast(usize, p3) & 63, 0);
+    let b3: [*]mut u8 = @cast([*]mut u8, p3);
+    @assert_eq(b3[0], 0xAB);
+    @assert_eq(b3[1], 0xCD);
+}
+
+#test "mem: heap_allocator honors over-alignment on alloc and realloc"
+proc test_mem_49(): void {
+    let a: Allocator = heap_allocator();
+    let p1: *mut void = a.alloc(32, 64);
+    @assert_eq(@cast(usize, p1) & 63, 0);
+    let b1: [*]mut u8 = @cast([*]mut u8, p1);
+    b1[0] = 77;
+    b1[31] = 88;
+    let p2: *mut void = a.realloc(p1, 32, 128, 256);
+    @assert_eq(@cast(usize, p2) & 255, 0);
+    let b2: [*]mut u8 = @cast([*]mut u8, p2);
+    @assert_eq(b2[0], 77);
+    @assert_eq(b2[31], 88);
+    a.free(p2, 128, 256);
+}
+
+#test "mem: PoolAllocator rejects unsatisfiable alignment"
+proc test_mem_50(): void {
+    mut raw_buf: [512]u8 = [];
+    mut pool: PoolAllocator = PoolAllocator.init(raw_buf[0..512], 16);
+    let a: Allocator = pool.allocator();
+    // 4096-byte alignment cannot be satisfied by a small 512-byte stack buffer
+    let p: *mut void = a.try_alloc(16, 4096) catch nullptr;
+    @assert(p == nullptr);
 }

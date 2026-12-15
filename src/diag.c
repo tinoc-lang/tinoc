@@ -1622,12 +1622,27 @@ NORETURN void diag_emit(const Diag *diag)
 
     bool pri_ok =
         find_span_source(diag->primary, &df, &active_path, &src, &src_end);
-    bool sec_ok = false;
+    bool        sec_ok         = false;
+    bool        sec_cross_file = false;
+    DiagFile   *sec_df         = nullptr;
+    const char *sec_path       = nullptr;
+    const char *sec_src        = nullptr;
+    const char *sec_src_end    = nullptr;
 
     if (pri_ok)
     {
         sec_ok = diag->secondary.len > 0 &&
                  has_valid_span(diag->secondary, src, src_end);
+        if (!sec_ok && diag->secondary.len > 0)
+        {
+            sec_cross_file = find_span_source(
+                diag->secondary,
+                &sec_df,
+                &sec_path,
+                &sec_src,
+                &sec_src_end
+            );
+        }
     }
     else if (diag->secondary.len > 0)
     {
@@ -1770,6 +1785,70 @@ NORETURN void diag_emit(const Diag *diag)
             dim,
             reset
         );
+    }
+
+    if (sec_cross_file)
+    {
+        const char *xsec_ls = nullptr;
+        const char *xsec_le = nullptr;
+        u32         xsec_line =
+            locate_line_in_file(sec_df, sec_src, diag->secondary.loc, &xsec_ls, &xsec_le);
+        u32 xsec_col = 0;
+        u32 xsec_len = 1;
+        span_vis_range(diag->secondary, xsec_ls, xsec_le, &xsec_col, &xsec_len);
+
+        u32 xgutter_w = digit_count(xsec_line);
+        if (xgutter_w < gutter_w)
+        {
+            xgutter_w = gutter_w;
+        }
+
+        print_spaces(xgutter_w + 1);
+        (void)fprintf(
+            stderr,
+            "%s├─[%s %s%s:%u:%u%s %s]%s\n",
+            dim,
+            reset,
+            bold,
+            sec_path,
+            xsec_line,
+            xsec_col + 1,
+            reset,
+            dim,
+            reset
+        );
+
+        const char *xls = nullptr;
+        const char *xle = nullptr;
+        if (find_line_bounds(sec_df, sec_src, xsec_line, &xls, &xle))
+        {
+            (void)fprintf(
+                stderr,
+                "%s%*u │%s ",
+                bold,
+                (int)xgutter_w,
+                xsec_line,
+                reset
+            );
+            print_expanded_line(xls, xle);
+            (void)fputc('\n', stderr);
+
+            render_line_annotations(
+                diag,
+                xgutter_w,
+                false,
+                0,
+                0,
+                true,
+                xsec_col,
+                xsec_len,
+                bold,
+                red,
+                cyan,
+                dim,
+                reset
+            );
+        }
     }
 
     render_footer(

@@ -20,7 +20,9 @@ pub enum CliErr : error {
     UnknownFlag,
 }
 
-/// Parses a positive decimal integer from `s`.
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
+/// Parses a non-negative decimal integer from `s`, rejecting overflow.
 pkg proc parse_usize_arg(s: str): CliErr!usize {
     if s.len == 0 {
         return CliErr.InvalidNumber;
@@ -32,7 +34,11 @@ pkg proc parse_usize_arg(s: str): CliErr!usize {
         if ch < 48 or ch > 57 {
             return CliErr.InvalidNumber;
         }
-        val = val * 10 + @cast(usize, ch - 48);
+        let digit: usize = @cast(usize, ch - 48);
+        if val > (USIZE_MAX - digit) / 10 {
+            return CliErr.InvalidNumber;
+        }
+        val = val * 10 + digit;
         i = i + 1;
     }
     return val;
@@ -130,4 +136,11 @@ proc test_cli_missing_file(): void {
         return;
     };
     @assert(false);
+}
+
+#test "cli: parse_usize_arg rejects usize overflow"
+proc test_cli_parse_overflow(): void {
+    let huge: str = "99999999999999999999999999999";
+    let res: usize = parse_usize_arg(huge) catch 12345;
+    @assert_eq(res, 12345);
 }

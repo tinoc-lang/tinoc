@@ -5,6 +5,7 @@
 #include "codegen.h"
 #include "diag.h"
 #include "lexer.h"
+#include "map.h"
 #include "str.h"
 #include "type.h"
 #include "vec.h"
@@ -113,6 +114,122 @@ static bool is_c_keyword(Str name)
         "INT32_MIN",
         "INT64_MIN",
         "PTRDIFF_MIN",
+        "EOF",
+        "BUFSIZ",
+        "FOPEN_MAX",
+        "FILENAME_MAX",
+        "L_tmpnam",
+        "SEEK_SET",
+        "SEEK_CUR",
+        "SEEK_END",
+        "EXIT_SUCCESS",
+        "EXIT_FAILURE",
+        "RAND_MAX",
+        "MB_CUR_MAX",
+        "INT8_MAX",
+        "INT16_MAX",
+        "INT32_MAX",
+        "INT64_MAX",
+        "UINT8_MAX",
+        "UINT16_MAX",
+        "UINT32_MAX",
+        "UINT64_MAX",
+        "PTRDIFF_MAX",
+        "INTPTR_MIN",
+        "INTPTR_MAX",
+        "UINTPTR_MAX",
+        "INTMAX_MIN",
+        "INTMAX_MAX",
+        "UINTMAX_MAX",
+        "HUGE_VAL",
+        "HUGE_VALF",
+        "HUGE_VALL",
+        "FP_NAN",
+        "FP_INFINITE",
+        "FP_ZERO",
+        "FP_SUBNORMAL",
+        "FP_NORMAL",
+        "CLOCKS_PER_SEC",
+        "CLOCK_MONOTONIC",
+        "CLOCK_REALTIME",
+        "time_t",
+        "clock_t",
+        "clock",
+        "time",
+        "clock_gettime",
+        "puts",
+        "fputs",
+        "putchar",
+        "getchar",
+        "snprintf",
+        "vsnprintf",
+        "sprintf",
+        "fopen",
+        "fclose",
+        "fread",
+        "fwrite",
+        "fflush",
+        "remove",
+        "rename",
+        "malloc",
+        "calloc",
+        "realloc",
+        "free",
+        "abs",
+        "labs",
+        "llabs",
+        "div",
+        "ldiv",
+        "lldiv",
+        "atoi",
+        "atol",
+        "strtol",
+        "strtoul",
+        "strtod",
+        "qsort",
+        "bsearch",
+        "getenv",
+        "system",
+        "memmove",
+        "memchr",
+        "strcmp",
+        "strncmp",
+        "strcpy",
+        "strncpy",
+        "strcat",
+        "strncat",
+        "strchr",
+        "strrchr",
+        "strstr",
+        "strerror",
+        "isnan",
+        "isinf",
+        "isfinite",
+        "signbit",
+        "fabs",
+        "fabsf",
+        "sqrt",
+        "sqrtf",
+        "floor",
+        "ceil",
+        "round",
+        "trunc",
+        "fmod",
+        "pow",
+        "sin",
+        "cos",
+        "tan",
+        "log",
+        "exp",
+        "va_start",
+        "va_arg",
+        "va_end",
+        "va_copy",
+        "offsetof",
+        "max_align_t",
+        "wchar_t",
+        "unix",
+        "linux",
     };
 
     if ((name.len >= 6 && memcmp(name.ptr, "tinoc_", 6) == 0) ||
@@ -158,6 +275,11 @@ static void gen_export_name(StrBuilder *sb, const Proc *fn)
     if (fn->c_name.len > 0)
     {
         sb_append_str(sb, fn->c_name);
+        return;
+    }
+    if (fn->is_extern || fn->is_exported)
+    {
+        sb_append_str(sb, fn->name);
         return;
     }
     gen_ident(sb, fn->name);
@@ -406,6 +528,41 @@ static void gen_expr_top(StrBuilder *sb, const Node *node)
 }
 
 static const Proc *codegen_cur_proc(void);
+static bool        try_eval_const_int(
+           const Node *node,
+           i64        *out_val,
+           bool       *out_unsigned,
+           u32         depth
+       );
+static bool
+try_eval_const_float(const Node *node, double *out_val, u32 depth);
+static const Node *const_resolve_init(const Node *node, u32 depth);
+static i64         trunc_const_int_for_ty(const Type *ty, i64 val);
+static void gen_const_int_literal(StrBuilder *sb, const Type *ty, i64 val);
+
+static void gen_const_float_literal(StrBuilder *sb, const Type *ty, double val)
+{
+    sb_append_cstr(sb, "((");
+    gen_c_type(sb, ty);
+    sb_append_cstr(sb, ")");
+    if (isnan(val))
+    {
+        sb_append_cstr(sb, "NAN");
+    }
+    else if (isinf(val))
+    {
+        sb_append_cstr(sb, signbit(val) ? "(-INFINITY)" : "INFINITY");
+    }
+    else if (ty != nullptr && ty->kind == TY_F32)
+    {
+        sb_append_fmt(sb, "%.9a", (double)(float)val);
+    }
+    else
+    {
+        sb_append_fmt(sb, "%.17a", val);
+    }
+    sb_append_char(sb, ')');
+}
 
 static void
 gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
@@ -425,6 +582,26 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                      node->target_ty->kind == TY_SLICE))
                 {
                     const Node *arg = node->args;
+                    if (in_const)
+                    {
+                        const Node *resolved = const_resolve_init(arg, 0);
+                        if (resolved != nullptr && resolved->kind == ND_STR)
+                        {
+                            const char *ptr_cast =
+                                (node->target_ty->kind == TY_SLICE &&
+                                 node->target_ty->is_mut)
+                                    ? "(uint8_t *)"
+                                    : "(const uint8_t *)";
+                            sb_append_fmt(sb, "{ .ptr = %s", ptr_cast);
+                            sb_append_escaped_cstr(sb, resolved->str);
+                            sb_append_fmt(
+                                sb,
+                                ", .len = %zuULL }",
+                                (size_t)resolved->str.len
+                            );
+                            return;
+                        }
+                    }
                     sb_append_cstr(sb, "((union { ");
                     gen_c_type(sb, arg->ty);
                     sb_append_cstr(sb, " s; ");
@@ -451,7 +628,100 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_BIT_CAST:
             {
-                const Node *arg = node->args;
+                const Node *arg    = node->args;
+                const Type *src_ty = arg->ty;
+                const Type *dst_ty = node->target_ty;
+                if (in_const && src_ty != nullptr && dst_ty != nullptr)
+                {
+                    bool src_int = ty_is_integer(src_ty) ||
+                                   src_ty->kind == TY_BOOL ||
+                                   src_ty->kind == TY_ENUM;
+                    bool dst_int = ty_is_integer(dst_ty) ||
+                                   dst_ty->kind == TY_BOOL ||
+                                   dst_ty->kind == TY_ENUM;
+                    if (src_int && dst_int)
+                    {
+                        i64  iv  = 0;
+                        bool isu = false;
+                        if (try_eval_const_int(arg, &iv, &isu, 0))
+                        {
+                            gen_const_int_literal(
+                                sb,
+                                dst_ty,
+                                trunc_const_int_for_ty(dst_ty, iv)
+                            );
+                            return;
+                        }
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, dst_ty);
+                        sb_append_cstr(sb, ")(");
+                        gen_c_type(sb, src_ty);
+                        sb_append_cstr(sb, ")(");
+                        gen_expr_opt(sb, arg, false, true);
+                        sb_append_cstr(sb, "))");
+                        return;
+                    }
+                    if (ty_is_float(src_ty) && dst_int)
+                    {
+                        double fv = 0.0;
+                        if (try_eval_const_float(arg, &fv, 0))
+                        {
+                            i64 bits = 0;
+                            if (src_ty->kind == TY_F32)
+                            {
+                                float f = (float)fv;
+                                u32   u = 0;
+                                memcpy(&u, &f, sizeof(u));
+                                bits = (i64)(u64)u;
+                            }
+                            else
+                            {
+                                u64 u = 0;
+                                memcpy(&u, &fv, sizeof(u));
+                                bits = (i64)u;
+                            }
+                            gen_const_int_literal(
+                                sb,
+                                dst_ty,
+                                trunc_const_int_for_ty(dst_ty, bits)
+                            );
+                            return;
+                        }
+                    }
+                    if (src_int && ty_is_float(dst_ty))
+                    {
+                        i64  iv  = 0;
+                        bool isu = false;
+                        if (try_eval_const_int(arg, &iv, &isu, 0))
+                        {
+                            double fv = 0.0;
+                            if (dst_ty->kind == TY_F32)
+                            {
+                                u32   u = (u32)(u64)iv;
+                                float f = 0.0f;
+                                memcpy(&f, &u, sizeof(f));
+                                fv = (double)f;
+                            }
+                            else
+                            {
+                                u64 u = (u64)iv;
+                                memcpy(&fv, &u, sizeof(fv));
+                            }
+                            gen_const_float_literal(sb, dst_ty, fv);
+                            return;
+                        }
+                    }
+                    if ((ty_is_ptr(src_ty) || src_int) &&
+                        (ty_is_ptr(dst_ty) || dst_int))
+                    {
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, dst_ty);
+                        sb_append_cstr(sb, ")(");
+                        gen_expr_opt(sb, arg, false, true);
+                        sb_append_cstr(sb, "))");
+                        return;
+                    }
+                }
                 sb_append_cstr(sb, "((union { ");
                 gen_c_type(sb, arg->ty);
                 sb_append_cstr(sb, " s; ");
@@ -745,6 +1015,11 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_cstr(sb, ", ");
                     gen_ident(sb, last_p->name);
                 }
+                else if (cur_fn != nullptr && !cur_fn->is_extern &&
+                         !cur_fn->is_exported)
+                {
+                    sb_append_cstr(sb, ", _tnc_va_anchor");
+                }
                 sb_append_char(sb, ')');
                 return;
             }
@@ -829,6 +1104,140 @@ static const ConstBinding *const_map_lookup(Str key)
         }
     }
     return nullptr;
+}
+
+static const Node *const_resolve_init(const Node *node, u32 depth)
+{
+    if (node == nullptr || depth > 32)
+    {
+        return node;
+    }
+    if (node->kind == ND_IDENT)
+    {
+        Str key                = node->c_name.len > 0 ? node->c_name : node->name;
+        const ConstBinding *cb = const_map_lookup(key);
+        if (cb != nullptr && cb->init != nullptr)
+        {
+            return const_resolve_init(cb->init, depth + 1);
+        }
+    }
+    return node;
+}
+
+static bool try_eval_const_float(const Node *node, double *out_val, u32 depth)
+{
+    if (node == nullptr || depth > 32)
+    {
+        return false;
+    }
+    switch (node->kind)
+    {
+        case ND_FLOAT:
+            *out_val = node->fval;
+            return true;
+        case ND_POS:
+            return try_eval_const_float(node->lhs, out_val, depth + 1);
+        case ND_NEG:
+            {
+                double v = 0.0;
+                if (!try_eval_const_float(node->lhs, &v, depth + 1))
+                {
+                    return false;
+                }
+                *out_val = -v;
+                return true;
+            }
+        case ND_IDENT:
+            {
+                Str key = node->c_name.len > 0 ? node->c_name : node->name;
+                const ConstBinding *cb = const_map_lookup(key);
+                if (cb != nullptr && cb->init != nullptr)
+                {
+                    return try_eval_const_float(cb->init, out_val, depth + 1);
+                }
+                return false;
+            }
+        case ND_BUILTIN:
+            {
+                if (node->builtin == BLT_CAST && node->args != nullptr)
+                {
+                    if (node->args->ty != nullptr &&
+                        ty_is_float(node->args->ty))
+                    {
+                        double v = 0.0;
+                        if (!try_eval_const_float(node->args, &v, depth + 1))
+                        {
+                            return false;
+                        }
+                        *out_val = (node->ty != nullptr &&
+                                    node->ty->kind == TY_F32)
+                                       ? (double)(float)v
+                                       : v;
+                        return true;
+                    }
+                    i64  iv  = 0;
+                    bool isu = false;
+                    if (try_eval_const_int(node->args, &iv, &isu, depth + 1))
+                    {
+                        double v = isu ? (double)(u64)iv : (double)iv;
+                        *out_val = (node->ty != nullptr &&
+                                    node->ty->kind == TY_F32)
+                                       ? (double)(float)v
+                                       : v;
+                        return true;
+                    }
+                }
+                return false;
+            }
+        default:
+            return false;
+    }
+}
+
+static u32 const_int_bit_width(const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return 64;
+    }
+    switch (ty->kind)
+    {
+        case TY_BOOL:
+        case TY_CHAR:
+        case TY_I8:
+        case TY_U8:
+            return 8;
+        case TY_I16:
+        case TY_U16:
+            return 16;
+        case TY_I32:
+        case TY_U32:
+            return 32;
+        case TY_ISIZE:
+        case TY_USIZE:
+            return (u32)(sizeof(size_t) * 8U);
+        default:
+            return 64;
+    }
+}
+
+static void gen_const_int_literal(StrBuilder *sb, const Type *ty, i64 val)
+{
+    sb_append_cstr(sb, "((");
+    gen_c_type(sb, ty);
+    sb_append_cstr(sb, ")");
+    if (ty != nullptr && ty_is_unsigned(ty))
+    {
+        sb_append_fmt(sb, "%lluULL)", (unsigned long long)(u64)val);
+    }
+    else if (val == INT64_MIN)
+    {
+        sb_append_cstr(sb, "(-9223372036854775807LL - 1))");
+    }
+    else
+    {
+        sb_append_fmt(sb, "%lldLL)", (long long)val);
+    }
 }
 
 static i64 trunc_const_int_for_ty(const Type *ty, i64 val)
@@ -947,10 +1356,38 @@ static bool try_eval_const_int(
             }
         case ND_BUILTIN:
             {
-                if (node->builtin == BLT_CAST && node->args != nullptr &&
-                    node->ty != nullptr &&
+                if ((node->builtin == BLT_CAST ||
+                     node->builtin == BLT_BIT_CAST) &&
+                    node->args != nullptr && node->ty != nullptr &&
                     (ty_is_integer(node->ty) || node->ty->kind == TY_BOOL))
                 {
+                    if (node->builtin == BLT_BIT_CAST &&
+                        node->args->ty != nullptr &&
+                        ty_is_float(node->args->ty))
+                    {
+                        double fv = 0.0;
+                        if (!try_eval_const_float(node->args, &fv, depth + 1))
+                        {
+                            return false;
+                        }
+                        i64 bits = 0;
+                        if (node->args->ty->kind == TY_F32)
+                        {
+                            float f = (float)fv;
+                            u32   u = 0;
+                            memcpy(&u, &f, sizeof(u));
+                            bits = (i64)(u64)u;
+                        }
+                        else
+                        {
+                            u64 u = 0;
+                            memcpy(&u, &fv, sizeof(u));
+                            bits = (i64)u;
+                        }
+                        *out_val      = trunc_const_int_for_ty(node->ty, bits);
+                        *out_unsigned = ty_is_unsigned(node->ty);
+                        return true;
+                    }
                     i64  v = 0;
                     bool u = false;
                     if (!try_eval_const_int(node->args, &v, &u, depth + 1))
@@ -1054,20 +1491,38 @@ static bool try_eval_const_int(
                         }
                         break;
                     case ND_SHL:
-                        if (r >= 64ULL)
                         {
-                            return false;
+                            u32 w = const_int_bit_width(node->ty);
+                            if ((!ru && rv < 0) || r >= (u64)w)
+                            {
+                                return false;
+                            }
+                            res = (i64)(l << (unsigned)r);
+                            break;
                         }
-                        res = (i64)(l << (unsigned)r);
-                        break;
                     case ND_SHR:
-                        if (r >= 64ULL)
                         {
-                            return false;
+                            u32 w = const_int_bit_width(node->ty);
+                            if ((!ru && rv < 0) || r >= (u64)w)
+                            {
+                                return false;
+                            }
+                            if (is_u)
+                            {
+                                u64 masked =
+                                    (w < 64) ? (l & ((1ULL << w) - 1ULL)) : l;
+                                res = (i64)(masked >> (unsigned)r);
+                            }
+                            else if (lv < 0 && r > 0)
+                            {
+                                res = (i64)(~((~(u64)lv) >> (unsigned)r));
+                            }
+                            else
+                            {
+                                res = (i64)((u64)lv >> (unsigned)r);
+                            }
+                            break;
                         }
-                        res = is_u ? (i64)(l >> (unsigned)r)
-                                   : (lv >> (unsigned)r);
-                        break;
                     case ND_BITAND:
                         res = (i64)(l & r);
                         break;
@@ -1198,6 +1653,39 @@ static void const_map_push(Str key, const Type *ty, const Node *init)
 }
 
 static const HoistEntry *hoist_lookup(const Node *node);
+static void              gen_local_ident(StrBuilder *sb, Str name);
+
+static bool is_array_lvalue(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    switch (node->kind)
+    {
+        case ND_IDENT:
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+            return true;
+        case ND_INDEX:
+            if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+                node->lhs->ty->kind == TY_ARRAY)
+            {
+                return is_array_lvalue(node->lhs);
+            }
+            return true;
+        case ND_FIELD:
+            if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+                (node->lhs->ty->kind == TY_PTR ||
+                 node->lhs->ty->kind == TY_REF))
+            {
+                return true;
+            }
+            return is_array_lvalue(node->lhs);
+        default:
+            return false;
+    }
+}
 
 static void
 gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const);
@@ -1603,8 +2091,24 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 
                 if (lhs_ty->kind == TY_ARRAY)
                 {
+                    const HoistEntry *he = hoist_lookup(node);
                     sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
-                    gen_expr(sb, node->lhs);
+                    if (he != nullptr && he->is_rtmp)
+                    {
+                        sb_append_fmt(sb, "_tnc_rtmp_%u", he->id);
+                    }
+                    else if (!is_array_lvalue(node->lhs))
+                    {
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, lhs_ty);
+                        sb_append_cstr(sb, "[1]){ ");
+                        gen_expr_top(sb, node->lhs);
+                        sb_append_cstr(sb, " })[0]");
+                    }
+                    else
+                    {
+                        gen_expr(sb, node->lhs);
+                    }
                     sb_append_fmt(
                         sb,
                         ".data, %zuULL, ",
@@ -1785,7 +2289,7 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 }
                 else
                 {
-                    gen_ident(sb, node->name);
+                    gen_local_ident(sb, node->name);
                 }
                 return;
             }
@@ -1818,6 +2322,25 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         node->ty->kind == TY_I32)
                     {
                         sb_append_cstr(sb, "(-2147483647 - 1)");
+                        return;
+                    }
+                }
+                if (in_const && node->ty != nullptr && ty_is_integer(node->ty))
+                {
+                    i64  iv  = 0;
+                    bool isu = false;
+                    if (try_eval_const_int(node, &iv, &isu, 0))
+                    {
+                        gen_const_int_literal(sb, node->ty, iv);
+                        return;
+                    }
+                    if (ty_is_signed(node->ty))
+                    {
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, node->ty);
+                        sb_append_cstr(sb, ")(0ULL - (uint64_t)(");
+                        gen_expr_opt(sb, node->lhs, false, true);
+                        sb_append_cstr(sb, ")))");
                         return;
                     }
                 }
@@ -1971,6 +2494,38 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         return;
                     }
                 }
+                if (in_const && node->ty != nullptr &&
+                    ty_is_integer(node->ty) && node->lhs->ty != nullptr &&
+                    ty_is_integer(node->lhs->ty) && node->rhs->ty != nullptr &&
+                    ty_is_integer(node->rhs->ty))
+                {
+                    i64  iv  = 0;
+                    bool isu = false;
+                    if (try_eval_const_int(node, &iv, &isu, 0))
+                    {
+                        gen_const_int_literal(sb, node->ty, iv);
+                        return;
+                    }
+                    if (ty_is_signed(node->ty) &&
+                        (node->kind == ND_ADD || node->kind == ND_SUB ||
+                         node->kind == ND_MUL || node->kind == ND_SHL))
+                    {
+                        const char *uop = binary_op_str(node->kind);
+                        sb_append_cstr(sb, "((");
+                        gen_c_type(sb, node->ty);
+                        sb_append_cstr(sb, ")((uint64_t)(");
+                        gen_expr_opt(sb, node->lhs, false, true);
+                        sb_append_cstr(sb, ")");
+                        sb_append_cstr(sb, uop);
+                        sb_append_cstr(
+                            sb,
+                            node->kind == ND_SHL ? "(unsigned)(" : "(uint64_t)("
+                        );
+                        gen_expr_opt(sb, node->rhs, false, true);
+                        sb_append_cstr(sb, ")))");
+                        return;
+                    }
+                }
                 if (!in_const && node->ty != nullptr &&
                     ty_is_integer(node->ty) && node->lhs->ty != nullptr &&
                     ty_is_integer(node->lhs->ty) && node->rhs->ty != nullptr &&
@@ -2063,8 +2618,24 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     if (str_eq_cstr(node->name, "ptr"))
                     {
-                        gen_expr(sb, node->lhs);
-                        sb_append_cstr(sb, ".data");
+                        const HoistEntry *he = hoist_lookup(node);
+                        if (he != nullptr && he->is_rtmp)
+                        {
+                            sb_append_fmt(sb, "_tnc_rtmp_%u.data", he->id);
+                        }
+                        else if (!is_array_lvalue(node->lhs))
+                        {
+                            sb_append_cstr(sb, "((");
+                            gen_c_type(sb, node->lhs->ty);
+                            sb_append_cstr(sb, "[1]){ ");
+                            gen_expr_top(sb, node->lhs);
+                            sb_append_cstr(sb, " })[0].data");
+                        }
+                        else
+                        {
+                            gen_expr(sb, node->lhs);
+                            sb_append_cstr(sb, ".data");
+                        }
                         return;
                     }
                 }
@@ -2084,9 +2655,27 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     gen_expr(sb, node->lhs);
                 }
                 sb_append_char(sb, '(');
+                bool need_va_anchor = false;
+                if (node->callee != nullptr)
+                {
+                    need_va_anchor = node->callee->is_variadic &&
+                                     node->callee->params == nullptr &&
+                                     !node->callee->is_extern &&
+                                     !node->callee->is_exported;
+                }
+                else if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+                         node->lhs->ty->kind == TY_FN)
+                {
+                    need_va_anchor = node->lhs->ty->is_variadic &&
+                                     node->lhs->ty->params == nullptr;
+                }
+                if (need_va_anchor)
+                {
+                    sb_append_cstr(sb, "0");
+                }
                 for (const Node *a = node->args; a != nullptr; a = a->next)
                 {
-                    if (a != node->args)
+                    if (need_va_anchor || a != node->args)
                     {
                         sb_append_cstr(sb, ", ");
                     }
@@ -2195,17 +2784,18 @@ static bool type_supports_c23_constexpr(const Type *ty)
     }
 }
 
-static void gen_var_decl_head(
+static void gen_var_decl_head_ex(
     StrBuilder *sb,
     const Type *ty,
     Str         name,
     bool        is_const,
     bool        is_mut,
-    bool        raw_name
+    bool        raw_name,
+    u32         local_suffix
 )
 {
     gen_c_type(sb, ty);
-    if (is_const || !is_mut)
+    if ((is_const || !is_mut) && (ty == nullptr || ty->kind != TY_VA_LIST))
     {
         sb_append_cstr(sb, " const ");
     }
@@ -2220,7 +2810,23 @@ static void gen_var_decl_head(
     else
     {
         gen_ident(sb, name);
+        if (local_suffix > 0)
+        {
+            sb_append_fmt(sb, "_s%u", local_suffix);
+        }
     }
+}
+
+static void gen_var_decl_head(
+    StrBuilder *sb,
+    const Type *ty,
+    Str         name,
+    bool        is_const,
+    bool        is_mut,
+    bool        raw_name
+)
+{
+    gen_var_decl_head_ex(sb, ty, name, is_const, is_mut, raw_name, 0);
 }
 
 // === defer & errdefer scope stack + try/catch C23 hoisting ===
@@ -2233,9 +2839,16 @@ enum
 
 typedef struct
 {
+    Str name;
+    u32 suffix;
+} LocalBinding;
+
+typedef struct
+{
     const Node *body;
     bool        is_errdefer;
     Str         err_capture;
+    usize       local_len;
 } DeferItem;
 
 typedef struct
@@ -2251,10 +2864,14 @@ typedef struct
     DeferScope  scopes[MAX_DEFER_SCOPES];
     u32         depth;
     bool        next_is_loop;
+    bool        in_defer;
+    u32         local_id;
     Vec(HoistEntry) hoists;
+    Vec(LocalBinding) locals;
 } DeferCtx;
 
-static DeferCtx g_defer = {};
+static DeferCtx g_defer     = {};
+static bool     g_test_mode = false;
 
 static const Proc *codegen_cur_proc(void)
 {
@@ -2266,12 +2883,63 @@ static void defer_reset(const Proc *fn)
     g_defer.cur_proc     = fn;
     g_defer.depth        = 0;
     g_defer.next_is_loop = false;
+    g_defer.in_defer     = false;
+    g_defer.local_id     = 0;
     g_defer.hoists.len   = 0;
+    g_defer.locals.len   = 0;
 }
 
 static void defer_free_hoists(void)
 {
     vec_free(&g_defer.hoists, nullptr);
+    vec_free(&g_defer.locals, nullptr);
+}
+
+static bool defer_has_any_from(u32 min_scope, bool include_errdefer);
+
+static bool local_name_exists(Str name)
+{
+    for (usize i = g_defer.locals.len; i > 0; i--)
+    {
+        if (str_eq(g_defer.locals.items[i - 1].name, name))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static u32 local_next_suffix(Str name)
+{
+    if (local_name_exists(name) || defer_has_any_from(0, true))
+    {
+        return ++g_defer.local_id;
+    }
+    return 0;
+}
+
+static void local_push(Str name, u32 suffix)
+{
+    LocalBinding lb = { .name = name, .suffix = suffix };
+    vec_push(&g_defer.locals, nullptr, lb);
+}
+
+static void gen_local_ident(StrBuilder *sb, Str name)
+{
+    for (usize i = g_defer.locals.len; i > 0; i--)
+    {
+        if (str_eq(g_defer.locals.items[i - 1].name, name))
+        {
+            u32 suf = g_defer.locals.items[i - 1].suffix;
+            gen_ident(sb, name);
+            if (suf > 0)
+            {
+                sb_append_fmt(sb, "_s%u", suf);
+            }
+            return;
+        }
+    }
+    gen_ident(sb, name);
 }
 
 static void defer_push_scope(void)
@@ -2309,6 +2977,7 @@ static void defer_register(const Node *body, bool is_errdefer, Str err_capture)
         .body        = body,
         .is_errdefer = is_errdefer,
         .err_capture = err_capture,
+        .local_len   = g_defer.locals.len,
     };
 }
 
@@ -2391,6 +3060,16 @@ static void hoist_record_rtmp(const Node *node, u32 id)
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
+static void defer_emit_range(
+    StrBuilder *sb,
+    u32         min_scope,
+    int         err_mode,
+    const char *err_cond,
+    const char *err_expr_cstr,
+    u32         indent,
+    u32        *tmp_id
+);
+
 static void emit_defer_item(
     StrBuilder      *sb,
     const DeferItem *it,
@@ -2399,23 +3078,96 @@ static void emit_defer_item(
     u32             *tmp_id
 )
 {
+    // Restore lexical local bindings visible when this defer was registered,
+    // preserving the caller's tail entries so inner locals are unaffected.
+    usize         saved_len  = g_defer.locals.len;
+    usize         snap_len   = it->local_len <= saved_len ? it->local_len : saved_len;
+    usize         tail_count = saved_len - snap_len;
+    LocalBinding *tail_copy  = nullptr;
+    if (tail_count > 0)
+    {
+        tail_copy = (LocalBinding *)malloc(tail_count * sizeof(LocalBinding));
+        if (tail_copy == nullptr)
+        {
+            diag_fatal(DIAG_CODEGEN, "out of memory saving local bindings");
+        }
+        memcpy(
+            tail_copy,
+            g_defer.locals.items + snap_len,
+            tail_count * sizeof(LocalBinding)
+        );
+    }
+    g_defer.locals.len = snap_len;
+
+    bool prev_in_defer   = g_defer.in_defer;
+    bool prev_next_loop  = g_defer.next_is_loop;
+    g_defer.in_defer     = true;
+    g_defer.next_is_loop = false;
+    defer_push_scope();
+    u32 body_indent = indent;
+
     if (it->is_errdefer && it->err_capture.len > 0 &&
         !str_eq_cstr(it->err_capture, "_"))
     {
+        u32 cap_suf = local_next_suffix(it->err_capture);
         sb_append_indent(sb, indent);
         sb_append_cstr(sb, "{\n");
         sb_append_indent(sb, indent + 1);
         gen_c_type(sb, g_defer.cur_proc->ret_ty->err_ty);
         sb_append_cstr(sb, " const ");
         gen_ident(sb, it->err_capture);
+        if (cap_suf > 0)
+        {
+            sb_append_fmt(sb, "_s%u", cap_suf);
+        }
         sb_append_fmt(sb, " = %s;\n", err_expr_cstr);
-        gen_stmt(sb, it->body, indent + 1, tmp_id);
+        local_push(it->err_capture, cap_suf);
+        body_indent = indent + 1;
+        gen_stmt(sb, it->body, body_indent, tmp_id);
+        if (g_defer.depth > 0 && g_defer.scopes[g_defer.depth - 1].count > 0)
+        {
+            defer_emit_range(
+                sb,
+                g_defer.depth - 1,
+                0,
+                nullptr,
+                nullptr,
+                body_indent,
+                tmp_id
+            );
+        }
         sb_append_indent(sb, indent);
         sb_append_cstr(sb, "}\n");
     }
     else
     {
-        gen_stmt(sb, it->body, indent, tmp_id);
+        gen_stmt(sb, it->body, body_indent, tmp_id);
+        if (g_defer.depth > 0 && g_defer.scopes[g_defer.depth - 1].count > 0)
+        {
+            defer_emit_range(
+                sb,
+                g_defer.depth - 1,
+                0,
+                nullptr,
+                nullptr,
+                body_indent,
+                tmp_id
+            );
+        }
+    }
+
+    defer_pop_scope();
+    g_defer.next_is_loop = prev_next_loop;
+    g_defer.in_defer     = prev_in_defer;
+
+    g_defer.locals.len = snap_len;
+    if (tail_count > 0)
+    {
+        for (usize i = 0; i < tail_count; i++)
+        {
+            vec_push(&g_defer.locals, nullptr, tail_copy[i]);
+        }
+        free(tail_copy);
     }
 }
 
@@ -2462,15 +3214,96 @@ static void defer_emit_range(
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
+static bool expr_may_assert(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    if (node->kind == ND_CALL)
+    {
+        return true;
+    }
+    if (node->kind == ND_BUILTIN &&
+        (node->builtin == BLT_ASSERT || node->builtin == BLT_ASSERT_EQ))
+    {
+        return true;
+    }
+    if (expr_may_assert(node->lhs) || expr_may_assert(node->rhs) ||
+        expr_may_assert(node->cond) || expr_may_assert(node->init) ||
+        expr_may_assert(node->step) || expr_may_assert(node->then_branch) ||
+        expr_may_assert(node->else_branch))
+    {
+        return true;
+    }
+    for (const Node *a = node->args; a != nullptr; a = a->next)
+    {
+        if (expr_may_assert(a))
+        {
+            return true;
+        }
+    }
+    for (const Node *s = node->body; s != nullptr; s = s->next)
+    {
+        if (expr_may_assert(s))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void emit_test_fail_unwind(StrBuilder *sb, u32 indent, u32 *tmp_id)
+{
+    const Proc *fn = g_defer.cur_proc;
+    if (fn == nullptr)
+    {
+        return;
+    }
+    sb_append_indent(sb, indent);
+    sb_append_cstr(sb, "if (g_tnc_test_fail != NULL)\n");
+    sb_append_indent(sb, indent);
+    sb_append_cstr(sb, "{\n");
+    if (defer_has_any_from(0, false))
+    {
+        defer_emit_range(sb, 0, 0, nullptr, nullptr, indent + 1, tmp_id);
+    }
+    sb_append_indent(sb, indent + 1);
+    if (fn->ret_ty == nullptr || fn->ret_ty->kind == TY_VOID)
+    {
+        sb_append_cstr(sb, "return;\n");
+    }
+    else if (ty_is_err_union(fn->ret_ty) && fn->ret_ty->base->kind == TY_VOID)
+    {
+        sb_append_fmt(sb, "return (%s)0;\n", fn->ret_ty->c_name);
+    }
+    else
+    {
+        sb_append_cstr(sb, "return (");
+        gen_c_type(sb, fn->ret_ty);
+        sb_append_cstr(sb, "){0};\n");
+    }
+    sb_append_indent(sb, indent);
+    sb_append_cstr(sb, "}\n");
+}
+
 static void
 gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 {
     usize saved_consts = g_const_bindings.len;
+    usize saved_locals = g_defer.locals.len;
     defer_push_scope();
     const Node *last = nullptr;
     for (const Node *s = block->body; s != nullptr; s = s->next)
     {
         gen_stmt(sb, s, indent, tmp_id);
+        if (g_test_mode && !g_defer.in_defer &&
+            s->kind != ND_RETURN && s->kind != ND_BREAK &&
+            s->kind != ND_CONTINUE && s->kind != ND_DEFER &&
+            s->kind != ND_ERRDEFER && expr_may_assert(s))
+        {
+            emit_test_fail_unwind(sb, indent, tmp_id);
+        }
         last = s;
     }
 
@@ -2491,6 +3324,7 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
     }
 
     defer_pop_scope();
+    g_defer.locals.len   = saved_locals;
     g_const_bindings.len = saved_consts;
 }
 
@@ -2499,13 +3333,16 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
 {
     bool has_cname = node->c_name.len > 0;
     Str  bind_key  = has_cname ? node->c_name : node->name;
-    gen_var_decl_head(
+    bool track_loc = !is_global && !has_cname && bind_key.len > 0;
+    u32  loc_suf   = track_loc ? local_next_suffix(bind_key) : 0;
+    gen_var_decl_head_ex(
         sb,
         node->ty,
         bind_key,
         node->is_const,
         node->is_mut,
-        has_cname
+        has_cname,
+        loc_suf
     );
 
     sb_append_cstr(sb, " = ");
@@ -2514,6 +3351,10 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
          (node->init->kind == ND_STRUCT_LIT && node->init->args == nullptr)))
     {
         sb_append_cstr(sb, "{0}");
+        if (track_loc)
+        {
+            local_push(bind_key, loc_suf);
+        }
         return;
     }
     if (node->init != nullptr)
@@ -2541,6 +3382,10 @@ gen_var_decl_inline(StrBuilder *sb, const Node *node, bool is_global)
     {
         sb_append_cstr(sb, "{0}");
     }
+    if (track_loc)
+    {
+        local_push(bind_key, loc_suf);
+    }
 }
 
 static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
@@ -2560,7 +3405,7 @@ static void gen_var_decl(StrBuilder *sb, const Node *node, u32 indent)
             has_cname ? node->c_name : node->name,
             false,
             node->is_mut,
-            has_cname
+            true
         );
         sb_append_cstr(sb, ";\n");
         return;
@@ -2709,7 +3554,13 @@ static bool expr_has_try_or_catch(const Node *node)
         return false;
     }
     if (node->kind == ND_TRY || node->kind == ND_CATCH ||
-        (node->kind == ND_ADDR && node->is_rvalue_temp))
+        (node->kind == ND_ADDR && node->is_rvalue_temp) ||
+        (node->kind == ND_SLICE && node->lhs != nullptr &&
+         node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY &&
+         !is_array_lvalue(node->lhs)) ||
+        (node->kind == ND_FIELD && node->lhs != nullptr &&
+         node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY &&
+         str_eq_cstr(node->name, "ptr") && !is_array_lvalue(node->lhs)))
     {
         return true;
     }
@@ -2824,17 +3675,24 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         sb_append_indent(sb, indent);
         sb_append_cstr(sb, "{\n");
 
+        usize saved_catch_locals = g_defer.locals.len;
         if (node->name.len > 0 && !str_eq_cstr(node->name, "_"))
         {
+            u32 cap_suf = local_next_suffix(node->name);
             sb_append_indent(sb, indent + 1);
             gen_c_type(sb, eu_ty->err_ty);
             sb_append_cstr(sb, " const ");
             gen_ident(sb, node->name);
+            if (cap_suf > 0)
+            {
+                sb_append_fmt(sb, "_s%u", cap_suf);
+            }
             sb_append_fmt(
                 sb,
                 in_void ? " = _tnc_res_%u;\n" : " = _tnc_res_%u.err;\n",
                 id
             );
+            local_push(node->name, cap_suf);
         }
 
         if (node->rhs->kind == ND_BLOCK)
@@ -2857,6 +3715,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             sb_append_cstr(sb, ";\n");
         }
 
+        g_defer.locals.len = saved_catch_locals;
         sb_append_indent(sb, indent);
         sb_append_cstr(sb, "}\n");
 
@@ -2926,8 +3785,46 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
     if (node->kind == ND_SLICE)
     {
         gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        if (node->lhs != nullptr && node->lhs->ty != nullptr &&
+            node->lhs->ty->kind == TY_ARRAY && !is_array_lvalue(node->lhs))
+        {
+            u32 id = ++(*tmp_id);
+            sb_append_indent(sb, indent);
+            gen_c_type(sb, node->lhs->ty);
+            sb_append_fmt(
+                sb,
+                (node->ty != nullptr && node->ty->is_mut)
+                    ? " _tnc_rtmp_%u = "
+                    : " const _tnc_rtmp_%u = ",
+                id
+            );
+            gen_expr_top(sb, node->lhs);
+            sb_append_cstr(sb, ";\n");
+            hoist_record_rtmp(node, id);
+        }
         gen_hoist_expr(sb, node->init, indent, tmp_id);
         gen_hoist_expr(sb, node->rhs, indent, tmp_id);
+        return;
+    }
+
+    if (node->kind == ND_FIELD && node->lhs != nullptr &&
+        node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY &&
+        str_eq_cstr(node->name, "ptr") && !is_array_lvalue(node->lhs))
+    {
+        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        u32 id = ++(*tmp_id);
+        sb_append_indent(sb, indent);
+        gen_c_type(sb, node->lhs->ty);
+        sb_append_fmt(
+            sb,
+            (node->ty != nullptr && node->ty->is_mut)
+                ? " _tnc_rtmp_%u = "
+                : " const _tnc_rtmp_%u = ",
+            id
+        );
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ";\n");
+        hoist_record_rtmp(node, id);
         return;
     }
 
@@ -3223,6 +4120,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     expr_has_try_or_catch(node->step))
                 {
                     usize saved_consts = g_const_bindings.len;
+                    usize saved_locals = g_defer.locals.len;
                     sb_append_indent(sb, indent);
                     sb_append_cstr(sb, "{\n");
                     if (node->init != nullptr)
@@ -3270,10 +4168,13 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     sb_append_cstr(sb, "}\n");
                     sb_append_indent(sb, indent);
                     sb_append_cstr(sb, "}\n");
+                    g_defer.locals.len   = saved_locals;
                     g_const_bindings.len = saved_consts;
                     gen_break_label(sb, node->break_label_id, indent);
                     return;
                 }
+                usize saved_consts = g_const_bindings.len;
+                usize saved_locals = g_defer.locals.len;
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "for (");
                 gen_for_clause(sb, node->init);
@@ -3296,6 +4197,8 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 gen_block_body(sb, node->body, indent + 1, tmp_id);
                 sb_append_indent(sb, indent);
                 sb_append_cstr(sb, "}\n");
+                g_defer.locals.len   = saved_locals;
+                g_const_bindings.len = saved_consts;
                 gen_break_label(sb, node->break_label_id, indent);
                 return;
             }
@@ -3386,16 +4289,24 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_indent(sb, indent + 1);
                 sb_append_cstr(sb, "{\n");
 
+                usize saved_range_locals = g_defer.locals.len;
                 if (bind)
                 {
+                    u32 it_suf = local_next_suffix(node->name);
                     sb_append_indent(sb, indent + 2);
                     sb_append_fmt(sb, "const " STR_FMT " ", STR_ARG(c_ty));
                     gen_ident(sb, node->name);
+                    if (it_suf > 0)
+                    {
+                        sb_append_fmt(sb, "_s%u", it_suf);
+                    }
                     sb_append_fmt(sb, " = _tnc_it_%u;\n", id);
+                    local_push(node->name, it_suf);
                 }
 
                 g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 2, tmp_id);
+                g_defer.locals.len = saved_range_locals;
 
                 sb_append_indent(sb, indent + 1);
                 sb_append_cstr(sb, "}\n");
@@ -3416,11 +4327,22 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
                 gen_hoist_expr(sb, node->lhs, indent + 1, tmp_id);
 
+                bool arr_by_ptr =
+                    (col_ty->kind == TY_ARRAY) && is_array_lvalue(node->lhs);
                 sb_append_indent(sb, indent + 1);
                 gen_c_type(sb, col_ty);
-                sb_append_fmt(sb, " const _tnc_col_%u = ", id);
-                gen_expr_top(sb, node->lhs);
-                sb_append_cstr(sb, ";\n");
+                if (arr_by_ptr)
+                {
+                    sb_append_fmt(sb, " const * const _tnc_col_%u = &(", id);
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ");\n");
+                }
+                else
+                {
+                    sb_append_fmt(sb, " const _tnc_col_%u = ", id);
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ";\n");
+                }
 
                 sb_append_indent(sb, indent + 1);
                 if (col_ty->kind == TY_ARRAY)
@@ -3451,17 +4373,24 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                 sb_append_indent(sb, indent + 1);
                 sb_append_cstr(sb, "{\n");
 
+                usize saved_each_locals = g_defer.locals.len;
                 if (bind)
                 {
+                    u32 it_suf = local_next_suffix(node->name);
                     sb_append_indent(sb, indent + 2);
                     gen_c_type(sb, node->ty);
                     sb_append_cstr(sb, " const ");
                     gen_ident(sb, node->name);
+                    if (it_suf > 0)
+                    {
+                        sb_append_fmt(sb, "_s%u", it_suf);
+                    }
                     if (col_ty->kind == TY_ARRAY)
                     {
                         sb_append_fmt(
                             sb,
-                            " = _tnc_col_%u.data[_tnc_it_%u];\n",
+                            arr_by_ptr ? " = _tnc_col_%u->data[_tnc_it_%u];\n"
+                                       : " = _tnc_col_%u.data[_tnc_it_%u];\n",
                             id,
                             id
                         );
@@ -3475,10 +4404,12 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                             id
                         );
                     }
+                    local_push(node->name, it_suf);
                 }
 
                 g_defer.next_is_loop = true;
                 gen_block_body(sb, node->body, indent + 2, tmp_id);
+                g_defer.locals.len = saved_each_locals;
 
                 sb_append_indent(sb, indent + 1);
                 sb_append_cstr(sb, "}\n");
@@ -3532,6 +4463,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     else
                     {
                         usize saved_consts = g_const_bindings.len;
+                        usize saved_locals = g_defer.locals.len;
                         defer_push_scope();
                         gen_stmt(sb, arm->body, indent + 2, tmp_id);
                         bool terminated = arm->body->kind == ND_RETURN ||
@@ -3550,6 +4482,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                             );
                         }
                         defer_pop_scope();
+                        g_defer.locals.len   = saved_locals;
                         g_const_bindings.len = saved_consts;
                     }
                     sb_append_indent(sb, indent + 2);
@@ -3694,6 +4627,10 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
             {
                 sb_append_cstr(sb, ", ");
             }
+            else if (!fn->is_extern && !fn->is_exported)
+            {
+                sb_append_cstr(sb, "int _tnc_va_anchor, ");
+            }
             sb_append_cstr(sb, "...");
         }
     }
@@ -3703,8 +4640,16 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
 
 static void gen_proc(StrBuilder *sb, const Proc *fn)
 {
-    u32 tmp_id = 0;
+    u32   tmp_id       = 0;
+    usize saved_consts = g_const_bindings.len;
     defer_reset(fn);
+    for (const Param *p = fn->params; p != nullptr; p = p->next)
+    {
+        if (p->name.len > 0)
+        {
+            local_push(p->name, 0);
+        }
+    }
     gen_proc_sig(sb, fn);
     sb_append_cstr(sb, "\n{\n");
     if (!fn->is_assoc && str_eq_cstr(fn->name, "main") && fn->params != nullptr)
@@ -3720,6 +4665,11 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     }
     else
     {
+        if (fn->is_variadic && fn->params == nullptr && !fn->is_extern &&
+            !fn->is_exported)
+        {
+            sb_append_cstr(sb, "    (void)_tnc_va_anchor;\n");
+        }
         for (const Param *p = fn->params; p != nullptr; p = p->next)
         {
             sb_append_cstr(sb, "    (void)");
@@ -3742,6 +4692,7 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     }
 
     sb_append_cstr(sb, "}\n");
+    g_const_bindings.len = saved_consts;
 }
 
 enum
@@ -3957,6 +4908,12 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         }
     }
 
+    if (node->kind == ND_WHEN)
+    {
+        scan_runtime_needs(node->then_branch, needs, in_const);
+        return;
+    }
+
     scan_runtime_needs(node->init, needs, in_const);
     scan_runtime_needs(node->step, needs, in_const);
     scan_runtime_needs(node->lhs, needs, in_const);
@@ -3982,7 +4939,6 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
     {
         sb_append_cstr(
             sb,
-            "static jmp_buf     g_tnc_test_jmp;\n"
             "static bool        g_tnc_test_active = false;\n"
             "static const char *g_tnc_test_fail   = NULL;\n\n"
             "TNC_UNUSED static inline void tinoc_assert(bool cond, const char "
@@ -3992,8 +4948,11 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
             "    {\n"
             "        if (g_tnc_test_active)\n"
             "        {\n"
-            "            g_tnc_test_fail = msg;\n"
-            "            longjmp(g_tnc_test_jmp, 1);\n"
+            "            if (g_tnc_test_fail == NULL)\n"
+            "            {\n"
+            "                g_tnc_test_fail = msg;\n"
+            "            }\n"
+            "            return;\n"
             "        }\n"
             "        (void)fprintf(stderr, \"assertion failed: %s\\n\", msg);\n"
             "        abort();\n"
@@ -4402,12 +5361,18 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
                         "#else\n"
                         "    b &= (uint64_t)(%s - 1U);\n"
                         "#endif\n"
-                        "    return (" STR_FMT ")(a >> (unsigned)b);\n}\n",
+                        "    %s u = (%s)a;\n"
+                        "    return (a < 0) ? (" STR_FMT
+                        ")(~((~u) >> (unsigned)b)) : (" STR_FMT
+                        ")(u >> (unsigned)b);\n}\n",
                         STR_ARG(c_ty),
                         tnm,
                         STR_ARG(c_ty),
                         w_str,
                         w_str,
+                        wu_str,
+                        wu_str,
+                        STR_ARG(c_ty),
                         STR_ARG(c_ty)
                     );
                 }
@@ -4617,7 +5582,7 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
         if (sd->ty->fields == nullptr)
         {
             sb_append_cstr(sb, "    ");
-            if (align_tag != nullptr)
+            if (align_tag != nullptr && align_tag->int_val > 1)
             {
                 sb_append_fmt(
                     sb,
@@ -4633,13 +5598,22 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
                  sf                    = sf->next)
             {
                 sb_append_cstr(sb, "    ");
-                if (sf == sd->ty->fields && align_tag != nullptr)
+                if (sf == sd->ty->fields && align_tag != nullptr &&
+                    align_tag->int_val > 1)
                 {
                     sb_append_fmt(
                         sb,
-                        "_Alignas(%llu) ",
+                        "_Alignas((%lluULL) > _Alignof(",
                         (unsigned long long)align_tag->int_val
                     );
+                    gen_c_type(sb, sf->ty);
+                    sb_append_fmt(
+                        sb,
+                        ") ? (%lluULL) : _Alignof(",
+                        (unsigned long long)align_tag->int_val
+                    );
+                    gen_c_type(sb, sf->ty);
+                    sb_append_cstr(sb, ")) ");
                 }
 
                 gen_c_type(sb, sf->ty);
@@ -4747,8 +5721,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             sb,
             "        g_tnc_test_fail   = NULL;\n"
             "        g_tnc_test_active = true;\n"
-            "        volatile double t0 = tnc_test_now_ms();\n"
-            "        volatile bool jumped = false;\n"
+            "        double t0 = tnc_test_now_ms();\n"
         );
 
         bool is_eu = ty_is_err_union(fn->ret_ty);
@@ -4756,35 +5729,18 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         {
             sb_append_fmt(
                 sb,
-                "        volatile %s err_%zu = (%s)0;\n"
-                "        if (setjmp(g_tnc_test_jmp) == 0)\n"
-                "        {\n"
-                "            err_%zu = ",
-                fn->ret_ty->c_name,
-                idx,
+                "        %s err_%zu = ",
                 fn->ret_ty->c_name,
                 idx
             );
             gen_export_name(sb, fn);
-            sb_append_cstr(
-                sb,
-                "();\n        }\n        else\n        {\n"
-                "            jumped = true;\n        }\n"
-            );
+            sb_append_cstr(sb, "();\n");
         }
         else
         {
-            sb_append_cstr(
-                sb,
-                "        if (setjmp(g_tnc_test_jmp) == 0)\n"
-                "        {\n            "
-            );
+            sb_append_cstr(sb, "        ");
             gen_export_name(sb, fn);
-            sb_append_cstr(
-                sb,
-                "();\n        }\n        else\n        {\n"
-                "            jumped = true;\n        }\n"
-            );
+            sb_append_cstr(sb, "();\n");
         }
 
         sb_append_cstr(
@@ -4796,11 +5752,15 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
 
         if (is_eu)
         {
-            sb_append_fmt(sb, "        if (!jumped && err_%zu == 0)\n", idx);
+            sb_append_fmt(
+                sb,
+                "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n",
+                idx
+            );
         }
         else
         {
-            sb_append_cstr(sb, "        if (!jumped)\n");
+            sb_append_cstr(sb, "        if (g_tnc_test_fail == NULL)\n");
         }
 
         sb_append_cstr(sb, "        {\n            passed++;\n");
@@ -5046,9 +6006,21 @@ void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts)
         fn->is_live  = false;
         Str key      = fn->c_name.len > 0 ? fn->c_name : fn->name;
         u64 existing = 0;
-        if (key.len > 0 && !strmap_get(&lc.by_cname, key, &existing))
+        if (key.len == 0)
+        {
+            continue;
+        }
+        if (!strmap_get(&lc.by_cname, key, &existing))
         {
             strmap_put(&lc.by_cname, key, (u64)(uintptr_t)fn);
+        }
+        else if (!fn->is_extern)
+        {
+            const Proc *prev = (const Proc *)(uintptr_t)existing;
+            if (prev != nullptr && prev->is_extern)
+            {
+                strmap_put(&lc.by_cname, key, (u64)(uintptr_t)fn);
+            }
         }
     }
 
@@ -5190,11 +6162,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
+    g_test_mode   = opts.test_mode;
     StrBuilder sb = sb_init(arena);
-    if (opts.test_mode)
-    {
-        sb_append_cstr(&sb, "#include <setjmp.h>\n");
-    }
     if (prog->extern_headers != nullptr || opts.test_mode)
     {
         sb_append_cstr(
@@ -5325,15 +6294,23 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "TNC_UNUSED static inline str_t tinoc_str_slice("
         "str_t s, size_t lo, size_t hi)\n"
         "{\n"
+        "#ifndef TINOC_RELEASE\n"
+        "    if (lo > hi || hi > s.len) tinoc_trap(\"slice out of bounds\");\n"
+        "#else\n"
         "    if (hi > s.len) hi = s.len;\n"
         "    if (lo > hi) lo = hi;\n"
+        "#endif\n"
         "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = hi - lo "
         "};\n"
         "}\n"
         "TNC_UNUSED static inline str_t tinoc_str_tail("
         "str_t s, size_t lo)\n"
         "{\n"
+        "#ifndef TINOC_RELEASE\n"
+        "    if (lo > s.len) tinoc_trap(\"slice out of bounds\");\n"
+        "#else\n"
         "    if (lo > s.len) lo = s.len;\n"
+        "#endif\n"
         "    return (str_t){ .ptr = lo ? s.ptr + lo : s.ptr, .len = s.len - lo "
         "};\n"
         "}\n\n"
@@ -5375,45 +6352,155 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
             }
             sb_append_cstr(&sb, ";\n");
 
+            bool fits_c11_int = true;
             for (const EnumVariant *v = ed->ty->variants; v != nullptr;
                  v                    = v->next)
             {
-                sb_append_cstr(&sb, "#define ");
-                if (ecname != nullptr)
-                {
-                    sb_append_cstr(&sb, ecname);
-                }
-                else
-                {
-                    gen_ident(&sb, ed->name);
-                }
-                sb_append_char(&sb, '_');
-                sb_append_str(&sb, v->name);
-                sb_append_cstr(&sb, " ((");
-                if (ecname != nullptr)
-                {
-                    sb_append_cstr(&sb, ecname);
-                }
-                else
-                {
-                    gen_ident(&sb, ed->name);
-                }
-                sb_append_char(&sb, ')');
                 if (ty_is_unsigned(ed->ty->base))
                 {
-                    sb_append_fmt(
-                        &sb,
-                        "%lluULL)\n",
-                        (unsigned long long)(u64)v->val
-                    );
+                    if ((u64)v->val > (u64)INT32_MAX)
+                    {
+                        fits_c11_int = false;
+                        break;
+                    }
                 }
-                else if (v->val == INT64_MIN)
+                else if (v->val < (i64)INT32_MIN || v->val > (i64)INT32_MAX)
                 {
-                    sb_append_cstr(&sb, "(-9223372036854775807LL - 1))\n");
+                    fits_c11_int = false;
+                    break;
+                }
+            }
+
+            if (ed->ty->variants != nullptr)
+            {
+                if (fits_c11_int)
+                {
+                    sb_append_cstr(&sb, "enum {\n");
+                    for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                         v                    = v->next)
+                    {
+                        sb_append_cstr(&sb, "    ");
+                        if (ecname != nullptr)
+                        {
+                            sb_append_cstr(&sb, ecname);
+                        }
+                        else
+                        {
+                            gen_ident(&sb, ed->name);
+                        }
+                        sb_append_char(&sb, '_');
+                        sb_append_str(&sb, v->name);
+                        if (v->val == (i64)INT32_MIN)
+                        {
+                            sb_append_cstr(&sb, " = (-2147483647 - 1),\n");
+                        }
+                        else
+                        {
+                            sb_append_fmt(&sb, " = %lld,\n", (long long)v->val);
+                        }
+                    }
+                    sb_append_cstr(&sb, "};\n");
                 }
                 else
                 {
-                    sb_append_fmt(&sb, "%lldLL)\n", (long long)v->val);
+                    sb_append_cstr(
+                        &sb,
+                        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= "
+                        "202311L\nenum : "
+                    );
+                    if (ecname != nullptr)
+                    {
+                        sb_append_cstr(&sb, ecname);
+                    }
+                    else
+                    {
+                        gen_ident(&sb, ed->name);
+                    }
+                    sb_append_cstr(&sb, " {\n");
+                    for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                         v                    = v->next)
+                    {
+                        sb_append_cstr(&sb, "    ");
+                        if (ecname != nullptr)
+                        {
+                            sb_append_cstr(&sb, ecname);
+                        }
+                        else
+                        {
+                            gen_ident(&sb, ed->name);
+                        }
+                        sb_append_char(&sb, '_');
+                        sb_append_str(&sb, v->name);
+                        if (ty_is_unsigned(ed->ty->base))
+                        {
+                            sb_append_fmt(
+                                &sb,
+                                " = %lluULL,\n",
+                                (unsigned long long)(u64)v->val
+                            );
+                        }
+                        else if (v->val == INT64_MIN)
+                        {
+                            sb_append_cstr(
+                                &sb,
+                                " = (-9223372036854775807LL - 1),\n"
+                            );
+                        }
+                        else
+                        {
+                            sb_append_fmt(
+                                &sb,
+                                " = %lldLL,\n",
+                                (long long)v->val
+                            );
+                        }
+                    }
+                    sb_append_cstr(&sb, "};\n#else\n");
+                    for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                         v                    = v->next)
+                    {
+                        sb_append_cstr(&sb, "#define ");
+                        if (ecname != nullptr)
+                        {
+                            sb_append_cstr(&sb, ecname);
+                        }
+                        else
+                        {
+                            gen_ident(&sb, ed->name);
+                        }
+                        sb_append_char(&sb, '_');
+                        sb_append_str(&sb, v->name);
+                        sb_append_cstr(&sb, " ((");
+                        if (ecname != nullptr)
+                        {
+                            sb_append_cstr(&sb, ecname);
+                        }
+                        else
+                        {
+                            gen_ident(&sb, ed->name);
+                        }
+                        sb_append_char(&sb, ')');
+                        if (ty_is_unsigned(ed->ty->base))
+                        {
+                            sb_append_fmt(
+                                &sb,
+                                "%lluULL)\n",
+                                (unsigned long long)(u64)v->val
+                            );
+                        }
+                        else if (v->val == INT64_MIN)
+                        {
+                            sb_append_cstr(
+                                &sb,
+                                "(-9223372036854775807LL - 1))\n"
+                            );
+                        }
+                        else
+                        {
+                            sb_append_fmt(&sb, "%lldLL)\n", (long long)v->val);
+                        }
+                    }
+                    sb_append_cstr(&sb, "#endif\n");
                 }
             }
             sb_append_char(&sb, '\n');
@@ -5541,6 +6628,10 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
                 {
                     sb_append_cstr(&sb, ", ");
                 }
+                else
+                {
+                    sb_append_cstr(&sb, "int, ");
+                }
                 sb_append_cstr(&sb, "...");
             }
         }
@@ -5646,8 +6737,13 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
             sb_append_fmt(
                 &sb,
                 "%sptr, size_t len, size_t lo, size_t hi) {\n"
+                "#ifndef TINOC_RELEASE\n"
+                "    if (lo > hi || hi > len) tinoc_trap(\"slice out of "
+                "bounds\");\n"
+                "#else\n"
                 "    if (hi > len) hi = len;\n"
                 "    if (lo > hi) lo = hi;\n"
+                "#endif\n"
                 "    return (%s){ .ptr = lo ? ptr + lo : ptr, .len = hi - lo "
                 "};\n"
                 "}\n",
@@ -5658,8 +6754,13 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
                 &sb,
                 "TNC_UNUSED static inline %s tinoc_slice_%s(%s s, size_t lo, "
                 "size_t hi) {\n"
+                "#ifndef TINOC_RELEASE\n"
+                "    if (lo > hi || hi > s.len) tinoc_trap(\"slice out of "
+                "bounds\");\n"
+                "#else\n"
                 "    if (hi > s.len) hi = s.len;\n"
                 "    if (lo > hi) lo = hi;\n"
+                "#endif\n"
                 "    return (%s){ .ptr = lo ? s.ptr + lo : s.ptr, "
                 ".len = hi - lo };\n"
                 "}\n",
@@ -5671,7 +6772,11 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
             sb_append_fmt(
                 &sb,
                 "TNC_UNUSED static inline %s tinoc_tail_%s(%s s, size_t lo) {\n"
+                "#ifndef TINOC_RELEASE\n"
+                "    if (lo > s.len) tinoc_trap(\"slice out of bounds\");\n"
+                "#else\n"
                 "    if (lo > s.len) lo = s.len;\n"
+                "#endif\n"
                 "    return (%s){ .ptr = lo ? s.ptr + lo : s.ptr, "
                 ".len = s.len - lo };\n"
                 "}\n",
@@ -5912,6 +7017,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         emit_test_harness(&sb, prog, opts);
     }
 
+    g_test_mode = false;
     defer_free_hoists();
     const_map_reset();
     return sb_as_str(&sb);

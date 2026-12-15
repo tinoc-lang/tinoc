@@ -10,6 +10,7 @@
 //!     mut res = try os.run_capture("echo hello");
 //!     defer res.deinit();
 
+import std.mem : Allocator, heap_allocator;
 import std.option : Option;
 import std.string as str_util;
 import std.collections.string : String;
@@ -33,6 +34,24 @@ extern <unistd.h> {
     proc c_chdir(path: [*]u8): i32;
     #cname "getpid"
     proc c_getpid(): i32;
+    #cname "fork"
+    proc c_fork(): i32;
+    #cname "execvp"
+    proc c_execvp(file: c_str, argv: *mut void): i32;
+    #cname "_exit"
+    proc c__exit(status: i32): void;
+}
+
+extern <sys/wait.h> {
+    #cname "waitpid"
+    proc c_waitpid(pid: i32, status: *mut i32, options: i32): i32;
+}
+
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
 }
 
 extern <stdio.h> {
@@ -75,6 +94,10 @@ pub proc (r: &CmdResult) ok(): bool {
 }
 
 /// Looks up environment variable `name`, returning `Option.none()` if unset.
+///
+/// The returned `str` borrows directly from the process environment (`getenv`)
+/// and may be invalidated by subsequent `set_env` or `unset_env` calls. Use
+/// `env_alloc` when you need an owned copy that outlives environment mutations.
 pub proc env(name: str): Option(str) {
     mut key: String = String.from_str(name);
     defer key.deinit();
@@ -83,6 +106,16 @@ pub proc env(name: str): Option(str) {
         return Option(str).none();
     }
     return Option(str).some(str_util.from_cstr(val));
+}
+
+/// Looks up environment variable `name` and returns an owned copy allocated
+/// through `alloc`, or `Option.none()` if unset.
+pub proc env_alloc(name: str, alloc: Allocator): Option(String) {
+    let found: Option(str) = env(name);
+    if found.is_none() {
+        return Option(String).none();
+    }
+    return Option(String).some(String.from_str_in(alloc, found.unwrap()));
 }
 
 /// Looks up environment variable `name`, returning `fallback` if unset.
@@ -170,11 +203,23 @@ pub proc abort(): void {
     c_abort();
 }
 
+/// Decodes a POSIX wait status into a process exit code.
+///
+/// Normal exits (`WIFEXITED`) return the 8-bit exit status `0..255`.
+/// Signal-terminated children (`WIFSIGNALED`) return `128 + signal` (non-zero,
+/// so `CmdResult.ok()` is always false). Stopped children return `128 + stopsig`.
 proc decode_wait_status(raw: i32): i32 {
     if raw < 0 {
         return -1;
     }
-    return (raw >> 8) & 255;
+    let sig: i32 = raw & 0x7f;
+    if sig == 0 {
+        return (raw >> 8) & 255;
+    }
+    if sig == 0x7f {
+        return 128 + ((raw >> 8) & 255);
+    }
+    return 128 + sig;
 }
 
 /// Runs a shell command via `/bin/sh -c` and returns its exit code.
@@ -183,6 +228,68 @@ pub proc run(cmd: str): i32 {
     defer c.deinit();
     let raw: i32 = c_system(c.as_cstr());
     return decode_wait_status(raw);
+}
+
+/// Executes a program directly via `fork` + `execvp` without invoking a shell,
+/// preventing shell injection. `argv[0]` is the executable name or path.
+/// Waits for the child to finish and returns its decoded exit code.
+pub proc exec_argv(argv: []str): OsErr!i32 {
+    if argv.len == 0 or argv[0].len == 0 {
+        return OsErr.SpawnFailed;
+    }
+    // Prepare all NUL-terminated strings and pointer array before fork() so
+    // the child performs zero heap allocations between fork() and execvp().
+    mut owned: Vec(String) = Vec(String).with_capacity(argv.len);
+    defer {
+        mut k: usize = 0;
+        while k < owned.len() {
+            mut s: String = owned.at(k);
+            s.deinit();
+            k = k + 1;
+        }
+        owned.deinit();
+    }
+    mut ptrs: Vec([*]u8) = Vec([*]u8).with_capacity(argv.len + 1);
+    defer ptrs.deinit();
+    mut i: usize = 0;
+    while i < argv.len {
+        owned.push(String.from_str(argv[i]));
+        i = i + 1;
+    }
+    mut j: usize = 0;
+    while j < owned.len() {
+        let s: String = owned.at(j);
+        ptrs.push(s.as_cstr());
+        j = j + 1;
+    }
+    ptrs.push(nullptr);
+
+    let child: i32 = c_fork();
+    if child < 0 {
+        return OsErr.SpawnFailed;
+    }
+    if child == 0 {
+        c_execvp(@cast(c_str, ptrs.at(0)), @cast(*mut void, ptrs.as_mut_slice().ptr));
+        c__exit(127);
+    }
+    mut status: i32 = 0;
+    while true {
+        let w: i32 = c_waitpid(child, &raw mut status, 0);
+        if w < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            return OsErr.SpawnFailed;
+        }
+        break;
+    }
+    return decode_wait_status(status);
+}
+
+/// Alias for `exec_argv`: spawns a subprocess directly without a shell and
+/// returns its decoded exit code.
+pub proc spawn(argv: []str): OsErr!i32 {
+    return exec_argv(argv);
 }
 
 /// Runs a shell command and captures its standard output and exit code.
@@ -506,4 +613,53 @@ proc test_os_30(): void {
     res.deinit();
     res.deinit();
     @assert(res.stdout.is_empty());
+}
+
+#test "os: decode_wait_status handles signaled children"
+proc test_os_31(): void {
+    // SIGKILL (9) -> 128 + 9 = 137 (must not report 0)
+    @assert_eq(decode_wait_status(9), 137);
+    // SIGTERM (15) -> 128 + 15 = 143
+    @assert_eq(decode_wait_status(15), 143);
+    // SIGSEGV (11) with core-dump bit (0x80) -> 128 + 11 = 139
+    @assert_eq(decode_wait_status(11 | 0x80), 139);
+    // CmdResult.ok() must be false for signal-killed status
+    mut res: CmdResult = .{ .exit_code = decode_wait_status(9), .stdout = String.init() };
+    defer res.deinit();
+    @assert(!res.ok());
+}
+
+#test "os: env_alloc returns owned copy surviving mutation"
+proc test_os_32(): void {
+    set_env("TINOC_TEST_ALLOC_32", "original_val") catch {
+        @assert(false);
+    };
+    defer {
+        unset_env("TINOC_TEST_ALLOC_32") catch {};
+    }
+    let opt: Option(String) = env_alloc("TINOC_TEST_ALLOC_32", heap_allocator());
+    @assert(opt.is_some());
+    mut copy: String = opt.unwrap();
+    defer copy.deinit();
+    set_env("TINOC_TEST_ALLOC_32", "mutated_val") catch {
+        @assert(false);
+    };
+    @assert(copy.eq("original_val"));
+    @assert(env_alloc("TINOC_DEFINITELY_UNSET_32", heap_allocator()).is_none());
+}
+
+#test "os: exec_argv and spawn run without shell injection"
+proc test_os_33(): void {
+    let ok_cmd: [1]str = ["true"];
+    let rc_ok: i32 = exec_argv(ok_cmd[0..1]) catch -1;
+    @assert_eq(rc_ok, 0);
+
+    let fail_cmd: [1]str = ["false"];
+    let rc_fail: i32 = spawn(fail_cmd[0..1]) catch -1;
+    @assert(rc_fail != 0);
+
+    // Shell metacharacters are passed literally, not interpreted by /bin/sh
+    let safe_cmd: [4]str = ["test", "a;exit 99", "=", "a;exit 99"];
+    let rc_safe: i32 = exec_argv(safe_cmd[0..4]) catch -1;
+    @assert_eq(rc_safe, 0);
 }

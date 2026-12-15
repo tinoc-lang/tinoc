@@ -39,11 +39,14 @@ pub proc String.init(): String {
     return String.init_in(heap_allocator());
 }
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
 /// Creates an empty `String` backed by `alloc` with space for at least `cap` bytes plus NUL.
 pub proc String.with_capacity_in(alloc: Allocator, cap: usize): String {
     if cap == 0 {
         return String.init_in(alloc);
     }
+    @assert(cap < USIZE_MAX);
     let raw: *mut void = alloc.alloc(cap + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     buf[0] = 0;
@@ -94,16 +97,20 @@ pub proc (s: &String) is_empty(): bool {
 
 /// Ensures room for at least `extra` more bytes (plus trailing NUL).
 pub proc (s: &mut String) reserve(extra: usize): void {
+    @assert(extra <= USIZE_MAX - 1 - s.&.count);
     let needed: usize = s.&.count + extra;
     if needed <= s.&.capacity {
         return;
     }
-    mut new_cap: usize = s.&.capacity * 2;
-    if new_cap < 16 {
-        new_cap = 16;
-    }
-    if new_cap < needed {
-        new_cap = needed;
+    mut new_cap: usize = needed;
+    if s.&.capacity <= (USIZE_MAX - 1) / 2 {
+        mut doubled: usize = s.&.capacity * 2;
+        if doubled < 16 {
+            doubled = 16;
+        }
+        if doubled > new_cap {
+            new_cap = doubled;
+        }
     }
     mut old_bytes: usize = 0;
     if s.&.data != nullptr {
@@ -196,30 +203,82 @@ pub proc (s: &mut String) push_char(cp: char): void {
 }
 
 /// Appends all bytes from `text`.
+/// Safe even when `text` aliases `s`'s own backing buffer.
 pub proc (s: &mut String) push_str(text: str): void {
     if text.len == 0 {
         return;
     }
+    mut aliased: bool = false;
+    mut alias_offset: usize = 0;
+    if s.&.data != nullptr {
+        let base: usize = @cast(usize, s.&.data);
+        let end: usize = base + s.&.capacity + 1;
+        let src_addr: usize = @cast(usize, text.ptr);
+        if src_addr >= base and src_addr < end {
+            aliased = true;
+            alias_offset = src_addr - base;
+        }
+    }
     s.reserve(text.len);
     mut i: usize = 0;
-    while i < text.len {
-        s.&.data[s.&.count + i] = text.ptr[i];
-        i = i + 1;
+    if aliased {
+        while i < text.len {
+            s.&.data[s.&.count + i] = s.&.data[alias_offset + i];
+            i = i + 1;
+        }
+    } else {
+        while i < text.len {
+            s.&.data[s.&.count + i] = text.ptr[i];
+            i = i + 1;
+        }
     }
     s.&.count = s.&.count + text.len;
     s.&.data[s.&.count] = 0;
 }
 
 /// Appends `text` repeated `n` times.
+/// Safe against multiplication overflow and self-aliasing.
 pub proc (s: &mut String) push_repeat(text: str, n: usize): void {
     if text.len == 0 or n == 0 {
         return;
     }
-    s.reserve(text.len * n);
+    @assert(n <= (USIZE_MAX - 1) / text.len);
+    let total: usize = text.len * n;
+    mut aliased: bool = false;
+    mut alias_offset: usize = 0;
+    if s.&.data != nullptr {
+        let base: usize = @cast(usize, s.&.data);
+        let end: usize = base + s.&.capacity + 1;
+        let src_addr: usize = @cast(usize, text.ptr);
+        if src_addr >= base and src_addr < end {
+            aliased = true;
+            alias_offset = src_addr - base;
+        }
+    }
+    s.reserve(total);
     mut r: usize = 0;
-    while r < n {
-        s.push_str(text);
-        r = r + 1;
+    if aliased {
+        while r < n {
+            mut i: usize = 0;
+            while i < text.len {
+                s.&.data[s.&.count + i] = s.&.data[alias_offset + i];
+                i = i + 1;
+            }
+            s.&.count = s.&.count + text.len;
+            r = r + 1;
+        }
+        s.&.data[s.&.count] = 0;
+    } else {
+        while r < n {
+            mut i: usize = 0;
+            while i < text.len {
+                s.&.data[s.&.count + i] = text.ptr[i];
+                i = i + 1;
+            }
+            s.&.count = s.&.count + text.len;
+            r = r + 1;
+        }
+        s.&.data[s.&.count] = 0;
     }
 }
 
@@ -701,4 +760,26 @@ proc test_ostring_33(): void {
     s.deinit();
     @assert(!tracker.has_leaks());
     @assert_eq(tracker.leaked_bytes(), 0);
+}
+
+#test "String: push_str self-aliasing across reallocation"
+proc test_ostring_self_alias(): void {
+    mut s: String = String.from_str("hello");
+    defer s.deinit();
+    // Repeatedly double self to force multiple reallocations
+    s.push_str(s.as_str());
+    @assert(s.eq("hellohello"));
+    s.push_str(s.as_str());
+    @assert(s.eq("hellohellohellohello"));
+    s.push_str(s.as_str()[2..7]);
+    @assert(s.eq("hellohellohellohellollohe"));
+}
+
+#test "String: push_repeat self-aliasing across reallocation"
+proc test_ostring_repeat_self_alias(): void {
+    mut s: String = String.from_str("ab");
+    defer s.deinit();
+    s.push_repeat(s.as_str(), 10);
+    @assert_eq(s.len(), 22);
+    @assert(s.eq("ababababababababababab"));
 }

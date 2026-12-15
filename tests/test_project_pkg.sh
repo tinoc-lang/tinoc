@@ -584,16 +584,16 @@ else
     pass
 fi
 
-# 9b. Corrupt tinoc.lock warns softly without crashing
+# 9b. Corrupt tinoc.lock fails hard instead of silently falling back to unpinned HEAD
 "$BIN" new "$WORK_DIR/corrupt_lock" > /dev/null 2>&1
 printf '{{{{ not valid tncc lockfile @@@\n' > "$WORK_DIR/corrupt_lock/tinoc.lock"
 if (
     cd "$WORK_DIR/corrupt_lock"
     "$BIN" pkg sync > "$WORK_DIR/corrupt_lock.log" 2>&1
 ); then
-    assert_contains "$WORK_DIR/corrupt_lock.log" "ignoring corrupt lockfile" "corrupt tinoc.lock warns softly"
+    fail "corrupt tinoc.lock should fail hard instead of falling back to unpinned HEAD" "$WORK_DIR/corrupt_lock.log"
 else
-    fail "corrupt tinoc.lock should warn softly without crashing" "$WORK_DIR/corrupt_lock.log"
+    assert_contains "$WORK_DIR/corrupt_lock.log" "malformed lockfile" "corrupt tinoc.lock rejected with malformed lockfile error"
 fi
 
 # 9c. pkg add when deps: is absent and last field has no trailing comma produces valid tinoc.tncc

@@ -628,10 +628,43 @@ NODISCARD static inline Str strpool_intern(StrPool *pool, Str s)
         return existing->key;
     }
 
-    Str canonical = arena_push_str(pool->arena, s);
-    u32 id        = (u32)pool->map.len;
+    Str canonical;
+    if (pool->arena != nullptr)
+    {
+        canonical = arena_push_str(pool->arena, s);
+    }
+    else
+    {
+        char *dst = (char *)malloc(s.len + 1);
+        if (dst == nullptr)
+        {
+            (void)fprintf(stderr, "StrPool error: out of memory\n");
+            abort();
+        }
+        memcpy(dst, s.ptr, s.len);
+        dst[s.len] = '\0';
+        canonical  = (Str){ .ptr = dst, .len = s.len };
+    }
+    u32 id = (u32)pool->map.len;
     (void)strmap_put_u32(&pool->map, canonical, id);
     return canonical;
+}
+
+static inline void strpool_free(StrPool *pool)
+{
+    if (pool->arena == nullptr && pool->map.slots != nullptr)
+    {
+        for (usize i = 0; i < pool->map.cap; i++)
+        {
+            if (pool->map.slots[i].occupied &&
+                pool->map.slots[i].key.ptr != nullptr)
+            {
+                free((void *)(uintptr_t)pool->map.slots[i].key.ptr);
+            }
+        }
+    }
+    strmap_free(&pool->map);
+    *pool = (StrPool){};
 }
 
 NODISCARD static inline Str strpool_intern_cstr(StrPool *pool, const char *cstr)

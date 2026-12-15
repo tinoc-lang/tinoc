@@ -52,12 +52,20 @@ pub proc Deque($T).init(): Deque($T) {
     return .{ .data = nullptr, .head = 0, .count = 0, .capacity = 0 };
 }
 
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
 /// Creates an empty `Deque($T)` with room for at least `cap` elements.
 pub proc Deque($T).with_capacity(cap: usize): Deque($T) {
     if cap == 0 {
         return Deque($T).init();
     }
-    let raw: *mut void = c_malloc(cap * @size_of($T));
+    let elem_sz: usize = @size_of($T);
+    mut alloc_bytes: usize = 1;
+    if elem_sz > 0 {
+        @assert(cap <= USIZE_MAX / elem_sz);
+        alloc_bytes = cap * elem_sz;
+    }
+    let raw: *mut void = c_malloc(alloc_bytes);
     @assert(raw != nullptr);
     return .{
         .data = @cast([*]mut $T, raw),
@@ -100,11 +108,21 @@ pub proc (d: &mut Deque($T)) clear(): void {
 }
 
 proc (d: &mut Deque($T)) grow(): void {
-    mut new_cap: usize = d.&.capacity * 2;
-    if new_cap < 8 {
-        new_cap = 8;
+    mut new_cap: usize = 8;
+    if d.&.capacity > 0 {
+        @assert(d.&.capacity <= USIZE_MAX / 2);
+        new_cap = d.&.capacity * 2;
+        if new_cap < 8 {
+            new_cap = 8;
+        }
     }
-    let raw: *mut void = c_malloc(new_cap * @size_of($T));
+    let elem_sz: usize = @size_of($T);
+    mut alloc_bytes: usize = 1;
+    if elem_sz > 0 {
+        @assert(new_cap <= USIZE_MAX / elem_sz);
+        alloc_bytes = new_cap * elem_sz;
+    }
+    let raw: *mut void = c_malloc(alloc_bytes);
     @assert(raw != nullptr);
     let next: [*]mut $T = @cast([*]mut $T, raw);
     mut i: usize = 0;
@@ -562,4 +580,18 @@ proc test_deque_30(): void {
     mut d: Deque(i32) = Deque(i32).init();
     defer d.deinit();
     @assert(!d.contains(0));
+}
+
+struct EmptyUnit {}
+
+#test "Deque: zero-sized or empty struct elements work safely"
+proc test_deque_zst(): void {
+    mut d: Deque(EmptyUnit) = Deque(EmptyUnit).init();
+    defer d.deinit();
+    d.push_back(.{});
+    d.push_front(.{});
+    @assert_eq(d.len(), 2);
+    @assert(d.pop_front().is_some());
+    @assert(d.pop_back().is_some());
+    @assert(d.is_empty());
 }

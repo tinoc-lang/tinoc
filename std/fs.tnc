@@ -26,16 +26,18 @@ extern <stdio.h> {
     proc c_fread(ptr: *mut void, size: usize, nmemb: usize, fp: *mut void): usize;
     #cname "fwrite"
     proc c_fwrite(ptr: *void, size: usize, nmemb: usize, fp: *mut void): usize;
-    #cname "fseek"
-    proc c_fseek(fp: *mut void, offset: i64, whence: i32): i32;
-    #cname "ftell"
-    proc c_ftell(fp: *mut void): i64;
+    #cname "ferror"
+    proc c_ferror(fp: *mut void): i32;
     #cname "fflush"
     proc c_fflush(fp: *mut void): i32;
     #cname "remove"
     proc c_remove(path: [*]u8): i32;
     #cname "rename"
     proc c_rename(old_p: [*]u8, new_p: [*]u8): i32;
+    #cname "fseeko"
+    proc c_fseeko(fp: *mut void, offset: i64, whence: i32): i32;
+    #cname "ftello"
+    proc c_ftello(fp: *mut void): i64;
 }
 
 extern <stdlib.h> {
@@ -112,12 +114,23 @@ pub proc (f: &File) is_open(): bool {
     return f.&.handle != nullptr;
 }
 
-/// Closes the file handle. Calling `close()` more than once is safe.
-pub proc (f: &mut File) close(): void {
+/// Closes the file handle, returning `FsErr.WriteFailed` if flushing buffered
+/// data on close fails. Calling `try_close()` on an already-closed file is a no-op.
+pub proc (f: &mut File) try_close(): FsErr!void {
     if f.&.handle != nullptr {
-        c_fclose(f.&.handle);
+        let rc: i32 = c_fclose(f.&.handle);
         f.&.handle = nullptr;
+        if rc != 0 {
+            return FsErr.WriteFailed;
+        }
     }
+    return;
+}
+
+/// Closes the file handle. Calling `close()` more than once is safe.
+/// Prefer `try_close()` for writable files when you need to catch flush errors.
+pub proc (f: &mut File) close(): void {
+    f.try_close() catch {};
 }
 
 /// Flushes buffered writes to the operating system.
@@ -140,6 +153,9 @@ pub proc (f: &mut File) read(buf: []mut u8): FsErr!usize {
         return 0;
     }
     let n: usize = c_fread(@cast(*mut void, &mut buf[0]), 1, buf.len, f.&.handle);
+    if n < buf.len and c_ferror(f.&.handle) != 0 {
+        return FsErr.ReadFailed;
+    }
     return n;
 }
 
@@ -174,16 +190,15 @@ pub proc (f: &mut File) size(): FsErr!usize {
     if f.&.handle == nullptr {
         return FsErr.Closed;
     }
-    let saved: i64 = c_ftell(f.&.handle);
+    let saved: i64 = c_ftello(f.&.handle);
     if saved < 0 {
         return FsErr.SeekFailed;
     }
-    if c_fseek(f.&.handle, 0, SEEK_END) != 0 {
+    if c_fseeko(f.&.handle, 0, SEEK_END) != 0 {
         return FsErr.SeekFailed;
     }
-    let end: i64 = c_ftell(f.&.handle);
-    c_fseek(f.&.handle, saved, SEEK_SET);
-    if end < 0 {
+    let end: i64 = c_ftello(f.&.handle);
+    if c_fseeko(f.&.handle, saved, SEEK_SET) != 0 or end < 0 {
         return FsErr.SeekFailed;
     }
     return @cast(usize, end);
@@ -235,24 +250,27 @@ pub proc read_bytes(path: str): FsErr!Vec(u8) {
 /// Writes `content` to `path`, creating or truncating the file.
 pub proc write_file(path: str, content: str): FsErr!void {
     mut f: File = try File.create(path);
-    defer f.close();
+    errdefer f.close();
     try f.write_str(content);
+    try f.try_close();
     return;
 }
 
 /// Writes raw `data` bytes to `path`, creating or truncating the file.
 pub proc write_bytes(path: str, data: []u8): FsErr!void {
     mut f: File = try File.create(path);
-    defer f.close();
+    errdefer f.close();
     try f.write(data);
+    try f.try_close();
     return;
 }
 
 /// Appends `content` to `path`, creating the file if needed.
 pub proc append_file(path: str, content: str): FsErr!void {
     mut f: File = try File.open_append(path);
-    defer f.close();
+    errdefer f.close();
     try f.write_str(content);
+    try f.try_close();
     return;
 }
 
@@ -878,4 +896,28 @@ proc test_fs_30(): void {
     mut got: String = read_to_string(p) catch String.init();
     defer got.deinit();
     @assert(got.eq("AB"));
+}
+
+#test "fs: File.read detects ferror on write-only handle and try_close works"
+proc test_fs_ferror_and_try_close(): void {
+    let p: str = "/tmp/tinoc_fs_ferror_test.txt";
+    defer {
+        remove(p) catch {};
+    }
+    mut f: File = File.create(p) catch {
+        @assert(false);
+        return;
+    };
+    f.write_str("abc") catch {
+        @assert(false);
+    };
+    // Reading from a write-only FILE* triggers ferror -> must return FsErr.ReadFailed
+    mut buf: [8]u8 = [0; 8];
+    let slice: []mut u8 = buf[0..8];
+    let got: usize = f.read(slice) catch 9999;
+    @assert_eq(got, 9999);
+    f.try_close() catch {
+        @assert(false);
+    };
+    @assert(!f.is_open());
 }

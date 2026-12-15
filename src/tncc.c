@@ -1007,60 +1007,44 @@ tncc_parse_u32_part(const char *p, const char *end, const char **next, u32 *out)
     return true;
 }
 
-static bool tncc_has_prerelease_tag(const char *p, const char *end)
+typedef struct
 {
-    usize len = (usize)(end - p);
-    for (usize i = 0; i < len; i++)
-    {
-        if (i + 5 <= len && memcmp(p + i, "alpha", 5) == 0)
-        {
-            return true;
-        }
-        if (i + 4 <= len && memcmp(p + i, "beta", 4) == 0)
-        {
-            return true;
-        }
-        if (i + 3 <= len && memcmp(p + i, "pre", 3) == 0)
-        {
-            return true;
-        }
-        if (i + 2 <= len && memcmp(p + i, "rc", 2) == 0)
-        {
-            return true;
-        }
-    }
-    return false;
-}
+    u32  major;
+    u32  minor;
+    u32  patch;
+    bool is_pre;
+    Str  pre_prefix; // e.g. "beta" from "beta-v1.0-p1"
+    Str  pre_suffix; // e.g. "beta.1" from "1.0.0-beta.1"
+} TnccVersionParts;
 
-bool tncc_parse_version(
-    Str   text,
-    u32  *out_major,
-    u32  *out_minor,
-    u32  *out_patch,
-    bool *out_prerelease
-)
+static bool tncc_parse_version_parts(Str text, TnccVersionParts *out)
 {
     if (text.len == 0 || text.ptr == nullptr)
     {
         return false;
     }
-    const char *p   = text.ptr;
-    const char *end = text.ptr + text.len;
-    bool        pre = false;
+    const char *p          = text.ptr;
+    const char *end        = text.ptr + text.len;
+    bool        pre        = false;
+    Str         pre_prefix = STR_EMPTY;
+    Str         pre_suffix = STR_EMPTY;
 
     if ((usize)(end - p) >= 5 && memcmp(p, "beta-", 5) == 0)
     {
-        pre = true;
+        pre        = true;
+        pre_prefix = STR_LIT("beta");
         p += 5;
     }
     else if ((usize)(end - p) >= 6 && memcmp(p, "alpha-", 6) == 0)
     {
-        pre = true;
+        pre        = true;
+        pre_prefix = STR_LIT("alpha");
         p += 6;
     }
     else if ((usize)(end - p) >= 3 && memcmp(p, "rc-", 3) == 0)
     {
-        pre = true;
+        pre        = true;
+        pre_prefix = STR_LIT("rc");
         p += 3;
     }
 
@@ -1093,44 +1077,172 @@ bool tncc_parse_version(
         }
     }
 
-    if (p < end)
+    // Strip optional SemVer build metadata (`+...`) which does not affect
+    // precedence.
+    const char *meta = p;
+    while (meta < end && *meta != '+')
     {
-        if (*p != '-' || (p + 1) >= end)
+        meta++;
+    }
+    const char *pre_end = meta;
+
+    if (p < pre_end)
+    {
+        if (*p != '-' || (p + 1) >= pre_end)
         {
             return false;
         }
-        if (tncc_has_prerelease_tag(p + 1, end))
-        {
-            pre = true;
-        }
+        pre        = true;
+        pre_suffix = str_from_parts(p + 1, (usize)(pre_end - (p + 1)));
+    }
+    else if (meta < end && (meta + 1) >= end)
+    {
+        return false;
     }
 
+    *out = (TnccVersionParts){
+        .major      = major,
+        .minor      = minor,
+        .patch      = patch,
+        .is_pre     = pre,
+        .pre_prefix = pre_prefix,
+        .pre_suffix = pre_suffix,
+    };
+    return true;
+}
+
+static bool tncc_next_pre_ident(
+    const TnccVersionParts *v,
+    usize                  *state,
+    Str                    *out_ident
+)
+{
+    if (*state == 0)
+    {
+        *state = 1;
+        if (v->pre_prefix.len > 0)
+        {
+            *out_ident = v->pre_prefix;
+            return true;
+        }
+    }
+    usize off = *state - 1;
+    if (off >= v->pre_suffix.len)
+    {
+        return false;
+    }
+    usize start = off;
+    while (off < v->pre_suffix.len && v->pre_suffix.ptr[off] != '.')
+    {
+        off++;
+    }
+    *out_ident = str_from_parts(v->pre_suffix.ptr + start, off - start);
+    if (off < v->pre_suffix.len && v->pre_suffix.ptr[off] == '.')
+    {
+        off++;
+    }
+    *state = off + 1;
+    return true;
+}
+
+static bool tncc_str_is_digits(Str s)
+{
+    if (s.len == 0)
+    {
+        return false;
+    }
+    for (usize i = 0; i < s.len; i++)
+    {
+        if (s.ptr[i] < '0' || s.ptr[i] > '9')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int tncc_compare_pre_idents(Str a, Str b)
+{
+    bool a_num = tncc_str_is_digits(a);
+    bool b_num = tncc_str_is_digits(b);
+    if (a_num && b_num)
+    {
+        usize ai = 0;
+        while (ai + 1 < a.len && a.ptr[ai] == '0')
+        {
+            ai++;
+        }
+        usize bi = 0;
+        while (bi + 1 < b.len && b.ptr[bi] == '0')
+        {
+            bi++;
+        }
+        usize alen = a.len - ai;
+        usize blen = b.len - bi;
+        if (alen != blen)
+        {
+            return alen < blen ? -1 : 1;
+        }
+        int cmp = memcmp(a.ptr + ai, b.ptr + bi, alen);
+        return cmp < 0 ? -1 : (cmp > 0 ? 1 : 0);
+    }
+    if (a_num != b_num)
+    {
+        // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower
+        // precedence than non-numeric identifiers.
+        return a_num ? -1 : 1;
+    }
+    usize min_len = a.len < b.len ? a.len : b.len;
+    int   cmp     = min_len > 0 ? memcmp(a.ptr, b.ptr, min_len) : 0;
+    if (cmp != 0)
+    {
+        return cmp < 0 ? -1 : 1;
+    }
+    if (a.len != b.len)
+    {
+        return a.len < b.len ? -1 : 1;
+    }
+    return 0;
+}
+
+bool tncc_parse_version(
+    Str   text,
+    u32  *out_major,
+    u32  *out_minor,
+    u32  *out_patch,
+    bool *out_prerelease
+)
+{
+    TnccVersionParts parts = {};
+    if (!tncc_parse_version_parts(text, &parts))
+    {
+        return false;
+    }
     if (out_major != nullptr)
     {
-        *out_major = major;
+        *out_major = parts.major;
     }
     if (out_minor != nullptr)
     {
-        *out_minor = minor;
+        *out_minor = parts.minor;
     }
     if (out_patch != nullptr)
     {
-        *out_patch = patch;
+        *out_patch = parts.patch;
     }
     if (out_prerelease != nullptr)
     {
-        *out_prerelease = pre;
+        *out_prerelease = parts.is_pre;
     }
     return true;
 }
 
 int tncc_compare_versions(Str a, Str b, bool *ok)
 {
-    u32  a_maj = 0, a_min = 0, a_pat = 0;
-    u32  b_maj = 0, b_min = 0, b_pat = 0;
-    bool a_pre = false, b_pre = false;
-    bool valid = tncc_parse_version(a, &a_maj, &a_min, &a_pat, &a_pre) &&
-                 tncc_parse_version(b, &b_maj, &b_min, &b_pat, &b_pre);
+    TnccVersionParts pa = {};
+    TnccVersionParts pb = {};
+    bool valid = tncc_parse_version_parts(a, &pa) &&
+                 tncc_parse_version_parts(b, &pb);
     if (ok != nullptr)
     {
         *ok = valid;
@@ -1139,23 +1251,53 @@ int tncc_compare_versions(Str a, Str b, bool *ok)
     {
         return 0;
     }
-    if (a_maj != b_maj)
+    if (pa.major != pb.major)
     {
-        return a_maj < b_maj ? -1 : 1;
+        return pa.major < pb.major ? -1 : 1;
     }
-    if (a_min != b_min)
+    if (pa.minor != pb.minor)
     {
-        return a_min < b_min ? -1 : 1;
+        return pa.minor < pb.minor ? -1 : 1;
     }
-    if (a_pat != b_pat)
+    if (pa.patch != pb.patch)
     {
-        return a_pat < b_pat ? -1 : 1;
+        return pa.patch < pb.patch ? -1 : 1;
     }
-    if (a_pre != b_pre)
+    if (pa.is_pre != pb.is_pre)
     {
-        return a_pre ? -1 : 1;
+        return pa.is_pre ? -1 : 1;
     }
-    return 0;
+    if (!pa.is_pre)
+    {
+        return 0;
+    }
+
+    usize sa = 0;
+    usize sb = 0;
+    for (;;)
+    {
+        Str  ia    = STR_EMPTY;
+        Str  ib    = STR_EMPTY;
+        bool has_a = tncc_next_pre_ident(&pa, &sa, &ia);
+        bool has_b = tncc_next_pre_ident(&pb, &sb, &ib);
+        if (!has_a && !has_b)
+        {
+            return 0;
+        }
+        if (!has_a)
+        {
+            return -1;
+        }
+        if (!has_b)
+        {
+            return 1;
+        }
+        int cmp = tncc_compare_pre_idents(ia, ib);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+    }
 }
 
 static int tncc_hex_digit(char c)
@@ -1244,8 +1386,8 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "package");
     static const char *const ALLOWED[] = {
-        "name",  "version",     "min_tinoc_version", "kind",
-        "entry", "description", "license",
+        "name",  "version",     "min_tinoc_version", "fingerprint",
+        "kind",  "entry",       "description",       "license",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -1822,14 +1964,19 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     FILE *fp = fopen(path, "rb");
     if (fp == nullptr)
     {
-        return nullptr;
+        diag_fatal(
+            DIAG_BUILD,
+            "cannot open lockfile '%s': %s",
+            path,
+            strerror(errno)
+        );
     }
     struct stat st = {};
     if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
         (usize)st.st_size > TNCC_MAX_FILE_SIZE)
     {
         (void)fclose(fp);
-        return nullptr;
+        diag_fatal(DIAG_BUILD, "invalid or unreadable lockfile '%s'", path);
     }
 
     usize sz  = (usize)st.st_size;
@@ -1838,7 +1985,7 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     (void)fclose(fp);
     if (rd != sz)
     {
-        return nullptr;
+        diag_fatal(DIAG_BUILD, "failed to read lockfile '%s'", path);
     }
     buf[sz] = '\0';
 
@@ -1860,13 +2007,12 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     if (pushed && setjmp(renv) != 0)
     {
         diag_suppress_end();
-        (void)fprintf(
-            stderr,
-            "warning: ignoring corrupt lockfile '%s' (run 'tinoc pkg sync' to "
-            "regenerate)\n",
+        diag_fatal(
+            DIAG_BUILD,
+            "malformed lockfile '%s' (fix or remove it and run 'tinoc pkg "
+            "sync' to regenerate)",
             path
         );
-        return nullptr;
     }
 
     root = tncc_parse_val_depth(&tp, 0);
@@ -1876,15 +2022,14 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     }
     diag_suppress_end();
 
-    if (root == nullptr || root->kind != TNCC_V_OBJ)
+    tncc_skip_ws_and_comments(&tp);
+    if (root == nullptr || root->kind != TNCC_V_OBJ || tp.p < tp.end)
     {
-        (void)fprintf(
-            stderr,
-            "warning: ignoring corrupt lockfile '%s' (run 'tinoc pkg sync' to "
-            "regenerate)\n",
+        diag_fatal(
+            DIAG_BUILD,
+            "malformed lockfile '%s': expected a single root object",
             path
         );
-        return nullptr;
     }
 
     TnccLockEntry  head = {};
@@ -1892,15 +2037,29 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
 
     for (const TnccField *f = root->fields; f != nullptr; f = f->next)
     {
-        if (!str_eq_cstr(f->key, "packages") || f->val->kind != TNCC_V_OBJ)
+        if (!str_eq_cstr(f->key, "packages"))
         {
             continue;
+        }
+        if (f->val->kind != TNCC_V_OBJ)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "malformed lockfile '%s': 'packages' must be an object",
+                path
+            );
         }
         for (const TnccField *pf = f->val->fields; pf != nullptr; pf = pf->next)
         {
             if (pf->val->kind != TNCC_V_OBJ)
             {
-                continue;
+                diag_fatal(
+                    DIAG_BUILD,
+                    "malformed lockfile '%s': package '" STR_FMT
+                    "' must be an object",
+                    path,
+                    STR_ARG(pf->key)
+                );
             }
             TnccLockEntry *lp = arena_push(arena, TnccLockEntry);
             *lp               = (TnccLockEntry){ .name = pf->key };
@@ -1909,7 +2068,14 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
             {
                 if (df->val->kind != TNCC_V_STR)
                 {
-                    continue;
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "malformed lockfile '%s': field '" STR_FMT "." STR_FMT
+                        "' must be a string",
+                        path,
+                        STR_ARG(pf->key),
+                        STR_ARG(df->key)
+                    );
                 }
                 if (str_eq_cstr(df->key, "git"))
                 {
@@ -1931,6 +2097,16 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
                 {
                     lp->fingerprint = df->val->sval;
                 }
+            }
+            if (lp->git.len == 0 || lp->rev.len == 0)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "malformed lockfile '%s': package '" STR_FMT
+                    "' is missing required 'git' or 'rev'",
+                    path,
+                    STR_ARG(pf->key)
+                );
             }
             tail = tail->next = lp;
         }

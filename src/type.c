@@ -62,7 +62,8 @@ static bool ty_compute_record_layout(
     usize      *out_align
 )
 {
-    if (ty == nullptr || ty->is_opaque || depth >= TY_MAX_DEPTH)
+    if (ty == nullptr || ty->is_opaque || !ty->fields_resolved ||
+        depth >= TY_MAX_DEPTH)
     {
         return false;
     }
@@ -579,6 +580,45 @@ Type *ty_make_enum(Arena *arena, Str name, Type *backing)
     return ty;
 }
 
+static bool ty_has_ref_impl(const Type *ty, u32 depth)
+{
+    if (ty == nullptr || depth >= TY_MAX_DEPTH)
+    {
+        return false;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_REF:
+            return true;
+        case TY_ARRAY:
+        case TY_ERR_UNION:
+            return ty_has_ref_impl(ty->base, depth + 1);
+        case TY_STRUCT:
+        case TY_UNION:
+            if (ty->has_ref)
+            {
+                return true;
+            }
+            for (const StructField *sf = ty->fields; sf != nullptr;
+                 sf                    = sf->next)
+            {
+                if (ty_has_ref_impl(sf->ty, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+bool ty_has_ref(const Type *ty)
+{
+    return ty_has_ref_impl(ty, 0);
+}
+
 Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id)
 {
     StrBuilder nb = sb_init(arena);
@@ -592,7 +632,7 @@ Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id)
     ty->base      = elem;
     ty->array_len = len;
     ty->type_id   = type_id;
-    ty->has_ref   = elem != nullptr && (elem->kind == TY_REF || elem->has_ref);
+    ty->has_ref   = ty_has_ref(elem);
     ty->name      = sb_to_cstr(&nb, arena);
     ty->c_name    = sb_to_cstr(&cb, arena);
     return ty;
@@ -632,8 +672,7 @@ Type *ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id)
     ty->err_ty  = err_ty;
     ty->base    = ok_ty;
     ty->type_id = type_id;
-    ty->has_ref =
-        (ok_ty != nullptr && (ok_ty->kind == TY_REF || ok_ty->has_ref));
+    ty->has_ref = ty_has_ref(ok_ty);
     ty->name   = sb_to_cstr(&nb, arena);
     ty->c_name = sb_to_cstr(&cb, arena);
     return ty;
@@ -835,23 +874,46 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
             ty_mangle_into(sb, ty->base);
             return;
         case TY_ERR_UNION:
-            sb_append_cstr(sb, "eu_");
-            ty_mangle_into(sb, ty->err_ty);
-            sb_append_char(sb, '_');
-            ty_mangle_into(sb, ty->base);
-            return;
+            {
+                StrBuilder eb = sb_init(sb->arena);
+                ty_mangle_into(&eb, ty->err_ty);
+                Str es = sb_as_str(&eb);
+
+                StrBuilder ob = sb_init(sb->arena);
+                ty_mangle_into(&ob, ty->base);
+                Str os = sb_as_str(&ob);
+
+                sb_append_fmt(sb, "eu_%zu_", es.len);
+                sb_append_str(sb, es);
+                sb_append_fmt(sb, "_%zu_", os.len);
+                sb_append_str(sb, os);
+                return;
+            }
         case TY_FN:
             sb_append_fmt(sb, "fn_%u", ty->type_id);
             return;
         case TY_STRUCT:
         case TY_UNION:
         case TY_ENUM:
-            sb_append_cstr(
-                sb,
-                ty->c_name != nullptr
-                    ? ty->c_name
-                    : (ty->name != nullptr ? ty->name : "anon")
-            );
+            if (ty->c_name != nullptr)
+            {
+                sb_append_cstr(sb, ty->c_name);
+            }
+            else if (ty->name != nullptr)
+            {
+                for (const char *p = ty->name; *p != '\0'; p++)
+                {
+                    char c = *p;
+                    bool ok = (c >= 'a' && c <= 'z') ||
+                              (c >= 'A' && c <= 'Z') ||
+                              (c >= '0' && c <= '9') || c == '_';
+                    sb_append_char(sb, ok ? c : '_');
+                }
+            }
+            else
+            {
+                sb_append_cstr(sb, "anon");
+            }
             return;
         default:
             sb_append_cstr(sb, "err");

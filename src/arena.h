@@ -381,6 +381,18 @@ NODISCARD static inline void *arena_realloc_aligned(
         abort();
     }
 
+    if (new_size == 0)
+    {
+        ArenaChunk *c         = arena_active_chunk(arena);
+        byte       *old_bytes = (byte *)old_ptr;
+        if (old_ptr != nullptr && c != nullptr && c->buf != nullptr &&
+            old_bytes == c->buf + c->prev_offset)
+        {
+            c->offset = c->prev_offset;
+        }
+        return nullptr;
+    }
+
     if (old_ptr == nullptr || old_size == 0)
     {
         return arena_alloc_aligned(arena, new_size, align);

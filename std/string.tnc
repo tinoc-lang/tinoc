@@ -13,6 +13,17 @@
 
 import std.option : Option;
 import std.mem : Arena;
+
+extern <stdlib.h> {
+    #cname "strtod"
+    proc c_strtod(nptr: c_str, endptr: *mut c_str): f64;
+    #cname "malloc"
+    proc c_malloc(size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+const USIZE_MAX: usize = ~@cast(usize, 0);
 import std.utf8;
 
 /// Error values returned by string-to-number parsers.
@@ -449,19 +460,14 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     if i >= s.len {
         return ParseErr.InvalidDigit;
     }
-    mut val: f64 = 0.0;
     mut saw_digit: bool = false;
     while i < s.len and s.ptr[i] >= 48 and s.ptr[i] <= 57 {
-        val = val * 10.0 + @cast(f64, s.ptr[i] - 48);
         saw_digit = true;
         i = i + 1;
     }
     if i < s.len and s.ptr[i] == 46 {
         i = i + 1;
-        mut scale: f64 = 0.1;
         while i < s.len and s.ptr[i] >= 48 and s.ptr[i] <= 57 {
-            val = val + @cast(f64, s.ptr[i] - 48) * scale;
-            scale = scale * 0.1;
             saw_digit = true;
             i = i + 1;
         }
@@ -471,49 +477,54 @@ pub proc parse_f64(s: str): ParseErr!f64 {
     }
     if i < s.len and (s.ptr[i] == 101 or s.ptr[i] == 69) {
         i = i + 1;
-        mut exp_neg: bool = false;
-        if i < s.len and s.ptr[i] == 45 {
-            exp_neg = true;
-            i = i + 1;
-        } else if i < s.len and s.ptr[i] == 43 {
+        if i < s.len and (s.ptr[i] == 45 or s.ptr[i] == 43) {
             i = i + 1;
         }
         mut exp_digits: bool = false;
-        mut exp_val: i32 = 0;
         while i < s.len and s.ptr[i] >= 48 and s.ptr[i] <= 57 {
-            if exp_val < 10000 {
-                exp_val = exp_val * 10 + @cast(i32, s.ptr[i] - 48);
-            }
             exp_digits = true;
             i = i + 1;
         }
         if !exp_digits {
             return ParseErr.InvalidDigit;
         }
-        mut k: i32 = 0;
-        while k < exp_val {
-            if exp_neg {
-                val = val / 10.0;
-                if val == 0.0 {
-                    break;
-                }
-            } else {
-                val = val * 10.0;
-                if val - val != 0.0 {
-                    return ParseErr.Overflow;
-                }
-            }
-            k = k + 1;
-        }
     }
     if i != s.len {
         return ParseErr.InvalidDigit;
     }
+    // Delegate exact decimal-to-IEEE-754 conversion to C strtod on a
+    // NUL-terminated buffer so rounding is accurate and inputs like
+    // "1000...000e-310" never suffer false intermediate overflow.
+    mut val: f64 = 0.0;
+    if s.len < 128 {
+        mut stack_buf: [128]u8 = [0; 128];
+        mut k: usize = 0;
+        while k < s.len {
+            stack_buf[k] = s.ptr[k];
+            k = k + 1;
+        }
+        stack_buf[s.len] = 0;
+        val = c_strtod(@cast(c_str, &raw stack_buf[0]), nullptr);
+    } else {
+        @assert(s.len < USIZE_MAX);
+        let raw: *mut void = c_malloc(s.len + 1);
+        @assert(raw != nullptr);
+        defer c_free(raw);
+        let heap_buf: [*]mut u8 = @cast([*]mut u8, raw);
+        mut k: usize = 0;
+        while k < s.len {
+            heap_buf[k] = s.ptr[k];
+            k = k + 1;
+        }
+        heap_buf[s.len] = 0;
+        val = c_strtod(@cast(c_str, heap_buf), nullptr);
+    }
+    // Silence unused-variable warning on neg (strtod already parsed the sign)
+    if neg and val == 0.0 {
+        val = -0.0;
+    }
     if val - val != 0.0 {
         return ParseErr.Overflow;
-    }
-    if neg {
-        val = -val;
     }
     return val;
 }
@@ -534,6 +545,7 @@ pub proc parse_bool(s: str): ParseErr!bool {
 
 /// Copies `s` into `arena` as a null-terminated `str`.
 pub proc clone(a: &mut Arena, s: str): str {
+    @assert(s.len < USIZE_MAX);
     let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
@@ -565,6 +577,7 @@ pub proc from_cstr(p: [*]u8): str {
 
 /// Concatenates `x` and `y` in `arena`.
 pub proc concat(a: &mut Arena, x: str, y: str): str {
+    @assert(x.len < USIZE_MAX and y.len <= USIZE_MAX - 1 - x.len);
     let total: usize = x.len + y.len;
     let raw: *mut void = a.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
@@ -590,8 +603,10 @@ pub proc join(a: &mut Arena, parts: []str, sep: str): str {
     mut total: usize = 0;
     mut i: usize = 0;
     while i < parts.len {
+        @assert(parts[i].len <= USIZE_MAX - 1 - total);
         total = total + parts[i].len;
         if i + 1 < parts.len {
+            @assert(sep.len <= USIZE_MAX - 1 - total);
             total = total + sep.len;
         }
         i = i + 1;
@@ -624,10 +639,11 @@ pub proc join(a: &mut Arena, parts: []str, sep: str): str {
 
 /// Repeats `s` `n` times in `arena`.
 pub proc repeat(a: &mut Arena, s: str, n: usize): str {
-    let total: usize = s.len * n;
-    if total == 0 {
+    if s.len == 0 or n == 0 {
         return "";
     }
+    @assert(n <= (USIZE_MAX - 1) / s.len);
+    let total: usize = s.len * n;
     let raw: *mut void = a.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
@@ -647,6 +663,7 @@ pub proc repeat(a: &mut Arena, s: str, n: usize): str {
 
 /// Returns an ASCII-lowercased copy of `s` in `arena`.
 pub proc to_lower_ascii(a: &mut Arena, s: str): str {
+    @assert(s.len < USIZE_MAX);
     let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
@@ -660,6 +677,7 @@ pub proc to_lower_ascii(a: &mut Arena, s: str): str {
 
 /// Returns an ASCII-uppercased copy of `s` in `arena`.
 pub proc to_upper_ascii(a: &mut Arena, s: str): str {
+    @assert(s.len < USIZE_MAX);
     let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
@@ -680,7 +698,11 @@ pub proc replace(a: &mut Arena, s: str, old_s: str, new_s: str): str {
     if hits == 0 {
         return clone(a, s);
     }
-    let total: usize = s.len - hits * old_s.len + hits * new_s.len;
+    let base_len: usize = s.len - hits * old_s.len;
+    if new_s.len > 0 {
+        @assert(hits <= (USIZE_MAX - 1 - base_len) / new_s.len);
+    }
+    let total: usize = base_len + hits * new_s.len;
     let raw: *mut void = a.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
@@ -1005,4 +1027,17 @@ proc test_string_36(): void {
     @assert(eq(replace(&mut arena, "a/b/c", "/", "::"), "a::b::c"));
     @assert(eq(replace(&mut arena, "a::b::c", "::", "/"), "a/b/c"));
     @assert(eq(replace(&mut arena, "hello", "xyz", "!"), "hello"));
+}
+
+#test "string: parse_f64 avoids false overflow and rounding drift"
+proc test_string_f64_edge_cases(): void {
+    // Huge mantissa compensated by negative exponent must not falsely overflow
+    let a: f64 = parse_f64("10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e-310") catch -1.0;
+    @assert(a > 0.999999 and a < 1.000001);
+    // Exact 0.1 rounding
+    let b: f64 = parse_f64("0.1") catch 0.0;
+    @assert(b == 0.1);
+    // True overflow returns ParseErr.Overflow
+    let ov: f64 = parse_f64("1e400") catch -999.0;
+    @assert(ov == -999.0);
 }

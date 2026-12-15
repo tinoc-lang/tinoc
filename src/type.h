@@ -100,9 +100,11 @@ struct Type
     bool      is_error;       // true for `enum E : error`
     usize     array_len;      // Element count for TY_ARRAY
     usize     align_override; // Explicit #align N for TY_STRUCT/TY_UNION
-    usize     cached_size;    // Memoized ty_size() for TY_STRUCT/TY_UNION
-    usize     cached_align;   // Memoized ty_align() for TY_STRUCT/TY_UNION
-    bool      layout_cached;  // true once cached_size/cached_align are valid
+    usize     cached_size;      // Memoized ty_size() for TY_STRUCT/TY_UNION
+    usize     cached_align;     // Memoized ty_align() for TY_STRUCT/TY_UNION
+    bool      layout_cached;    // true once cached_size/cached_align are valid
+    bool      fields_resolved;  // true once struct/union fields are resolved
+    bool      fields_resolving; // cycle guard during on-demand field resolution
     u32       type_id;        // Canonical ID for interned array/slice/fn
     u32       owner_mod_id;   // Defining module ID for nominal types
     PackageId owner_pkg;      // Defining package for nominal types
@@ -358,6 +360,7 @@ NODISCARD static inline bool ty_is_scalar(const Type *ty)
 }
 
 NODISCARD usize       ty_size(const Type *ty);
+NODISCARD bool        ty_has_ref(const Type *ty);
 NODISCARD usize       ty_align(const Type *ty);
 NODISCARD Type       *ty_from_kind(TypeKind kind);
 NODISCARD const char *ty_name(const Type *ty);

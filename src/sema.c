@@ -143,8 +143,8 @@ struct ModInfo
     StrMap       namespaces;     // Bound Tinoc namespaces: alias -> ModInfo*
     StrMap       c_namespaces;   // Bound `extern import` C namespaces
     StrMap       exports;        // Exported/re-exported: name -> ExportEntry*
-    StrMap       glob_origins;   // Glob-imported names: name -> (void*)1
-    StrMap       glob_ambiguous; // Ambiguous glob names: name -> (void*)1
+    StrMap       glob_origins;   // Glob-imported names: name -> u64 GLOB_NS_* bitmask
+    StrMap       glob_ambiguous; // Ambiguous glob names: name -> u64 GLOB_NS_* bitmask
     GlobalEntry *global_entries;
 };
 
@@ -220,6 +220,7 @@ typedef struct
     Proc          *mono_procs_tail;
     struct LspStructLayoutRec *lsp_layouts_head;
     struct LspStructLayoutRec *lsp_layouts_tail;
+    bool                       in_short_circuited_rhs;
 } SemaCtx;
 
 typedef struct LspStructLayoutRec LspStructLayoutRec;
@@ -687,6 +688,12 @@ static void reset_visiting_type_entries(SemaCtx *ctx)
                 continue;
             }
             TypeEntry *te = (TypeEntry *)m->types.slots[i].val;
+            if (te != nullptr && te->resolved != nullptr &&
+                (te->resolved->kind == TY_STRUCT ||
+                 te->resolved->kind == TY_UNION))
+            {
+                te->resolved->fields_resolving = false;
+            }
             if (te != nullptr && te->state == RES_VISITING)
             {
                 te->state = RES_RESOLVED;
@@ -2534,6 +2541,28 @@ is_vis_allowed(const ModInfo *user_mod, const ModInfo *def_mod, Visibility vis)
     return false;
 }
 
+static bool field_is_visible(
+    const SemaCtx     *ctx,
+    const Type        *st_ty,
+    const StructField *sf
+)
+{
+    if (st_ty->owner_mod_id == 0 ||
+        ctx->cur_mod->mod->id == st_ty->owner_mod_id)
+    {
+        return true;
+    }
+    if (sf->vis == VIS_PUB)
+    {
+        return true;
+    }
+    if (sf->vis == VIS_PKG && ctx->cur_mod->mod->pkg == st_ty->owner_pkg)
+    {
+        return true;
+    }
+    return false;
+}
+
 static void check_field_visible(
     const SemaCtx     *ctx,
     const Type        *st_ty,
@@ -2541,16 +2570,7 @@ static void check_field_visible(
     Span               span
 )
 {
-    if (st_ty->owner_mod_id == 0 ||
-        ctx->cur_mod->mod->id == st_ty->owner_mod_id)
-    {
-        return;
-    }
-    if (sf->vis == VIS_PUB)
-    {
-        return;
-    }
-    if (sf->vis == VIS_PKG && ctx->cur_mod->mod->pkg == st_ty->owner_pkg)
+    if (field_is_visible(ctx, st_ty, sf))
     {
         return;
     }
@@ -2660,9 +2680,40 @@ static ExportEntry *lookup_mod_export(
 // Resolves a dot-separated namespace path (e.g. "std.mem") starting from
 // `ctx->cur_mod->namespaces`. Returns nullptr if the root segment is not a
 // bound namespace.
-static void check_not_glob_ambiguous(const ModInfo *mi, Str name, Span use_span)
+enum
 {
-    if (mi != nullptr && strmap_get_ptr(&mi->glob_ambiguous, name) != nullptr)
+    GLOB_NS_TYPE      = 1U << 0,
+    GLOB_NS_PROC      = 1U << 1,
+    GLOB_NS_GLOBAL    = 1U << 2,
+    GLOB_NS_NAMESPACE = 1U << 3,
+};
+
+static bool mod_has_glob_bit(const StrMap *map, Str name, u32 bit)
+{
+    u64 v = 0;
+    return strmap_get(map, name, &v) && ((v & (u64)bit) != 0);
+}
+
+static void mod_set_glob_bit(StrMap *map, Str name, u32 bit)
+{
+    u64 v = 0;
+    (void)strmap_get(map, name, &v);
+    strmap_put(map, name, v | (u64)bit);
+}
+
+static void mod_clear_glob_bit(StrMap *map, Str name, u32 bit)
+{
+    u64 v = 0;
+    if (strmap_get(map, name, &v))
+    {
+        strmap_put(map, name, v & ~(u64)bit);
+    }
+}
+
+static void
+check_not_glob_ambiguous(const ModInfo *mi, Str name, u32 ns_bit, Span use_span)
+{
+    if (mi != nullptr && mod_has_glob_bit(&mi->glob_ambiguous, name, ns_bit))
     {
         char title_buf[512] = {};
         (void)snprintf(
@@ -2703,7 +2754,7 @@ resolve_namespace_path(const SemaCtx *ctx, Str dotted_ns, Span span)
     ModInfo *cur = (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, first);
     if (cur != nullptr)
     {
-        check_not_glob_ambiguous(ctx->cur_mod, first, span);
+        check_not_glob_ambiguous(ctx->cur_mod, first, GLOB_NS_NAMESPACE, span);
     }
     if (cur == nullptr)
     {
@@ -2757,7 +2808,12 @@ resolve_namespace_expr(const SemaCtx *ctx, Scope *scope, const Node *expr)
             (ModInfo *)strmap_get_ptr(&ctx->cur_mod->namespaces, expr->name);
         if (ns != nullptr)
         {
-            check_not_glob_ambiguous(ctx->cur_mod, expr->name, expr->span);
+            check_not_glob_ambiguous(
+                ctx->cur_mod,
+                expr->name,
+                GLOB_NS_NAMESPACE,
+                expr->span
+            );
         }
         if (ns != nullptr && g_lsp_index != nullptr)
         {
@@ -3548,11 +3604,22 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                 }
                 if (n->ty != nullptr &&
                     (ty_is_any_ptr(n->ty) || n->ty->kind == TY_REF ||
-                     n->ty->kind == TY_SLICE || n->ty->kind == TY_STR) &&
+                     n->ty->kind == TY_SLICE || n->ty->kind == TY_STR ||
+                     ty_has_ref(n->ty)) &&
                     expr_has_local_provenance(scope, n->lhs))
                 {
                     return true;
                 }
+            }
+            return false;
+        case ND_INDEX:
+            if (n->ty != nullptr &&
+                (ty_is_any_ptr(n->ty) || n->ty->kind == TY_REF ||
+                 n->ty->kind == TY_SLICE || n->ty->kind == TY_STR ||
+                 ty_has_ref(n->ty)) &&
+                expr_has_local_provenance(scope, n->lhs))
+            {
+                return true;
             }
             return false;
         case ND_IDENT:
@@ -3564,6 +3631,15 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
             if (n->builtin == BLT_CAST || n->builtin == BLT_BIT_CAST)
             {
                 return expr_has_local_provenance(scope, n->args);
+            }
+            return false;
+        case ND_ARRAY_LIT:
+            for (const Node *el = n->args; el != nullptr; el = el->next)
+            {
+                if (expr_has_local_provenance(scope, el))
+                {
+                    return true;
+                }
             }
             return false;
         case ND_STRUCT_LIT:
@@ -3581,16 +3657,28 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
         case ND_TRY:
             return expr_has_local_provenance(scope, n->lhs);
         case ND_CALL:
-            if (n->callee != nullptr && n->callee->recv_kind != RECV_NONE &&
-                n->args != nullptr && n->ty != nullptr)
+            if (n->args != nullptr && n->ty != nullptr)
             {
                 const Type *rt = n->ty;
                 if (rt->kind == TY_ERR_UNION && rt->base != nullptr)
                 {
                     rt = rt->base;
                 }
-                if (ty_is_any_ptr(rt) || rt->kind == TY_REF ||
-                    rt->kind == TY_SLICE || rt->kind == TY_STR || rt->has_ref)
+                if (rt->kind == TY_REF || ty_has_ref(rt))
+                {
+                    for (const Node *arg = n->args; arg != nullptr;
+                         arg             = arg->next)
+                    {
+                        if (expr_has_local_provenance(scope, arg))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if (n->callee != nullptr && n->callee->recv_kind != RECV_NONE &&
+                    (ty_is_any_ptr(rt) || rt->kind == TY_SLICE ||
+                     rt->kind == TY_STR))
                 {
                     return expr_has_local_provenance(scope, n->args);
                 }
@@ -3598,6 +3686,239 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
             return false;
         default:
             return false;
+    }
+}
+
+
+typedef struct
+{
+    Symbol *sym;
+    bool    val;
+} LocalRefSnapEntry;
+
+typedef struct
+{
+    LocalRefSnapEntry *items;
+    usize              len;
+} LocalRefSnap;
+
+static LocalRefSnap local_ref_snapshot(Arena *arena, Scope *scope)
+{
+    usize count = 0;
+    for (Scope *sc = scope; sc != nullptr && sc->parent != nullptr;
+         sc        = sc->parent)
+    {
+        for (usize i = 0; i < sc->symbols.cap; i++)
+        {
+            if (!sc->symbols.slots[i].occupied)
+            {
+                continue;
+            }
+            Symbol *sym = (Symbol *)(uptr)sc->symbols.slots[i].val;
+            if (sym != nullptr && sym->global_entry == nullptr)
+            {
+                count++;
+            }
+        }
+    }
+    if (count == 0)
+    {
+        return (LocalRefSnap){ .items = nullptr, .len = 0 };
+    }
+    LocalRefSnapEntry *items =
+        arena_push_array(arena, LocalRefSnapEntry, count);
+    usize idx = 0;
+    for (Scope *sc = scope; sc != nullptr && sc->parent != nullptr;
+         sc        = sc->parent)
+    {
+        for (usize i = 0; i < sc->symbols.cap; i++)
+        {
+            if (!sc->symbols.slots[i].occupied)
+            {
+                continue;
+            }
+            Symbol *sym = (Symbol *)(uptr)sc->symbols.slots[i].val;
+            if (sym != nullptr && sym->global_entry == nullptr)
+            {
+                items[idx++] = (LocalRefSnapEntry){
+                    .sym = sym,
+                    .val = sym->is_local_ref,
+                };
+            }
+        }
+    }
+    return (LocalRefSnap){ .items = items, .len = idx };
+}
+
+static void local_ref_restore(LocalRefSnap snap)
+{
+    for (usize i = 0; i < snap.len; i++)
+    {
+        snap.items[i].sym->is_local_ref = snap.items[i].val;
+    }
+}
+
+static void local_ref_join_from(LocalRefSnap snap)
+{
+    for (usize i = 0; i < snap.len; i++)
+    {
+        if (snap.items[i].val)
+        {
+            snap.items[i].sym->is_local_ref = true;
+        }
+    }
+}
+
+static void local_ref_clear_all(LocalRefSnap snap)
+{
+    for (usize i = 0; i < snap.len; i++)
+    {
+        snap.items[i].val = false;
+    }
+}
+
+static void local_ref_accum_current(LocalRefSnap *accum)
+{
+    for (usize i = 0; i < accum->len; i++)
+    {
+        if (accum->items[i].sym->is_local_ref)
+        {
+            accum->items[i].val = true;
+        }
+    }
+}
+
+static bool local_ref_any_grew(LocalRefSnap before)
+{
+    for (usize i = 0; i < before.len; i++)
+    {
+        if (!before.items[i].val && before.items[i].sym->is_local_ref)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static Symbol *lvalue_root_local_sym(Scope *scope, const Node *n);
+
+static void check_loop_carried_escapes_node(
+    Scope      *scope,
+    const Node *node,
+    bool       *changed
+)
+{
+    if (node == nullptr)
+    {
+        return;
+    }
+
+    switch (node->kind)
+    {
+        case ND_BLOCK:
+            for (const Node *st = node->body; st != nullptr; st = st->next)
+            {
+                check_loop_carried_escapes_node(scope, st, changed);
+            }
+            return;
+
+        case ND_IF:
+            check_loop_carried_escapes_node(scope, node->then_branch, changed);
+            check_loop_carried_escapes_node(scope, node->else_branch, changed);
+            return;
+
+        case ND_WHILE:
+        case ND_LOOP:
+        case ND_FOR:
+        case ND_FOR_RANGE:
+        case ND_FOR_EACH:
+            check_loop_carried_escapes_node(scope, node->body, changed);
+            return;
+
+        case ND_SWITCH:
+            for (const Node *arm = node->body; arm != nullptr; arm = arm->next)
+            {
+                check_loop_carried_escapes_node(scope, arm->body, changed);
+            }
+            return;
+
+        case ND_RETURN:
+            if (node->lhs != nullptr &&
+                expr_has_local_provenance(scope, node->lhs))
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = node->lhs->span,
+                    .primary_msg = "cannot return reference or slice to local "
+                                   "variable (dangling pointer)",
+                };
+                diag_emit(&d);
+            }
+            return;
+
+        case ND_ASSIGN:
+            if (node->assign_op == ASSIGN_PLAIN && node->lhs != nullptr &&
+                node->rhs != nullptr &&
+                expr_has_local_provenance(scope, node->rhs))
+            {
+                if (node->lhs->kind == ND_IDENT)
+                {
+                    Symbol *lsym = scope_lookup(scope, node->lhs->name);
+                    if (lsym != nullptr && lsym->global_entry != nullptr)
+                    {
+                        Diag d = {
+                            .stage       = DIAG_SEMA,
+                            .primary     = node->rhs->span,
+                            .primary_msg = "cannot assign reference or slice "
+                                           "to local variable into global "
+                                           "variable (dangling pointer)",
+                        };
+                        diag_emit(&d);
+                    }
+                    else if (lsym != nullptr && !lsym->is_local_ref)
+                    {
+                        lsym->is_local_ref = true;
+                        *changed           = true;
+                    }
+                }
+                else if (!lvalue_is_local_storage(scope, node->lhs))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->rhs->span,
+                        .primary_msg = "cannot store reference or slice to "
+                                       "local variable into escaping location "
+                                       "(dangling pointer)",
+                    };
+                    diag_emit(&d);
+                }
+                else
+                {
+                    Symbol *root = lvalue_root_local_sym(scope, node->lhs);
+                    if (root != nullptr && !root->is_local_ref)
+                    {
+                        root->is_local_ref = true;
+                        *changed           = true;
+                    }
+                }
+            }
+            return;
+
+        default:
+            return;
+    }
+}
+
+static void check_loop_carried_escapes(Scope *scope, const Node *body)
+{
+    for (u32 iter = 0; iter < 8; iter++)
+    {
+        bool changed = false;
+        check_loop_carried_escapes_node(scope, body, &changed);
+        if (!changed)
+        {
+            break;
+        }
     }
 }
 
@@ -4122,6 +4443,58 @@ static void  check_init_type(
  );
 static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed);
 static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd);
+
+static void
+ensure_type_layout_resolved_impl(SemaCtx *ctx, Type *ty, u32 depth)
+{
+    if (ctx == nullptr || ty == nullptr || depth >= 64)
+    {
+        return;
+    }
+
+    switch (ty->kind)
+    {
+        case TY_ARRAY:
+            ensure_type_layout_resolved_impl(ctx, ty->base, depth + 1);
+            return;
+        case TY_ERR_UNION:
+            ensure_type_layout_resolved_impl(ctx, ty->err_ty, depth + 1);
+            ensure_type_layout_resolved_impl(ctx, ty->base, depth + 1);
+            return;
+        case TY_STRUCT:
+        case TY_UNION:
+            if (ty->is_opaque)
+            {
+                return;
+            }
+            if (!ty->fields_resolved && !ty->fields_resolving)
+            {
+                TypeEntry *te = (TypeEntry *)
+                    u64map_get_ptr(&ctx->type_to_entry, (u64)(uptr)ty);
+                if (te != nullptr && te->struct_decl != nullptr &&
+                    te->owner != nullptr)
+                {
+                    resolve_struct_fields(ctx, te->owner, te->struct_decl);
+                }
+            }
+            if (ty->fields_resolved)
+            {
+                for (const StructField *sf = ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    ensure_type_layout_resolved_impl(ctx, sf->ty, depth + 1);
+                }
+            }
+            return;
+        default:
+            return;
+    }
+}
+
+static void ensure_type_layout_resolved(SemaCtx *ctx, Type *ty)
+{
+    ensure_type_layout_resolved_impl(ctx, ty, 0);
+}
 static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
 static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn);
 static ModInfo *find_mod_by_id(const SemaCtx *ctx, u32 mod_id);
@@ -4663,8 +5036,6 @@ static Type *instantiate_generic_type(
     inst_ty->gen_arg_is_const = bound_is_const;
     inst_ty->gen_arg_count    = param_count;
 
-    strmap_put_ptr(&ctx->mono_types, mangled, inst_ty);
-
     VariantDecl  vhead = {};
     VariantDecl *vcur  = &vhead;
     for (const VariantDecl *vd = tmpl->variants; vd != nullptr; vd = vd->next)
@@ -4697,6 +5068,8 @@ static Type *instantiate_generic_type(
     ctx->cur_mod = saved_mod;
     ctx->gen_env = saved_env;
 
+    strmap_put_ptr(&ctx->mono_types, mangled, inst_ty);
+
     if (ctx->mono_enums_tail == nullptr)
     {
         ctx->mono_enums_head = inst_ed;
@@ -4728,7 +5101,7 @@ static Type *resolve_type_name(
             (TypeEntry *)strmap_get_ptr(&ctx->cur_mod->types, name);
         if (entry != nullptr)
         {
-            check_not_glob_ambiguous(ctx->cur_mod, name, span);
+            check_not_glob_ambiguous(ctx->cur_mod, name, GLOB_NS_TYPE, span);
         }
         if (entry != nullptr)
         {
@@ -5227,6 +5600,7 @@ static Type *resolve_type_expr(
                     te->inner->span,
                     "as an array element type"
                 );
+                ensure_type_layout_resolved(ctx, elem);
                 usize elem_sz = ty_size(elem);
                 if (elem_sz > 0 && (usize)len_val > USIZE_MAX_VAL / elem_sz)
                 {
@@ -5658,6 +6032,47 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                 return true;
             }
 
+        case ND_LOGAND:
+            {
+                i64 lv = 0;
+                if (!eval_const_int(scope, node->lhs, &lv))
+                {
+                    return false;
+                }
+                if (lv == 0)
+                {
+                    *out = 0;
+                    return true;
+                }
+                i64 rv = 0;
+                if (!eval_const_int(scope, node->rhs, &rv))
+                {
+                    return false;
+                }
+                *out = (rv != 0) ? 1 : 0;
+                return true;
+            }
+        case ND_LOGOR:
+            {
+                i64 lv = 0;
+                if (!eval_const_int(scope, node->lhs, &lv))
+                {
+                    return false;
+                }
+                if (lv != 0)
+                {
+                    *out = 1;
+                    return true;
+                }
+                i64 rv = 0;
+                if (!eval_const_int(scope, node->rhs, &rv))
+                {
+                    return false;
+                }
+                *out = (rv != 0) ? 1 : 0;
+                return true;
+            }
+
         case ND_ADD:
         case ND_SUB:
         case ND_MUL:
@@ -5674,8 +6089,6 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
         case ND_LE:
         case ND_GT:
         case ND_GE:
-        case ND_LOGAND:
-        case ND_LOGOR:
             {
                 i64 lv = 0;
                 i64 rv = 0;
@@ -5906,12 +6319,6 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                                        : 0;
                             return true;
                         }
-                    case ND_LOGAND:
-                        *out = (lv != 0 && rv != 0) ? 1 : 0;
-                        return true;
-                    case ND_LOGOR:
-                        *out = (lv != 0 || rv != 0) ? 1 : 0;
-                        return true;
                     default:
                         return false;
                 }
@@ -6218,6 +6625,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     node->type_expr->span,
                     "in '@size_of' / '@align_of'"
                 );
+                ensure_type_layout_resolved(ctx, node->target_ty);
                 node->ty = &ty_usize;
                 return node->ty;
             }
@@ -6350,6 +6758,8 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
+                ensure_type_layout_resolved(ctx, src);
+                ensure_type_layout_resolved(ctx, dst);
                 usize src_sz = ty_size(src);
                 usize dst_sz = ty_size(dst);
                 if (src_sz == 0 || src_sz != dst_sz)
@@ -6890,7 +7300,8 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 bool has = false;
                 if (t->kind == TY_STRUCT || t->kind == TY_UNION)
                 {
-                    has = ty_find_field(t, fname) != nullptr;
+                    const StructField *sf = ty_find_field(t, fname);
+                    has = sf != nullptr && field_is_visible(ctx, t, sf);
                 }
                 else if (t->kind == TY_STR || t->kind == TY_ARRAY ||
                          t->kind == TY_SLICE)
@@ -6984,6 +7395,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     };
                     diag_emit(&d);
                 }
+                check_field_visible(ctx, obj_ty, sf, node->span);
                 node->kind = ND_FIELD;
                 node->lhs  = base_expr;
                 node->name = sf->name;
@@ -10030,7 +10442,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 for (const StructField *sf = st_ty->fields; sf != nullptr;
                      sf                    = sf->next)
                 {
-                    bool needs_init = sf->ty->kind == TY_REF || sf->ty->has_ref;
+                    bool needs_init = ty_has_ref(sf->ty);
                     if (!needs_init)
                     {
                         continue;
@@ -10158,7 +10570,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 {
                     if (expected != nullptr && expected->kind == TY_ARRAY)
                     {
-                        if (expected->has_ref)
+                        if (ty_has_ref(expected))
                         {
                             Diag d = {
                                 .stage       = DIAG_SEMA,
@@ -10698,6 +11110,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     check_not_glob_ambiguous(
                         ctx->cur_mod,
                         node->name,
+                        GLOB_NS_GLOBAL,
                         node->span
                     );
                 }
@@ -12270,6 +12683,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         check_not_glob_ambiguous(
                             ctx->cur_mod,
                             node->lhs->name,
+                            GLOB_NS_PROC,
                             node->lhs->span
                         );
                     }
@@ -12503,8 +12917,8 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     diag_emit(&d);
                 }
 
-                if (node->is_mut && target->kind == ND_FIELD &&
-                    target->lhs != nullptr && target->lhs->ty != nullptr &&
+                if (target->kind == ND_FIELD && target->lhs != nullptr &&
+                    target->lhs->ty != nullptr &&
                     (target->lhs->ty->kind == TY_STRUCT ||
                      target->lhs->ty->kind == TY_UNION))
                 {
@@ -12958,7 +13372,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                 if (node->kind == ND_DIV)
                 {
-                    check_div_by_zero(scope, node->lhs, node->rhs, false);
+                    if (!ctx->in_short_circuited_rhs) { check_div_by_zero(scope, node->lhs, node->rhs, false); }
                 }
 
                 if (both_float)
@@ -13030,7 +13444,7 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                 if (node->kind == ND_MOD)
                 {
-                    check_div_by_zero(scope, node->lhs, node->rhs, true);
+                    if (!ctx->in_short_circuited_rhs) { check_div_by_zero(scope, node->lhs, node->rhs, true); }
                 }
                 check_int_sign_compat(
                     node->span,
@@ -13209,7 +13623,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_LOGOR:
             {
                 Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                bool  saved_sc = ctx->in_short_circuited_rhs;
+                i64   lv = 0;
+                if (!saved_sc && eval_const_int(scope, node->lhs, &lv))
+                {
+                    if ((node->kind == ND_LOGAND && lv == 0) ||
+                        (node->kind == ND_LOGOR && lv != 0))
+                    {
+                        ctx->in_short_circuited_rhs = true;
+                    }
+                }
                 Type *rhs = analyze_expr(ctx, scope, node->rhs);
+                ctx->in_short_circuited_rhs = saved_sc;
 
                 if ((!ty_eq(lhs, &ty_bool) && !ty_is_integer(lhs)) ||
                     (!ty_eq(rhs, &ty_bool) && !ty_is_integer(rhs)))
@@ -13919,6 +14344,16 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                                 }
                             }
                         }
+                        else if (ctx->loop_depth == 0 &&
+                                 node->lhs->kind == ND_IDENT)
+                        {
+                            Symbol *lsym =
+                                scope_lookup(scope, node->lhs->name);
+                            if (lsym != nullptr && lsym->global_entry == nullptr)
+                            {
+                                lsym->is_local_ref = false;
+                            }
+                        }
                         break;
 
                     case ASSIGN_ADD:
@@ -14227,10 +14662,33 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_IF:
             {
                 check_condition(ctx, scope, node->cond, "if");
+                LocalRefSnap snap_before =
+                    local_ref_snapshot(ctx->arena, scope);
                 analyze_stmt(ctx, scope, node->then_branch);
+                bool then_div = stmt_always_diverges(node->then_branch);
                 if (node->else_branch != nullptr)
                 {
+                    LocalRefSnap snap_then =
+                        local_ref_snapshot(ctx->arena, scope);
+                    local_ref_restore(snap_before);
                     analyze_stmt(ctx, scope, node->else_branch);
+                    bool else_div = stmt_always_diverges(node->else_branch);
+                    if (else_div && !then_div)
+                    {
+                        local_ref_restore(snap_then);
+                    }
+                    else if (!then_div && !else_div)
+                    {
+                        local_ref_join_from(snap_then);
+                    }
+                }
+                else if (then_div)
+                {
+                    local_ref_restore(snap_before);
+                }
+                else
+                {
+                    local_ref_join_from(snap_before);
                 }
                 break;
             }
@@ -14352,8 +14810,12 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     check_not_opaque(t, node->lhs->span, "for @fields_of()");
                     usize fi = 0;
                     for (const StructField *sf = t->fields; sf != nullptr;
-                         sf                    = sf->next, fi++)
+                         sf                    = sf->next)
                     {
+                        if (!field_is_visible(ctx, t, sf))
+                        {
+                            continue;
+                        }
                         Node *iter_body = clone_node(ctx->arena, node->body);
                         WhenForSub sub  = {
                              .is_field        = true,
@@ -14366,6 +14828,7 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         sub_when_for_node(ctx->arena, iter_body, sub);
                         iter_body->next = nullptr;
                         out_cur = out_cur->next = iter_body;
+                        fi++;
                     }
                     node->kind = ND_BLOCK;
                     node->body = out_head.next;
@@ -14388,16 +14851,28 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
         case ND_WHILE:
             {
                 check_condition(ctx, scope, node->cond, "while");
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, scope);
                 push_loop(ctx, node);
                 analyze_stmt(ctx, scope, node->body);
+                if (local_ref_any_grew(loop_before))
+                {
+                    check_loop_carried_escapes(scope, node->body);
+                }
                 pop_loop(ctx, node);
                 break;
             }
 
         case ND_LOOP:
             {
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, scope);
                 push_loop(ctx, node);
                 analyze_stmt(ctx, scope, node->body);
+                if (local_ref_any_grew(loop_before))
+                {
+                    check_loop_carried_escapes(scope, node->body);
+                }
                 pop_loop(ctx, node);
                 break;
             }
@@ -14419,8 +14894,14 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     analyze_stmt(ctx, &loop_scope, node->step);
                 }
 
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, &loop_scope);
                 push_loop(ctx, node);
                 analyze_block_stmts(ctx, &loop_scope, node->body);
+                if (local_ref_any_grew(loop_before))
+                {
+                    check_loop_carried_escapes(&loop_scope, node->body);
+                }
                 pop_loop(ctx, node);
                 break;
             }
@@ -14526,8 +15007,14 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                 }
 
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, &loop_scope);
                 push_loop(ctx, node);
                 analyze_block_stmts(ctx, &loop_scope, node->body);
+                if (local_ref_any_grew(loop_before))
+                {
+                    check_loop_carried_escapes(&loop_scope, node->body);
+                }
                 pop_loop(ctx, node);
                 break;
             }
@@ -14611,8 +15098,14 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                 }
 
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, &loop_scope);
                 push_loop(ctx, node);
                 analyze_block_stmts(ctx, &loop_scope, node->body);
+                if (local_ref_any_grew(loop_before))
+                {
+                    check_loop_carried_escapes(&loop_scope, node->body);
+                }
                 pop_loop(ctx, node);
                 break;
             }
@@ -14649,6 +15142,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 Node     *default_arm = nullptr;
 
                 ctx->switch_depth++;
+                LocalRefSnap sw_before = local_ref_snapshot(ctx->arena, scope);
+                LocalRefSnap sw_accum  = local_ref_snapshot(ctx->arena, scope);
+                local_ref_clear_all(sw_accum);
 
                 for (Node *arm = node->body; arm != nullptr; arm = arm->next)
                 {
@@ -14730,9 +15226,22 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                                 };
                                 seen_cases = sc;
                             }
+                            else
+                            {
+                                Diag d = {
+                                    .stage   = DIAG_SEMA,
+                                    .primary = v->span,
+                                    .primary_msg =
+                                        "switch case value could not be "
+                                        "evaluated as a compile-time integer "
+                                        "constant",
+                                };
+                                diag_emit(&d);
+                            }
                         }
                     }
 
+                    local_ref_restore(sw_before);
                     if (arm->body->kind == ND_BLOCK)
                     {
                         analyze_stmt(ctx, scope, arm->body);
@@ -14741,6 +15250,10 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                     {
                         Scope arm_scope = scope_create(ctx->arena, scope);
                         analyze_stmt(ctx, &arm_scope, arm->body);
+                    }
+                    if (!stmt_always_diverges(arm->body))
+                    {
+                        local_ref_accum_current(&sw_accum);
                     }
                 }
 
@@ -14848,6 +15361,15 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         diag_emit(&d);
                     }
                     node->is_exhaustive = true;
+                }
+                if (default_arm != nullptr || node->is_exhaustive)
+                {
+                    local_ref_restore(sw_accum);
+                }
+                else
+                {
+                    local_ref_restore(sw_before);
+                    local_ref_join_from(sw_accum);
                 }
                 break;
             }
@@ -15637,7 +16159,6 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             {
                 c_name      = t->str_val;
                 is_exported = true;
-                break;
             }
             if (t->kind == TAG_EXPORT)
             {
@@ -15716,7 +16237,7 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         return;
     }
 
-    bool is_main = str_eq_cstr(fn->name, "main");
+    bool is_main = !fn->is_extern && str_eq_cstr(fn->name, "main");
     validate_tags(fn->tags, TAG_TARGET_PROC, is_main);
 
     Symbol *global_clash = scope_lookup_local(&mi->scope, fn->name);
@@ -15753,7 +16274,6 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         {
             c_name      = t->str_val;
             is_exported = true;
-            break;
         }
         if (t->kind == TAG_EXPORT)
         {
@@ -15897,7 +16417,8 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         }
     }
 
-    if (str_eq_cstr(fn->name, "main") && fn->params != nullptr)
+    if (!fn->is_assoc && !fn->is_extern && str_eq_cstr(fn->name, "main") &&
+        fn->params != nullptr)
     {
         const Param *p0 = fn->params;
         const Param *p1 = p0->next;
@@ -16288,6 +16809,16 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
     ed->ty->base     = backing;
     ed->ty->is_error = ed->is_error;
 
+    if (ed->variants == nullptr)
+    {
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .primary     = ed->span,
+            .primary_msg = "enum must have at least one variant",
+        };
+        diag_emit(&d);
+    }
+
     EnumVariant  vhead             = {};
     EnumVariant *vcur              = &vhead;
     i64          next_val          = ed->is_error ? 1 : 0;
@@ -16399,6 +16930,28 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
             diag_emit(&d);
         }
 
+        if (ed->is_error || vd->init == nullptr)
+        {
+            for (const EnumVariant *prev = vhead.next; prev != nullptr;
+                 prev                    = prev->next)
+            {
+                if (prev->val == val)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = vd->init != nullptr ? vd->init->span
+                                                           : vd->span,
+                        .primary_msg = ed->is_error
+                                           ? "duplicate discriminant value in "
+                                             "error enum"
+                                           : "implicit enum variant value "
+                                             "collides with an earlier variant",
+                    };
+                    diag_emit(&d);
+                }
+            }
+        }
+
         EnumVariant *ev = arena_push(ctx->arena, EnumVariant);
         *ev             = (EnumVariant){
                         .next = nullptr,
@@ -16467,7 +17020,13 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
 
 static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
 {
-    ctx->cur_mod = mi;
+    if (sd->ty->fields_resolved || sd->ty->fields_resolving)
+    {
+        return;
+    }
+    ModInfo *saved_mod       = ctx->cur_mod;
+    sd->ty->fields_resolving = true;
+    ctx->cur_mod             = mi;
 
     StructField  fhead = {};
     StructField *fcur  = &fhead;
@@ -16515,8 +17074,11 @@ static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd)
         fcur = fcur->next = sf;
     }
 
-    sd->ty->fields        = fhead.next;
-    sd->ty->layout_cached = false;
+    sd->ty->fields           = fhead.next;
+    sd->ty->layout_cached    = false;
+    sd->ty->fields_resolved  = true;
+    sd->ty->fields_resolving = false;
+    ctx->cur_mod             = saved_mod;
     if (g_lsp_index != nullptr)
     {
         Span      ssp = span_make(sd->name.ptr, (u32)sd->name.len);
@@ -16677,7 +17239,7 @@ static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span)
             {
                 topo_sort_struct(ctx, dep, fd->span);
             }
-            if (inner->has_ref)
+            if (ty_has_ref(inner))
             {
                 has_ref = true;
             }
@@ -16782,8 +17344,23 @@ static void bind_imported_export(
     bool               is_glob
 )
 {
-    bool prev_is_glob =
-        strmap_get_ptr(&mi->glob_origins, local_name) != nullptr;
+    u32 ns_bit = 0;
+    switch (exp->kind)
+    {
+        case EXP_TYPE:
+            ns_bit = GLOB_NS_TYPE;
+            break;
+        case EXP_PROC:
+            ns_bit = GLOB_NS_PROC;
+            break;
+        case EXP_GLOBAL:
+            ns_bit = GLOB_NS_GLOBAL;
+            break;
+        case EXP_NAMESPACE:
+            ns_bit = GLOB_NS_NAMESPACE;
+            break;
+    }
+    bool prev_is_glob = mod_has_glob_bit(&mi->glob_origins, local_name, ns_bit);
     switch (exp->kind)
     {
         case EXP_TYPE:
@@ -16794,11 +17371,7 @@ static void bind_imported_export(
                     strmap_put_ptr(&mi->types, local_name, exp->type_entry);
                     if (is_glob)
                     {
-                        strmap_put_ptr(
-                            &mi->glob_origins,
-                            local_name,
-                            (void *)1
-                        );
+                        mod_set_glob_bit(&mi->glob_origins, local_name, ns_bit);
                     }
                 }
                 else if (existing != exp->type_entry)
@@ -16807,21 +17380,21 @@ static void bind_imported_export(
                     {
                         if (prev_is_glob)
                         {
-                            // Explicit import shadows a glob import
+                            // Explicit import shadows a glob import in same namespace
                             strmap_put_ptr(
                                 &mi->types,
                                 local_name,
                                 exp->type_entry
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_origins,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_ambiguous,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
                         }
                         else
@@ -16835,17 +17408,17 @@ static void bind_imported_export(
                     }
                     else if (prev_is_glob)
                     {
-                        strmap_put_ptr(
+                        mod_set_glob_bit(
                             &mi->glob_ambiguous,
                             local_name,
-                            (void *)1
+                            ns_bit
                         );
                     }
                 }
                 else if (!is_glob && prev_is_glob)
                 {
-                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
-                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                    mod_clear_glob_bit(&mi->glob_origins, local_name, ns_bit);
+                    mod_clear_glob_bit(&mi->glob_ambiguous, local_name, ns_bit);
                 }
                 break;
             }
@@ -16858,11 +17431,7 @@ static void bind_imported_export(
                     strmap_put_ptr(&mi->procs, local_name, exp->proc);
                     if (is_glob)
                     {
-                        strmap_put_ptr(
-                            &mi->glob_origins,
-                            local_name,
-                            (void *)1
-                        );
+                        mod_set_glob_bit(&mi->glob_origins, local_name, ns_bit);
                     }
                 }
                 else if (existing != exp->proc)
@@ -16872,15 +17441,15 @@ static void bind_imported_export(
                         if (prev_is_glob)
                         {
                             strmap_put_ptr(&mi->procs, local_name, exp->proc);
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_origins,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_ambiguous,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
                         }
                         else
@@ -16894,17 +17463,17 @@ static void bind_imported_export(
                     }
                     else if (prev_is_glob)
                     {
-                        strmap_put_ptr(
+                        mod_set_glob_bit(
                             &mi->glob_ambiguous,
                             local_name,
-                            (void *)1
+                            ns_bit
                         );
                     }
                 }
                 else if (!is_glob && prev_is_glob)
                 {
-                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
-                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                    mod_clear_glob_bit(&mi->glob_origins, local_name, ns_bit);
+                    mod_clear_glob_bit(&mi->glob_ambiguous, local_name, ns_bit);
                 }
                 break;
             }
@@ -16921,11 +17490,7 @@ static void bind_imported_export(
                     );
                     if (is_glob)
                     {
-                        strmap_put_ptr(
-                            &mi->glob_origins,
-                            local_name,
-                            (void *)1
-                        );
+                        mod_set_glob_bit(&mi->glob_origins, local_name, ns_bit);
                     }
                 }
                 else if (existing != exp->global->sym)
@@ -16939,15 +17504,15 @@ static void bind_imported_export(
                                 local_name,
                                 exp->global->sym
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_origins,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_ambiguous,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
                         }
                         else
@@ -16961,17 +17526,17 @@ static void bind_imported_export(
                     }
                     else if (prev_is_glob)
                     {
-                        strmap_put_ptr(
+                        mod_set_glob_bit(
                             &mi->glob_ambiguous,
                             local_name,
-                            (void *)1
+                            ns_bit
                         );
                     }
                 }
                 else if (!is_glob && prev_is_glob)
                 {
-                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
-                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                    mod_clear_glob_bit(&mi->glob_origins, local_name, ns_bit);
+                    mod_clear_glob_bit(&mi->glob_ambiguous, local_name, ns_bit);
                 }
                 break;
             }
@@ -16984,11 +17549,7 @@ static void bind_imported_export(
                     strmap_put_ptr(&mi->namespaces, local_name, exp->ns_mod);
                     if (is_glob)
                     {
-                        strmap_put_ptr(
-                            &mi->glob_origins,
-                            local_name,
-                            (void *)1
-                        );
+                        mod_set_glob_bit(&mi->glob_origins, local_name, ns_bit);
                     }
                 }
                 else if (existing != exp->ns_mod)
@@ -17002,15 +17563,15 @@ static void bind_imported_export(
                                 local_name,
                                 exp->ns_mod
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_origins,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_ambiguous,
                                 local_name,
-                                nullptr
+                                ns_bit
                             );
                         }
                         else
@@ -17024,17 +17585,17 @@ static void bind_imported_export(
                     }
                     else if (prev_is_glob)
                     {
-                        strmap_put_ptr(
+                        mod_set_glob_bit(
                             &mi->glob_ambiguous,
                             local_name,
-                            (void *)1
+                            ns_bit
                         );
                     }
                 }
                 else if (!is_glob && prev_is_glob)
                 {
-                    strmap_put_ptr(&mi->glob_origins, local_name, nullptr);
-                    strmap_put_ptr(&mi->glob_ambiguous, local_name, nullptr);
+                    mod_clear_glob_bit(&mi->glob_origins, local_name, ns_bit);
+                    mod_clear_glob_bit(&mi->glob_ambiguous, local_name, ns_bit);
                 }
                 break;
             }
@@ -17111,18 +17672,21 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                         (ModInfo *)strmap_get_ptr(&mi->namespaces, imp->alias);
                     if (prev_ns != nullptr && prev_ns != target)
                     {
-                        if (strmap_get_ptr(&mi->glob_origins, imp->alias) !=
-                            nullptr)
-                        {
-                            strmap_put_ptr(
+                        if (mod_has_glob_bit(
                                 &mi->glob_origins,
                                 imp->alias,
-                                nullptr
+                                GLOB_NS_NAMESPACE
+                            ))
+                        {
+                            mod_clear_glob_bit(
+                                &mi->glob_origins,
+                                imp->alias,
+                                GLOB_NS_NAMESPACE
                             );
-                            strmap_put_ptr(
+                            mod_clear_glob_bit(
                                 &mi->glob_ambiguous,
                                 imp->alias,
-                                nullptr
+                                GLOB_NS_NAMESPACE
                             );
                         }
                         else

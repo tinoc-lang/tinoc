@@ -5,7 +5,18 @@ import subprocess
 import sys
 import tempfile
 
-BIN = sys.argv[1] if len(sys.argv) > 1 else "./out/tinoc"
+def _parse_bin_arg(argv: list[str]) -> str:
+    args = argv[1:]
+    if len(args) >= 2 and args[0] == "--bin":
+        return args[1]
+    if len(args) >= 1 and args[0].startswith("--bin="):
+        return args[0].split("=", 1)[1]
+    if len(args) >= 1 and not args[0].startswith("-"):
+        return args[0]
+    return "./out/tinoc"
+
+
+BIN = _parse_bin_arg(sys.argv)
 TIMEOUT_SEC = 5.0
 
 
@@ -687,7 +698,19 @@ def main():
 
             bad_typo = main_code.replace("make_pair(10, 20)", "make_pai(10, 20)")
             diags = change_main(bad_typo)
-            check("diag: typo produces diagnostic", len(diags) == 1, diags)
+            sema_errors = [
+                d
+                for d in diags
+                if d.get("severity") == 1 and "[SEMA]" in d.get("message", "")
+            ]
+            non_hint_diags = [d for d in diags if d.get("severity") != 4]
+            check(
+                "diag: typo produces diagnostic",
+                len(sema_errors) >= 1
+                and len(sema_errors) == len(non_hint_diags)
+                and any("make_pai" in d.get("message", "") for d in sema_errors),
+                diags,
+            )
             rid = lsp.request(
                 "textDocument/codeAction",
                 {

@@ -277,16 +277,14 @@ proc main(): c_int {
     let rval = holder.r catch 0;
     @assert_eq(rval, 99);
 
-    // 6. Empty slice slicing
+    // 6. Empty slice slicing (in-bounds; out-of-bounds traps in debug mode)
     let empty: []u8 = [];
     let s0 = empty[0..0];
     let s1 = empty[0..];
     let s2 = empty[..];
-    let s3 = empty[5..10];
     @assert_eq(s0.len, 0);
     @assert_eq(s1.len, 0);
     @assert_eq(s2.len, 0);
-    @assert_eq(s3.len, 0);
 
     // 7. expr.len on fixed-size arrays preserving side effects
     mut arr_calls: i32 = 0;

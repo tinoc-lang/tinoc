@@ -131,6 +131,8 @@ pub proc clamp(v: $T, lo: $T, hi: $T): $T where Numeric($T) {
 }
 
 /// Returns the absolute value of `v`.
+/// For signed integers, uses unsigned negation so `abs(I64_MIN)` avoids signed
+/// overflow UB (wrapping to `I64_MIN`, matching two's-complement semantics).
 pub proc abs(v: $T): $T where Numeric($T) {
     when @is_unsigned($T) {
         return v;
@@ -141,7 +143,8 @@ pub proc abs(v: $T): $T where Numeric($T) {
         return v;
     } else {
         if v < @cast($T, 0) {
-            return -v;
+            let u: u64 = @cast(u64, v);
+            return @cast($T, 0 - u);
         }
         return v;
     }
@@ -820,4 +823,14 @@ proc test_math_36(): void {
         return;
     };
     @assert(err_ok);
+}
+
+#test "math: abs handles I64_MIN and I32_MIN without signed overflow UB"
+proc test_math_abs_min(): void {
+    let i64_min: i64 = -9223372036854775807 - 1;
+    @assert_eq(abs(i64_min), i64_min);
+    @assert_eq(abs(@cast(i64, -42)), 42);
+    let i32_min: i32 = -2147483647 - 1;
+    @assert_eq(abs(i32_min), i32_min);
+    @assert_eq(abs(@cast(i32, -7)), 7);
 }

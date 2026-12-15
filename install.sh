@@ -102,6 +102,28 @@ esac
 while [ "$TINOC_HOME" != "/" ] && [ "${TINOC_HOME%/}" != "$TINOC_HOME" ]; do
     TINOC_HOME="${TINOC_HOME%/}"
 done
+resolve_path() {
+    p="$1"
+    if command -v realpath > /dev/null 2>&1; then
+        res=$(realpath -m "$p" 2> /dev/null || realpath "$p" 2> /dev/null || true)
+        if [ -n "$res" ]; then
+            printf '%s\n' "$res"
+            return 0
+        fi
+    fi
+    if [ -d "$p" ]; then
+        (CDPATH= cd -- "$p" && pwd -P)
+    else
+        parent=$(dirname -- "$p")
+        base=$(basename -- "$p")
+        if [ -d "$parent" ]; then
+            printf '%s/%s\n' "$(CDPATH= cd -- "$parent" && pwd -P)" "$base"
+        else
+            printf '%s\n' "$p"
+        fi
+    fi
+}
+
 case "$TINOC_HOME" in
     "" | "/" | "." | ".." | "/bin" | "/sbin" | "/usr" | "/usr/local" | \
     "/lib" | "/lib64" | "/etc" | "/var" | "/tmp" | "/opt" | "/home" | \
@@ -109,6 +131,12 @@ case "$TINOC_HOME" in
         die "refusing to use unsafe install prefix '$TINOC_HOME'"
         ;;
 esac
+
+SCRIPT_REAL=$(resolve_path "$SCRIPT_DIR")
+HOME_REAL=$(resolve_path "$TINOC_HOME")
+if [ "$HOME_REAL" = "$SCRIPT_REAL" ]; then
+    die "refusing to use repository directory '$SCRIPT_REAL' as install prefix"
+fi
 
 BIN_DIR="$TINOC_HOME/bin"
 STD_DIR="$TINOC_HOME/std"
@@ -119,6 +147,17 @@ BIN_DEST="$BIN_DIR/tinoc"
 
 sh_single_quote() {
     printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+replace_file_preserving_symlink() {
+    src_tmp="$1"
+    dst_file="$2"
+    if [ -L "$dst_file" ]; then
+        cat "$src_tmp" > "$dst_file"
+        rm -f "$src_tmp"
+    else
+        mv -f "$src_tmp" "$dst_file"
+    fi
 }
 
 make_tmp_file() {
@@ -146,7 +185,7 @@ strip_rc_block() {
         rm -f "$tmp_rc"
         return 1
     fi
-    mv -f "$tmp_rc" "$rc_file"
+    replace_file_preserving_symlink "$tmp_rc" "$rc_file"
 }
 
 write_rc_block() {
@@ -218,7 +257,7 @@ strip_helix_block() {
         rm -f "$tmp_hx"
         return 1
     fi
-    mv -f "$tmp_hx" "$hx_file"
+    replace_file_preserving_symlink "$tmp_hx" "$hx_file"
 }
 
 write_helix_tncc_queries() {
@@ -350,12 +389,22 @@ chmod 755 "$BIN_TMP"
 mv -f "$BIN_TMP" "$BIN_DEST"
 
 if [ -d "./std" ]; then
+    SRC_STD_REAL=$(resolve_path "./std")
+    DST_STD_REAL=$(resolve_path "$STD_DIR")
+    if [ "$SRC_STD_REAL" = "$DST_STD_REAL" ]; then
+        die "refusing to overwrite source directory '$SRC_STD_REAL'"
+    fi
     rm -rf "$STD_DIR"
     mkdir -p "$STD_DIR"
     cp -R "./std/." "$STD_DIR/"
 fi
 
 if [ -d "./syntax" ]; then
+    SRC_SYNTAX_REAL=$(resolve_path "./syntax")
+    DST_SYNTAX_REAL=$(resolve_path "$SYNTAX_DIR")
+    if [ "$SRC_SYNTAX_REAL" = "$DST_SYNTAX_REAL" ]; then
+        die "refusing to overwrite source directory '$SRC_SYNTAX_REAL'"
+    fi
     rm -rf "$SYNTAX_DIR"
     mkdir -p "$SYNTAX_DIR"
     cp -R "./syntax/." "$SYNTAX_DIR/"

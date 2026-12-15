@@ -91,7 +91,7 @@ pub proc top_words(arena: &mut Arena, out_alloc: Allocator, text: str, limit: us
     mut counts: HashMap(str, usize) = HashMap(str, usize).init();
     defer counts.deinit();
 
-    let arena_alloc: Allocator = arena.allocator();
+    mut stack_buf: [128]u8 = [0; 128];
     mut i: usize = 0;
     while i < text.len {
         while i < text.len and !is_word_byte(text.ptr[i]) {
@@ -103,15 +103,37 @@ pub proc top_words(arena: &mut Arena, out_alloc: Allocator, text: str, limit: us
         }
         let word_len: usize = i - start;
         if word_len > 0 {
-            mut lower: String = String.with_capacity_in(arena_alloc, word_len);
-            mut j: usize = start;
-            while j < i {
-                lower.push_byte(to_lower_ascii(text.ptr[j]));
-                j = j + 1;
+            if word_len <= 128 {
+                mut j: usize = 0;
+                while j < word_len {
+                    stack_buf[j] = to_lower_ascii(text.ptr[start + j]);
+                    j = j + 1;
+                }
+                let probe: str = @cast(str, stack_buf[0..word_len]);
+                let slot: *mut usize = counts.get_ptr(probe);
+                if slot != nullptr {
+                    slot.* = slot.* + 1;
+                } else {
+                    let interned: str = str_util.clone(arena, probe);
+                    counts.put(interned, 1);
+                }
+            } else {
+                mut tmp: String = String.with_capacity_in(heap_allocator(), word_len);
+                defer tmp.deinit();
+                mut j: usize = start;
+                while j < i {
+                    tmp.push_byte(to_lower_ascii(text.ptr[j]));
+                    j = j + 1;
+                }
+                let probe: str = tmp.as_str();
+                let slot: *mut usize = counts.get_ptr(probe);
+                if slot != nullptr {
+                    slot.* = slot.* + 1;
+                } else {
+                    let interned: str = str_util.clone(arena, probe);
+                    counts.put(interned, 1);
+                }
             }
-            let key: str = lower.as_str();
-            let cur: usize = counts.get_or(key, 0);
-            counts.put(key, cur + 1);
         }
     }
 
@@ -178,4 +200,18 @@ proc test_stats_top_words_no_leaks(): void {
     top.deinit();
     @assert(!tracker.has_leaks());
     @assert_eq(tracker.leaked_bytes(), 0);
+}
+
+#test "stats: top_words interns each unique word only once in arena"
+proc test_stats_unique_intern(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    // Repeating "tinoc" 10 times should only allocate "tinoc\0" (6 bytes) once in arena
+    let text: str = "Tinoc tinoc TINOC tinoc tinoc tinoc tinoc tinoc tinoc tinoc";
+    mut top: Vec(WordCount) = top_words(&mut arena, heap_allocator(), text, 5);
+    defer top.deinit();
+    @assert_eq(top.len(), 1);
+    @assert(str_util.eq(top.at(0).word, "tinoc"));
+    @assert_eq(top.at(0).count, 10);
+    @assert_eq(arena.used(), 6);
 }

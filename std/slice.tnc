@@ -13,6 +13,11 @@
 
 import std.option : Option;
 
+extern <string.h> {
+    #cname "memmove"
+    proc c_memmove(dst: *mut void, src: *void, n: usize): *mut void;
+}
+
 proc elem_eq(a: $T, b: $T): bool {
     when $T == str {
         if a.len != b.len {
@@ -56,16 +61,16 @@ pub proc fill(s: []mut $T, val: $T): void {
 }
 
 /// Copies up to `min(dst.len, src.len)` elements from `src` into `dst`.
+/// Uses `memmove`, so overlapping source and destination slices are safe.
 /// Returns how many elements were copied.
 pub proc copy(dst: []mut $T, src: []$T): usize {
     mut n: usize = dst.len;
     if src.len < n {
         n = src.len;
     }
-    mut i: usize = 0;
-    while i < n {
-        dst[i] = src[i];
-        i = i + 1;
+    let elem_sz: usize = @size_of($T);
+    if n > 0 and elem_sz > 0 {
+        c_memmove(@cast(*mut void, dst.ptr), @cast(*void, src.ptr), n * elem_sz);
     }
     return n;
 }
@@ -198,52 +203,134 @@ proc insertion_sort(s: []mut $T): void {
     }
 }
 
-/// Sorts `s` in ascending order in place using quicksort with an insertion
-/// sort cutoff for small partitions.
-pub proc sort(s: []mut $T): void {
-    if s.len <= 16 {
-        insertion_sort(s);
-        return;
+proc introsort_depth_limit(n: usize): usize {
+    mut d: usize = 0;
+    mut v: usize = n;
+    while v > 1 {
+        v = v >> 1;
+        d = d + 1;
     }
-    let mid: usize = s.len / 2;
-    let pivot: $T = s[mid];
-    mut lo: usize = 0;
-    mut hi: usize = s.len - 1;
-    while lo <= hi {
-        while s[lo] < pivot {
-            lo = lo + 1;
+    return d * 2;
+}
+
+proc sift_down(s: []mut $T, start: usize, end: usize): void {
+    mut root: usize = start;
+    while root * 2 + 1 < end {
+        mut child: usize = root * 2 + 1;
+        if child + 1 < end and s[child] < s[child + 1] {
+            child = child + 1;
         }
-        while pivot < s[hi] {
-            if hi == 0 {
-                break;
-            }
-            hi = hi - 1;
+        if s[root] < s[child] {
+            swap_at(s, root, child);
+            root = child;
+        } else {
+            return;
         }
-        if lo <= hi {
-            swap_at(s, lo, hi);
-            lo = lo + 1;
-            if hi == 0 {
-                break;
-            }
-            hi = hi - 1;
-        }
-    }
-    if hi > 0 {
-        let left: []mut $T = s[0..(hi + 1)];
-        sort(left);
-    }
-    if lo < s.len {
-        let right: []mut $T = s[lo..s.len];
-        sort(right);
     }
 }
 
-/// Sorts `s` in place using a custom comparator that returns negative when
-/// `a < b`, zero when equal, and positive when `a > b`.
-pub proc sort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
+proc heapsort(s: []mut $T): void {
     if s.len < 2 {
         return;
     }
+    mut start: usize = s.len / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(s, start, s.len);
+    }
+    mut end: usize = s.len;
+    while end > 1 {
+        end = end - 1;
+        swap_at(s, 0, end);
+        sift_down(s, 0, end);
+    }
+}
+
+proc median3_pivot(s: []mut $T): $T {
+    let mid: usize = s.len / 2;
+    let last: usize = s.len - 1;
+    if s[mid] < s[0] {
+        swap_at(s, 0, mid);
+    }
+    if s[last] < s[0] {
+        swap_at(s, 0, last);
+    }
+    if s[last] < s[mid] {
+        swap_at(s, mid, last);
+    }
+    return s[mid];
+}
+
+proc introsort(s_in: []mut $T, depth_in: usize): void {
+    mut s: []mut $T = s_in;
+    mut depth: usize = depth_in;
+    while s.len > 16 {
+        if depth == 0 {
+            heapsort(s);
+            return;
+        }
+        depth = depth - 1;
+        let pivot: $T = median3_pivot(s);
+        mut lo: usize = 0;
+        mut hi: usize = s.len - 1;
+        while lo <= hi {
+            while s[lo] < pivot {
+                lo = lo + 1;
+            }
+            while pivot < s[hi] {
+                if hi == 0 {
+                    break;
+                }
+                hi = hi - 1;
+            }
+            if lo <= hi {
+                swap_at(s, lo, hi);
+                lo = lo + 1;
+                if hi == 0 {
+                    break;
+                }
+                hi = hi - 1;
+            }
+        }
+        let left_len: usize = hi + 1;
+        let right_len: usize = s.len - lo;
+        // Recurse on smaller partition and loop on larger to keep O(log n) stack
+        if left_len < right_len {
+            if hi > 0 {
+                let left: []mut $T = s[0..left_len];
+                introsort(left, depth);
+            }
+            if lo < s.len {
+                s = s[lo..s.len];
+            } else {
+                return;
+            }
+        } else {
+            if lo < s.len {
+                let right: []mut $T = s[lo..s.len];
+                introsort(right, depth);
+            }
+            if hi > 0 {
+                s = s[0..left_len];
+            } else {
+                return;
+            }
+        }
+    }
+    insertion_sort(s);
+}
+
+/// Sorts `s` in ascending order in place using introsort (median-of-3 quicksort
+/// with heapsort fallback and insertion sort for small partitions).
+/// Guaranteed `O(n log n)` worst-case time and `O(log n)` stack space.
+pub proc sort(s: []mut $T): void {
+    if s.len < 2 {
+        return;
+    }
+    introsort(s, introsort_depth_limit(s.len));
+}
+
+proc insertion_sort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
     mut i: usize = 1;
     while i < s.len {
         let key: $T = s[i];
@@ -255,6 +342,122 @@ pub proc sort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
         s[j] = key;
         i = i + 1;
     }
+}
+
+proc sift_down_by(s: []mut $T, start: usize, end: usize, cmp: proc(a: $T, b: $T): i32): void {
+    mut root: usize = start;
+    while root * 2 + 1 < end {
+        mut child: usize = root * 2 + 1;
+        if child + 1 < end and cmp(s[child], s[child + 1]) < 0 {
+            child = child + 1;
+        }
+        if cmp(s[root], s[child]) < 0 {
+            swap_at(s, root, child);
+            root = child;
+        } else {
+            return;
+        }
+    }
+}
+
+proc heapsort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
+    if s.len < 2 {
+        return;
+    }
+    mut start: usize = s.len / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down_by(s, start, s.len, cmp);
+    }
+    mut end: usize = s.len;
+    while end > 1 {
+        end = end - 1;
+        swap_at(s, 0, end);
+        sift_down_by(s, 0, end, cmp);
+    }
+}
+
+proc median3_pivot_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): $T {
+    let mid: usize = s.len / 2;
+    let last: usize = s.len - 1;
+    if cmp(s[mid], s[0]) < 0 {
+        swap_at(s, 0, mid);
+    }
+    if cmp(s[last], s[0]) < 0 {
+        swap_at(s, 0, last);
+    }
+    if cmp(s[last], s[mid]) < 0 {
+        swap_at(s, mid, last);
+    }
+    return s[mid];
+}
+
+proc introsort_by(s_in: []mut $T, cmp: proc(a: $T, b: $T): i32, depth_in: usize): void {
+    mut s: []mut $T = s_in;
+    mut depth: usize = depth_in;
+    while s.len > 16 {
+        if depth == 0 {
+            heapsort_by(s, cmp);
+            return;
+        }
+        depth = depth - 1;
+        let pivot: $T = median3_pivot_by(s, cmp);
+        mut lo: usize = 0;
+        mut hi: usize = s.len - 1;
+        while lo <= hi {
+            while cmp(s[lo], pivot) < 0 {
+                lo = lo + 1;
+            }
+            while cmp(pivot, s[hi]) < 0 {
+                if hi == 0 {
+                    break;
+                }
+                hi = hi - 1;
+            }
+            if lo <= hi {
+                swap_at(s, lo, hi);
+                lo = lo + 1;
+                if hi == 0 {
+                    break;
+                }
+                hi = hi - 1;
+            }
+        }
+        let left_len: usize = hi + 1;
+        let right_len: usize = s.len - lo;
+        if left_len < right_len {
+            if hi > 0 {
+                let left: []mut $T = s[0..left_len];
+                introsort_by(left, cmp, depth);
+            }
+            if lo < s.len {
+                s = s[lo..s.len];
+            } else {
+                return;
+            }
+        } else {
+            if lo < s.len {
+                let right: []mut $T = s[lo..s.len];
+                introsort_by(right, cmp, depth);
+            }
+            if hi > 0 {
+                s = s[0..left_len];
+            } else {
+                return;
+            }
+        }
+    }
+    insertion_sort_by(s, cmp);
+}
+
+/// Sorts `s` in place using a custom comparator that returns negative when
+/// `a < b`, zero when equal, and positive when `a > b`.
+/// Uses introsort for guaranteed `O(n log n)` worst-case performance.
+pub proc sort_by(s: []mut $T, cmp: proc(a: $T, b: $T): i32): void {
+    if s.len < 2 {
+        return;
+    }
+    introsort_by(s, cmp, introsort_depth_limit(s.len));
 }
 
 /// Searches a sorted slice `s` for `target` in `O(log n)` time.
@@ -685,4 +888,66 @@ proc test_slice_35(): void {
     let n: usize = dedup(s);
     @assert_eq(n, 1);
     @assert_eq(a[0], 8);
+}
+
+#test "slice: copy overlapping forward and backward"
+proc test_slice_copy_overlap(): void {
+    mut a: [6]i32 = [1, 2, 3, 4, 5, 6];
+    // Overlapping forward shift (dst > src)
+    let adst: []mut i32 = a[2..6];
+    copy(adst, a[0..4]);
+    @assert_eq(a[0], 1);
+    @assert_eq(a[1], 2);
+    @assert_eq(a[2], 1);
+    @assert_eq(a[3], 2);
+    @assert_eq(a[4], 3);
+    @assert_eq(a[5], 4);
+    // Overlapping backward shift (dst < src)
+    mut b: [6]i32 = [1, 2, 3, 4, 5, 6];
+    let bdst: []mut i32 = b[0..4];
+    copy(bdst, b[2..6]);
+    @assert_eq(b[0], 3);
+    @assert_eq(b[1], 4);
+    @assert_eq(b[2], 5);
+    @assert_eq(b[3], 6);
+}
+
+proc cmp_i32_desc_test(a: i32, b: i32): i32 {
+    if a > b {
+        return -1;
+    }
+    if a < b {
+        return 1;
+    }
+    return 0;
+}
+
+#test "slice: introsort and sort_by handle large adversarial arrays"
+proc test_slice_introsort_large(): void {
+    // Organ-pipe / reverse-sorted 200-element array
+    mut arr: [200]i32 = [0; 200];
+    mut i: usize = 0;
+    while i < 200 {
+        if i < 100 {
+            arr[i] = @cast(i32, i * 2);
+        } else {
+            arr[i] = @cast(i32, (199 - i) * 2 + 1);
+        }
+        i = i + 1;
+    }
+    let full: []mut i32 = arr[0..200];
+    sort(full);
+    @assert(is_sorted(arr[0..200]));
+    @assert_eq(arr[0], 0);
+    @assert_eq(arr[199], 199);
+
+    // Custom descending comparator on 200 elements
+    sort_by(full, cmp_i32_desc_test);
+    @assert_eq(arr[0], 199);
+    @assert_eq(arr[199], 0);
+    i = 1;
+    while i < 200 {
+        @assert(arr[i - 1] >= arr[i]);
+        i = i + 1;
+    }
 }

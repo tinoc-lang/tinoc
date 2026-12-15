@@ -2,7 +2,7 @@
 
 import std;
 import std.collections : String, Vec;
-import std.mem : Arena, FixedBufferAllocator, kb;
+import std.mem : Arena, heap_allocator;
 import .cli : CliConfig, parse_args;
 import .filter : MatchLine, find_matches, format_match_line;
 import .stats : FileStats, WordCount, analyze, top_words;
@@ -25,13 +25,12 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
         return 0;
     }
 
-    mut arena: Arena = Arena.create(kb(512));
-    defer arena.destroy();
-
-    let content: str = std.fs.read_file(&mut arena, cfg.path) catch {
-        std.io.printlnf("error: could not read '{}'", cfg.path);
+    mut content_buf: String = std.fs.read_to_string(cfg.path) catch {
+        std.io.eprintlnf("error: could not read '{}'", cfg.path);
         return 1;
     };
+    defer content_buf.deinit();
+    let content: str = content_buf.as_str();
 
     let s: FileStats = analyze(content);
     std.io.printlnf("file:  {}", cfg.path);
@@ -43,21 +42,27 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
         s.bytes
     );
 
+    let heap = heap_allocator();
+
     if cfg.has_match {
-        let matches: Vec(MatchLine) = find_matches(arena.allocator(), content, cfg.match_query);
+        mut matches: Vec(MatchLine) = find_matches(heap, content, cfg.match_query);
+        defer matches.deinit();
         std.io.printlnf("\nmatches for '{}' ({}):", cfg.match_query, matches.len());
         mut i: usize = 0;
         while i < matches.len() {
-            mut line_buf: [512]u8 = [];
-            mut fba: FixedBufferAllocator = FixedBufferAllocator.init(line_buf[0..512]);
-            let line_out: String = format_match_line(fba.allocator(), matches.at(i));
+            mut line_out: String = format_match_line(heap, matches.at(i));
             std.io.println(line_out.as_str());
+            line_out.deinit();
             i = i + 1;
         }
     }
 
     if cfg.top_n > 0 {
-        let top: Vec(WordCount) = top_words(&mut arena, arena.allocator(), content, cfg.top_n);
+        // Upper bound on unique lowercased words + NUL terminators: 2 * content.len + 4096
+        mut word_arena: Arena = Arena.create(content.len * 2 + 4096);
+        defer word_arena.destroy();
+        mut top: Vec(WordCount) = top_words(&mut word_arena, heap, content, cfg.top_n);
+        defer top.deinit();
         std.io.printlnf("\ntop {} words:", top.len());
         mut i: usize = 0;
         while i < top.len() {

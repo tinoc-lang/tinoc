@@ -84,7 +84,7 @@ static const char *clr(bool enabled, const char *code)
     return enabled ? code : "";
 }
 
-[[noreturn]]
+[[noreturn, gnu::format(printf, 1, 2)]]
 static void die(const char *fmt, ...)
 {
     bool    c = use_color(STDERR_FILENO);
@@ -355,6 +355,7 @@ static void cmd_push_common_flags(Cmd *cmd)
 typedef struct
 {
     bool enabled;
+    char hdr_path[MAX_PATH_LEN];
     char inc_dir[MAX_PATH_LEN];
     char lib_dir[MAX_PATH_LEN];
     char lib_arg[MAX_PATH_LEN];
@@ -377,9 +378,16 @@ static LibTccInfo detect_libtcc(void)
     {
         info.enabled     = true;
         info.is_path_arg = true;
-        (
-            void
-        )snprintf(info.inc_dir, sizeof(info.inc_dir), "third_party/tinycc");
+        (void)snprintf(
+            info.hdr_path,
+            sizeof(info.hdr_path),
+            "third_party/tinycc/libtcc.h"
+        );
+        (void)snprintf(
+            info.inc_dir,
+            sizeof(info.inc_dir),
+            "third_party/tinycc"
+        );
         (void)snprintf(
             info.lib_arg,
             sizeof(info.lib_arg),
@@ -395,17 +403,32 @@ static LibTccInfo detect_libtcc(void)
         char hdr[MAX_PATH_LEN]    = {};
         char stat_a[MAX_PATH_LEN] = {};
         char shar_s[MAX_PATH_LEN] = {};
+        char shar_d[MAX_PATH_LEN] = {};
         int  n_hdr = snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
-        int n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
-        int n_shr =
-            snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+        int  n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
+        int  n_shr = snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+        int  n_dy  = snprintf(shar_d, sizeof(shar_d), "%s/lib/libtcc.dylib", prefix);
 
         if (n_hdr > 0 && (size_t)n_hdr < sizeof(hdr) && n_sta > 0 &&
             (size_t)n_sta < sizeof(stat_a) && n_shr > 0 &&
-            (size_t)n_shr < sizeof(shar_s) && file_exists(hdr) &&
-            (file_exists(stat_a) || file_exists(shar_s)))
+            (size_t)n_shr < sizeof(shar_s) && n_dy > 0 &&
+            (size_t)n_dy < sizeof(shar_d) && file_exists(hdr) &&
+            (file_exists(stat_a) || file_exists(shar_s) || file_exists(shar_d)))
         {
             info.enabled = true;
+            (void)snprintf(info.hdr_path, sizeof(info.hdr_path), "%s", hdr);
+            (void)snprintf(
+                info.inc_dir,
+                sizeof(info.inc_dir),
+                "%s/include",
+                prefix
+            );
+            (void)snprintf(
+                info.lib_dir,
+                sizeof(info.lib_dir),
+                "-L%s/lib",
+                prefix
+            );
             if (file_exists(stat_a))
             {
                 int n_lib =
@@ -431,9 +454,16 @@ static LibTccInfo detect_libtcc(void)
          file_exists("/opt/homebrew/lib/libtcc.so")))
     {
         info.enabled = true;
-        (
-            void
-        )snprintf(info.inc_dir, sizeof(info.inc_dir), "/opt/homebrew/include");
+        (void)snprintf(
+            info.hdr_path,
+            sizeof(info.hdr_path),
+            "/opt/homebrew/include/libtcc.h"
+        );
+        (void)snprintf(
+            info.inc_dir,
+            sizeof(info.inc_dir),
+            "/opt/homebrew/include"
+        );
         if (file_exists("/opt/homebrew/lib/libtcc.a"))
         {
             info.is_path_arg = true;
@@ -456,8 +486,16 @@ static LibTccInfo detect_libtcc(void)
     }
 
     // 4. Standard Linux / macOS locations
-    if ((file_exists("/usr/include/libtcc.h") ||
-         file_exists("/usr/local/include/libtcc.h")) &&
+    const char *std_hdr = nullptr;
+    if (file_exists("/usr/include/libtcc.h"))
+    {
+        std_hdr = "/usr/include/libtcc.h";
+    }
+    else if (file_exists("/usr/local/include/libtcc.h"))
+    {
+        std_hdr = "/usr/local/include/libtcc.h";
+    }
+    if (std_hdr != nullptr &&
         (file_exists("/usr/lib/libtcc.a") ||
          file_exists("/usr/lib/libtcc.so") ||
          file_exists("/usr/lib/libtcc.dylib") ||
@@ -472,6 +510,7 @@ static LibTccInfo detect_libtcc(void)
          file_exists("/usr/local/lib/libtcc.dylib")))
     {
         info.enabled = true;
+        (void)snprintf(info.hdr_path, sizeof(info.hdr_path), "%s", std_hdr);
         (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
         return info;
     }
@@ -504,7 +543,9 @@ static void cmd_push_tcc_link_flags(Cmd *cmd, const LibTccInfo *tcc)
         cmd_push(cmd, tcc->lib_dir);
     }
     cmd_push(cmd, tcc->lib_arg);
+#if defined(__linux__)
     cmd_push(cmd, "-ldl");
+#endif
 }
 
 static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
@@ -923,10 +964,13 @@ static void format_build_stamp(
 )
 {
     const char *cc        = resolve_cc();
+    const char *prefix    = getenv("PREFIX");
     const char *ldflags   = getenv("LDFLAGS");
     const char *no_libtcc = getenv("TINOC_NO_LIBTCC");
     long long   tcc_mtime = 0;
     long long   tcc_size  = 0;
+    long long   hdr_mtime = 0;
+    long long   hdr_size  = 0;
 
     if (tcc->enabled && tcc->is_path_arg && tcc->lib_arg[0] != '\0')
     {
@@ -937,19 +981,35 @@ static void format_build_stamp(
             tcc_size  = (long long)st.st_size;
         }
     }
+    if (tcc->enabled && tcc->hdr_path[0] != '\0')
+    {
+        struct stat st = {};
+        if (stat(tcc->hdr_path, &st) == 0)
+        {
+            hdr_mtime = (long long)st.st_mtime;
+            hdr_size  = (long long)st.st_size;
+        }
+    }
 
     (void)snprintf(
         out,
         out_cap,
-        "mode=%s\ncc=%s\nldflags=%s\nno_libtcc=%s\ntcc=%d|%s|%lld|%lld\n",
+        "mode=%s\ncc=%s\nprefix=%s\nldflags=%s\nno_libtcc=%s\n"
+        "tcc=%d|%s|%s|%s|%lld|%lld|%s|%lld|%lld\n",
         mode_name(mode),
         cc != nullptr ? cc : "",
+        prefix != nullptr ? prefix : "",
         ldflags != nullptr ? ldflags : "",
         no_libtcc != nullptr ? no_libtcc : "",
         tcc->enabled ? 1 : 0,
+        tcc->enabled ? tcc->inc_dir : "",
+        tcc->enabled ? tcc->lib_dir : "",
         tcc->enabled ? tcc->lib_arg : "",
         tcc_mtime,
-        tcc_size
+        tcc_size,
+        tcc->enabled ? tcc->hdr_path : "",
+        hdr_mtime,
+        hdr_size
     );
 }
 
@@ -1012,6 +1072,18 @@ static bool is_build_up_to_date(BuildMode mode, const LibTccInfo *tcc)
     }
 
     if (any_source_newer("src", OUT_BIN))
+    {
+        return false;
+    }
+
+    if (tcc->enabled && tcc->hdr_path[0] != '\0' &&
+        is_newer_than(tcc->hdr_path, OUT_BIN))
+    {
+        return false;
+    }
+
+    if (tcc->enabled && tcc->is_path_arg && tcc->lib_arg[0] != '\0' &&
+        is_newer_than(tcc->lib_arg, OUT_BIN))
     {
         return false;
     }

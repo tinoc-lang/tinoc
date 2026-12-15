@@ -33,6 +33,13 @@ extern <stdio.h> {
     proc c_fflush(stream: *mut void): i32;
 }
 
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
+}
+
 /// Standard input file descriptor (`0`).
 pub const STDIN_FD: i32 = 0;
 /// Standard output file descriptor (`1`).
@@ -55,7 +62,13 @@ pub proc write_all(fd: i32, data: []u8): IoErr!void {
     mut offset: usize = 0;
     while offset < data.len {
         let n: isize = c_write(fd, @cast(*void, &data[offset]), data.len - offset);
-        if n <= 0 {
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            return IoErr.WriteFailed;
+        }
+        if n == 0 {
             return IoErr.WriteFailed;
         }
         offset = offset + @cast(usize, n);
@@ -82,11 +95,17 @@ pub proc read_some(fd: i32, buf: []mut u8): IoErr!usize {
     if buf.len == 0 {
         return 0;
     }
-    let n: isize = c_read(fd, @cast(*mut void, &mut buf[0]), buf.len);
-    if n < 0 {
-        return IoErr.ReadFailed;
+    while true {
+        let n: isize = c_read(fd, @cast(*mut void, &mut buf[0]), buf.len);
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            return IoErr.ReadFailed;
+        }
+        return @cast(usize, n);
     }
-    return @cast(usize, n);
+    return 0;
 }
 
 /// Reads all remaining bytes from `fd` until EOF into an owned `String`.
@@ -100,6 +119,9 @@ pub proc read_all(fd: i32): IoErr!String {
     while true {
         let n: isize = c_read(fd, @cast(*mut void, &mut chunk[0]), 1024);
         if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
             return IoErr.ReadFailed;
         }
         if n == 0 {
@@ -123,6 +145,9 @@ pub proc read_line_fd(fd: i32): IoErr!Option(String) {
     while true {
         let n: isize = c_read(fd, @cast(*mut void, &mut b), 1);
         if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
             return IoErr.ReadFailed;
         }
         if n == 0 {
@@ -149,9 +174,158 @@ pub proc read_line(): IoErr!Option(String) {
     return read_line_fd(STDIN_FD);
 }
 
+/// Buffered file-descriptor reader that amortizes `read()` syscalls across a
+/// 4 KiB internal buffer. Ideal for fast line-by-line reading (`read_line`).
+pub struct BufReader {
+    fd: i32;
+    buf: [4096]u8;
+    pos: usize;
+    end: usize;
+}
+
+/// Creates a `BufReader` wrapping file descriptor `fd`.
+pub proc BufReader.init(fd: i32): BufReader {
+    return .{
+        .fd = fd,
+        .buf = [0; 4096],
+        .pos = 0,
+        .end = 0,
+    };
+}
+
+proc (r: &mut BufReader) fill(): IoErr!usize {
+    if r.&.fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    r.&.pos = 0;
+    r.&.end = 0;
+    while true {
+        let n: isize = c_read(r.&.fd, @cast(*mut void, &mut r.&.buf[0]), 4096);
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            return IoErr.ReadFailed;
+        }
+        r.&.end = @cast(usize, n);
+        return r.&.end;
+    }
+    return 0;
+}
+
+/// Reads the next line (stripping trailing `\n` and `\r\n`) using the internal
+/// 4 KiB buffer. Returns `Option.none()` on immediate EOF.
+pub proc (r: &mut BufReader) read_line(): IoErr!Option(String) {
+    if r.&.fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    mut out: String = String.init();
+    errdefer out.deinit();
+    mut saw_any: bool = false;
+    while true {
+        if r.&.pos >= r.&.end {
+            let filled: usize = try r.fill();
+            if filled == 0 {
+                break;
+            }
+        }
+        saw_any = true;
+        // Scan buffered bytes for newline (10)
+        mut nl: usize = r.&.pos;
+        while nl < r.&.end and r.&.buf[nl] != 10 {
+            nl = nl + 1;
+        }
+        if nl > r.&.pos {
+            out.push_str(@cast(str, r.&.buf[r.&.pos..nl]));
+        }
+        if nl < r.&.end {
+            r.&.pos = nl + 1;
+            break;
+        }
+        r.&.pos = r.&.end;
+    }
+    if !saw_any {
+        out.deinit();
+        return Option(String).none();
+    }
+    if out.len() > 0 and out.byte_at(out.len() - 1).unwrap() == 13 {
+        out.truncate(out.len() - 1);
+    }
+    return Option(String).some(out);
+}
+
 /// Flushes all open C stdio output streams.
 pub proc flush(): void {
     c_fflush(nullptr);
+}
+
+proc try_write_one_direct(fd: i32, val: $T): IoErr!void {
+    when $T == str {
+        return write_str(fd, val);
+    } else when $T == String {
+        return write_str(fd, val.as_str());
+    } else {
+        mut tmp: String = fmt.to_string(val);
+        defer tmp.deinit();
+        return write_str(fd, tmp.as_str());
+    }
+}
+
+/// Fallible version of `fprint` that surfaces `IoErr` on write failure.
+pub proc try_fprint(fd: i32, args: ...$Args): IoErr!void {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    when args.len == 0 {
+        return;
+    } else when args.len == 1 {
+        when for args -> item {
+            try try_write_one_direct(fd, item);
+        }
+        return;
+    } else {
+        mut out: String = String.with_capacity(args.len * 16);
+        defer out.deinit();
+        fmt.format_many_into(&mut out, ...args);
+        return write_str(fd, out.as_str());
+    }
+}
+
+/// Fallible version of `fprintln` that surfaces `IoErr` on write failure.
+pub proc try_fprintln(fd: i32, args: ...$Args): IoErr!void {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    when args.len == 0 {
+        return write_str(fd, "\n");
+    } else {
+        mut out: String = String.with_capacity(args.len * 16 + 1);
+        defer out.deinit();
+        fmt.format_many_into(&mut out, ...args);
+        out.push_byte(10);
+        return write_str(fd, out.as_str());
+    }
+}
+
+/// Fallible version of `fprintf` that surfaces `IoErr` on write failure.
+pub proc try_fprintf(fd: i32, tmpl: str, args: ...$Args): IoErr!void {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    mut s: String = fmt.format(tmpl, ...args);
+    defer s.deinit();
+    return write_str(fd, s.as_str());
+}
+
+/// Fallible version of `fprintlnf` that surfaces `IoErr` on write failure.
+pub proc try_fprintlnf(fd: i32, tmpl: str, args: ...$Args): IoErr!void {
+    if fd < 0 {
+        return IoErr.InvalidFd;
+    }
+    mut s: String = fmt.format(tmpl, ...args);
+    defer s.deinit();
+    s.push_byte(10);
+    return write_str(fd, s.as_str());
 }
 
 proc write_one_direct(fd: i32, val: $T): void {
@@ -785,4 +959,47 @@ proc test_io_33(): void {
 #test "io: flush runs cleanly"
 proc test_io_34(): void {
     flush();
+}
+
+#test "io: BufReader reads multiple LF and CRLF lines via pipe"
+proc test_io_buf_reader(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe(&mut fds));
+    write_str(fds[1], "first\r\nsecond\nthird") catch {
+        @assert(false);
+    };
+    c_close(fds[1]);
+    mut br: BufReader = BufReader.init(fds[0]);
+    let o1: Option(String) = br.read_line() catch Option(String).none();
+    @assert(o1.is_some());
+    mut l1: String = o1.unwrap();
+    defer l1.deinit();
+    @assert(l1.eq("first"));
+    let o2: Option(String) = br.read_line() catch Option(String).none();
+    @assert(o2.is_some());
+    mut l2: String = o2.unwrap();
+    defer l2.deinit();
+    @assert(l2.eq("second"));
+    let o3: Option(String) = br.read_line() catch Option(String).none();
+    @assert(o3.is_some());
+    mut l3: String = o3.unwrap();
+    defer l3.deinit();
+    @assert(l3.eq("third"));
+    let eof: Option(String) = br.read_line() catch Option(String).none();
+    @assert(eof.is_none());
+    c_close(fds[0]);
+}
+
+#test "io: try_fprint and try_fprintf surface InvalidFd errors"
+proc test_io_try_fprint_err(): void {
+    mut failed1: bool = false;
+    try_fprint(-1, "hello") catch {
+        failed1 = true;
+    };
+    @assert(failed1);
+    mut failed2: bool = false;
+    try_fprintf(-1, "x={}", 42) catch {
+        failed2 = true;
+    };
+    @assert(failed2);
 }

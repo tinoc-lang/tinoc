@@ -19,6 +19,16 @@ extern <time.h> {
     }
 }
 
+#cname "uname"
+extern proc c_uname(buf: *mut void): i32;
+
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
+}
+
 #cname "clock_gettime"
 extern proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
 #cname "nanosleep"
@@ -31,8 +41,45 @@ pub const NS_PER_MS: i64 = 1000000;
 /// Nanoseconds in one second.
 pub const NS_PER_SEC: i64 = 1000000000;
 
+const MAX_I64_U64: u64 = 9223372036854775807;
 const CLOCK_REALTIME: i32 = 0;
-const CLOCK_MONOTONIC: i32 = 1;
+
+mut cached_monotonic_clock: i32 = -1;
+
+proc sysname_starts_with(buf: [*]u8, prefix: str): bool {
+    mut i: usize = 0;
+    while i < prefix.len {
+        if buf[i] != prefix.ptr[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Resolves the OS-specific `CLOCK_MONOTONIC` constant once via POSIX `uname`:
+/// Linux = 1, macOS (Darwin) = 6, FreeBSD = 4, OpenBSD/NetBSD = 3.
+proc monotonic_clock_id(): i32 {
+    if cached_monotonic_clock >= 0 {
+        return cached_monotonic_clock;
+    }
+    mut buf: [2048]u8 = [0; 2048];
+    mut clk: i32 = 1;
+    if c_uname(@cast(*mut void, &mut buf[0])) == 0 {
+        let p: [*]u8 = @cast([*]u8, &buf[0]);
+        if sysname_starts_with(p, "Darwin") {
+            clk = 6;
+        } else if sysname_starts_with(p, "FreeBSD") {
+            clk = 4;
+        } else if sysname_starts_with(p, "OpenBSD") or sysname_starts_with(p, "NetBSD") {
+            clk = 3;
+        } else {
+            clk = 1;
+        }
+    }
+    cached_monotonic_clock = clk;
+    return clk;
+}
 
 /// A signed span of time stored in nanoseconds.
 pub struct Duration {
@@ -135,7 +182,7 @@ pub proc (d: Duration) lt(other: Duration): bool {
 /// Captures the current monotonic timestamp.
 pub proc Instant.now(): Instant {
     mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_MONOTONIC, &raw mut ts);
+    c_clock_gettime(monotonic_clock_id(), &raw mut ts);
     return .{ .sec = ts.tv_sec, .nsec = ts.tv_nsec };
 }
 
@@ -230,26 +277,66 @@ pub proc unix_ns(): i64 {
     return ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
 }
 
+proc sleep_timespec(req_in: timespec): void {
+    mut req: timespec = req_in;
+    mut rem: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    while c_nanosleep(&raw req, &raw mut rem) != 0 {
+        if c_errno != C_EINTR {
+            break;
+        }
+        req = rem;
+    }
+}
+
 /// Sleeps for the given `Duration`. Non-positive durations return immediately.
+/// Retries automatically if interrupted by a signal (`EINTR`).
 pub proc sleep(d: Duration): void {
     if d.ns <= 0 {
         return;
     }
-    mut req: timespec = .{
+    let req: timespec = .{
         .tv_sec = d.ns / NS_PER_SEC,
         .tv_nsec = d.ns % NS_PER_SEC,
     };
-    c_nanosleep(&raw req, nullptr);
+    sleep_timespec(req);
 }
 
-/// Sleeps for `ms` milliseconds.
+/// Sleeps for `ms` milliseconds without overflowing `i64` nanoseconds.
 pub proc sleep_ms(ms: u64): void {
-    sleep(Duration.from_ms(@cast(i64, ms)));
+    if ms == 0 {
+        return;
+    }
+    let secs_u: u64 = ms / 1000;
+    let rem_ms: u64 = ms % 1000;
+    mut tv_sec: i64 = 0;
+    mut tv_nsec: i64 = 0;
+    if secs_u > MAX_I64_U64 {
+        tv_sec = 9223372036854775807;
+        tv_nsec = NS_PER_SEC - 1;
+    } else {
+        tv_sec = @cast(i64, secs_u);
+        tv_nsec = @cast(i64, rem_ms) * NS_PER_MS;
+    }
+    sleep_timespec(.{ .tv_sec = tv_sec, .tv_nsec = tv_nsec });
 }
 
-/// Sleeps for `us` microseconds.
+/// Sleeps for `us` microseconds without overflowing `i64` nanoseconds.
 pub proc sleep_us(us: u64): void {
-    sleep(Duration.from_us(@cast(i64, us)));
+    if us == 0 {
+        return;
+    }
+    let secs_u: u64 = us / 1000000;
+    let rem_us: u64 = us % 1000000;
+    mut tv_sec: i64 = 0;
+    mut tv_nsec: i64 = 0;
+    if secs_u > MAX_I64_U64 {
+        tv_sec = 9223372036854775807;
+        tv_nsec = NS_PER_SEC - 1;
+    } else {
+        tv_sec = @cast(i64, secs_u);
+        tv_nsec = @cast(i64, rem_us) * NS_PER_US;
+    }
+    sleep_timespec(.{ .tv_sec = tv_sec, .tv_nsec = tv_nsec });
 }
 
 // --- Built-in tests ---
@@ -513,4 +600,13 @@ proc test_time_32(): void {
     sleep(Duration.from_ms(2));
     let dt: Duration = t0.elapsed();
     @assert(dt.as_us() >= 1000);
+}
+
+#test "time: sleep_ms and sleep_us zero return immediately"
+proc test_time_33(): void {
+    let t0: Instant = Instant.now();
+    sleep_ms(0);
+    sleep_us(0);
+    let dt: Duration = t0.elapsed();
+    @assert(dt.as_ms() < 50);
 }
