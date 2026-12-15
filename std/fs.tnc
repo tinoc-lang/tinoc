@@ -16,6 +16,7 @@ import std.mem : Arena;
 import std.string as str_util;
 import std.collections.string : String;
 import std.collections.vec : Vec;
+import std.os : temp_dir;
 
 extern <stdio.h> {
     #cname "fopen"
@@ -40,10 +41,7 @@ extern <stdio.h> {
     proc c_ftello(fp: *mut void): i64;
 }
 
-extern <stdlib.h> {
-    #cname "getenv"
-    proc c_fs_getenv(name: c_str): c_str;
-}
+extern <stdlib.h> {}
 
 extern <unistd.h> {
     #cname "access"
@@ -358,15 +356,9 @@ pub proc rmdir(path: str): FsErr!void {
 // --- Built-in tests ---
 
 proc test_tmp_dir(): str {
-    let p: c_str = c_fs_getenv("TMPDIR");
-    if p != nullptr {
-        let s: str = str_util.from_cstr(@cast([*]u8, p));
-        if s.len > 0 and is_dir(s) {
-            return s;
-        }
-    }
-    if is_dir("/tmp") {
-        return "/tmp";
+    let td: str = temp_dir();
+    if is_dir(td) {
+        return td;
     }
     return ".";
 }
@@ -900,7 +892,9 @@ proc test_fs_30(): void {
 
 #test "fs: File.read detects ferror on write-only handle and try_close works"
 proc test_fs_ferror_and_try_close(): void {
-    let p: str = "/tmp/tinoc_fs_ferror_test.txt";
+    mut p_s: String = test_tmp_path("tinoc_fs_ferror_test.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     defer {
         remove(p) catch {};
     }

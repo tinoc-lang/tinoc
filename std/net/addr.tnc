@@ -55,7 +55,9 @@ pub struct SockAddrIn {
     pub sin_zero: [8]u8;
 }
 
-/// Raw POSIX `addrinfo` layout for Linux x86_64 (48 bytes).
+/// Raw POSIX `addrinfo` layout for 64-bit POSIX systems (48 bytes).
+/// On glibc/musl Linux, `ptr_a` is `ai_addr` and `ptr_b` is `ai_canonname`.
+/// On Android Bionic (Termux), macOS, and BSD, `ptr_a` is `ai_canonname` and `ptr_b` is `ai_addr`.
 struct CAddrInfo {
     ai_flags: i32;
     ai_family: i32;
@@ -63,8 +65,8 @@ struct CAddrInfo {
     ai_protocol: i32;
     ai_addrlen: u32;
     _pad: u32;
-    ai_addr: *mut void;
-    ai_canonname: *mut u8;
+    ptr_a: *mut void;
+    ptr_b: *mut void;
     ai_next: *mut CAddrInfo;
 }
 
@@ -363,8 +365,8 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
         .ai_protocol = 0,
         .ai_addrlen = 0,
         ._pad = 0,
-        .ai_addr = nullptr,
-        .ai_canonname = nullptr,
+        .ptr_a = nullptr,
+        .ptr_b = nullptr,
         .ai_next = nullptr,
     };
     mut res: *mut CAddrInfo = nullptr;
@@ -380,10 +382,24 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
     defer c_freeaddrinfo(@cast(*mut void, res));
     mut cur: *mut CAddrInfo = res;
     while cur != nullptr {
-        if cur.*.ai_family == C_AF_INET and cur.*.ai_addr != nullptr and cur.*.ai_addrlen >= 16 {
-            let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ai_addr);
-            let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
-            return SocketAddrV4.new(ip, port);
+        if cur.*.ai_family == C_AF_INET and cur.*.ai_addrlen >= 16 {
+            let af: u16 = @cast(u16, C_AF_INET);
+            if cur.*.ptr_a != nullptr {
+                let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ptr_a);
+                let fam_ok: bool = sa.*.sin_family == af or ((sa.*.sin_family >> 8) == af and (sa.*.sin_family & 0xFF) == 16);
+                if fam_ok {
+                    let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
+                    return SocketAddrV4.new(ip, port);
+                }
+            }
+            if cur.*.ptr_b != nullptr {
+                let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ptr_b);
+                let fam_ok: bool = sa.*.sin_family == af or ((sa.*.sin_family >> 8) == af and (sa.*.sin_family & 0xFF) == 16);
+                if fam_ok {
+                    let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
+                    return SocketAddrV4.new(ip, port);
+                }
+            }
         }
         cur = cur.*.ai_next;
     }
