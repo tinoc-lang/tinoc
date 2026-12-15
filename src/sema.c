@@ -135,16 +135,17 @@ typedef struct
 
 struct ModInfo
 {
-    ModInfo     *next;
-    Module      *mod;
-    Scope        scope;          // Module-level globals + imported globals
-    StrMap       types;          // Local + imported: name -> TypeEntry*
-    StrMap       procs;          // Local + imported: name -> Proc*
-    StrMap       namespaces;     // Bound Tinoc namespaces: alias -> ModInfo*
-    StrMap       c_namespaces;   // Bound `extern import` C namespaces
-    StrMap       exports;        // Exported/re-exported: name -> ExportEntry*
-    StrMap       glob_origins;   // Glob-imported names: name -> u64 GLOB_NS_* bitmask
-    StrMap       glob_ambiguous; // Ambiguous glob names: name -> u64 GLOB_NS_* bitmask
+    ModInfo *next;
+    Module  *mod;
+    Scope    scope;        // Module-level globals + imported globals
+    StrMap   types;        // Local + imported: name -> TypeEntry*
+    StrMap   procs;        // Local + imported: name -> Proc*
+    StrMap   namespaces;   // Bound Tinoc namespaces: alias -> ModInfo*
+    StrMap   c_namespaces; // Bound `extern import` C namespaces
+    StrMap   exports;      // Exported/re-exported: name -> ExportEntry*
+    StrMap   glob_origins; // Glob-imported names: name -> u64 GLOB_NS_* bitmask
+    StrMap
+        glob_ambiguous; // Ambiguous glob names: name -> u64 GLOB_NS_* bitmask
     GlobalEntry *global_entries;
 };
 
@@ -2541,11 +2542,8 @@ is_vis_allowed(const ModInfo *user_mod, const ModInfo *def_mod, Visibility vis)
     return false;
 }
 
-static bool field_is_visible(
-    const SemaCtx     *ctx,
-    const Type        *st_ty,
-    const StructField *sf
-)
+static bool
+field_is_visible(const SemaCtx *ctx, const Type *st_ty, const StructField *sf)
 {
     if (st_ty->owner_mod_id == 0 ||
         ctx->cur_mod->mod->id == st_ty->owner_mod_id)
@@ -3689,7 +3687,6 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
     }
 }
 
-
 typedef struct
 {
     Symbol *sym;
@@ -3802,11 +3799,8 @@ static bool local_ref_any_grew(LocalRefSnap before)
 
 static Symbol *lvalue_root_local_sym(Scope *scope, const Node *n);
 
-static void check_loop_carried_escapes_node(
-    Scope      *scope,
-    const Node *node,
-    bool       *changed
-)
+static void
+check_loop_carried_escapes_node(Scope *scope, const Node *node, bool *changed)
 {
     if (node == nullptr)
     {
@@ -4444,8 +4438,7 @@ static void  check_init_type(
 static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed);
 static void resolve_struct_fields(SemaCtx *ctx, ModInfo *mi, StructDecl *sd);
 
-static void
-ensure_type_layout_resolved_impl(SemaCtx *ctx, Type *ty, u32 depth)
+static void ensure_type_layout_resolved_impl(SemaCtx *ctx, Type *ty, u32 depth)
 {
     if (ctx == nullptr || ty == nullptr || depth >= 64)
     {
@@ -4495,8 +4488,9 @@ static void ensure_type_layout_resolved(SemaCtx *ctx, Type *ty)
 {
     ensure_type_layout_resolved_impl(ctx, ty, 0);
 }
-static void topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
-static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn);
+
+static void     topo_sort_struct(SemaCtx *ctx, TypeEntry *entry, Span ref_span);
+static void     analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn);
 static ModInfo *find_mod_by_id(const SemaCtx *ctx, u32 mod_id);
 
 static Type *instantiate_generic_type(
@@ -13372,7 +13366,10 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                 if (node->kind == ND_DIV)
                 {
-                    if (!ctx->in_short_circuited_rhs) { check_div_by_zero(scope, node->lhs, node->rhs, false); }
+                    if (!ctx->in_short_circuited_rhs)
+                    {
+                        check_div_by_zero(scope, node->lhs, node->rhs, false);
+                    }
                 }
 
                 if (both_float)
@@ -13444,7 +13441,10 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
                 if (node->kind == ND_MOD)
                 {
-                    if (!ctx->in_short_circuited_rhs) { check_div_by_zero(scope, node->lhs, node->rhs, true); }
+                    if (!ctx->in_short_circuited_rhs)
+                    {
+                        check_div_by_zero(scope, node->lhs, node->rhs, true);
+                    }
                 }
                 check_int_sign_compat(
                     node->span,
@@ -13622,9 +13622,9 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_LOGAND:
         case ND_LOGOR:
             {
-                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *lhs      = analyze_expr(ctx, scope, node->lhs);
                 bool  saved_sc = ctx->in_short_circuited_rhs;
-                i64   lv = 0;
+                i64   lv       = 0;
                 if (!saved_sc && eval_const_int(scope, node->lhs, &lv))
                 {
                     if ((node->kind == ND_LOGAND && lv == 0) ||
@@ -14347,9 +14347,9 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         else if (ctx->loop_depth == 0 &&
                                  node->lhs->kind == ND_IDENT)
                         {
-                            Symbol *lsym =
-                                scope_lookup(scope, node->lhs->name);
-                            if (lsym != nullptr && lsym->global_entry == nullptr)
+                            Symbol *lsym = scope_lookup(scope, node->lhs->name);
+                            if (lsym != nullptr &&
+                                lsym->global_entry == nullptr)
                             {
                                 lsym->is_local_ref = false;
                             }
@@ -16938,9 +16938,9 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
                 if (prev->val == val)
                 {
                     Diag d = {
-                        .stage       = DIAG_SEMA,
-                        .primary     = vd->init != nullptr ? vd->init->span
-                                                           : vd->span,
+                        .stage = DIAG_SEMA,
+                        .primary =
+                            vd->init != nullptr ? vd->init->span : vd->span,
                         .primary_msg = ed->is_error
                                            ? "duplicate discriminant value in "
                                              "error enum"
@@ -17380,7 +17380,8 @@ static void bind_imported_export(
                     {
                         if (prev_is_glob)
                         {
-                            // Explicit import shadows a glob import in same namespace
+                            // Explicit import shadows a glob import in same
+                            // namespace
                             strmap_put_ptr(
                                 &mi->types,
                                 local_name,

@@ -94,20 +94,20 @@ struct Type
     TypeKind  kind;
     bool      is_mut;  // true for *mut T, [*]mut T, &mut T, []mut T
     bool      has_ref; // true if TY_STRUCT/TY_ARRAY transitively contains &T
-    bool      is_c_struct;    // true if TY_STRUCT/TY_UNION has #c_struct
-    bool      is_opaque;      // true for opaque `struct FILE;`
-    bool      is_variadic;    // true for variadic TY_FN
-    bool      is_error;       // true for `enum E : error`
-    usize     array_len;      // Element count for TY_ARRAY
-    usize     align_override; // Explicit #align N for TY_STRUCT/TY_UNION
+    bool      is_c_struct;      // true if TY_STRUCT/TY_UNION has #c_struct
+    bool      is_opaque;        // true for opaque `struct FILE;`
+    bool      is_variadic;      // true for variadic TY_FN
+    bool      is_error;         // true for `enum E : error`
+    usize     array_len;        // Element count for TY_ARRAY
+    usize     align_override;   // Explicit #align N for TY_STRUCT/TY_UNION
     usize     cached_size;      // Memoized ty_size() for TY_STRUCT/TY_UNION
     usize     cached_align;     // Memoized ty_align() for TY_STRUCT/TY_UNION
     bool      layout_cached;    // true once cached_size/cached_align are valid
     bool      fields_resolved;  // true once struct/union fields are resolved
     bool      fields_resolving; // cycle guard during on-demand field resolution
-    u32       type_id;        // Canonical ID for interned array/slice/fn
-    u32       owner_mod_id;   // Defining module ID for nominal types
-    PackageId owner_pkg;      // Defining package for nominal types
+    u32       type_id;          // Canonical ID for interned array/slice/fn
+    u32       owner_mod_id;     // Defining module ID for nominal types
+    PackageId owner_pkg;        // Defining package for nominal types
     Type *base; // Pointee/elem, backing int (TY_ENUM), ok type (TY_ERR_UNION),
                 // or return (TY_FN)
     Type            *err_ty;     // Error enum type E for TY_ERR_UNION

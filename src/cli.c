@@ -4069,9 +4069,21 @@ static u64 hash_header_recursive(
         usize llen = strlen(line_buf);
         if (extract_quoted_include(line_buf, llen, inc_name, PATH_MAX))
         {
-            if (resolve_local_header(inc_name, hdr_dir, plan, resolved, PATH_MAX))
+            if (resolve_local_header(
+                    inc_name,
+                    hdr_dir,
+                    plan,
+                    resolved,
+                    PATH_MAX
+                ))
             {
-                h = hash_header_recursive(h, resolved, plan, visited, depth + 1);
+                h = hash_header_recursive(
+                    h,
+                    resolved,
+                    plan,
+                    visited,
+                    depth + 1
+                );
             }
             else
             {
@@ -4096,7 +4108,7 @@ static u64 hash_local_includes(
     const BuildPlan *plan
 )
 {
-    IncVisited visited = {};
+    IncVisited visited  = {};
     char      *inc_name = (char *)malloc(PATH_MAX);
     char      *resolved = (char *)malloc(PATH_MAX);
     if (inc_name == nullptr || resolved == nullptr)
@@ -4181,7 +4193,7 @@ static u64 hash_named_link_lib(u64 h, Str lib_name, const BuildPlan *plan)
     {
         return h;
     }
-    static const char *const EXTS[] = { ".a", ".so", ".dylib" };
+    static const char *const EXTS[]         = { ".a", ".so", ".dylib" };
     char                     cand[PATH_MAX] = {};
     for (usize i = 0; i < plan->config_c_flags.len; i++)
     {
@@ -4241,11 +4253,8 @@ static u64 hash_named_link_lib(u64 h, Str lib_name, const BuildPlan *plan)
     return h;
 }
 
-static u64 hash_linked_archives(
-    u64              h,
-    const BuildPlan *plan,
-    const StrVec    *link_libs
-)
+static u64
+hash_linked_archives(u64 h, const BuildPlan *plan, const StrVec *link_libs)
 {
     if (plan != nullptr)
     {
@@ -4268,7 +4277,12 @@ static u64 hash_linked_archives(
             }
             else if (str_is_link_archive_path(fl))
             {
-                if (path_fmt_checked(cand, sizeof(cand), STR_FMT, STR_ARG(fl)) &&
+                if (path_fmt_checked(
+                        cand,
+                        sizeof(cand),
+                        STR_FMT,
+                        STR_ARG(fl)
+                    ) &&
                     file_exists(cand))
                 {
                     h = hash_file_stream(h, cand, false);
@@ -4358,13 +4372,13 @@ static const char *build_native_binary(
     {
         h = hash_file_stream(h, cc, false);
     }
-    h     = fnv1a_cstr(h, ";");
-    h     = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
-    h     = fnv1a_cstr(h, ";");
-    h     = fnv1a_cstr(h, profile_name(plan->profile));
-    h     = fnv1a_cstr(h, ";");
-    h     = fnv1a_cstr(h, out_path);
-    h     = fnv1a_cstr(h, ";");
+    h = fnv1a_cstr(h, ";");
+    h = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
+    h = fnv1a_cstr(h, ";");
+    h = fnv1a_cstr(h, profile_name(plan->profile));
+    h = fnv1a_cstr(h, ";");
+    h = fnv1a_cstr(h, out_path);
+    h = fnv1a_cstr(h, ";");
     for (usize i = 0; i < plan->config_c_flags.len; i++)
     {
         h = fnv1a_update(
@@ -6492,11 +6506,11 @@ static Str git_read_head_rev(Arena *arena, const char *pkg_dir)
     char *argv[16] = {};
     usize n        = 0;
     git_push_hardened_prefix(arena, argv, &n, false, false);
-    argv[n++] = arena_strdup_mut(arena, "-C");
-    argv[n++] = arena_strdup_mut(arena, pkg_dir);
-    argv[n++] = arena_strdup_mut(arena, "rev-parse");
-    argv[n++] = arena_strdup_mut(arena, "HEAD");
-    argv[n]   = nullptr;
+    argv[n++]     = arena_strdup_mut(arena, "-C");
+    argv[n++]     = arena_strdup_mut(arena, pkg_dir);
+    argv[n++]     = arena_strdup_mut(arena, "rev-parse");
+    argv[n++]     = arena_strdup_mut(arena, "HEAD");
+    argv[n]       = nullptr;
     char buf[128] = {};
     int  rc       = 0;
     if (run_process_capture(argv, buf, sizeof(buf), &rc) && rc == 0 &&
@@ -6512,12 +6526,12 @@ static Str git_read_origin_url(Arena *arena, const char *pkg_dir)
     char *argv[16] = {};
     usize n        = 0;
     git_push_hardened_prefix(arena, argv, &n, false, false);
-    argv[n++] = arena_strdup_mut(arena, "-C");
-    argv[n++] = arena_strdup_mut(arena, pkg_dir);
-    argv[n++] = arena_strdup_mut(arena, "remote");
-    argv[n++] = arena_strdup_mut(arena, "get-url");
-    argv[n++] = arena_strdup_mut(arena, "origin");
-    argv[n]   = nullptr;
+    argv[n++]          = arena_strdup_mut(arena, "-C");
+    argv[n++]          = arena_strdup_mut(arena, pkg_dir);
+    argv[n++]          = arena_strdup_mut(arena, "remote");
+    argv[n++]          = arena_strdup_mut(arena, "get-url");
+    argv[n++]          = arena_strdup_mut(arena, "origin");
+    argv[n]            = nullptr;
     char buf[PATH_MAX] = {};
     int  rc            = 0;
     if (run_process_capture(argv, buf, sizeof(buf), &rc) && rc == 0 &&
@@ -6741,7 +6755,7 @@ static Str git_fetch_dep(
         co_argv[coa++] = arena_strdup_mut(arena, "--quiet");
         co_argv[coa++] = arena_strdup_mut(arena, target_ref);
         co_argv[coa]   = nullptr;
-        int rc = 0;
+        int rc         = 0;
         if (!run_process(co_argv, &rc) || rc != 0)
         {
             if (!cloned && !did_fetch)
@@ -6885,7 +6899,8 @@ static void sync_all_git_deps(
             );
         }
 
-        bool needs_sync = do_update || !dir_exists(git_meta) || locked_rev.len == 0;
+        bool needs_sync =
+            do_update || !dir_exists(git_meta) || locked_rev.len == 0;
         if (!needs_sync)
         {
             Str cur_url  = git_read_origin_url(arena, pkg_dir);
