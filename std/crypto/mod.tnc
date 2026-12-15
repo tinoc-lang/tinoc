@@ -1,0 +1,218 @@
+//! Cryptographic hashes, HMAC, and OS randomness (`std.crypto`).
+//!
+//! This package provides pure-Tinoc cryptographic primitives with no external C
+//! crypto libraries:
+//! - `sha256`: FIPS 180-4 SHA-256 streaming and one-shot hashing.
+//! - `sha1`: RFC 3174 SHA-1 for legacy protocol interop (not for new security).
+//! - `hmac`: RFC 2104 / 4231 HMAC-SHA256 with constant-time verification.
+//! - `random`: OS CSPRNG via `/dev/urandom` and constant-time equality helpers.
+//!
+//! Example:
+//!     import std.crypto : sha256, hmac, random;
+//!
+//!     mut digest = sha256.hash_str_hex("tinoc");
+//!     defer digest.deinit();
+//!     mut nonce = try random.random_hex(16);
+//!     defer nonce.deinit();
+
+pub import .sha256 : self, Sha256;
+pub import .sha1 : self, Sha1;
+pub import .hmac : self, HmacSha256;
+pub import .random : self, CryptoErr, ct_eq, fill_bytes;
+
+// --- Built-in integration tests (14 tests) ---
+
+import std.collections.string : String;
+
+#test "crypto: sha256 module and Sha256 re-export"
+proc test_crypto_01(): void {
+    mut h: Sha256 = Sha256.init();
+    h.update_str("abc");
+    mut hex: String = sha256.digest_to_hex(h.final());
+    defer hex.deinit();
+    @assert(hex.eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+#test "crypto: sha1 module and Sha1 re-export"
+proc test_crypto_02(): void {
+    mut h: Sha1 = Sha1.init();
+    h.update_str("abc");
+    mut hex: String = sha1.digest_to_hex(h.final());
+    defer hex.deinit();
+    @assert(hex.eq("a9993e364706816aba3e25717850c26c9cd0d89d"));
+}
+
+#test "crypto: hmac module and HmacSha256 re-export"
+proc test_crypto_03(): void {
+    mut h: HmacSha256 = HmacSha256.init_str("Jefe");
+    h.update_str("what do ya want for nothing?");
+    mut hex: String = sha256.digest_to_hex(h.final());
+    defer hex.deinit();
+    @assert(hex.eq("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+}
+
+#test "crypto: random module, ct_eq, and fill_bytes re-export"
+proc test_crypto_04(): void {
+    mut buf1: [32]u8 = [0; 32];
+    mut buf2: [32]u8 = [0; 32];
+    fill_bytes(buf1[0..32]) catch {
+        @assert(false);
+    };
+    fill_bytes(buf2[0..32]) catch {
+        @assert(false);
+    };
+    @assert(ct_eq(buf1[0..32], buf1[0..32]));
+    @assert(!ct_eq(buf1[0..32], buf2[0..32]));
+}
+
+#test "crypto: CryptoErr re-export type works"
+proc test_crypto_05(): void {
+    let res: CryptoErr!u64 = random.random_u64();
+    let v: u64 = res catch {
+        @assert(false);
+        return;
+    };
+    let v2: u64 = random.random_u64() catch {
+        @assert(false);
+        return;
+    };
+    @assert(v != v2);
+}
+
+#test "crypto: Telegram WebApp two-step HMAC-SHA256 verification flow"
+proc test_crypto_06(): void {
+    let bot_token: str = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11";
+    let data_check: str = "auth_date=1700000000\nquery_id=AAHdF6IQAAAAAN0XohDhrOrc\nuser={\"id\":42}";
+
+    // Step 1: secret_key = HMAC-SHA256("WebAppData", bot_token)
+    let secret_key: [32]u8 = hmac.sha256_str("WebAppData", bot_token);
+
+    // Step 2: hash = HMAC-SHA256(secret_key, data_check_string)
+    let expected: [32]u8 = hmac.sha256(secret_key[0..32], data_check.ptr[0..data_check.len]);
+    mut expected_hex: String = sha256.digest_to_hex(expected);
+    defer expected_hex.deinit();
+
+    // Server verifies the received signature in constant time.
+    @assert(hmac.verify_sha256(secret_key[0..32], data_check.ptr[0..data_check.len], expected));
+    @assert_eq(expected_hex.len(), 64);
+
+    // Tampering with the payload fails verification.
+    let tampered: str = "auth_date=1700000001\nquery_id=AAHdF6IQAAAAAN0XohDhrOrc\nuser={\"id\":42}";
+    @assert(!hmac.verify_sha256(secret_key[0..32], tampered.ptr[0..tampered.len], expected));
+}
+
+#test "crypto: webhook signature header verification flow"
+proc test_crypto_07(): void {
+    let secret: str = "whsec_test_secret_key";
+    let body: str = "{\"event\":\"payment.succeeded\",\"amount\":5000}";
+
+    mut sig_header: String = String.from_str("sha256=");
+    defer sig_header.deinit();
+    mut tag_hex: String = hmac.sha256_hex(secret.ptr[0..secret.len], body.ptr[0..body.len]);
+    defer tag_hex.deinit();
+    sig_header.push_str(tag_hex.as_str());
+
+    // Recompute on receiver side and compare full header in constant time.
+    mut expected_header: String = String.from_str("sha256=");
+    defer expected_header.deinit();
+    mut computed_hex: String = hmac.sha256_hex(secret.ptr[0..secret.len], body.ptr[0..body.len]);
+    defer computed_hex.deinit();
+    expected_header.push_str(computed_hex.as_str());
+
+    @assert(random.ct_eq_str(sig_header.as_str(), expected_header.as_str()));
+    @assert(!random.ct_eq_str(sig_header.as_str(), "sha256=0000000000000000000000000000000000000000000000000000000000000000"));
+}
+
+#test "crypto: WebSocket RFC 6455 Sec-WebSocket-Accept SHA-1 digest check"
+proc test_crypto_08(): void {
+    let client_key: str = "dGhlIHNhbXBsZSBub25jZQ==";
+    let ws_guid: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    mut h: Sha1 = Sha1.init();
+    h.update_str(client_key);
+    h.update_str(ws_guid);
+    let digest: [20]u8 = h.final();
+
+    mut hex: String = sha1.digest_to_hex(digest);
+    defer hex.deinit();
+    @assert(hex.eq("b37a4f2cc0624f1690f64606cf385945b2bec4ea"));
+}
+
+#test "crypto: streaming vs one-shot equivalence for SHA-256"
+proc test_crypto_09(): void {
+    let full: str = "alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi";
+    mut h: Sha256 = Sha256.init();
+    h.update_str("alpha-beta-gamma-");
+    h.update_str("delta-epsilon-zeta-eta-theta-");
+    h.update_str("iota-kappa-lambda-mu-nu-xi-omicron-pi");
+    let streamed: [32]u8 = h.final();
+    let oneshot: [32]u8 = sha256.hash_str(full);
+    @assert(ct_eq(streamed[0..32], oneshot[0..32]));
+}
+
+#test "crypto: streaming vs one-shot equivalence for SHA-1"
+proc test_crypto_10(): void {
+    let full: str = "alpha-beta-gamma-delta-epsilon-zeta-eta-theta-iota-kappa-lambda-mu-nu-xi-omicron-pi";
+    mut h: Sha1 = Sha1.init();
+    h.update_str("alpha-beta-gamma-");
+    h.update_str("delta-epsilon-zeta-eta-theta-");
+    h.update_str("iota-kappa-lambda-mu-nu-xi-omicron-pi");
+    let streamed: [20]u8 = h.final();
+    let oneshot: [20]u8 = sha1.hash_str(full);
+    @assert(ct_eq(streamed[0..20], oneshot[0..20]));
+}
+
+#test "crypto: streaming vs one-shot equivalence for HMAC-SHA256"
+proc test_crypto_11(): void {
+    let key: str = "integration-test-hmac-key";
+    let full: str = "chunk-one|chunk-two|chunk-three|chunk-four|chunk-five|chunk-six|chunk-seven";
+    mut h: HmacSha256 = HmacSha256.init_str(key);
+    h.update_str("chunk-one|chunk-two|");
+    h.update_str("chunk-three|chunk-four|");
+    h.update_str("chunk-five|chunk-six|chunk-seven");
+    let streamed: [32]u8 = h.final();
+    @assert(hmac.verify_sha256(key.ptr[0..key.len], full.ptr[0..full.len], streamed));
+}
+
+#test "crypto: random 32-byte key with HMAC sign and verify"
+proc test_crypto_12(): void {
+    mut key: [32]u8 = [0; 32];
+    fill_bytes(key[0..32]) catch {
+        @assert(false);
+    };
+    let msg: str = "signed with fresh os entropy";
+    let tag: [32]u8 = hmac.sha256(key[0..32], msg.ptr[0..msg.len]);
+    @assert(hmac.verify_sha256(key[0..32], msg.ptr[0..msg.len], tag));
+
+    mut bad_tag: [32]u8 = tag;
+    bad_tag[0] = bad_tag[0] ^ 0x80;
+    @assert(!hmac.verify_sha256(key[0..32], msg.ptr[0..msg.len], bad_tag));
+}
+
+#test "crypto: random nonces hash to distinct SHA-256 digests"
+proc test_crypto_13(): void {
+    mut n1: String = random.random_hex(16) catch {
+        @assert(false);
+        return;
+    };
+    defer n1.deinit();
+    mut n2: String = random.random_hex(16) catch {
+        @assert(false);
+        return;
+    };
+    defer n2.deinit();
+    let d1: [32]u8 = sha256.hash_str(n1.as_str());
+    let d2: [32]u8 = sha256.hash_str(n2.as_str());
+    @assert(!ct_eq(d1[0..32], d2[0..32]));
+}
+
+#test "crypto: random long key (> 64 bytes) HMAC round-trip"
+proc test_crypto_14(): void {
+    mut key: [96]u8 = [0; 96];
+    fill_bytes(key[0..96]) catch {
+        @assert(false);
+    };
+    let msg: str = "long random key test";
+    let tag: [32]u8 = hmac.sha256(key[0..96], msg.ptr[0..msg.len]);
+    @assert(hmac.verify_sha256(key[0..96], msg.ptr[0..msg.len], tag));
+}

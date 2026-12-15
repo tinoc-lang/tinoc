@@ -1,0 +1,816 @@
+//! JSON serialization, streaming writer, and generic struct encoder (`std.json.writer`).
+//!
+//! This module gives you three ways to produce JSON text:
+//! - `stringify` and `stringify_pretty` turn a `JsonValue` tree into a `String`.
+//! - `JsonWriter` streams JSON directly into a `String` without building a tree.
+//! - `encode` and `encode_into` serialize Tinoc values and structs with
+//!   compile-time reflection (`@fields_of` and `@field`).
+//!
+//! Example:
+//!     import std.json.writer : JsonWriter;
+//!
+//!     mut w = JsonWriter.init();
+//!     defer w.deinit();
+//!     w.begin_object();
+//!     w.field_str("lang", "tinoc");
+//!     w.field_i64("year", 2026);
+//!     w.end_object();
+
+import std.mem : Allocator, heap_allocator;
+import std.option : Option;
+import std.string as str_util;
+import std.utf8 as utf8;
+import std.collections.string : String;
+import .value : JsonKind, JsonEntry, JsonValue;
+
+extern <stdio.h> {
+    #cname "snprintf"
+    proc c_snprintf_f64(buf: [*]mut u8, size: usize, fmt: [*]u8, val: f64): i32;
+}
+
+// === Low-Level Escaping & Formatting ===
+
+proc write_hex_byte(dst: &mut String, b: u8): void {
+    let hex: str = "0123456789abcdef";
+    dst.push_byte(hex.ptr[@cast(usize, (b >> 4) & 0x0F)]);
+    dst.push_byte(hex.ptr[@cast(usize, b & 0x0F)]);
+}
+
+proc write_f64(dst: &mut String, f: f64): void {
+    // RFC 8259 does not allow NaN or Infinity, so write null instead.
+    if f != f or (f - f) != 0.0 {
+        dst.push_str("null");
+        return;
+    }
+    mut val: f64 = f;
+    if val == 0.0 {
+        val = 0.0;
+    }
+    mut buf: [64]u8 = [0; 64];
+    let n: i32 = c_snprintf_f64(@cast([*]mut u8, &mut buf[0]), 64, "%.15g".ptr, val);
+    if n > 0 {
+        mut count: usize = @cast(usize, n);
+        if count >= 64 {
+            count = 63;
+        }
+        dst.push_str(@cast(str, buf[0..count]));
+    }
+}
+
+/// Writes `s` as a quoted JSON string into `dst`, escaping quotes, backslashes,
+/// and all ASCII control characters below `0x20`.
+pub proc write_escaped_str(dst: &mut String, s: str): void {
+    dst.push_byte(34); // '"'
+    mut run_start: usize = 0;
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b == 34 or b == 92 or b < 0x20 {
+            if i > run_start {
+                dst.push_str(s[run_start..i]);
+            }
+            if b == 34 {
+                dst.push_str("\\\"");
+            } else if b == 92 {
+                dst.push_str("\\\\");
+            } else if b == 8 {
+                dst.push_str("\\b");
+            } else if b == 12 {
+                dst.push_str("\\f");
+            } else if b == 10 {
+                dst.push_str("\\n");
+            } else if b == 13 {
+                dst.push_str("\\r");
+            } else if b == 9 {
+                dst.push_str("\\t");
+            } else {
+                dst.push_str("\\u00");
+                write_hex_byte(dst, b);
+            }
+            i = i + 1;
+            run_start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    if s.len > run_start {
+        dst.push_str(s[run_start..s.len]);
+    }
+    dst.push_byte(34); // '"'
+}
+
+// === JsonValue Serialization ===
+
+/// Appends compact JSON for `v` onto `dst`.
+pub proc write_value(dst: &mut String, v: JsonValue): void {
+    if v.kind == JsonKind.Null {
+        dst.push_str("null");
+        return;
+    }
+    if v.kind == JsonKind.Bool {
+        dst.push_bool(v.bool_val);
+        return;
+    }
+    if v.kind == JsonKind.Int {
+        dst.push_i64(v.int_val);
+        return;
+    }
+    if v.kind == JsonKind.Float {
+        write_f64(dst, v.float_val);
+        return;
+    }
+    if v.kind == JsonKind.Str {
+        write_escaped_str(dst, v.str_val);
+        return;
+    }
+    if v.kind == JsonKind.Array {
+        dst.push_byte(91); // '['
+        mut i: usize = 0;
+        while i < v.items.len {
+            if i > 0 {
+                dst.push_byte(44); // ','
+            }
+            write_value(dst, v.items[i]);
+            i = i + 1;
+        }
+        dst.push_byte(93); // ']'
+        return;
+    }
+    dst.push_byte(123); // '{'
+    mut i: usize = 0;
+    while i < v.entries.len {
+        if i > 0 {
+            dst.push_byte(44); // ','
+        }
+        write_escaped_str(dst, v.entries[i].key);
+        dst.push_byte(58); // ':'
+        write_value(dst, v.entries[i].val);
+        i = i + 1;
+    }
+    dst.push_byte(125); // '}'
+}
+
+proc write_indent(dst: &mut String, spaces: usize): void {
+    mut i: usize = 0;
+    while i < spaces {
+        dst.push_byte(32);
+        i = i + 1;
+    }
+}
+
+proc write_value_pretty_rec(dst: &mut String, v: JsonValue, indent: usize, depth: usize): void {
+    if v.kind == JsonKind.Array {
+        if v.items.len == 0 {
+            dst.push_str("[]");
+            return;
+        }
+        dst.push_str("[\n");
+        let child_pad: usize = (depth + 1) * indent;
+        mut i: usize = 0;
+        while i < v.items.len {
+            if i > 0 {
+                dst.push_str(",\n");
+            }
+            write_indent(dst, child_pad);
+            write_value_pretty_rec(dst, v.items[i], indent, depth + 1);
+            i = i + 1;
+        }
+        dst.push_byte(10);
+        write_indent(dst, depth * indent);
+        dst.push_byte(93); // ']'
+        return;
+    }
+    if v.kind == JsonKind.Object {
+        if v.entries.len == 0 {
+            dst.push_str("{}");
+            return;
+        }
+        dst.push_str("{\n");
+        let child_pad: usize = (depth + 1) * indent;
+        mut i: usize = 0;
+        while i < v.entries.len {
+            if i > 0 {
+                dst.push_str(",\n");
+            }
+            write_indent(dst, child_pad);
+            write_escaped_str(dst, v.entries[i].key);
+            dst.push_str(": ");
+            write_value_pretty_rec(dst, v.entries[i].val, indent, depth + 1);
+            i = i + 1;
+        }
+        dst.push_byte(10);
+        write_indent(dst, depth * indent);
+        dst.push_byte(125); // '}'
+        return;
+    }
+    write_value(dst, v);
+}
+
+/// Appends indented multi-line JSON for `v` onto `dst`, using `indent` spaces
+/// per nesting level.
+pub proc write_value_pretty(dst: &mut String, v: JsonValue, indent: usize): void {
+    write_value_pretty_rec(dst, v, indent, 0);
+}
+
+/// Formats `v` as a compact JSON `String`.
+pub proc stringify(v: JsonValue): String {
+    mut out: String = String.init();
+    write_value(&mut out, v);
+    return out;
+}
+
+/// Formats `v` as an indented multi-line JSON `String`.
+pub proc stringify_pretty(v: JsonValue, indent: usize): String {
+    mut out: String = String.init();
+    write_value_pretty(&mut out, v, indent);
+    return out;
+}
+
+// === Streaming JsonWriter ===
+
+/// Streaming JSON builder that writes straight into an owned `String` with no
+/// intermediate `JsonValue` nodes.
+pub struct JsonWriter {
+    out: String;
+    needs_comma: bool;
+    after_key: bool;
+}
+
+/// Creates a new `JsonWriter` backed by the system heap.
+pub proc JsonWriter.init(): JsonWriter {
+    return JsonWriter.init_in(heap_allocator());
+}
+
+/// Creates a new `JsonWriter` backed by `alloc`.
+pub proc JsonWriter.init_in(alloc: Allocator): JsonWriter {
+    return .{
+        .out = String.init_in(alloc),
+        .needs_comma = false,
+        .after_key = false,
+    };
+}
+
+/// Frees the underlying `String` buffer.
+pub proc (w: &mut JsonWriter) deinit(): void {
+    w.&.out.deinit();
+    w.&.needs_comma = false;
+    w.&.after_key = false;
+}
+
+/// Borrows the JSON text written so far as a `str`.
+pub proc (w: &JsonWriter) as_str(): str {
+    return w.&.out.as_str();
+}
+
+proc (w: &mut JsonWriter) before_value(): void {
+    if w.&.after_key {
+        w.&.after_key = false;
+        return;
+    }
+    if w.&.needs_comma {
+        w.&.out.push_byte(44); // ','
+    }
+}
+
+/// Starts a JSON object (`{`).
+pub proc (w: &mut JsonWriter) begin_object(): void {
+    w.before_value();
+    w.&.out.push_byte(123); // '{'
+    w.&.needs_comma = false;
+}
+
+/// Ends the current JSON object (`}`).
+pub proc (w: &mut JsonWriter) end_object(): void {
+    w.&.out.push_byte(125); // '}'
+    w.&.needs_comma = true;
+    w.&.after_key = false;
+}
+
+/// Starts a JSON array (`[`).
+pub proc (w: &mut JsonWriter) begin_array(): void {
+    w.before_value();
+    w.&.out.push_byte(91); // '['
+    w.&.needs_comma = false;
+}
+
+/// Ends the current JSON array (`]`).
+pub proc (w: &mut JsonWriter) end_array(): void {
+    w.&.out.push_byte(93); // ']'
+    w.&.needs_comma = true;
+    w.&.after_key = false;
+}
+
+/// Writes an object field name followed by `:`. Call a `val_*` or `begin_*`
+/// method right after this to write the field's value.
+pub proc (w: &mut JsonWriter) key(k: str): void {
+    if w.&.needs_comma {
+        w.&.out.push_byte(44); // ','
+    }
+    write_escaped_str(&mut w.&.out, k);
+    w.&.out.push_byte(58); // ':'
+    w.&.needs_comma = false;
+    w.&.after_key = true;
+}
+
+/// Writes a JSON `null` value.
+pub proc (w: &mut JsonWriter) val_null(): void {
+    w.before_value();
+    w.&.out.push_str("null");
+    w.&.needs_comma = true;
+}
+
+/// Writes a JSON boolean value.
+pub proc (w: &mut JsonWriter) val_bool(b: bool): void {
+    w.before_value();
+    w.&.out.push_bool(b);
+    w.&.needs_comma = true;
+}
+
+/// Writes a signed 64-bit integer value.
+pub proc (w: &mut JsonWriter) val_i64(n: i64): void {
+    w.before_value();
+    w.&.out.push_i64(n);
+    w.&.needs_comma = true;
+}
+
+/// Writes an unsigned 64-bit integer value.
+pub proc (w: &mut JsonWriter) val_u64(n: u64): void {
+    w.before_value();
+    w.&.out.push_u64(n);
+    w.&.needs_comma = true;
+}
+
+/// Writes a 64-bit floating-point value (or `null` for NaN/Infinity).
+pub proc (w: &mut JsonWriter) val_f64(f: f64): void {
+    w.before_value();
+    write_f64(&mut w.&.out, f);
+    w.&.needs_comma = true;
+}
+
+/// Writes a quoted and escaped JSON string value.
+pub proc (w: &mut JsonWriter) val_str(s: str): void {
+    w.before_value();
+    write_escaped_str(&mut w.&.out, s);
+    w.&.needs_comma = true;
+}
+
+/// Writes `"k":"s"` inside the current object.
+pub proc (w: &mut JsonWriter) field_str(k: str, s: str): void {
+    w.key(k);
+    w.val_str(s);
+}
+
+/// Writes `"k":n` inside the current object.
+pub proc (w: &mut JsonWriter) field_i64(k: str, n: i64): void {
+    w.key(k);
+    w.val_i64(n);
+}
+
+/// Writes `"k":n` inside the current object.
+pub proc (w: &mut JsonWriter) field_u64(k: str, n: u64): void {
+    w.key(k);
+    w.val_u64(n);
+}
+
+/// Writes `"k":f` inside the current object.
+pub proc (w: &mut JsonWriter) field_f64(k: str, f: f64): void {
+    w.key(k);
+    w.val_f64(f);
+}
+
+/// Writes `"k":b` inside the current object.
+pub proc (w: &mut JsonWriter) field_bool(k: str, b: bool): void {
+    w.key(k);
+    w.val_bool(b);
+}
+
+/// Writes `"k":null` inside the current object.
+pub proc (w: &mut JsonWriter) field_null(k: str): void {
+    w.key(k);
+    w.val_null();
+}
+
+// === Reflection-Powered Generic Encoder ===
+
+proc option_has_val(v: $U): bool {
+    when $U == bool {
+        return v;
+    } else {
+        return false;
+    }
+}
+
+/// Serializes any Tinoc value `val` into `dst` as compact JSON.
+///
+/// Supports `JsonValue`, `str`, `String`, `bool`, `char`, signed and unsigned
+/// integers, floats, references, enums (as variant name strings), arrays and
+/// slices, `Option($U)` (`null` when none), and user structs via `@fields_of`.
+pub proc encode_into(dst: &mut String, val: $T): void {
+    when $T == JsonValue {
+        write_value(dst, val);
+    } else when $T == str {
+        write_escaped_str(dst, val);
+    } else when $T == String {
+        write_escaped_str(dst, val.as_str());
+    } else when $T == bool {
+        dst.push_bool(val);
+    } else when $T == char {
+        mut tmp: [4]u8 = [0; 4];
+        let n: usize = utf8.encode(@cast(u32, val), tmp[0..4]) catch 0;
+        write_escaped_str(dst, @cast(str, tmp[0..n]));
+    } else when @is_signed($T) {
+        dst.push_i64(@cast(i64, val));
+    } else when @is_unsigned($T) {
+        dst.push_u64(@cast(u64, val));
+    } else when @is_float($T) {
+        write_f64(dst, @cast(f64, val));
+    } else when @is_ref($T) {
+        encode_into(dst, val.&);
+    } else when @is_enum($T) {
+        write_escaped_str(dst, @enum_name(val));
+    } else when @is_slice($T) or @is_array($T) {
+        dst.push_byte(91); // '['
+        mut idx: usize = 0;
+        while idx < val.len {
+            if idx > 0 {
+                dst.push_byte(44); // ','
+            }
+            encode_into(dst, val[idx]);
+            idx = idx + 1;
+        }
+        dst.push_byte(93); // ']'
+    } else when @is_struct($T) {
+        when @has_field($T, "has_val") and @has_field($T, "val") {
+            let tname: str = @type_name($T);
+            if tname.len >= 8 and str_util.starts_with(tname, "Option(") and tname.ptr[tname.len - 1] == 41 {
+                if option_has_val(@field(val, "has_val")) {
+                    encode_into(dst, @field(val, "val"));
+                } else {
+                    dst.push_str("null");
+                }
+            } else {
+                dst.push_byte(123); // '{'
+                when for @fields_of($T) -> f, idx {
+                    when idx > 0 {
+                        dst.push_byte(44); // ','
+                    }
+                    write_escaped_str(dst, f.name);
+                    dst.push_byte(58); // ':'
+                    encode_into(dst, @field(val, f.name));
+                }
+                dst.push_byte(125); // '}'
+            }
+        } else {
+            dst.push_byte(123); // '{'
+            when for @fields_of($T) -> f, idx {
+                when idx > 0 {
+                    dst.push_byte(44); // ','
+                }
+                write_escaped_str(dst, f.name);
+                dst.push_byte(58); // ':'
+                encode_into(dst, @field(val, f.name));
+            }
+            dst.push_byte(125); // '}'
+        }
+    } else {
+        @compile_error("std.json: unsupported type for encode_into");
+    }
+}
+
+/// Serializes any Tinoc value `val` into a newly allocated JSON `String`.
+pub proc encode(val: $T): String {
+    mut out: String = String.init();
+    encode_into(&mut out, val);
+    return out;
+}
+
+// --- Built-in tests ---
+
+import std.mem : Arena, kb;
+import std.testing as t;
+
+enum Role {
+    Admin,
+    Member,
+    Guest,
+}
+
+struct Point2 {
+    pub x: i32;
+    pub y: i32;
+}
+
+struct Account {
+    pub id: u64;
+    pub name: str;
+    pub role: Role;
+    pub active: bool;
+    pub note: Option(str);
+    pub pos: Point2;
+}
+
+struct NotAnOption {
+    pub has_val: bool;
+    pub val: i32;
+}
+
+#test "json.writer: write_escaped_str plain and special chars"
+proc test_jwrite_01(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    write_escaped_str(&mut s, "hello \"world\" \\ \n\r\t");
+    t.expect_str_eq(s.as_str(), "\"hello \\\"world\\\" \\\\ \\n\\r\\t\"");
+}
+
+#test "json.writer: write_escaped_str control bytes < 0x20"
+proc test_jwrite_02(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    let raw: [5]u8 = [0, 8, 12, 1, 31];
+    write_escaped_str(&mut s, @cast(str, raw[0..5]));
+    t.expect_str_eq(s.as_str(), "\"\\u0000\\b\\f\\u0001\\u001f\"");
+}
+
+#test "json.writer: stringify primitives"
+proc test_jwrite_03(): void {
+    mut s1: String = stringify(JsonValue.null());
+    defer s1.deinit();
+    mut s2: String = stringify(JsonValue.from_bool(true));
+    defer s2.deinit();
+    mut s3: String = stringify(JsonValue.from_bool(false));
+    defer s3.deinit();
+    mut s4: String = stringify(JsonValue.from_i64(-42));
+    defer s4.deinit();
+    mut s5: String = stringify(JsonValue.from_f64(3.25));
+    defer s5.deinit();
+    mut s6: String = stringify(JsonValue.from_str("hi"));
+    defer s6.deinit();
+    t.expect_str_eq(s1.as_str(), "null");
+    t.expect_str_eq(s2.as_str(), "true");
+    t.expect_str_eq(s3.as_str(), "false");
+    t.expect_str_eq(s4.as_str(), "-42");
+    t.expect_str_eq(s5.as_str(), "3.25");
+    t.expect_str_eq(s6.as_str(), "\"hi\"");
+}
+
+#test "json.writer: stringify non-finite floats writes null"
+proc test_jwrite_04(): void {
+    let zero: f64 = 0.0;
+    let nan_v: f64 = zero / zero;
+    let inf_v: f64 = 1.0 / zero;
+    mut s1: String = stringify(JsonValue.from_f64(nan_v));
+    defer s1.deinit();
+    mut s2: String = stringify(JsonValue.from_f64(inf_v));
+    defer s2.deinit();
+    t.expect_str_eq(s1.as_str(), "null");
+    t.expect_str_eq(s2.as_str(), "null");
+}
+
+#test "json.writer: stringify array and object"
+proc test_jwrite_05(): void {
+    let arr_items: [2]JsonValue = [JsonValue.from_i64(1), JsonValue.from_i64(2)];
+    let fields: [2]JsonEntry = [
+        .{ .key = "ok", .val = JsonValue.from_bool(true) },
+        .{ .key = "nums", .val = JsonValue.from_array(arr_items[0..2]) },
+    ];
+    mut s: String = stringify(JsonValue.from_object(fields[0..2]));
+    defer s.deinit();
+    t.expect_str_eq(s.as_str(), "{\"ok\":true,\"nums\":[1,2]}");
+}
+
+#test "json.writer: stringify_pretty empty containers"
+proc test_jwrite_06(): void {
+    mut a: String = stringify_pretty(JsonValue.from_array([]), 2);
+    defer a.deinit();
+    mut o: String = stringify_pretty(JsonValue.from_object([]), 2);
+    defer o.deinit();
+    t.expect_str_eq(a.as_str(), "[]");
+    t.expect_str_eq(o.as_str(), "{}");
+}
+
+#test "json.writer: stringify_pretty nested object and array"
+proc test_jwrite_07(): void {
+    let arr_items: [2]JsonValue = [JsonValue.from_i64(1), JsonValue.from_i64(2)];
+    let fields: [2]JsonEntry = [
+        .{ .key = "a", .val = JsonValue.from_str("x") },
+        .{ .key = "b", .val = JsonValue.from_array(arr_items[0..2]) },
+    ];
+    mut s: String = stringify_pretty(JsonValue.from_object(fields[0..2]), 2);
+    defer s.deinit();
+    t.expect_str_eq(s.as_str(), "{\n  \"a\": \"x\",\n  \"b\": [\n    1,\n    2\n  ]\n}");
+}
+
+#test "json.writer: JsonWriter empty object and array"
+proc test_jwrite_08(): void {
+    mut w1: JsonWriter = JsonWriter.init();
+    defer w1.deinit();
+    w1.begin_object();
+    w1.end_object();
+    t.expect_str_eq(w1.as_str(), "{}");
+
+    mut w2: JsonWriter = JsonWriter.init();
+    defer w2.deinit();
+    w2.begin_array();
+    w2.end_array();
+    t.expect_str_eq(w2.as_str(), "[]");
+}
+
+#test "json.writer: JsonWriter all field helpers"
+proc test_jwrite_09(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("s", "a\"b");
+    w.field_i64("i", -7);
+    w.field_u64("u", 99);
+    w.field_f64("f", 1.5);
+    w.field_bool("b", true);
+    w.field_null("n");
+    w.end_object();
+    t.expect_str_eq(
+        w.as_str(),
+        "{\"s\":\"a\\\"b\",\"i\":-7,\"u\":99,\"f\":1.5,\"b\":true,\"n\":null}"
+    );
+}
+
+#test "json.writer: JsonWriter nested objects and arrays"
+proc test_jwrite_10(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.key("list");
+    w.begin_array();
+    w.val_i64(1);
+    w.val_str("two");
+    w.begin_object();
+    w.field_bool("nested", false);
+    w.end_object();
+    w.begin_array();
+    w.end_array();
+    w.end_array();
+    w.field_null("tail");
+    w.end_object();
+    t.expect_str_eq(
+        w.as_str(),
+        "{\"list\":[1,\"two\",{\"nested\":false},[]],\"tail\":null}"
+    );
+}
+
+#test "json.writer: JsonWriter init_in with Arena allocator"
+proc test_jwrite_11(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    mut w: JsonWriter = JsonWriter.init_in(arena.allocator());
+    defer w.deinit();
+    w.begin_array();
+    w.val_u64(10);
+    w.val_f64(2.5);
+    w.val_bool(false);
+    w.val_null();
+    w.end_array();
+    t.expect_str_eq(w.as_str(), "[10,2.5,false,null]");
+    t.expect_gt(arena.used(), @cast(usize, 0));
+}
+
+#test "json.writer: encode primitives"
+proc test_jwrite_12(): void {
+    mut a: String = encode("tinoc");
+    defer a.deinit();
+    mut b: String = encode(true);
+    defer b.deinit();
+    mut c: String = encode(@cast(i32, -123));
+    defer c.deinit();
+    mut d: String = encode(@cast(u64, 456));
+    defer d.deinit();
+    mut e: String = encode(@cast(f64, 2.5));
+    defer e.deinit();
+    mut f: String = encode('Z');
+    defer f.deinit();
+    t.expect_str_eq(a.as_str(), "\"tinoc\"");
+    t.expect_str_eq(b.as_str(), "true");
+    t.expect_str_eq(c.as_str(), "-123");
+    t.expect_str_eq(d.as_str(), "456");
+    t.expect_str_eq(e.as_str(), "2.5");
+    t.expect_str_eq(f.as_str(), "\"Z\"");
+}
+
+#test "json.writer: encode owned String escapes properly"
+proc test_jwrite_13(): void {
+    mut orig: String = String.from_str("line1\nline2");
+    defer orig.deinit();
+    mut out: String = encode(orig);
+    defer out.deinit();
+    t.expect_str_eq(out.as_str(), "\"line1\\nline2\"");
+}
+
+#test "json.writer: encode Option some and none"
+proc test_jwrite_14(): void {
+    let some_v: Option(i32) = Option(i32).some(42);
+    let none_v: Option(i32) = Option(i32).none();
+    mut a: String = encode(some_v);
+    defer a.deinit();
+    mut b: String = encode(none_v);
+    defer b.deinit();
+    t.expect_str_eq(a.as_str(), "42");
+    t.expect_str_eq(b.as_str(), "null");
+}
+
+#test "json.writer: encode enum emits variant name string"
+proc test_jwrite_15(): void {
+    mut a: String = encode(Role.Admin);
+    defer a.deinit();
+    mut b: String = encode(Role.Guest);
+    defer b.deinit();
+    t.expect_str_eq(a.as_str(), "\"Admin\"");
+    t.expect_str_eq(b.as_str(), "\"Guest\"");
+}
+
+#test "json.writer: encode arrays and slices"
+proc test_jwrite_16(): void {
+    let nums: [3]i32 = [1, 2, 3];
+    let sl: []i32 = nums[0..3];
+    let empty: []i32 = nums[0..0];
+    mut a: String = encode(nums);
+    defer a.deinit();
+    mut b: String = encode(sl);
+    defer b.deinit();
+    mut c: String = encode(empty);
+    defer c.deinit();
+    t.expect_str_eq(a.as_str(), "[1,2,3]");
+    t.expect_str_eq(b.as_str(), "[1,2,3]");
+    t.expect_str_eq(c.as_str(), "[]");
+}
+
+#test "json.writer: encode nested struct with Option, enum, and nested struct"
+proc test_jwrite_17(): void {
+    let acc: Account = .{
+        .id = 7,
+        .name = "ada",
+        .role = Role.Admin,
+        .active = true,
+        .note = Option(str).some("hello"),
+        .pos = .{ .x = 3, .y = -4 },
+    };
+    mut s: String = encode(acc);
+    defer s.deinit();
+    t.expect_str_eq(
+        s.as_str(),
+        "{\"id\":7,\"name\":\"ada\",\"role\":\"Admin\",\"active\":true,\"note\":\"hello\",\"pos\":{\"x\":3,\"y\":-4}}"
+    );
+}
+
+#test "json.writer: encode struct with Option.none emits null"
+proc test_jwrite_18(): void {
+    let acc: Account = .{
+        .id = 8,
+        .name = "bob",
+        .role = Role.Member,
+        .active = false,
+        .note = Option(str).none(),
+        .pos = .{ .x = 0, .y = 0 },
+    };
+    mut s: String = encode(acc);
+    defer s.deinit();
+    t.expect_str_eq(
+        s.as_str(),
+        "{\"id\":8,\"name\":\"bob\",\"role\":\"Member\",\"active\":false,\"note\":null,\"pos\":{\"x\":0,\"y\":0}}"
+    );
+}
+
+#test "json.writer: encode struct with has_val and val is not treated as Option"
+proc test_jwrite_19(): void {
+    let v: NotAnOption = .{ .has_val = true, .val = 5 };
+    mut s: String = encode(v);
+    defer s.deinit();
+    t.expect_str_eq(s.as_str(), "{\"has_val\":true,\"val\":5}");
+}
+
+#test "json.writer: encode reference and JsonValue"
+proc test_jwrite_20(): void {
+    let pt: Point2 = .{ .x = 10, .y = 20 };
+    mut s1: String = encode(&pt);
+    defer s1.deinit();
+    t.expect_str_eq(s1.as_str(), "{\"x\":10,\"y\":20}");
+
+    let jv: JsonValue = JsonValue.from_str("raw");
+    mut s2: String = encode(jv);
+    defer s2.deinit();
+    t.expect_str_eq(s2.as_str(), "\"raw\"");
+}
+
+#test "json.writer: encode_into appends to existing String"
+proc test_jwrite_21(): void {
+    mut out: String = String.from_str("payload=");
+    defer out.deinit();
+    let pt: Point2 = .{ .x = 1, .y = 2 };
+    encode_into(&mut out, pt);
+    t.expect_str_eq(out.as_str(), "payload={\"x\":1,\"y\":2}");
+}
+
+#test "json.writer: encode array of structs"
+proc test_jwrite_22(): void {
+    let pts: [2]Point2 = [.{ .x = 1, .y = 2 }, .{ .x = 3, .y = 4 }];
+    mut s: String = encode(pts);
+    defer s.deinit();
+    t.expect_str_eq(s.as_str(), "[{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}]");
+}

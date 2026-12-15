@@ -673,8 +673,8 @@ Type *ty_make_err_union(Arena *arena, Type *err_ty, Type *ok_ty, u32 type_id)
     ty->base    = ok_ty;
     ty->type_id = type_id;
     ty->has_ref = ty_has_ref(ok_ty);
-    ty->name    = sb_to_cstr(&nb, arena);
-    ty->c_name  = sb_to_cstr(&cb, arena);
+    ty->name   = sb_to_cstr(&nb, arena);
+    ty->c_name = sb_to_cstr(&cb, arena);
     return ty;
 }
 
@@ -903,7 +903,7 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
             {
                 for (const char *p = ty->name; *p != '\0'; p++)
                 {
-                    char c  = *p;
+                    char c = *p;
                     bool ok = (c >= 'a' && c <= 'z') ||
                               (c >= 'A' && c <= 'Z') ||
                               (c >= '0' && c <= '9') || c == '_';

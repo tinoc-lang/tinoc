@@ -1,0 +1,375 @@
+//! Cryptographic randomness and constant-time equality (`std.crypto.random`).
+//!
+//! This module reads OS entropy from `/dev/urandom` using standard POSIX calls
+//! (`open`, `read`, `close`), so it works on Linux, macOS, and BSD without any
+//! external C crypto libraries. It also provides constant-time comparison
+//! helpers (`ct_eq`, `ct_eq_32`, `ct_eq_str`) for checking MACs and tokens.
+//!
+//! Example:
+//!     import std.crypto.random;
+//!
+//!     mut token = try random.random_hex(16);
+//!     defer token.deinit();
+
+import std.collections.string : String;
+
+extern <fcntl.h> {
+    #cname "open"
+    proc c_open(path: c_str, flags: i32): i32;
+    #cname "O_RDONLY"
+    const C_O_RDONLY: i32;
+}
+
+extern <unistd.h> {
+    #cname "read"
+    proc c_read(fd: i32, buf: *mut void, count: usize): isize;
+    #cname "close"
+    proc c_close(fd: i32): i32;
+}
+
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
+}
+
+const HEX_DIGITS: str = "0123456789abcdef";
+
+// === Error Types ===
+
+/// Error returned when the OS cannot supply cryptographic random bytes.
+pub enum CryptoErr : error {
+    EntropyUnavailable,
+}
+
+// === Constant-Time Comparisons ===
+
+/// Compares two byte slices in constant time when their lengths match.
+/// Returns `false` right away if `a.len != b.len`, and otherwise checks every
+/// byte without stopping early so timing does not leak where they differ.
+pub proc ct_eq(a: []u8, b: []u8): bool {
+    if a.len != b.len {
+        return false;
+    }
+    mut diff: u8 = 0;
+    for 0..a.len -> i {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+/// Compares two 32-byte arrays in constant time.
+/// Use this to check SHA-256 digests and HMAC-SHA256 tags safely.
+pub proc ct_eq_32(a: [32]u8, b: [32]u8): bool {
+    mut diff: u8 = 0;
+    for 0..32 -> i {
+        diff = diff | (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+/// Compares two strings in constant time when their lengths match.
+/// Returns `false` right away if the lengths differ.
+pub proc ct_eq_str(a: str, b: str): bool {
+    if a.len != b.len {
+        return false;
+    }
+    mut diff: u8 = 0;
+    for 0..a.len -> i {
+        diff = diff | (a.ptr[i] ^ b.ptr[i]);
+    }
+    return diff == 0;
+}
+
+// === OS CSPRNG (/dev/urandom) ===
+
+/// Fills `dst` with cryptographically secure random bytes from `/dev/urandom`.
+/// Retries automatically if a signal (`EINTR`) interrupts `open` or `read`.
+pub proc fill_bytes(dst: []mut u8): CryptoErr!void {
+    if dst.len == 0 {
+        return;
+    }
+
+    mut fd: i32 = -1;
+    while true {
+        fd = c_open("/dev/urandom", C_O_RDONLY);
+        if fd >= 0 {
+            break;
+        }
+        if c_errno == C_EINTR {
+            continue;
+        }
+        return CryptoErr.EntropyUnavailable;
+    }
+    defer {
+        c_close(fd);
+    }
+
+    mut off: usize = 0;
+    while off < dst.len {
+        let n: isize = c_read(fd, @cast(*mut void, &mut dst[off]), dst.len - off);
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            return CryptoErr.EntropyUnavailable;
+        }
+        if n == 0 {
+            return CryptoErr.EntropyUnavailable;
+        }
+        off = off + @cast(usize, n);
+    }
+    return;
+}
+
+/// Returns a cryptographically random 64-bit unsigned integer.
+pub proc random_u64(): CryptoErr!u64 {
+    mut buf: [8]u8 = [0; 8];
+    try fill_bytes(buf[0..8]);
+    mut out: u64 = 0;
+    for 0..8 -> i {
+        out = (out << 8) | @cast(u64, buf[i]);
+    }
+    return out;
+}
+
+/// Returns a cryptographically random 32-bit unsigned integer.
+pub proc random_u32(): CryptoErr!u32 {
+    mut buf: [4]u8 = [0; 4];
+    try fill_bytes(buf[0..4]);
+    let b0: u32 = @cast(u32, buf[0]);
+    let b1: u32 = @cast(u32, buf[1]);
+    let b2: u32 = @cast(u32, buf[2]);
+    let b3: u32 = @cast(u32, buf[3]);
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+/// Generates `num_bytes` random bytes and encodes them as lowercase hex.
+/// The returned `String` has length `num_bytes * 2`.
+pub proc random_hex(num_bytes: usize): CryptoErr!String {
+    if num_bytes == 0 {
+        return String.init();
+    }
+    mut out: String = String.with_capacity(num_bytes * 2);
+    errdefer out.deinit();
+
+    mut chunk: [64]u8 = [0; 64];
+    mut rem: usize = num_bytes;
+    while rem > 0 {
+        mut take: usize = rem;
+        if take > 64 {
+            take = 64;
+        }
+        try fill_bytes(chunk[0..take]);
+        for 0..take -> i {
+            let b: u8 = chunk[i];
+            out.push_byte(HEX_DIGITS.ptr[@cast(usize, b >> 4)]);
+            out.push_byte(HEX_DIGITS.ptr[@cast(usize, b & 0x0f)]);
+        }
+        rem = rem - take;
+    }
+    return out;
+}
+
+// --- Built-in tests (18 tests) ---
+
+#test "random: ct_eq equal slices"
+proc test_rand_01(): void {
+    let a: [4]u8 = [1, 2, 3, 4];
+    let b: [4]u8 = [1, 2, 3, 4];
+    @assert(ct_eq(a[0..4], b[0..4]));
+}
+
+#test "random: ct_eq empty slices are equal"
+proc test_rand_02(): void {
+    let a: [1]u8 = [9];
+    let b: [1]u8 = [7];
+    @assert(ct_eq(a[0..0], b[0..0]));
+}
+
+#test "random: ct_eq differs at first byte"
+proc test_rand_03(): void {
+    let a: [4]u8 = [0, 2, 3, 4];
+    let b: [4]u8 = [1, 2, 3, 4];
+    @assert(!ct_eq(a[0..4], b[0..4]));
+}
+
+#test "random: ct_eq differs at last byte"
+proc test_rand_04(): void {
+    let a: [4]u8 = [1, 2, 3, 4];
+    let b: [4]u8 = [1, 2, 3, 5];
+    @assert(!ct_eq(a[0..4], b[0..4]));
+}
+
+#test "random: ct_eq differs at single bit in middle"
+proc test_rand_05(): void {
+    let a: [4]u8 = [0xff, 0xaa, 0x55, 0x00];
+    let b: [4]u8 = [0xff, 0xab, 0x55, 0x00];
+    @assert(!ct_eq(a[0..4], b[0..4]));
+}
+
+#test "random: ct_eq different lengths returns false"
+proc test_rand_06(): void {
+    let a: [3]u8 = [1, 2, 3];
+    let b: [4]u8 = [1, 2, 3, 4];
+    @assert(!ct_eq(a[0..3], b[0..4]));
+    @assert(!ct_eq(b[0..4], a[0..3]));
+}
+
+#test "random: ct_eq_32 equal and unequal"
+proc test_rand_07(): void {
+    mut a: [32]u8 = [0; 32];
+    mut b: [32]u8 = [0; 32];
+    for 0..32 -> i {
+        a[i] = @cast(u8, i * 7);
+        b[i] = @cast(u8, i * 7);
+    }
+    @assert(ct_eq_32(a, b));
+    b[31] = b[31] ^ 1;
+    @assert(!ct_eq_32(a, b));
+}
+
+#test "random: ct_eq_32 first byte diff"
+proc test_rand_08(): void {
+    mut a: [32]u8 = [0x5a; 32];
+    mut b: [32]u8 = [0x5a; 32];
+    b[0] = 0x5b;
+    @assert(!ct_eq_32(a, b));
+}
+
+#test "random: ct_eq_str equal and unequal"
+proc test_rand_09(): void {
+    @assert(ct_eq_str("secret-token-123", "secret-token-123"));
+    @assert(ct_eq_str("", ""));
+    @assert(!ct_eq_str("secret-token-123", "secret-token-124"));
+    @assert(!ct_eq_str("short", "shorter"));
+    @assert(!ct_eq_str("", "x"));
+}
+
+#test "random: fill_bytes empty slice succeeds"
+proc test_rand_10(): void {
+    mut buf: [1]u8 = [42];
+    fill_bytes(buf[0..0]) catch {
+        @assert(false);
+    };
+    @assert_eq(buf[0], 42);
+}
+
+#test "random: fill_bytes 32 bytes produces non-zero entropy"
+proc test_rand_11(): void {
+    mut buf: [32]u8 = [0; 32];
+    fill_bytes(buf[0..32]) catch {
+        @assert(false);
+    };
+    mut any_nonzero: bool = false;
+    for 0..32 -> i {
+        if buf[i] != 0 {
+            any_nonzero = true;
+        }
+    }
+    @assert(any_nonzero);
+}
+
+#test "random: fill_bytes two 32-byte calls differ"
+proc test_rand_12(): void {
+    mut a: [32]u8 = [0; 32];
+    mut b: [32]u8 = [0; 32];
+    fill_bytes(a[0..32]) catch {
+        @assert(false);
+    };
+    fill_bytes(b[0..32]) catch {
+        @assert(false);
+    };
+    @assert(!ct_eq_32(a, b));
+}
+
+#test "random: fill_bytes large buffer 1024 bytes"
+proc test_rand_13(): void {
+    mut buf: [1024]u8 = [0; 1024];
+    fill_bytes(buf[0..1024]) catch {
+        @assert(false);
+    };
+    mut non_zero: usize = 0;
+    for 0..1024 -> i {
+        if buf[i] != 0 {
+            non_zero = non_zero + 1;
+        }
+    }
+    @assert(non_zero > 900);
+}
+
+#test "random: random_u64 produces distinct values"
+proc test_rand_14(): void {
+    let a: u64 = random_u64() catch {
+        @assert(false);
+        return;
+    };
+    let b: u64 = random_u64() catch {
+        @assert(false);
+        return;
+    };
+    @assert(a != b);
+}
+
+#test "random: random_u32 produces varying values"
+proc test_rand_15(): void {
+    let a: u32 = random_u32() catch {
+        @assert(false);
+        return;
+    };
+    let b: u32 = random_u32() catch {
+        @assert(false);
+        return;
+    };
+    let c: u32 = random_u32() catch {
+        @assert(false);
+        return;
+    };
+    @assert(a != b or b != c);
+}
+
+#test "random: random_hex zero bytes returns empty string"
+proc test_rand_16(): void {
+    mut s: String = random_hex(0) catch {
+        @assert(false);
+        return;
+    };
+    defer s.deinit();
+    @assert(s.is_empty());
+    @assert_eq(s.len(), 0);
+}
+
+#test "random: random_hex 16 bytes returns 32 lowercase hex chars"
+proc test_rand_17(): void {
+    mut s: String = random_hex(16) catch {
+        @assert(false);
+        return;
+    };
+    defer s.deinit();
+    @assert_eq(s.len(), 32);
+    let bytes: []u8 = s.as_bytes();
+    for 0..bytes.len -> i {
+        let c: u8 = bytes[i];
+        let is_digit: bool = c >= 48 and c <= 57;
+        let is_lower_hex: bool = c >= 97 and c <= 102;
+        @assert(is_digit or is_lower_hex);
+    }
+}
+
+#test "random: random_hex large multi-chunk request (100 bytes)"
+proc test_rand_18(): void {
+    mut a: String = random_hex(100) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    mut b: String = random_hex(100) catch {
+        @assert(false);
+        return;
+    };
+    defer b.deinit();
+    @assert_eq(a.len(), 200);
+    @assert_eq(b.len(), 200);
+    @assert(!ct_eq_str(a.as_str(), b.as_str()));
+}

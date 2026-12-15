@@ -1,0 +1,977 @@
+//! Arena-backed RFC 8259 JSON parser (`std.json.parser`).
+//!
+//! This module turns JSON text into a `JsonValue` tree stored inside a caller's
+//! `Arena`. Plain strings with no escape sequences are sliced directly out of
+//! the input buffer, so they do not copy bytes. Escaped strings, arrays, and
+//! objects are placed in the arena and freed together when the arena is
+//! destroyed or reset.
+//!
+//! Example:
+//!     import std.mem : Arena, kb;
+//!     import std.json.parser as json_parser;
+//!
+//!     mut arena = Arena.create(kb(16));
+//!     defer arena.destroy();
+//!     let val = try json_parser.parse(&mut arena, "{\"ok\":true}");
+
+import std.mem : Arena;
+import std.mem as mem;
+import std.string as str_util;
+import std.utf8 as utf8;
+import std.collections.vec : Vec;
+import .value : JsonErr, JsonEntry, JsonValue;
+
+// === Constants ===
+
+/// Default maximum nesting depth for arrays and objects.
+pub const DEFAULT_MAX_DEPTH: usize = 128;
+
+const USIZE_MAX: usize = ~@cast(usize, 0);
+
+// === Internal Parser State ===
+
+struct Parser {
+    arena: *mut Arena;
+    src: str;
+    pos: usize;
+    depth: usize;
+    max_depth: usize;
+}
+
+proc is_json_ws(b: u8): bool {
+    return b == 32 or b == 9 or b == 10 or b == 13;
+}
+
+proc (p: &mut Parser) skip_ws(): void {
+    while p.&.pos < p.&.src.len and is_json_ws(p.&.src.ptr[p.&.pos]) {
+        p.&.pos = p.&.pos + 1;
+    }
+}
+
+proc try_arena_dupe_values(a: *mut Arena, src: []JsonValue): JsonErr![]JsonValue {
+    if src.len == 0 {
+        return [];
+    }
+    let elem_sz: usize = @size_of(JsonValue);
+    if elem_sz > 0 and src.len > USIZE_MAX / elem_sz {
+        return JsonErr.OutOfMemory;
+    }
+    let total: usize = src.len * elem_sz;
+    mut al: usize = @align_of(JsonValue);
+    if al == 0 {
+        al = 1;
+    }
+    let raw: *mut void = a.*.try_alloc_uninit(total, al) catch {
+        return JsonErr.OutOfMemory;
+    };
+    mem.copy(raw, @cast(*void, src.ptr), total);
+    let typed: [*]JsonValue = @cast([*]JsonValue, raw);
+    return typed[0..src.len];
+}
+
+proc try_arena_dupe_entries(a: *mut Arena, src: []JsonEntry): JsonErr![]JsonEntry {
+    if src.len == 0 {
+        return [];
+    }
+    let elem_sz: usize = @size_of(JsonEntry);
+    if elem_sz > 0 and src.len > USIZE_MAX / elem_sz {
+        return JsonErr.OutOfMemory;
+    }
+    let total: usize = src.len * elem_sz;
+    mut al: usize = @align_of(JsonEntry);
+    if al == 0 {
+        al = 1;
+    }
+    let raw: *mut void = a.*.try_alloc_uninit(total, al) catch {
+        return JsonErr.OutOfMemory;
+    };
+    mem.copy(raw, @cast(*void, src.ptr), total);
+    let typed: [*]JsonEntry = @cast([*]JsonEntry, raw);
+    return typed[0..src.len];
+}
+
+// === Primitive Parsers ===
+
+proc (p: &mut Parser) parse_literal(lit: str): JsonErr!void {
+    if p.&.pos + lit.len > p.&.src.len {
+        mut i: usize = 0;
+        while p.&.pos + i < p.&.src.len {
+            if p.&.src.ptr[p.&.pos + i] != lit.ptr[i] {
+                return JsonErr.UnexpectedToken;
+            }
+            i = i + 1;
+        }
+        return JsonErr.UnexpectedEof;
+    }
+    mut i: usize = 0;
+    while i < lit.len {
+        if p.&.src.ptr[p.&.pos + i] != lit.ptr[i] {
+            return JsonErr.UnexpectedToken;
+        }
+        i = i + 1;
+    }
+    p.&.pos = p.&.pos + lit.len;
+}
+
+proc parse_hex4(src: str, pos: usize): JsonErr!u32 {
+    if pos + 4 > src.len {
+        return JsonErr.UnexpectedEof;
+    }
+    let d0: i32 = utf8.hex_val(src.ptr[pos]);
+    let d1: i32 = utf8.hex_val(src.ptr[pos + 1]);
+    let d2: i32 = utf8.hex_val(src.ptr[pos + 2]);
+    let d3: i32 = utf8.hex_val(src.ptr[pos + 3]);
+    if d0 < 0 or d1 < 0 or d2 < 0 or d3 < 0 {
+        return JsonErr.InvalidUnicode;
+    }
+    return (@cast(u32, d0) << 12) | (@cast(u32, d1) << 8) | (@cast(u32, d2) << 4) | @cast(u32, d3);
+}
+
+proc (p: &mut Parser) parse_string_escaped(content_start: usize, first_esc: usize): JsonErr!str {
+    // First scan forward to find the closing quote and check raw control chars.
+    mut scan: usize = first_esc;
+    mut found_end: bool = false;
+    while scan < p.&.src.len {
+        let b: u8 = p.&.src.ptr[scan];
+        if b == 34 {
+            // '"'
+            found_end = true;
+            break;
+        }
+        if b < 0x20 {
+            return JsonErr.UnexpectedToken;
+        }
+        if b == 92 {
+            // '\\'
+            scan = scan + 1;
+            if scan >= p.&.src.len {
+                return JsonErr.UnexpectedEof;
+            }
+            scan = scan + 1;
+        } else {
+            scan = scan + 1;
+        }
+    }
+    if !found_end {
+        return JsonErr.UnexpectedEof;
+    }
+    let raw_end: usize = scan;
+    let max_out: usize = raw_end - content_start;
+    let buf: []mut u8 = p.&.arena.*.try_alloc_bytes(max_out) catch {
+        return JsonErr.OutOfMemory;
+    };
+    let prefix_len: usize = first_esc - content_start;
+    if prefix_len > 0 {
+        mem.copy(
+            @cast(*mut void, buf.ptr),
+            @cast(*void, &raw p.&.src.ptr[content_start]),
+            prefix_len
+        );
+    }
+    mut out_len: usize = prefix_len;
+    mut i: usize = first_esc;
+    while i < raw_end {
+        let b: u8 = p.&.src.ptr[i];
+        if b != 92 {
+            buf[out_len] = b;
+            out_len = out_len + 1;
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if i >= raw_end {
+            return JsonErr.UnexpectedEof;
+        }
+        let esc: u8 = p.&.src.ptr[i];
+        i = i + 1;
+        if esc == 34 {
+            // '\"'
+            buf[out_len] = 34;
+            out_len = out_len + 1;
+        } else if esc == 92 {
+            // '\\'
+            buf[out_len] = 92;
+            out_len = out_len + 1;
+        } else if esc == 47 {
+            // '\/'
+            buf[out_len] = 47;
+            out_len = out_len + 1;
+        } else if esc == 98 {
+            // '\b'
+            buf[out_len] = 8;
+            out_len = out_len + 1;
+        } else if esc == 102 {
+            // '\f'
+            buf[out_len] = 12;
+            out_len = out_len + 1;
+        } else if esc == 110 {
+            // '\n'
+            buf[out_len] = 10;
+            out_len = out_len + 1;
+        } else if esc == 114 {
+            // '\r'
+            buf[out_len] = 13;
+            out_len = out_len + 1;
+        } else if esc == 116 {
+            // '\t'
+            buf[out_len] = 9;
+            out_len = out_len + 1;
+        } else if esc == 117 {
+            // '\uXXXX'
+            if i + 4 > raw_end {
+                return JsonErr.InvalidUnicode;
+            }
+            let u1: u32 = try parse_hex4(p.&.src, i);
+            i = i + 4;
+            mut cp: u32 = u1;
+            if u1 >= 0xD800 and u1 <= 0xDBFF {
+                // High surrogate: must be followed by \uXXXX low surrogate.
+                if i + 6 > raw_end {
+                    return JsonErr.InvalidUnicode;
+                }
+                if p.&.src.ptr[i] != 92 or p.&.src.ptr[i + 1] != 117 {
+                    return JsonErr.InvalidUnicode;
+                }
+                let u2: u32 = try parse_hex4(p.&.src, i + 2);
+                if u2 < 0xDC00 or u2 > 0xDFFF {
+                    return JsonErr.InvalidUnicode;
+                }
+                i = i + 6;
+                cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00);
+            } else if u1 >= 0xDC00 and u1 <= 0xDFFF {
+                // Lone low surrogate is invalid.
+                return JsonErr.InvalidUnicode;
+            }
+            let n: usize = utf8.encode(cp, buf[out_len..max_out]) catch {
+                return JsonErr.InvalidUnicode;
+            };
+            out_len = out_len + n;
+        } else {
+            return JsonErr.InvalidEscape;
+        }
+    }
+    p.&.pos = raw_end + 1;
+    return @cast(str, buf[0..out_len]);
+}
+
+proc (p: &mut Parser) parse_string(): JsonErr!str {
+    if p.&.pos >= p.&.src.len {
+        return JsonErr.UnexpectedEof;
+    }
+    if p.&.src.ptr[p.&.pos] != 34 {
+        return JsonErr.UnexpectedToken;
+    }
+    p.&.pos = p.&.pos + 1;
+    let start: usize = p.&.pos;
+    // Fast path: scan until '"' without any backslash or control byte.
+    while p.&.pos < p.&.src.len {
+        let b: u8 = p.&.src.ptr[p.&.pos];
+        if b == 34 {
+            let s: str = p.&.src[start..p.&.pos];
+            p.&.pos = p.&.pos + 1;
+            return s;
+        }
+        if b == 92 {
+            return p.parse_string_escaped(start, p.&.pos);
+        }
+        if b < 0x20 {
+            return JsonErr.UnexpectedToken;
+        }
+        p.&.pos = p.&.pos + 1;
+    }
+    return JsonErr.UnexpectedEof;
+}
+
+proc (p: &mut Parser) parse_number(): JsonErr!JsonValue {
+    let start: usize = p.&.pos;
+    mut i: usize = start;
+    let len: usize = p.&.src.len;
+    if i < len and p.&.src.ptr[i] == 45 {
+        // '-'
+        i = i + 1;
+    }
+    if i >= len {
+        return JsonErr.InvalidNumber;
+    }
+    let first_digit: u8 = p.&.src.ptr[i];
+    if first_digit == 48 {
+        // '0': must not be followed by another digit.
+        i = i + 1;
+        if i < len and utf8.is_digit(p.&.src.ptr[i]) {
+            return JsonErr.InvalidNumber;
+        }
+    } else if first_digit >= 49 and first_digit <= 57 {
+        // '1'..'9'
+        i = i + 1;
+        while i < len and utf8.is_digit(p.&.src.ptr[i]) {
+            i = i + 1;
+        }
+    } else {
+        return JsonErr.InvalidNumber;
+    }
+    mut is_float: bool = false;
+    if i < len and p.&.src.ptr[i] == 46 {
+        // '.'
+        is_float = true;
+        i = i + 1;
+        if i >= len or !utf8.is_digit(p.&.src.ptr[i]) {
+            return JsonErr.InvalidNumber;
+        }
+        while i < len and utf8.is_digit(p.&.src.ptr[i]) {
+            i = i + 1;
+        }
+    }
+    if i < len and (p.&.src.ptr[i] == 101 or p.&.src.ptr[i] == 69) {
+        // 'e' or 'E'
+        is_float = true;
+        i = i + 1;
+        if i < len and (p.&.src.ptr[i] == 43 or p.&.src.ptr[i] == 45) {
+            i = i + 1;
+        }
+        if i >= len or !utf8.is_digit(p.&.src.ptr[i]) {
+            return JsonErr.InvalidNumber;
+        }
+        while i < len and utf8.is_digit(p.&.src.ptr[i]) {
+            i = i + 1;
+        }
+    }
+    let num_slice: str = p.&.src[start..i];
+    p.&.pos = i;
+    if !is_float {
+        let iv: i64 = str_util.parse_i64(num_slice) catch {
+            // Fallback to f64 when integer overflows i64.
+            let fv: f64 = str_util.parse_f64(num_slice) catch {
+                return JsonErr.InvalidNumber;
+            };
+            return JsonValue.from_f64(fv);
+        };
+        return JsonValue.from_i64(iv);
+    }
+    let fv: f64 = str_util.parse_f64(num_slice) catch {
+        return JsonErr.InvalidNumber;
+    };
+    return JsonValue.from_f64(fv);
+}
+
+// === Container Parsers ===
+
+proc (p: &mut Parser) parse_array(): JsonErr!JsonValue {
+    if p.&.depth >= p.&.max_depth {
+        return JsonErr.MaxDepthExceeded;
+    }
+    p.&.depth = p.&.depth + 1;
+    p.&.pos = p.&.pos + 1; // skip '['
+    p.skip_ws();
+    if p.&.pos >= p.&.src.len {
+        p.&.depth = p.&.depth - 1;
+        return JsonErr.UnexpectedEof;
+    }
+    if p.&.src.ptr[p.&.pos] == 93 {
+        // ']'
+        p.&.pos = p.&.pos + 1;
+        p.&.depth = p.&.depth - 1;
+        return JsonValue.from_array([]);
+    }
+    mut items: Vec(JsonValue) = Vec(JsonValue).init();
+    defer items.deinit();
+    while true {
+        p.skip_ws();
+        let val: JsonValue = try p.parse_value();
+        items.push(val);
+        p.skip_ws();
+        if p.&.pos >= p.&.src.len {
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedEof;
+        }
+        let b: u8 = p.&.src.ptr[p.&.pos];
+        if b == 44 {
+            // ','
+            p.&.pos = p.&.pos + 1;
+            continue;
+        }
+        if b == 93 {
+            // ']'
+            p.&.pos = p.&.pos + 1;
+            break;
+        }
+        p.&.depth = p.&.depth - 1;
+        return JsonErr.UnexpectedToken;
+    }
+    p.&.depth = p.&.depth - 1;
+    let slice: []JsonValue = try try_arena_dupe_values(p.&.arena, items.as_slice());
+    return JsonValue.from_array(slice);
+}
+
+proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
+    if p.&.depth >= p.&.max_depth {
+        return JsonErr.MaxDepthExceeded;
+    }
+    p.&.depth = p.&.depth + 1;
+    p.&.pos = p.&.pos + 1; // skip '{'
+    p.skip_ws();
+    if p.&.pos >= p.&.src.len {
+        p.&.depth = p.&.depth - 1;
+        return JsonErr.UnexpectedEof;
+    }
+    if p.&.src.ptr[p.&.pos] == 125 {
+        // '}'
+        p.&.pos = p.&.pos + 1;
+        p.&.depth = p.&.depth - 1;
+        return JsonValue.from_object([]);
+    }
+    mut entries: Vec(JsonEntry) = Vec(JsonEntry).init();
+    defer entries.deinit();
+    while true {
+        p.skip_ws();
+        if p.&.pos >= p.&.src.len {
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedEof;
+        }
+        if p.&.src.ptr[p.&.pos] != 34 {
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedToken;
+        }
+        let key: str = try p.parse_string();
+        p.skip_ws();
+        if p.&.pos >= p.&.src.len {
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedEof;
+        }
+        if p.&.src.ptr[p.&.pos] != 58 {
+            // ':'
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedToken;
+        }
+        p.&.pos = p.&.pos + 1;
+        p.skip_ws();
+        let val: JsonValue = try p.parse_value();
+        entries.push(.{ .key = key, .val = val });
+        p.skip_ws();
+        if p.&.pos >= p.&.src.len {
+            p.&.depth = p.&.depth - 1;
+            return JsonErr.UnexpectedEof;
+        }
+        let b: u8 = p.&.src.ptr[p.&.pos];
+        if b == 44 {
+            // ','
+            p.&.pos = p.&.pos + 1;
+            continue;
+        }
+        if b == 125 {
+            // '}'
+            p.&.pos = p.&.pos + 1;
+            break;
+        }
+        p.&.depth = p.&.depth - 1;
+        return JsonErr.UnexpectedToken;
+    }
+    p.&.depth = p.&.depth - 1;
+    let slice: []JsonEntry = try try_arena_dupe_entries(p.&.arena, entries.as_slice());
+    return JsonValue.from_object(slice);
+}
+
+proc (p: &mut Parser) parse_value(): JsonErr!JsonValue {
+    p.skip_ws();
+    if p.&.pos >= p.&.src.len {
+        return JsonErr.UnexpectedEof;
+    }
+    let b: u8 = p.&.src.ptr[p.&.pos];
+    if b == 110 {
+        // 'n'
+        try p.parse_literal("null");
+        return JsonValue.null();
+    }
+    if b == 116 {
+        // 't'
+        try p.parse_literal("true");
+        return JsonValue.from_bool(true);
+    }
+    if b == 102 {
+        // 'f'
+        try p.parse_literal("false");
+        return JsonValue.from_bool(false);
+    }
+    if b == 34 {
+        // '"'
+        let s: str = try p.parse_string();
+        return JsonValue.from_str(s);
+    }
+    if b == 91 {
+        // '['
+        return p.parse_array();
+    }
+    if b == 123 {
+        // '{'
+        return p.parse_object();
+    }
+    if b == 45 or utf8.is_digit(b) {
+        return p.parse_number();
+    }
+    return JsonErr.UnexpectedToken;
+}
+
+// === Public Entry Points ===
+
+/// Parses `src` as a single RFC 8259 JSON value, storing arrays, objects, and
+/// unescaped strings inside `a`. Uses `DEFAULT_MAX_DEPTH` as the nesting limit.
+pub proc parse(a: &mut Arena, src: str): JsonErr!JsonValue {
+    return parse_with_depth(a, src, DEFAULT_MAX_DEPTH);
+}
+
+/// Parses `src` as a single RFC 8259 JSON value with an explicit nesting limit.
+///
+/// Returns `JsonErr.MaxDepthExceeded` if arrays or objects nest deeper than
+/// `max_depth`, and `JsonErr.TrailingTokens` if non-whitespace bytes remain
+/// after the root value.
+pub proc parse_with_depth(a: &mut Arena, src: str, max_depth: usize): JsonErr!JsonValue {
+    mut p: Parser = .{
+        .arena = @cast(*mut Arena, a),
+        .src = src,
+        .pos = 0,
+        .depth = 0,
+        .max_depth = max_depth,
+    };
+    let root: JsonValue = try p.parse_value();
+    p.skip_ws();
+    if p.pos < p.src.len {
+        return JsonErr.TrailingTokens;
+    }
+    return root;
+}
+
+// --- Built-in tests ---
+
+import std.testing as t;
+
+proc expect_parse_err(src: str, want: JsonErr): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let _: JsonValue = parse(&mut arena, src) catch -> e {
+        @assert_eq(e, want);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: null, true, false"
+proc test_jparse_01(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v1: JsonValue = parse(&mut arena, "null") catch {
+        @assert(false);
+        return;
+    };
+    let v2: JsonValue = parse(&mut arena, "true") catch {
+        @assert(false);
+        return;
+    };
+    let v3: JsonValue = parse(&mut arena, "false") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(v1.is_null());
+    t.expect_true(t.expect_some(v2.as_bool()));
+    t.expect_false(t.expect_some(v3.as_bool()));
+}
+
+#test "json.parser: surrounding whitespace"
+proc test_jparse_02(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, " \t\r\n 42 \n\r\t ") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(v.as_i64()), @cast(i64, 42));
+}
+
+#test "json.parser: integers including zero, negative, i64 min and max"
+proc test_jparse_03(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let z: JsonValue = parse(&mut arena, "0") catch {
+        @assert(false);
+        return;
+    };
+    let nz: JsonValue = parse(&mut arena, "-0") catch {
+        @assert(false);
+        return;
+    };
+    let mx: JsonValue = parse(&mut arena, "9223372036854775807") catch {
+        @assert(false);
+        return;
+    };
+    let mn: JsonValue = parse(&mut arena, "-9223372036854775808") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(z.as_i64()), @cast(i64, 0));
+    t.expect_eq(t.expect_some(nz.as_i64()), @cast(i64, 0));
+    t.expect_eq(t.expect_some(mx.as_i64()), @cast(i64, 9223372036854775807));
+    t.expect_eq(t.expect_some(mn.as_i64()), @cast(i64, -9223372036854775807 - 1));
+}
+
+#test "json.parser: integer overflow falls back to f64"
+proc test_jparse_04(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let big: JsonValue = parse(&mut arena, "18446744073709551615") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(big.is_float());
+    t.expect_true(big.is_number());
+    t.expect_gt(t.expect_some(big.as_f64()), 1.8e19);
+}
+
+#test "json.parser: floats and exponents"
+proc test_jparse_05(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let a: JsonValue = parse(&mut arena, "3.14159") catch {
+        @assert(false);
+        return;
+    };
+    let b: JsonValue = parse(&mut arena, "-0.5") catch {
+        @assert(false);
+        return;
+    };
+    let c: JsonValue = parse(&mut arena, "1e10") catch {
+        @assert(false);
+        return;
+    };
+    let d: JsonValue = parse(&mut arena, "2.5E-3") catch {
+        @assert(false);
+        return;
+    };
+    let e: JsonValue = parse(&mut arena, "6.02e+23") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(a.is_float());
+    t.expect_approx(t.expect_some(a.as_f64()), 3.14159, 1e-9);
+    t.expect_approx(t.expect_some(b.as_f64()), -0.5, 1e-9);
+    t.expect_approx(t.expect_some(c.as_f64()), 1e10, 1.0);
+    t.expect_approx(t.expect_some(d.as_f64()), 0.0025, 1e-9);
+    t.expect_gt(t.expect_some(e.as_f64()), 6.0e23);
+}
+
+#test "json.parser: rejects invalid numbers"
+proc test_jparse_06(): void {
+    expect_parse_err("01", JsonErr.InvalidNumber);
+    expect_parse_err("-01", JsonErr.InvalidNumber);
+    expect_parse_err("+1", JsonErr.UnexpectedToken);
+    expect_parse_err("1.", JsonErr.InvalidNumber);
+    expect_parse_err(".5", JsonErr.UnexpectedToken);
+    expect_parse_err("-", JsonErr.InvalidNumber);
+    expect_parse_err("1e", JsonErr.InvalidNumber);
+    expect_parse_err("1e+", JsonErr.InvalidNumber);
+    expect_parse_err("1E-", JsonErr.InvalidNumber);
+}
+
+#test "json.parser: plain string uses zero-copy slice into src"
+proc test_jparse_07(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let src: str = "\"hello world\"";
+    let v: JsonValue = parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    let s: str = t.expect_some(v.as_str());
+    t.expect_str_eq(s, "hello world");
+    // Zero-copy: arena should not have been touched.
+    t.expect_eq(arena.used(), @cast(usize, 0));
+    t.expect_eq(@cast(usize, s.ptr), @cast(usize, src.ptr) + 1);
+}
+
+#test "json.parser: empty string"
+proc test_jparse_08(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "\"\"") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(v.as_str()), "");
+}
+
+#test "json.parser: basic string escapes"
+proc test_jparse_09(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"") catch {
+        @assert(false);
+        return;
+    };
+    let s: str = t.expect_some(v.as_str());
+    t.expect_eq(s.len, @cast(usize, 17));
+    t.expect_eq(s.ptr[0], 'a');
+    t.expect_eq(s.ptr[1], '"');
+    t.expect_eq(s.ptr[3], '\\');
+    t.expect_eq(s.ptr[5], '/');
+    t.expect_eq(s.ptr[7], @cast(u8, 8));
+    t.expect_eq(s.ptr[9], @cast(u8, 12));
+    t.expect_eq(s.ptr[11], '\n');
+    t.expect_eq(s.ptr[13], '\r');
+    t.expect_eq(s.ptr[15], '\t');
+    t.expect_eq(s.ptr[16], 'i');
+}
+
+#test "json.parser: unicode BMP escapes"
+proc test_jparse_10(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "\"\\u0041\\u00e9\\u20AC\"") catch {
+        @assert(false);
+        return;
+    };
+    let s: str = t.expect_some(v.as_str());
+    // 'A' (1 byte) + U+00E9 (2 bytes: C3 A9) + U+20AC (3 bytes: E2 82 AC) = 6 bytes
+    t.expect_eq(s.len, @cast(usize, 6));
+    t.expect_eq(s.ptr[0], 0x41);
+    t.expect_eq(s.ptr[1], 0xC3);
+    t.expect_eq(s.ptr[2], 0xA9);
+    t.expect_eq(s.ptr[3], 0xE2);
+    t.expect_eq(s.ptr[4], 0x82);
+    t.expect_eq(s.ptr[5], 0xAC);
+}
+
+#test "json.parser: unicode UTF-16 surrogate pair"
+proc test_jparse_11(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    // U+1F600 grinning face = \uD83D\uDE00 -> UTF-8: F0 9F 98 80
+    let v: JsonValue = parse(&mut arena, "\"hi \\uD83D\\uDE00!\"") catch {
+        @assert(false);
+        return;
+    };
+    let s: str = t.expect_some(v.as_str());
+    t.expect_eq(s.len, @cast(usize, 8));
+    t.expect_eq(s.ptr[3], 0xF0);
+    t.expect_eq(s.ptr[4], 0x9F);
+    t.expect_eq(s.ptr[5], 0x98);
+    t.expect_eq(s.ptr[6], 0x80);
+    t.expect_eq(s.ptr[7], '!');
+}
+
+#test "json.parser: rejects invalid escapes and bad unicode"
+proc test_jparse_12(): void {
+    expect_parse_err("\"\\x\"", JsonErr.InvalidEscape);
+    expect_parse_err("\"\\a\"", JsonErr.InvalidEscape);
+    expect_parse_err("\"\\u123\"", JsonErr.InvalidUnicode);
+    expect_parse_err("\"\\u123g\"", JsonErr.InvalidUnicode);
+    expect_parse_err("\"\\uD83D\"", JsonErr.InvalidUnicode);
+    expect_parse_err("\"\\uD83Dabc\"", JsonErr.InvalidUnicode);
+    expect_parse_err("\"\\uD83D\\u0041\"", JsonErr.InvalidUnicode);
+    expect_parse_err("\"\\uDC00\"", JsonErr.InvalidUnicode);
+}
+
+#test "json.parser: rejects unescaped control characters in strings"
+proc test_jparse_13(): void {
+    expect_parse_err("\"line1\nline2\"", JsonErr.UnexpectedToken);
+    expect_parse_err("\"tab\there\"", JsonErr.UnexpectedToken);
+    expect_parse_err("\"esc\\n\r\"", JsonErr.UnexpectedToken);
+}
+
+#test "json.parser: rejects unterminated strings"
+proc test_jparse_14(): void {
+    expect_parse_err("\"hello", JsonErr.UnexpectedEof);
+    expect_parse_err("\"hello\\", JsonErr.UnexpectedEof);
+    expect_parse_err("\"hello\\\"", JsonErr.UnexpectedEof);
+}
+
+#test "json.parser: empty and populated arrays"
+proc test_jparse_15(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let empty: JsonValue = parse(&mut arena, "[]") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(empty.is_array());
+    t.expect_eq(empty.len(), @cast(usize, 0));
+
+    let arr: JsonValue = parse(&mut arena, "[1, \"two\", true, null, 3.5]") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(arr.len(), @cast(usize, 5));
+    t.expect_eq(t.expect_some(arr.at(0)).as_i64().unwrap(), @cast(i64, 1));
+    t.expect_str_eq(t.expect_some(arr.at(1)).as_str().unwrap(), "two");
+    t.expect_true(t.expect_some(arr.at(2)).as_bool().unwrap());
+    t.expect_true(t.expect_some(arr.at(3)).is_null());
+    t.expect_approx(t.expect_some(arr.at(4)).as_f64().unwrap(), 3.5, 1e-9);
+}
+
+#test "json.parser: empty and populated objects"
+proc test_jparse_16(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let empty: JsonValue = parse(&mut arena, "{}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(empty.is_object());
+    t.expect_eq(empty.len(), @cast(usize, 0));
+
+    let obj: JsonValue = parse(&mut arena, "{\"a\": 1, \"b\": \"hi\", \"c\": false}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(obj.len(), @cast(usize, 3));
+    t.expect_eq(t.expect_some(obj.get_i64("a")), @cast(i64, 1));
+    t.expect_str_eq(t.expect_some(obj.get_str("b")), "hi");
+    t.expect_false(t.expect_some(obj.get_bool("c")));
+}
+
+#test "json.parser: nested objects and arrays"
+proc test_jparse_17(): void {
+    mut arena: Arena = Arena.create(mem.kb(16));
+    defer arena.destroy();
+    let src: str = "{\"user\":{\"id\":7,\"tags\":[\"fast\",\"safe\"]},\"matrix\":[[1,2],[3,4]]}";
+    let root: JsonValue = parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    let user: JsonValue = t.expect_some(root.get("user"));
+    t.expect_eq(t.expect_some(user.get_i64("id")), @cast(i64, 7));
+    let tags: JsonValue = t.expect_some(user.get("tags"));
+    t.expect_str_eq(t.expect_some(tags.at(0)).as_str().unwrap(), "fast");
+    t.expect_str_eq(t.expect_some(tags.at(1)).as_str().unwrap(), "safe");
+    let mat: JsonValue = t.expect_some(root.get("matrix"));
+    let row1: JsonValue = t.expect_some(mat.at(1));
+    t.expect_eq(t.expect_some(row1.at(0)).as_i64().unwrap(), @cast(i64, 3));
+    t.expect_eq(t.expect_some(row1.at(1)).as_i64().unwrap(), @cast(i64, 4));
+}
+
+#test "json.parser: escaped object key"
+proc test_jparse_18(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let obj: JsonValue = parse(&mut arena, "{\"a\\\"b\": 99}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(obj.get_i64("a\"b")), @cast(i64, 99));
+}
+
+#test "json.parser: rejects trailing commas in arrays and objects"
+proc test_jparse_19(): void {
+    expect_parse_err("[1,]", JsonErr.UnexpectedToken);
+    expect_parse_err("[1, 2, ]", JsonErr.UnexpectedToken);
+    expect_parse_err("{\"a\":1,}", JsonErr.UnexpectedToken);
+    expect_parse_err("[,]", JsonErr.UnexpectedToken);
+    expect_parse_err("{,}", JsonErr.UnexpectedToken);
+}
+
+#test "json.parser: rejects missing colons, commas, and non-string keys"
+proc test_jparse_20(): void {
+    expect_parse_err("{\"a\" 1}", JsonErr.UnexpectedToken);
+    expect_parse_err("{\"a\":1 \"b\":2}", JsonErr.UnexpectedToken);
+    expect_parse_err("{1: 2}", JsonErr.UnexpectedToken);
+    expect_parse_err("[1 2]", JsonErr.UnexpectedToken);
+    expect_parse_err("[1,,2]", JsonErr.UnexpectedToken);
+}
+
+#test "json.parser: rejects truncated inputs and empty input"
+proc test_jparse_21(): void {
+    expect_parse_err("", JsonErr.UnexpectedEof);
+    expect_parse_err("   \n\t ", JsonErr.UnexpectedEof);
+    expect_parse_err("[1, 2", JsonErr.UnexpectedEof);
+    expect_parse_err("{\"a\":", JsonErr.UnexpectedEof);
+    expect_parse_err("{\"a\":1", JsonErr.UnexpectedEof);
+    expect_parse_err("tru", JsonErr.UnexpectedEof);
+    expect_parse_err("nul", JsonErr.UnexpectedEof);
+}
+
+#test "json.parser: rejects bad literals and non-JSON whitespace"
+proc test_jparse_22(): void {
+    expect_parse_err("truee", JsonErr.TrailingTokens);
+    expect_parse_err("trux", JsonErr.UnexpectedToken);
+    expect_parse_err("fals", JsonErr.UnexpectedEof);
+    expect_parse_err("undefined", JsonErr.UnexpectedToken);
+    // Vertical tab (0x0B) is not valid RFC 8259 whitespace.
+    let vtab: [2]u8 = [11, 48];
+    expect_parse_err(@cast(str, vtab[0..2]), JsonErr.UnexpectedToken);
+}
+
+#test "json.parser: rejects trailing tokens after root value"
+proc test_jparse_23(): void {
+    expect_parse_err("1 2", JsonErr.TrailingTokens);
+    expect_parse_err("{} []", JsonErr.TrailingTokens);
+    expect_parse_err("\"hi\" ,", JsonErr.TrailingTokens);
+    expect_parse_err("null extra", JsonErr.TrailingTokens);
+}
+
+#test "json.parser: enforces max_depth on arrays"
+proc test_jparse_24(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let ok_val: JsonValue = parse_with_depth(&mut arena, "[[[1]]]", 3) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(ok_val.is_array());
+
+    let _: JsonValue = parse_with_depth(&mut arena, "[[[[1]]]]", 3) catch -> e {
+        @assert_eq(e, JsonErr.MaxDepthExceeded);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: enforces max_depth on objects"
+proc test_jparse_25(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let _: JsonValue = parse_with_depth(&mut arena, "{\"a\":{\"b\":{\"c\":1}}}", 2) catch -> e {
+        @assert_eq(e, JsonErr.MaxDepthExceeded);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: returns OutOfMemory when arena is too small"
+proc test_jparse_26(): void {
+    mut buf: [8]u8 = [0; 8];
+    mut tiny: Arena = Arena.from_buf(buf[0..8]);
+    let _: JsonValue = parse(&mut tiny, "[1, 2, 3, 4, 5]") catch -> e {
+        @assert_eq(e, JsonErr.OutOfMemory);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: unicode NUL escape produces embedded zero byte"
+proc test_jparse_27(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "\"a\\u0000b\"") catch {
+        @assert(false);
+        return;
+    };
+    let s: str = t.expect_some(v.as_str());
+    t.expect_eq(s.len, @cast(usize, 3));
+    t.expect_eq(s.ptr[0], 'a');
+    t.expect_eq(s.ptr[1], @cast(u8, 0));
+    t.expect_eq(s.ptr[2], 'b');
+}
+
+#test "json.parser: arena reset allows reusing same arena across parses"
+proc test_jparse_28(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let a: JsonValue = parse(&mut arena, "{\"k\":\"first\"}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(a.get_str("k")), "first");
+    arena.reset();
+    t.expect_eq(arena.used(), @cast(usize, 0));
+    let b: JsonValue = parse(&mut arena, "{\"k\":\"second\"}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(b.get_str("k")), "second");
+}

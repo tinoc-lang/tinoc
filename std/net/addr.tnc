@@ -1,0 +1,650 @@
+//! IPv4 addresses, socket addresses, byte order, and DNS lookup (`std.net.addr`).
+//!
+//! This module gives you `Ipv4Addr` and `SocketAddrV4` for working with IPv4
+//! addresses and ports, plus `resolve_ipv4` for turning a host name into an
+//! address. It also defines `NetErr` for all modules in `std.net`.
+//!
+//! Example:
+//!     import std.net.addr : Ipv4Addr, SocketAddrV4;
+//!
+//!     let ip = try Ipv4Addr.parse("127.0.0.1");
+//!     let addr = SocketAddrV4.new(ip, 8080);
+
+import std.collections.string : String;
+import std.option : Option;
+
+extern <arpa/inet.h> {
+    #cname "htons"
+    proc c_htons(v: u16): u16;
+    #cname "ntohs"
+    proc c_ntohs(v: u16): u16;
+    #cname "htonl"
+    proc c_htonl(v: u32): u32;
+    #cname "ntohl"
+    proc c_ntohl(v: u32): u32;
+}
+
+extern <sys/socket.h> {
+    #cname "AF_INET"
+    const C_AF_INET: i32;
+    #cname "SOCK_STREAM"
+    const C_SOCK_STREAM: i32;
+}
+
+extern <netdb.h> {
+    #cname "getaddrinfo"
+    proc c_getaddrinfo(node: c_str, service: c_str, hints: *void, res: *mut void): i32;
+    #cname "freeaddrinfo"
+    proc c_freeaddrinfo(res: *mut void): void;
+}
+
+// === Error Type ===
+
+/// Error values returned by network operations in `std.net`.
+pub enum NetErr : error {
+    InvalidAddr,
+    SocketFailed,
+    BindFailed,
+    ListenFailed,
+    AcceptFailed,
+    ConnectFailed,
+    ReadFailed,
+    WriteFailed,
+    Closed,
+    Timeout,
+    ResolveFailed,
+    SetOptFailed,
+}
+
+// === POSIX ABI Layouts ===
+
+/// Raw POSIX `sockaddr_in` layout for IPv4 sockets on Linux (16 bytes).
+pub struct SockAddrIn {
+    pub sin_family: u16;
+    pub sin_port: u16;
+    pub sin_addr: u32;
+    pub sin_zero: [8]u8;
+}
+
+/// Raw POSIX `addrinfo` layout for Linux x86_64 (48 bytes).
+struct CAddrInfo {
+    ai_flags: i32;
+    ai_family: i32;
+    ai_socktype: i32;
+    ai_protocol: i32;
+    ai_addrlen: u32;
+    _pad: u32;
+    ai_addr: *mut void;
+    ai_canonname: *mut u8;
+    ai_next: *mut CAddrInfo;
+}
+
+// === Byte-Order Helpers ===
+
+/// Converts a 16-bit integer from host byte order to network byte order.
+pub proc htons(v: u16): u16 {
+    return c_htons(v);
+}
+
+/// Converts a 16-bit integer from network byte order to host byte order.
+pub proc ntohs(v: u16): u16 {
+    return c_ntohs(v);
+}
+
+/// Converts a 32-bit integer from host byte order to network byte order.
+pub proc htonl(v: u32): u32 {
+    return c_htonl(v);
+}
+
+/// Converts a 32-bit integer from network byte order to host byte order.
+pub proc ntohl(v: u32): u32 {
+    return c_ntohl(v);
+}
+
+// === IPv4 Address ===
+
+/// An IPv4 address stored as four bytes (`a.b.c.d`).
+pub struct Ipv4Addr {
+    pub octets: [4]u8;
+}
+
+/// Creates an IPv4 address from four byte values.
+pub proc Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8): Ipv4Addr {
+    return .{ .octets = [a, b, c, d] };
+}
+
+/// Returns the loopback address (`127.0.0.1`).
+pub proc Ipv4Addr.localhost(): Ipv4Addr {
+    return Ipv4Addr.new(127, 0, 0, 1);
+}
+
+/// Returns the unspecified address (`0.0.0.0`), which binds to all interfaces.
+pub proc Ipv4Addr.any(): Ipv4Addr {
+    return Ipv4Addr.new(0, 0, 0, 0);
+}
+
+/// Returns the broadcast address (`255.255.255.255`).
+pub proc Ipv4Addr.broadcast(): Ipv4Addr {
+    return Ipv4Addr.new(255, 255, 255, 255);
+}
+
+/// Returns true if this address is in the loopback range (`127.0.0.0/8`).
+pub proc (ip: &Ipv4Addr) is_loopback(): bool {
+    return ip.&.octets[0] == 127;
+}
+
+/// Returns true if this address is `0.0.0.0`.
+pub proc (ip: &Ipv4Addr) is_unspecified(): bool {
+    return ip.&.octets[0] == 0 and ip.&.octets[1] == 0 and ip.&.octets[2] == 0 and ip.&.octets[3] == 0;
+}
+
+/// Returns true if this address is in a private range (`10/8`, `172.16/12`, or `192.168/16`).
+pub proc (ip: &Ipv4Addr) is_private(): bool {
+    let a: u8 = ip.&.octets[0];
+    let b: u8 = ip.&.octets[1];
+    if a == 10 {
+        return true;
+    }
+    if a == 172 and b >= 16 and b <= 31 {
+        return true;
+    }
+    if a == 192 and b == 168 {
+        return true;
+    }
+    return false;
+}
+
+/// Packs the four bytes into a 32-bit integer in host byte order.
+pub proc (ip: &Ipv4Addr) to_u32(): u32 {
+    let a: u32 = @cast(u32, ip.&.octets[0]);
+    let b: u32 = @cast(u32, ip.&.octets[1]);
+    let c: u32 = @cast(u32, ip.&.octets[2]);
+    let d: u32 = @cast(u32, ip.&.octets[3]);
+    return (a << 24) | (b << 16) | (c << 8) | d;
+}
+
+/// Builds an IPv4 address from a 32-bit integer in host byte order.
+pub proc Ipv4Addr.from_u32(v: u32): Ipv4Addr {
+    let a: u8 = @cast(u8, (v >> 24) & 255);
+    let b: u8 = @cast(u8, (v >> 16) & 255);
+    let c: u8 = @cast(u8, (v >> 8) & 255);
+    let d: u8 = @cast(u8, v & 255);
+    return Ipv4Addr.new(a, b, c, d);
+}
+
+/// Parses a dotted IPv4 string like `"127.0.0.1"`.
+/// Rejects leading zeros, spaces, and values above 255.
+pub proc Ipv4Addr.parse(s: str): NetErr!Ipv4Addr {
+    if s.len < 7 or s.len > 15 {
+        return NetErr.InvalidAddr;
+    }
+    mut octets: [4]u8 = [0, 0, 0, 0];
+    mut part: usize = 0;
+    mut i: usize = 0;
+    while part < 4 {
+        if i >= s.len {
+            return NetErr.InvalidAddr;
+        }
+        mut val: u32 = 0;
+        mut digits: usize = 0;
+        let start_byte: u8 = s.ptr[i];
+        while i < s.len and s.ptr[i] != 46 {
+            let ch: u8 = s.ptr[i];
+            if ch < 48 or ch > 57 {
+                return NetErr.InvalidAddr;
+            }
+            if digits == 1 and start_byte == 48 {
+                return NetErr.InvalidAddr;
+            }
+            if digits >= 3 {
+                return NetErr.InvalidAddr;
+            }
+            val = val * 10 + @cast(u32, ch - 48);
+            digits = digits + 1;
+            i = i + 1;
+        }
+        if digits == 0 or val > 255 {
+            return NetErr.InvalidAddr;
+        }
+        octets[part] = @cast(u8, val);
+        part = part + 1;
+        if part < 4 {
+            if i >= s.len or s.ptr[i] != 46 {
+                return NetErr.InvalidAddr;
+            }
+            i = i + 1;
+        }
+    }
+    if i != s.len {
+        return NetErr.InvalidAddr;
+    }
+    return .{ .octets = octets };
+}
+
+/// Formats the IPv4 address as a heap-allocated `String` like `"127.0.0.1"`.
+pub proc (ip: &Ipv4Addr) to_string(): String {
+    mut out: String = String.with_capacity(15);
+    out.push_u64(@cast(u64, ip.&.octets[0]));
+    out.push_byte(46);
+    out.push_u64(@cast(u64, ip.&.octets[1]));
+    out.push_byte(46);
+    out.push_u64(@cast(u64, ip.&.octets[2]));
+    out.push_byte(46);
+    out.push_u64(@cast(u64, ip.&.octets[3]));
+    return out;
+}
+
+/// Returns true if both IPv4 addresses have the same four bytes.
+pub proc (ip: &Ipv4Addr) eq(other: Ipv4Addr): bool {
+    return ip.&.octets[0] == other.octets[0] and ip.&.octets[1] == other.octets[1] and ip.&.octets[2] == other.octets[2] and ip.&.octets[3] == other.octets[3];
+}
+
+// === IPv4 Socket Address ===
+
+/// An IPv4 address paired with a TCP or UDP port number.
+pub struct SocketAddrV4 {
+    pub ip: Ipv4Addr;
+    pub port: u16;
+}
+
+/// Creates a socket address from an `Ipv4Addr` and a port number.
+pub proc SocketAddrV4.new(ip: Ipv4Addr, port: u16): SocketAddrV4 {
+    return .{ .ip = ip, .port = port };
+}
+
+/// Creates a socket address on `127.0.0.1` with the given port.
+pub proc SocketAddrV4.localhost(port: u16): SocketAddrV4 {
+    return SocketAddrV4.new(Ipv4Addr.localhost(), port);
+}
+
+/// Creates a socket address on `0.0.0.0` with the given port.
+pub proc SocketAddrV4.any(port: u16): SocketAddrV4 {
+    return SocketAddrV4.new(Ipv4Addr.any(), port);
+}
+
+/// Parses a string like `"127.0.0.1:8080"` into a `SocketAddrV4`.
+pub proc SocketAddrV4.parse(s: str): NetErr!SocketAddrV4 {
+    mut colon: usize = 0;
+    mut found: bool = false;
+    mut i: usize = 0;
+    while i < s.len {
+        if s.ptr[i] == 58 {
+            if found {
+                return NetErr.InvalidAddr;
+            }
+            colon = i;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if !found or colon == 0 or colon + 1 >= s.len {
+        return NetErr.InvalidAddr;
+    }
+    let ip: Ipv4Addr = try Ipv4Addr.parse(s[0..colon]);
+    let port_str: str = s[(colon + 1)..s.len];
+    if port_str.len == 0 or port_str.len > 5 {
+        return NetErr.InvalidAddr;
+    }
+    if port_str.len > 1 and port_str.ptr[0] == 48 {
+        return NetErr.InvalidAddr;
+    }
+    mut port_val: u32 = 0;
+    mut j: usize = 0;
+    while j < port_str.len {
+        let ch: u8 = port_str.ptr[j];
+        if ch < 48 or ch > 57 {
+            return NetErr.InvalidAddr;
+        }
+        port_val = port_val * 10 + @cast(u32, ch - 48);
+        j = j + 1;
+    }
+    if port_val > 65535 {
+        return NetErr.InvalidAddr;
+    }
+    return SocketAddrV4.new(ip, @cast(u16, port_val));
+}
+
+/// Formats the socket address as a heap-allocated `String` like `"127.0.0.1:8080"`.
+pub proc (a: &SocketAddrV4) to_string(): String {
+    mut out: String = a.&.ip.to_string();
+    out.push_byte(58);
+    out.push_u64(@cast(u64, a.&.port));
+    return out;
+}
+
+/// Returns true if both socket addresses have the same IP and port.
+pub proc (a: &SocketAddrV4) eq(other: SocketAddrV4): bool {
+    return a.&.ip.eq(other.ip) and a.&.port == other.port;
+}
+
+/// Converts this socket address into a raw POSIX `SockAddrIn`.
+pub proc (a: &SocketAddrV4) to_sockaddr_in(): SockAddrIn {
+    return .{
+        .sin_family = @cast(u16, C_AF_INET),
+        .sin_port = htons(a.&.port),
+        .sin_addr = htonl(a.&.ip.to_u32()),
+        .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+}
+
+/// Builds a `SocketAddrV4` from a raw POSIX `SockAddrIn`.
+pub proc SocketAddrV4.from_sockaddr_in(raw: SockAddrIn): SocketAddrV4 {
+    let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(raw.sin_addr));
+    let port: u16 = ntohs(raw.sin_port);
+    return SocketAddrV4.new(ip, port);
+}
+
+// === Host Resolution ===
+
+proc try_parse_ipv4(s: str): Option(Ipv4Addr) {
+    let ip: Ipv4Addr = Ipv4Addr.parse(s) catch {
+        return Option(Ipv4Addr).none();
+    };
+    return Option(Ipv4Addr).some(ip);
+}
+
+/// Resolves a host name or IPv4 literal and port into a `SocketAddrV4`.
+/// Tries direct IPv4 parsing first, and falls back to POSIX `getaddrinfo` if needed.
+pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
+    if host.len == 0 {
+        return NetErr.ResolveFailed;
+    }
+    let fast: Option(Ipv4Addr) = try_parse_ipv4(host);
+    if fast.is_some() {
+        return SocketAddrV4.new(fast.unwrap(), port);
+    }
+    mut host_c: String = String.from_str(host);
+    defer host_c.deinit();
+    let hints: CAddrInfo = .{
+        .ai_flags = 0,
+        .ai_family = C_AF_INET,
+        .ai_socktype = C_SOCK_STREAM,
+        .ai_protocol = 0,
+        .ai_addrlen = 0,
+        ._pad = 0,
+        .ai_addr = nullptr,
+        .ai_canonname = nullptr,
+        .ai_next = nullptr,
+    };
+    mut res: *mut CAddrInfo = nullptr;
+    let rc: i32 = c_getaddrinfo(
+        @cast(c_str, host_c.as_cstr()),
+        nullptr,
+        @cast(*void, &hints),
+        @cast(*mut void, &mut res)
+    );
+    if rc != 0 or res == nullptr {
+        return NetErr.ResolveFailed;
+    }
+    defer c_freeaddrinfo(@cast(*mut void, res));
+    mut cur: *mut CAddrInfo = res;
+    while cur != nullptr {
+        if cur.*.ai_family == C_AF_INET and cur.*.ai_addr != nullptr and cur.*.ai_addrlen >= 16 {
+            let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ai_addr);
+            let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
+            return SocketAddrV4.new(ip, port);
+        }
+        cur = cur.*.ai_next;
+    }
+    return NetErr.ResolveFailed;
+}
+
+// --- Built-in tests ---
+
+proc expect_ipv4_invalid(s: str): void {
+    let _ = Ipv4Addr.parse(s) catch {
+        return;
+    };
+    @assert(false);
+}
+
+proc expect_sockaddr_invalid(s: str): void {
+    let _ = SocketAddrV4.parse(s) catch {
+        return;
+    };
+    @assert(false);
+}
+
+proc expect_resolve_failed(host: str, port: u16): void {
+    let _ = resolve_ipv4(host, port) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "addr: Ipv4Addr.new stores octets"
+proc test_addr_01(): void {
+    let ip: Ipv4Addr = Ipv4Addr.new(10, 20, 30, 40);
+    @assert_eq(ip.octets[0], 10);
+    @assert_eq(ip.octets[1], 20);
+    @assert_eq(ip.octets[2], 30);
+    @assert_eq(ip.octets[3], 40);
+}
+
+#test "addr: Ipv4Addr.localhost, any, and broadcast"
+proc test_addr_02(): void {
+    @assert(Ipv4Addr.localhost().eq(Ipv4Addr.new(127, 0, 0, 1)));
+    @assert(Ipv4Addr.any().eq(Ipv4Addr.new(0, 0, 0, 0)));
+    @assert(Ipv4Addr.broadcast().eq(Ipv4Addr.new(255, 255, 255, 255)));
+}
+
+#test "addr: is_loopback checks 127.0.0.0/8"
+proc test_addr_03(): void {
+    @assert(Ipv4Addr.localhost().is_loopback());
+    @assert(Ipv4Addr.new(127, 1, 2, 3).is_loopback());
+    @assert(!Ipv4Addr.new(126, 0, 0, 1).is_loopback());
+    @assert(!Ipv4Addr.any().is_loopback());
+}
+
+#test "addr: is_unspecified checks 0.0.0.0"
+proc test_addr_04(): void {
+    @assert(Ipv4Addr.any().is_unspecified());
+    @assert(!Ipv4Addr.new(0, 0, 0, 1).is_unspecified());
+    @assert(!Ipv4Addr.localhost().is_unspecified());
+}
+
+#test "addr: is_private checks RFC1918 ranges"
+proc test_addr_05(): void {
+    @assert(Ipv4Addr.new(10, 0, 0, 1).is_private());
+    @assert(Ipv4Addr.new(10, 255, 255, 254).is_private());
+    @assert(Ipv4Addr.new(172, 16, 0, 1).is_private());
+    @assert(Ipv4Addr.new(172, 31, 255, 255).is_private());
+    @assert(Ipv4Addr.new(192, 168, 0, 1).is_private());
+    @assert(Ipv4Addr.new(192, 168, 255, 254).is_private());
+    @assert(!Ipv4Addr.new(172, 15, 0, 1).is_private());
+    @assert(!Ipv4Addr.new(172, 32, 0, 1).is_private());
+    @assert(!Ipv4Addr.new(192, 169, 0, 1).is_private());
+    @assert(!Ipv4Addr.new(8, 8, 8, 8).is_private());
+}
+
+#test "addr: to_u32 and from_u32 round-trip"
+proc test_addr_06(): void {
+    let ip: Ipv4Addr = Ipv4Addr.new(192, 168, 1, 42);
+    let raw: u32 = ip.to_u32();
+    @assert_eq(raw, 0xc0a8012a);
+    let back: Ipv4Addr = Ipv4Addr.from_u32(raw);
+    @assert(back.eq(ip));
+}
+
+#test "addr: Ipv4Addr.parse valid addresses"
+proc test_addr_07(): void {
+    let a: Ipv4Addr = Ipv4Addr.parse("127.0.0.1") catch {
+        @assert(false);
+        return;
+    };
+    @assert(a.eq(Ipv4Addr.localhost()));
+
+    let b: Ipv4Addr = Ipv4Addr.parse("0.0.0.0") catch {
+        @assert(false);
+        return;
+    };
+    @assert(b.eq(Ipv4Addr.any()));
+
+    let c: Ipv4Addr = Ipv4Addr.parse("255.255.255.255") catch {
+        @assert(false);
+        return;
+    };
+    @assert(c.eq(Ipv4Addr.broadcast()));
+
+    let d: Ipv4Addr = Ipv4Addr.parse("192.168.10.25") catch {
+        @assert(false);
+        return;
+    };
+    @assert(d.eq(Ipv4Addr.new(192, 168, 10, 25)));
+}
+
+#test "addr: Ipv4Addr.parse rejects empty and short strings"
+proc test_addr_08(): void {
+    expect_ipv4_invalid("");
+    expect_ipv4_invalid("1.2.3");
+}
+
+#test "addr: Ipv4Addr.parse rejects out-of-range octets"
+proc test_addr_09(): void {
+    expect_ipv4_invalid("256.0.0.1");
+    expect_ipv4_invalid("1.2.3.999");
+}
+
+#test "addr: Ipv4Addr.parse rejects leading zeros"
+proc test_addr_10(): void {
+    expect_ipv4_invalid("01.2.3.4");
+    expect_ipv4_invalid("1.2.00.4");
+}
+
+#test "addr: Ipv4Addr.parse rejects extra dots and bad chars"
+proc test_addr_11(): void {
+    expect_ipv4_invalid("1.2.3.4.5");
+    expect_ipv4_invalid("1.2.3.4.");
+    expect_ipv4_invalid("1.2.a.4");
+    expect_ipv4_invalid(" 127.0.0.1");
+}
+
+#test "addr: Ipv4Addr.to_string formats dotted quad"
+proc test_addr_12(): void {
+    mut s1: String = Ipv4Addr.localhost().to_string();
+    defer s1.deinit();
+    @assert(s1.eq("127.0.0.1"));
+
+    mut s2: String = Ipv4Addr.any().to_string();
+    defer s2.deinit();
+    @assert(s2.eq("0.0.0.0"));
+
+    mut s3: String = Ipv4Addr.broadcast().to_string();
+    defer s3.deinit();
+    @assert(s3.eq("255.255.255.255"));
+}
+
+#test "addr: Ipv4Addr.eq compares all four octets"
+proc test_addr_13(): void {
+    @assert(Ipv4Addr.new(1, 2, 3, 4).eq(Ipv4Addr.new(1, 2, 3, 4)));
+    @assert(!Ipv4Addr.new(1, 2, 3, 4).eq(Ipv4Addr.new(1, 2, 3, 5)));
+    @assert(!Ipv4Addr.new(1, 2, 3, 4).eq(Ipv4Addr.new(9, 2, 3, 4)));
+}
+
+#test "addr: SocketAddrV4 constructors and eq"
+proc test_addr_14(): void {
+    let a: SocketAddrV4 = SocketAddrV4.localhost(8080);
+    let b: SocketAddrV4 = SocketAddrV4.new(Ipv4Addr.new(127, 0, 0, 1), 8080);
+    let c: SocketAddrV4 = SocketAddrV4.any(8080);
+    @assert(a.eq(b));
+    @assert(!a.eq(c));
+    @assert_eq(a.port, 8080);
+    @assert(c.ip.is_unspecified());
+}
+
+#test "addr: SocketAddrV4.parse valid inputs"
+proc test_addr_15(): void {
+    let a: SocketAddrV4 = SocketAddrV4.parse("127.0.0.1:8080") catch {
+        @assert(false);
+        return;
+    };
+    @assert(a.eq(SocketAddrV4.localhost(8080)));
+
+    let b: SocketAddrV4 = SocketAddrV4.parse("0.0.0.0:0") catch {
+        @assert(false);
+        return;
+    };
+    @assert(b.eq(SocketAddrV4.any(0)));
+
+    let c: SocketAddrV4 = SocketAddrV4.parse("255.255.255.255:65535") catch {
+        @assert(false);
+        return;
+    };
+    @assert(c.ip.eq(Ipv4Addr.broadcast()));
+    @assert_eq(c.port, 65535);
+}
+
+#test "addr: SocketAddrV4.parse rejects invalid ports"
+proc test_addr_16(): void {
+    expect_sockaddr_invalid("127.0.0.1");
+    expect_sockaddr_invalid("127.0.0.1:");
+    expect_sockaddr_invalid("127.0.0.1:65536");
+    expect_sockaddr_invalid("127.0.0.1:080");
+}
+
+#test "addr: SocketAddrV4.parse rejects bad host or extra colon"
+proc test_addr_17(): void {
+    expect_sockaddr_invalid(":8080");
+    expect_sockaddr_invalid("127.0.0.1:80:80");
+    expect_sockaddr_invalid("999.0.0.1:80");
+}
+
+#test "addr: SocketAddrV4.to_string formats ip and port"
+proc test_addr_18(): void {
+    mut s: String = SocketAddrV4.localhost(8080).to_string();
+    defer s.deinit();
+    @assert(s.eq("127.0.0.1:8080"));
+
+    mut s2: String = SocketAddrV4.any(0).to_string();
+    defer s2.deinit();
+    @assert(s2.eq("0.0.0.0:0"));
+}
+
+#test "addr: htons and ntohs round-trip"
+proc test_addr_19(): void {
+    @assert_eq(ntohs(htons(0)), 0);
+    @assert_eq(ntohs(htons(80)), 80);
+    @assert_eq(ntohs(htons(8080)), 8080);
+    @assert_eq(ntohs(htons(65535)), 65535);
+}
+
+#test "addr: htonl and ntohl round-trip"
+proc test_addr_20(): void {
+    @assert_eq(ntohl(htonl(0)), 0);
+    @assert_eq(ntohl(htonl(0x12345678)), 0x12345678);
+    @assert_eq(ntohl(htonl(0x7f000001)), 0x7f000001);
+}
+
+#test "addr: SockAddrIn conversion round-trip"
+proc test_addr_21(): void {
+    @assert_eq(@size_of(SockAddrIn), 16);
+    @assert_eq(@size_of(CAddrInfo), 48);
+    let orig: SocketAddrV4 = SocketAddrV4.new(Ipv4Addr.new(10, 1, 2, 3), 4433);
+    let raw: SockAddrIn = orig.to_sockaddr_in();
+    let back: SocketAddrV4 = SocketAddrV4.from_sockaddr_in(raw);
+    @assert(back.eq(orig));
+}
+
+#test "addr: resolve_ipv4 fast path on numeric IP"
+proc test_addr_22(): void {
+    let addr: SocketAddrV4 = resolve_ipv4("127.0.0.1", 8080) catch {
+        @assert(false);
+        return;
+    };
+    @assert(addr.eq(SocketAddrV4.localhost(8080)));
+}
+
+#test "addr: resolve_ipv4 resolves localhost via getaddrinfo"
+proc test_addr_23(): void {
+    let addr: SocketAddrV4 = resolve_ipv4("localhost", 80) catch {
+        @assert(false);
+        return;
+    };
+    @assert(addr.ip.is_loopback());
+    @assert_eq(addr.port, 80);
+}
+
+#test "addr: resolve_ipv4 rejects empty host"
+proc test_addr_24(): void {
+    expect_resolve_failed("", 80);
+}

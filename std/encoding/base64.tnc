@@ -1,0 +1,909 @@
+//! Base64 encoding and decoding (`std.encoding.base64`).
+//!
+//! This module implements RFC 4648 standard Base64 (`+`, `/`, `=`) and URL-safe
+//! Base64 (`-`, `_`, with or without `=` padding). Decoding is strict, so bad
+//! characters, wrong padding, and non-zero trailing pad bits are all rejected.
+//!
+//! Example:
+//!     import std.encoding.base64;
+//!
+//!     let raw: str = "hello";
+//!     mut s = base64.encode_to_string(raw.ptr[0..raw.len]);
+//!     defer s.deinit();
+//!     // s.as_str() == "aGVsbG8="
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+
+const USIZE_MAX: usize = ~@cast(usize, 0);
+const STD_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const URL_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+// === Error Types ===
+
+/// Errors returned by Base64 encoding and decoding functions.
+pub enum Base64Err : error {
+    InvalidLength,
+    InvalidChar,
+    InvalidPadding,
+    BufferTooSmall,
+}
+
+// --- Internal Helpers ---
+
+proc decode_sextet(ch: u8, url_safe: bool): u8 {
+    if ch >= 65 and ch <= 90 {
+        return ch - 65;
+    }
+    if ch >= 97 and ch <= 122 {
+        return ch - 97 + 26;
+    }
+    if ch >= 48 and ch <= 57 {
+        return ch - 48 + 52;
+    }
+    if url_safe {
+        if ch == 45 {
+            return 62;
+        }
+        if ch == 95 {
+            return 63;
+        }
+    } else {
+        if ch == 43 {
+            return 62;
+        }
+        if ch == 47 {
+            return 63;
+        }
+    }
+    return 0xFF;
+}
+
+proc encode_core(src: []u8, dst: []mut u8, alphabet: str, pad: bool): Base64Err!usize {
+    mut need: usize = 0;
+    if pad {
+        if src.len > 0 {
+            let groups: usize = (src.len - 1) / 3 + 1;
+            if groups > USIZE_MAX / 4 {
+                return Base64Err.BufferTooSmall;
+            }
+            need = groups * 4;
+        }
+    } else {
+        let full: usize = src.len / 3;
+        let rem: usize = src.len % 3;
+        if full > USIZE_MAX / 4 {
+            return Base64Err.BufferTooSmall;
+        }
+        let base_len: usize = full * 4;
+        mut tail: usize = 0;
+        if rem == 1 {
+            tail = 2;
+        } else if rem == 2 {
+            tail = 3;
+        }
+        if tail > USIZE_MAX - base_len {
+            return Base64Err.BufferTooSmall;
+        }
+        need = base_len + tail;
+    }
+
+    if dst.len < need {
+        return Base64Err.BufferTooSmall;
+    }
+
+    mut i: usize = 0;
+    mut o: usize = 0;
+    while i + 3 <= src.len {
+        let b0: u32 = @cast(u32, src[i]);
+        let b1: u32 = @cast(u32, src[i + 1]);
+        let b2: u32 = @cast(u32, src[i + 2]);
+        let triple: u32 = (b0 << 16) | (b1 << 8) | b2;
+        dst[o] = alphabet.ptr[@cast(usize, (triple >> 18) & 0x3F)];
+        dst[o + 1] = alphabet.ptr[@cast(usize, (triple >> 12) & 0x3F)];
+        dst[o + 2] = alphabet.ptr[@cast(usize, (triple >> 6) & 0x3F)];
+        dst[o + 3] = alphabet.ptr[@cast(usize, triple & 0x3F)];
+        i = i + 3;
+        o = o + 4;
+    }
+
+    let rem: usize = src.len - i;
+    if rem == 1 {
+        let b0: u32 = @cast(u32, src[i]);
+        dst[o] = alphabet.ptr[@cast(usize, (b0 >> 2) & 0x3F)];
+        dst[o + 1] = alphabet.ptr[@cast(usize, (b0 & 0x03) << 4)];
+        o = o + 2;
+        if pad {
+            dst[o] = 61;
+            dst[o + 1] = 61;
+            o = o + 2;
+        }
+    } else if rem == 2 {
+        let b0: u32 = @cast(u32, src[i]);
+        let b1: u32 = @cast(u32, src[i + 1]);
+        dst[o] = alphabet.ptr[@cast(usize, (b0 >> 2) & 0x3F)];
+        dst[o + 1] = alphabet.ptr[@cast(usize, ((b0 & 0x03) << 4) | (b1 >> 4))];
+        dst[o + 2] = alphabet.ptr[@cast(usize, (b1 & 0x0F) << 2)];
+        o = o + 3;
+        if pad {
+            dst[o] = 61;
+            o = o + 1;
+        }
+    }
+    return o;
+}
+
+proc encode_to_string_core(src: []u8, alphabet: str, pad: bool): String {
+    mut need: usize = 0;
+    if pad {
+        need = encoded_len(src.len);
+    } else {
+        need = encoded_len_nopad(src.len);
+    }
+    mut out: String = String.with_capacity(need);
+    if need == 0 {
+        return out;
+    }
+    mut i: usize = 0;
+    while i + 3 <= src.len {
+        let b0: u32 = @cast(u32, src[i]);
+        let b1: u32 = @cast(u32, src[i + 1]);
+        let b2: u32 = @cast(u32, src[i + 2]);
+        let triple: u32 = (b0 << 16) | (b1 << 8) | b2;
+        out.push_byte(alphabet.ptr[@cast(usize, (triple >> 18) & 0x3F)]);
+        out.push_byte(alphabet.ptr[@cast(usize, (triple >> 12) & 0x3F)]);
+        out.push_byte(alphabet.ptr[@cast(usize, (triple >> 6) & 0x3F)]);
+        out.push_byte(alphabet.ptr[@cast(usize, triple & 0x3F)]);
+        i = i + 3;
+    }
+    let rem: usize = src.len - i;
+    if rem == 1 {
+        let b0: u32 = @cast(u32, src[i]);
+        out.push_byte(alphabet.ptr[@cast(usize, (b0 >> 2) & 0x3F)]);
+        out.push_byte(alphabet.ptr[@cast(usize, (b0 & 0x03) << 4)]);
+        if pad {
+            out.push_byte(61);
+            out.push_byte(61);
+        }
+    } else if rem == 2 {
+        let b0: u32 = @cast(u32, src[i]);
+        let b1: u32 = @cast(u32, src[i + 1]);
+        out.push_byte(alphabet.ptr[@cast(usize, (b0 >> 2) & 0x3F)]);
+        out.push_byte(alphabet.ptr[@cast(usize, ((b0 & 0x03) << 4) | (b1 >> 4))]);
+        out.push_byte(alphabet.ptr[@cast(usize, (b1 & 0x0F) << 2)]);
+        if pad {
+            out.push_byte(61);
+        }
+    }
+    return out;
+}
+
+proc check_padding_and_len(src: str, allow_unpadded: bool): Base64Err!usize {
+    if src.len == 0 {
+        return 0;
+    }
+    let rem: usize = src.len % 4;
+    if rem == 1 {
+        return Base64Err.InvalidLength;
+    }
+    if !allow_unpadded and rem != 0 {
+        return Base64Err.InvalidLength;
+    }
+    if rem != 0 {
+        // Unpadded input cannot end with '=' because padding requires 4-char blocks.
+        if src.ptr[src.len - 1] == 61 {
+            return Base64Err.InvalidPadding;
+        }
+        let full: usize = src.len / 4;
+        if rem == 2 {
+            return full * 3 + 1;
+        }
+        return full * 3 + 2;
+    }
+    // Length is a non-zero multiple of 4.
+    mut pad_count: usize = 0;
+    if src.ptr[src.len - 1] == 61 {
+        pad_count = 1;
+        if src.ptr[src.len - 2] == 61 {
+            pad_count = 2;
+        }
+    }
+    return (src.len / 4) * 3 - pad_count;
+}
+
+proc decode_core(src: str, dst: []mut u8, url_safe: bool, allow_unpadded: bool): Base64Err!usize {
+    let out_len: usize = try check_padding_and_len(src, allow_unpadded);
+    if out_len == 0 {
+        // Empty string returns 0; all-padding like "====" has out_len == 2 and fails below.
+        return 0;
+    }
+    if dst.len < out_len {
+        return Base64Err.BufferTooSmall;
+    }
+
+    // Strip valid trailing '=' padding (at most 2, only when src.len % 4 == 0).
+    mut data_len: usize = src.len;
+    if (src.len % 4) == 0 {
+        if src.ptr[src.len - 1] == 61 {
+            data_len = data_len - 1;
+            if src.ptr[src.len - 2] == 61 {
+                data_len = data_len - 1;
+            }
+        }
+    }
+
+    mut i: usize = 0;
+    mut o: usize = 0;
+    while i + 4 <= data_len {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        let c2: u8 = src.ptr[i + 2];
+        let c3: u8 = src.ptr[i + 3];
+        if c0 == 61 or c1 == 61 or c2 == 61 or c3 == 61 {
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        let v2: u8 = decode_sextet(c2, url_safe);
+        let v3: u8 = decode_sextet(c3, url_safe);
+        if v0 == 0xFF or v1 == 0xFF or v2 == 0xFF or v3 == 0xFF {
+            return Base64Err.InvalidChar;
+        }
+        let triple: u32 = (@cast(u32, v0) << 18) | (@cast(u32, v1) << 12) | (@cast(u32, v2) << 6) | @cast(u32, v3);
+        dst[o] = @cast(u8, (triple >> 16) & 0xFF);
+        dst[o + 1] = @cast(u8, (triple >> 8) & 0xFF);
+        dst[o + 2] = @cast(u8, triple & 0xFF);
+        i = i + 4;
+        o = o + 3;
+    }
+
+    let rem: usize = data_len - i;
+    if rem == 2 {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        if c0 == 61 or c1 == 61 {
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        if v0 == 0xFF or v1 == 0xFF {
+            return Base64Err.InvalidChar;
+        }
+        // RFC 4648 Section 3.5: the 4 unused trailing bits must be zero.
+        if (v1 & 0x0F) != 0 {
+            return Base64Err.InvalidPadding;
+        }
+        dst[o] = (v0 << 2) | (v1 >> 4);
+        o = o + 1;
+    } else if rem == 3 {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        let c2: u8 = src.ptr[i + 2];
+        if c0 == 61 or c1 == 61 or c2 == 61 {
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        let v2: u8 = decode_sextet(c2, url_safe);
+        if v0 == 0xFF or v1 == 0xFF or v2 == 0xFF {
+            return Base64Err.InvalidChar;
+        }
+        // RFC 4648 Section 3.5: the 2 unused trailing bits must be zero.
+        if (v2 & 0x03) != 0 {
+            return Base64Err.InvalidPadding;
+        }
+        dst[o] = (v0 << 2) | (v1 >> 4);
+        dst[o + 1] = ((v1 & 0x0F) << 4) | (v2 >> 2);
+        o = o + 2;
+    }
+
+    return o;
+}
+
+proc decode_to_vec_core(src: str, url_safe: bool, allow_unpadded: bool): Base64Err!Vec(u8) {
+    let out_len: usize = try check_padding_and_len(src, allow_unpadded);
+    if out_len == 0 {
+        return Vec(u8).init();
+    }
+    mut data_len: usize = src.len;
+    if (src.len % 4) == 0 {
+        if src.ptr[src.len - 1] == 61 {
+            data_len = data_len - 1;
+            if src.ptr[src.len - 2] == 61 {
+                data_len = data_len - 1;
+            }
+        }
+    }
+
+    mut out: Vec(u8) = Vec(u8).with_capacity(out_len);
+    mut i: usize = 0;
+    while i + 4 <= data_len {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        let c2: u8 = src.ptr[i + 2];
+        let c3: u8 = src.ptr[i + 3];
+        if c0 == 61 or c1 == 61 or c2 == 61 or c3 == 61 {
+            out.deinit();
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        let v2: u8 = decode_sextet(c2, url_safe);
+        let v3: u8 = decode_sextet(c3, url_safe);
+        if v0 == 0xFF or v1 == 0xFF or v2 == 0xFF or v3 == 0xFF {
+            out.deinit();
+            return Base64Err.InvalidChar;
+        }
+        let triple: u32 = (@cast(u32, v0) << 18) | (@cast(u32, v1) << 12) | (@cast(u32, v2) << 6) | @cast(u32, v3);
+        out.push(@cast(u8, (triple >> 16) & 0xFF));
+        out.push(@cast(u8, (triple >> 8) & 0xFF));
+        out.push(@cast(u8, triple & 0xFF));
+        i = i + 4;
+    }
+
+    let rem: usize = data_len - i;
+    if rem == 2 {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        if c0 == 61 or c1 == 61 {
+            out.deinit();
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        if v0 == 0xFF or v1 == 0xFF {
+            out.deinit();
+            return Base64Err.InvalidChar;
+        }
+        if (v1 & 0x0F) != 0 {
+            out.deinit();
+            return Base64Err.InvalidPadding;
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+    } else if rem == 3 {
+        let c0: u8 = src.ptr[i];
+        let c1: u8 = src.ptr[i + 1];
+        let c2: u8 = src.ptr[i + 2];
+        if c0 == 61 or c1 == 61 or c2 == 61 {
+            out.deinit();
+            return Base64Err.InvalidPadding;
+        }
+        let v0: u8 = decode_sextet(c0, url_safe);
+        let v1: u8 = decode_sextet(c1, url_safe);
+        let v2: u8 = decode_sextet(c2, url_safe);
+        if v0 == 0xFF or v1 == 0xFF or v2 == 0xFF {
+            out.deinit();
+            return Base64Err.InvalidChar;
+        }
+        if (v2 & 0x03) != 0 {
+            out.deinit();
+            return Base64Err.InvalidPadding;
+        }
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
+    }
+
+    return out;
+}
+
+// === Length Helpers ===
+
+/// Returns the padded Base64 length for `n` raw bytes.
+pub proc encoded_len(n: usize): usize {
+    if n == 0 {
+        return 0;
+    }
+    let groups: usize = (n - 1) / 3 + 1;
+    @assert(groups <= USIZE_MAX / 4);
+    return groups * 4;
+}
+
+/// Returns the unpadded Base64 length for `n` raw bytes.
+pub proc encoded_len_nopad(n: usize): usize {
+    let full: usize = n / 3;
+    let rem: usize = n % 3;
+    @assert(full <= USIZE_MAX / 4);
+    let base_len: usize = full * 4;
+    if rem == 1 {
+        @assert(base_len <= USIZE_MAX - 2);
+        return base_len + 2;
+    }
+    if rem == 2 {
+        @assert(base_len <= USIZE_MAX - 3);
+        return base_len + 3;
+    }
+    return base_len;
+}
+
+/// Returns the maximum number of raw bytes that `n` Base64 characters can decode to.
+/// Works for both padded and unpadded Base64 inputs.
+pub proc max_decoded_len(n: usize): usize {
+    let full: usize = n / 4;
+    let rem: usize = n % 4;
+    mut extra: usize = 0;
+    if rem == 2 {
+        extra = 1;
+    } else if rem == 3 {
+        extra = 2;
+    }
+    return full * 3 + extra;
+}
+
+// === Encoding ===
+
+/// Encodes `src` with standard Base64 (`+`, `/`, `=`) into `dst`.
+/// Returns how many bytes were written, or `Base64Err.BufferTooSmall` if `dst` is too small.
+pub proc encode(src: []u8, dst: []mut u8): Base64Err!usize {
+    return encode_core(src, dst, STD_ALPHABET, true);
+}
+
+/// Encodes `src` with padded URL-safe Base64 (`-`, `_`, `=`) into `dst`.
+/// Returns how many bytes were written, or `Base64Err.BufferTooSmall` if `dst` is too small.
+pub proc encode_url(src: []u8, dst: []mut u8): Base64Err!usize {
+    return encode_core(src, dst, URL_ALPHABET, true);
+}
+
+/// Encodes `src` with unpadded URL-safe Base64 (`-`, `_`) into `dst`.
+/// Returns how many bytes were written, or `Base64Err.BufferTooSmall` if `dst` is too small.
+pub proc encode_url_nopad(src: []u8, dst: []mut u8): Base64Err!usize {
+    return encode_core(src, dst, URL_ALPHABET, false);
+}
+
+/// Encodes `src` into a new standard padded Base64 `String` on the heap.
+pub proc encode_to_string(src: []u8): String {
+    return encode_to_string_core(src, STD_ALPHABET, true);
+}
+
+/// Encodes `src` into a new padded URL-safe Base64 `String` on the heap.
+pub proc encode_url_to_string(src: []u8): String {
+    return encode_to_string_core(src, URL_ALPHABET, true);
+}
+
+/// Encodes `src` into a new unpadded URL-safe Base64 `String` on the heap.
+pub proc encode_url_nopad_to_string(src: []u8): String {
+    return encode_to_string_core(src, URL_ALPHABET, false);
+}
+
+// === Decoding ===
+
+/// Decodes standard padded Base64 text `src` into `dst`.
+/// Returns how many bytes were written, or `Base64Err` if the input is invalid or `dst` is too small.
+pub proc decode(src: str, dst: []mut u8): Base64Err!usize {
+    return decode_core(src, dst, false, false);
+}
+
+/// Decodes URL-safe Base64 text `src` into `dst`.
+/// Accepts both padded and unpadded URL-safe input, and rejects bad characters or padding bits.
+pub proc decode_url(src: str, dst: []mut u8): Base64Err!usize {
+    return decode_core(src, dst, true, true);
+}
+
+/// Decodes standard padded Base64 text `src` into a new `Vec(u8)` on the heap.
+pub proc decode_to_vec(src: str): Base64Err!Vec(u8) {
+    return decode_to_vec_core(src, false, false);
+}
+
+/// Decodes URL-safe Base64 text `src` (padded or unpadded) into a new `Vec(u8)` on the heap.
+pub proc decode_url_to_vec(src: str): Base64Err!Vec(u8) {
+    return decode_to_vec_core(src, true, true);
+}
+
+// --- Built-in tests ---
+
+import std.string as str_util;
+
+#test "base64: length helpers"
+proc test_b64_01(): void {
+    @assert_eq(encoded_len(0), 0);
+    @assert_eq(encoded_len(1), 4);
+    @assert_eq(encoded_len(2), 4);
+    @assert_eq(encoded_len(3), 4);
+    @assert_eq(encoded_len(4), 8);
+    @assert_eq(encoded_len(6), 8);
+
+    @assert_eq(encoded_len_nopad(0), 0);
+    @assert_eq(encoded_len_nopad(1), 2);
+    @assert_eq(encoded_len_nopad(2), 3);
+    @assert_eq(encoded_len_nopad(3), 4);
+    @assert_eq(encoded_len_nopad(4), 6);
+    @assert_eq(encoded_len_nopad(5), 7);
+    @assert_eq(encoded_len_nopad(6), 8);
+
+    @assert_eq(max_decoded_len(0), 0);
+    @assert_eq(max_decoded_len(2), 1);
+    @assert_eq(max_decoded_len(3), 2);
+    @assert_eq(max_decoded_len(4), 3);
+    @assert_eq(max_decoded_len(6), 4);
+    @assert_eq(max_decoded_len(7), 5);
+    @assert_eq(max_decoded_len(8), 6);
+}
+
+#test "base64: RFC 4648 encode vectors into buffer"
+proc test_b64_02(): void {
+    let raw: str = "foobar";
+    mut dst: [16]u8 = [0; 16];
+
+    let n0: usize = encode(raw.ptr[0..0], dst[0..16]) catch 999;
+    @assert_eq(n0, 0);
+
+    let n1: usize = encode(raw.ptr[0..1], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n1]), "Zg=="));
+
+    let n2: usize = encode(raw.ptr[0..2], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n2]), "Zm8="));
+
+    let n3: usize = encode(raw.ptr[0..3], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n3]), "Zm9v"));
+
+    let n4: usize = encode(raw.ptr[0..4], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n4]), "Zm9vYg=="));
+
+    let n5: usize = encode(raw.ptr[0..5], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n5]), "Zm9vYmE="));
+
+    let n6: usize = encode(raw.ptr[0..6], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n6]), "Zm9vYmFy"));
+}
+
+#test "base64: RFC 4648 encode_to_string"
+proc test_b64_03(): void {
+    let raw: str = "foobar";
+    mut s0: String = encode_to_string(raw.ptr[0..0]);
+    defer s0.deinit();
+    @assert(s0.eq(""));
+
+    mut s1: String = encode_to_string(raw.ptr[0..1]);
+    defer s1.deinit();
+    @assert(s1.eq("Zg=="));
+
+    mut s6: String = encode_to_string(raw.ptr[0..6]);
+    defer s6.deinit();
+    @assert(s6.eq("Zm9vYmFy"));
+}
+
+#test "base64: RFC 4648 decode vectors"
+proc test_b64_04(): void {
+    mut dst: [16]u8 = [0; 16];
+
+    let n0: usize = decode("", dst[0..16]) catch 999;
+    @assert_eq(n0, 0);
+
+    let n1: usize = decode("Zg==", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n1]), "f"));
+
+    let n2: usize = decode("Zm8=", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n2]), "fo"));
+
+    let n3: usize = decode("Zm9v", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n3]), "foo"));
+
+    let n4: usize = decode("Zm9vYg==", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n4]), "foob"));
+
+    let n5: usize = decode("Zm9vYmE=", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n5]), "fooba"));
+
+    let n6: usize = decode("Zm9vYmFy", dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n6]), "foobar"));
+}
+
+#test "base64: standard vs URL-safe alphabet characters"
+proc test_b64_05(): void {
+    // 0xFB 0xEF 0xFF encodes to "++//" in standard and "--__" in URL-safe.
+    let raw: [3]u8 = [0xFB, 0xEF, 0xFF];
+    mut std_s: String = encode_to_string(raw[0..3]);
+    defer std_s.deinit();
+    @assert(std_s.eq("++//"));
+
+    mut url_s: String = encode_url_to_string(raw[0..3]);
+    defer url_s.deinit();
+    @assert(url_s.eq("--__"));
+}
+
+#test "base64: encode_url padded"
+proc test_b64_06(): void {
+    let raw: [4]u8 = [0xFB, 0xEF, 0xFF, 0xFC];
+    mut dst: [16]u8 = [0; 16];
+    let n: usize = encode_url(raw[0..4], dst[0..16]) catch 999;
+    @assert_eq(n, 8);
+    @assert(str_util.eq(@cast(str, dst[0..n]), "--___A=="));
+}
+
+#test "base64: encode_url_nopad lengths 0 to 6"
+proc test_b64_07(): void {
+    let raw: str = "foobar";
+    mut dst: [16]u8 = [0; 16];
+
+    let n0: usize = encode_url_nopad(raw.ptr[0..0], dst[0..16]) catch 999;
+    @assert_eq(n0, 0);
+
+    let n1: usize = encode_url_nopad(raw.ptr[0..1], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n1]), "Zg"));
+
+    let n2: usize = encode_url_nopad(raw.ptr[0..2], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n2]), "Zm8"));
+
+    let n3: usize = encode_url_nopad(raw.ptr[0..3], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n3]), "Zm9v"));
+
+    let n4: usize = encode_url_nopad(raw.ptr[0..4], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n4]), "Zm9vYg"));
+
+    let n5: usize = encode_url_nopad(raw.ptr[0..5], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n5]), "Zm9vYmE"));
+
+    let n6: usize = encode_url_nopad(raw.ptr[0..6], dst[0..16]) catch 999;
+    @assert(str_util.eq(@cast(str, dst[0..n6]), "Zm9vYmFy"));
+}
+
+#test "base64: encode_url_to_string and encode_url_nopad_to_string"
+proc test_b64_08(): void {
+    let raw: [2]u8 = [0xFB, 0xFF];
+    mut padded: String = encode_url_to_string(raw[0..2]);
+    defer padded.deinit();
+    @assert(padded.eq("-_8="));
+
+    mut nopad: String = encode_url_nopad_to_string(raw[0..2]);
+    defer nopad.deinit();
+    @assert(nopad.eq("-_8"));
+}
+
+#test "base64: decode_url accepts padded URL-safe input"
+proc test_b64_09(): void {
+    mut dst: [8]u8 = [0; 8];
+    let n: usize = decode_url("-_8=", dst[0..8]) catch 999;
+    @assert_eq(n, 2);
+    @assert_eq(dst[0], 0xFB);
+    @assert_eq(dst[1], 0xFF);
+}
+
+#test "base64: decode_url accepts unpadded URL-safe input"
+proc test_b64_10(): void {
+    mut dst: [8]u8 = [0; 8];
+    let n1: usize = decode_url("Zg", dst[0..8]) catch 999;
+    @assert_eq(n1, 1);
+    @assert_eq(dst[0], 102);
+
+    let n2: usize = decode_url("-_8", dst[0..8]) catch 999;
+    @assert_eq(n2, 2);
+    @assert_eq(dst[0], 0xFB);
+    @assert_eq(dst[1], 0xFF);
+}
+
+#test "base64: decode_to_vec and decode_url_to_vec"
+proc test_b64_11(): void {
+    mut v0: Vec(u8) = decode_to_vec("") catch {
+        @assert(false);
+        return;
+    };
+    defer v0.deinit();
+    @assert_eq(v0.len(), 0);
+
+    mut v1: Vec(u8) = decode_to_vec("++//") catch {
+        @assert(false);
+        return;
+    };
+    defer v1.deinit();
+    @assert_eq(v1.len(), 3);
+    @assert_eq(v1.at(0), 0xFB);
+    @assert_eq(v1.at(1), 0xEF);
+    @assert_eq(v1.at(2), 0xFF);
+
+    mut v2: Vec(u8) = decode_url_to_vec("--___A") catch {
+        @assert(false);
+        return;
+    };
+    defer v2.deinit();
+    @assert_eq(v2.len(), 4);
+    @assert_eq(v2.at(0), 0xFB);
+    @assert_eq(v2.at(3), 0xFC);
+}
+
+#test "base64: decode rejects URL-safe chars"
+proc test_b64_12(): void {
+    mut dst: [8]u8 = [0; 8];
+    let e1: usize = decode("--__", dst[0..8]) catch 999;
+    let e2: usize = decode("AA-A", dst[0..8]) catch 999;
+    let e3: usize = decode("AA_A", dst[0..8]) catch 999;
+    @assert_eq(e1, 999);
+    @assert_eq(e2, 999);
+    @assert_eq(e3, 999);
+}
+
+#test "base64: decode_url rejects standard + and /"
+proc test_b64_13(): void {
+    mut dst: [8]u8 = [0; 8];
+    let e1: usize = decode_url("++//", dst[0..8]) catch 999;
+    let e2: usize = decode_url("AA+A", dst[0..8]) catch 999;
+    let e3: usize = decode_url("AA/A", dst[0..8]) catch 999;
+    @assert_eq(e1, 999);
+    @assert_eq(e2, 999);
+    @assert_eq(e3, 999);
+}
+
+#test "base64: decode rejects non-multiple-of-4 lengths"
+proc test_b64_14(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode("A", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zg", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zm8", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zm9vA", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode_url rejects length 1 mod 4"
+proc test_b64_15(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode_url("A", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("Zm9vA", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("Zm9vYmFyA", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode rejects misplaced and excessive padding"
+proc test_b64_16(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode("====", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("A===", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("=AAA", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("A=AA", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("AA=A", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zg==Zg==", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode_url rejects bad padding"
+proc test_b64_17(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode_url("Zg=", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("=Zg", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("AA=A", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("====", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode rejects non-zero trailing pad bits (==)"
+proc test_b64_18(): void {
+    // 'g' has index 32 (0b100000 -> low 4 bits 0), 'h' has index 33 (0b100001 -> non-zero).
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode("Zg==", dst[0..8]) catch 999, 1);
+    @assert_eq(decode("Zh==", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("AB==", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("A/==", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode rejects non-zero trailing pad bits (=)"
+proc test_b64_19(): void {
+    // '8' has index 60 (0b111100 -> low 2 bits 0), '9' has index 61 (0b111101 -> non-zero).
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode("Zm8=", dst[0..8]) catch 999, 2);
+    @assert_eq(decode("Zm9=", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("AAB=", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("AA/=", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode_url rejects non-zero trailing pad bits when unpadded"
+proc test_b64_20(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode_url("Zh", dst[0..8]) catch 999, 999);
+    @assert_eq(decode_url("Zm9", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: decode rejects whitespace and invalid ASCII"
+proc test_b64_21(): void {
+    mut dst: [8]u8 = [0; 8];
+    @assert_eq(decode("Zm 9", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zm\n9", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zm!9", dst[0..8]) catch 999, 999);
+    @assert_eq(decode("Zm$9", dst[0..8]) catch 999, 999);
+}
+
+#test "base64: encode buffer too small"
+proc test_b64_22(): void {
+    let raw: [3]u8 = [1, 2, 3];
+    mut small: [3]u8 = [0; 3];
+    @assert_eq(encode(raw[0..3], small[0..3]) catch 999, 999);
+    @assert_eq(encode_url(raw[0..3], small[0..3]) catch 999, 999);
+    @assert_eq(encode_url_nopad(raw[0..3], small[0..3]) catch 999, 999);
+
+    mut tiny: [1]u8 = [0; 1];
+    @assert_eq(encode_url_nopad(raw[0..1], tiny[0..1]) catch 999, 999);
+}
+
+#test "base64: decode buffer too small and exact-fit padded buffer"
+proc test_b64_23(): void {
+    mut one: [1]u8 = [0; 1];
+    // "Zg==" decodes to 1 byte, so a 1-byte dst must succeed.
+    let n1: usize = decode("Zg==", one[0..1]) catch 999;
+    @assert_eq(n1, 1);
+    @assert_eq(one[0], 102);
+
+    // "Zm8=" decodes to 2 bytes, so a 1-byte dst must fail.
+    @assert_eq(decode("Zm8=", one[0..1]) catch 999, 999);
+    @assert_eq(decode_url("Zm8", one[0..1]) catch 999, 999);
+}
+
+#test "base64: decode_to_vec and decode_url_to_vec error cleanup"
+proc test_b64_24(): void {
+    mut err1: bool = false;
+    let _v1: Vec(u8) = decode_to_vec("Zm9v@@@@") catch {
+        err1 = true;
+        return;
+    };
+    @assert(err1);
+}
+
+#test "base64: all 256 byte values roundtrip standard and URL-safe"
+proc test_b64_25(): void {
+    mut raw: [256]u8 = [0; 256];
+    mut i: usize = 0;
+    while i < 256 {
+        raw[i] = @cast(u8, i);
+        i = i + 1;
+    }
+
+    mut std_s: String = encode_to_string(raw[0..256]);
+    defer std_s.deinit();
+    @assert_eq(std_s.len(), encoded_len(256));
+    mut std_dec: Vec(u8) = decode_to_vec(std_s.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer std_dec.deinit();
+    @assert_eq(std_dec.len(), 256);
+
+    mut url_s: String = encode_url_nopad_to_string(raw[0..256]);
+    defer url_s.deinit();
+    @assert_eq(url_s.len(), encoded_len_nopad(256));
+    mut url_dec: Vec(u8) = decode_url_to_vec(url_s.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer url_dec.deinit();
+    @assert_eq(url_dec.len(), 256);
+
+    i = 0;
+    while i < 256 {
+        @assert_eq(std_dec.at(i), raw[i]);
+        @assert_eq(url_dec.at(i), raw[i]);
+        i = i + 1;
+    }
+}
+
+#test "base64: lengths 1 to 33 roundtrip across all variants"
+proc test_b64_26(): void {
+    mut raw: [33]u8 = [0; 33];
+    mut i: usize = 0;
+    while i < 33 {
+        raw[i] = @cast(u8, (i * 37 + 11) & 0xFF);
+        i = i + 1;
+    }
+
+    mut len: usize = 1;
+    while len <= 33 {
+        mut s_std: String = encode_to_string(raw[0..len]);
+        mut s_url: String = encode_url_to_string(raw[0..len]);
+        mut s_np: String = encode_url_nopad_to_string(raw[0..len]);
+
+        mut d_std: [40]u8 = [0; 40];
+        mut d_url: [40]u8 = [0; 40];
+        mut d_np: [40]u8 = [0; 40];
+
+        let n1: usize = decode(s_std.as_str(), d_std[0..40]) catch 999;
+        let n2: usize = decode_url(s_url.as_str(), d_url[0..40]) catch 999;
+        let n3: usize = decode_url(s_np.as_str(), d_np[0..40]) catch 999;
+
+        @assert_eq(n1, len);
+        @assert_eq(n2, len);
+        @assert_eq(n3, len);
+
+        mut k: usize = 0;
+        while k < len {
+            @assert_eq(d_std[k], raw[k]);
+            @assert_eq(d_url[k], raw[k]);
+            @assert_eq(d_np[k], raw[k]);
+            k = k + 1;
+        }
+
+        s_std.deinit();
+        s_url.deinit();
+        s_np.deinit();
+        len = len + 1;
+    }
+}

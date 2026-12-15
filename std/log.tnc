@@ -1,0 +1,1184 @@
+//! Lightweight level-based logger with optional colors and timestamps (`std.log`).
+//!
+//! This module gives you a small `Logger` struct that writes lines to any file
+//! descriptor, plus a default global logger for quick scripts and services.
+//! Formatting goes through `std.fmt`, so `infof`, `warnf`, and `errf` work with
+//! any type that `std.fmt` supports.
+//!
+//! Example:
+//!     import std.log;
+//!
+//!     let lg = log.Logger.stderr_logger().with_level(log.Level.Debug).with_prefix("net");
+//!     lg.infof("listening on port {}", 8080);
+
+import std.io;
+import std.fmt;
+import std.term;
+import std.time;
+import std.option : Option;
+import std.string as str_util;
+import std.collections.string : String;
+
+extern <unistd.h> {
+    #cname "pipe"
+    proc c_pipe(fds: [*]mut i32): i32;
+    #cname "close"
+    proc c_close(fd: i32): i32;
+}
+
+// === Level ===
+
+/// Severity level for log entries, ordered from most verbose to silent.
+pub enum Level : u8 {
+    Trace = 0,
+    Debug = 1,
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+    Off = 5,
+}
+
+/// Returns the full uppercase name for this log level.
+pub proc (lvl: Level) to_str(): str {
+    switch lvl {
+        Level.Trace => return "TRACE";
+        Level.Debug => return "DEBUG";
+        Level.Info => return "INFO";
+        Level.Warn => return "WARN";
+        Level.Error => return "ERROR";
+        Level.Off => return "OFF";
+    }
+}
+
+/// Returns a three-letter uppercase tag for this log level.
+pub proc (lvl: Level) short_str(): str {
+    switch lvl {
+        Level.Trace => return "TRC";
+        Level.Debug => return "DBG";
+        Level.Info => return "INF";
+        Level.Warn => return "WRN";
+        Level.Error => return "ERR";
+        Level.Off => return "OFF";
+    }
+}
+
+/// Parses a level name like `"info"`, `"WARN"`, `"dbg"`, or `"off"`.
+/// Ignores surrounding spaces and letter case, and returns `Option.none()` on unknown input.
+pub proc Level.from_str(s: str): Option(Level) {
+    let trimmed: str = str_util.trim(s);
+    if str_util.eq_ignore_ascii_case(trimmed, "trace") or str_util.eq_ignore_ascii_case(trimmed, "trc") {
+        return Option(Level).some(Level.Trace);
+    }
+    if str_util.eq_ignore_ascii_case(trimmed, "debug") or str_util.eq_ignore_ascii_case(trimmed, "dbg") {
+        return Option(Level).some(Level.Debug);
+    }
+    if str_util.eq_ignore_ascii_case(trimmed, "info") or str_util.eq_ignore_ascii_case(trimmed, "inf") {
+        return Option(Level).some(Level.Info);
+    }
+    if str_util.eq_ignore_ascii_case(trimmed, "warn") or str_util.eq_ignore_ascii_case(trimmed, "warning") or str_util.eq_ignore_ascii_case(trimmed, "wrn") {
+        return Option(Level).some(Level.Warn);
+    }
+    if str_util.eq_ignore_ascii_case(trimmed, "error") or str_util.eq_ignore_ascii_case(trimmed, "err") {
+        return Option(Level).some(Level.Error);
+    }
+    if str_util.eq_ignore_ascii_case(trimmed, "off") or str_util.eq_ignore_ascii_case(trimmed, "none") {
+        return Option(Level).some(Level.Off);
+    }
+    return Option(Level).none();
+}
+
+proc level_color(lvl: Level): str {
+    switch lvl {
+        Level.Trace => return term.DIM;
+        Level.Debug => return term.CYAN;
+        Level.Info => return term.GREEN;
+        Level.Warn => return term.YELLOW;
+        Level.Error => return term.RED;
+        Level.Off => return "";
+    }
+}
+
+// === Logger ===
+
+/// Configurable logger that formats and writes log lines to a file descriptor.
+pub struct Logger {
+    /// Target file descriptor (for example `io.STDERR_FD` or a pipe).
+    pub fd: i32;
+    /// Minimum level that will be written. Set to `Level.Off` to mute output.
+    pub level: Level;
+    /// When `true`, wraps the level tag in ANSI color escape codes.
+    pub use_color: bool;
+    /// When `true`, prepends the Unix timestamp in seconds to each line.
+    pub show_time: bool;
+    /// Optional component label printed after the level tag.
+    pub prefix: str;
+}
+
+/// Creates a logger writing to standard error with `Level.Info` and TTY color detection.
+pub proc Logger.stderr_logger(): Logger {
+    return .{
+        .fd = io.STDERR_FD,
+        .level = Level.Info,
+        .use_color = term.is_tty(io.STDERR_FD),
+        .show_time = false,
+        .prefix = "",
+    };
+}
+
+/// Creates a logger writing to standard output with `Level.Info` and TTY color detection.
+pub proc Logger.stdout_logger(): Logger {
+    return .{
+        .fd = io.STDOUT_FD,
+        .level = Level.Info,
+        .use_color = term.is_tty(io.STDOUT_FD),
+        .show_time = false,
+        .prefix = "",
+    };
+}
+
+/// Creates a logger writing to `fd` with `Level.Info` and colors off by default.
+pub proc Logger.fd_logger(fd: i32): Logger {
+    return .{
+        .fd = fd,
+        .level = Level.Info,
+        .use_color = false,
+        .show_time = false,
+        .prefix = "",
+    };
+}
+
+/// Returns a copy of this logger with its minimum level set to `lvl`.
+pub proc (l: Logger) with_level(lvl: Level): Logger {
+    mut out: Logger = l;
+    out.level = lvl;
+    return out;
+}
+
+/// Returns a copy of this logger with ANSI color output turned on or off.
+pub proc (l: Logger) with_color(on: bool): Logger {
+    mut out: Logger = l;
+    out.use_color = on;
+    return out;
+}
+
+/// Returns a copy of this logger with timestamps turned on or off.
+pub proc (l: Logger) with_time(on: bool): Logger {
+    mut out: Logger = l;
+    out.show_time = on;
+    return out;
+}
+
+/// Returns a copy of this logger with its prefix set to `p`.
+pub proc (l: Logger) with_prefix(p: str): Logger {
+    mut out: Logger = l;
+    out.prefix = p;
+    return out;
+}
+
+/// Returns `true` if a message at `lvl` should be written by this logger.
+pub proc (l: &Logger) enabled(lvl: Level): bool {
+    if l.&.level == Level.Off or lvl == Level.Off {
+        return false;
+    }
+    return @cast(u8, lvl) >= @cast(u8, l.&.level);
+}
+
+/// Formats one complete log line (including trailing newline) onto `dst`.
+pub proc (l: &Logger) format_entry(dst: &mut String, lvl: Level, msg: str): void {
+    if l.&.show_time {
+        dst.push_byte(91); // '['
+        dst.push_i64(time.unix_secs());
+        dst.push_str("] ");
+    }
+    if l.&.use_color {
+        dst.push_str(level_color(lvl));
+    }
+    dst.push_byte(91); // '['
+    dst.push_str(lvl.to_str());
+    dst.push_byte(93); // ']'
+    if l.&.use_color {
+        dst.push_str(term.RESET);
+    }
+    if l.&.prefix.len > 0 {
+        dst.push_byte(32); // ' '
+        dst.push_str(l.&.prefix);
+        dst.push_byte(58); // ':'
+    }
+    dst.push_byte(32); // ' '
+    dst.push_str(msg);
+    dst.push_byte(10); // '\n'
+}
+
+/// Writes `msg` at level `lvl` if `lvl` is enabled on this logger.
+pub proc (l: &Logger) log_msg(lvl: Level, msg: str): void {
+    if !l.enabled(lvl) {
+        return;
+    }
+    mut line: String = String.with_capacity(msg.len + 32);
+    defer line.deinit();
+    l.format_entry(&mut line, lvl, msg);
+    io.write_str(l.&.fd, line.as_str()) catch {};
+}
+
+/// Formats `tmpl` with `args` and writes the entry at `lvl` if enabled.
+pub proc (l: &Logger) logf(lvl: Level, tmpl: str, args: ...$Args): void {
+    if !l.enabled(lvl) {
+        return;
+    }
+    mut body: String = fmt.format(tmpl, ...args);
+    defer body.deinit();
+    l.log_msg(lvl, body.as_str());
+}
+
+/// Writes a plain message at `Level.Trace`.
+pub proc (l: &Logger) trace(msg: str): void {
+    l.log_msg(Level.Trace, msg);
+}
+
+/// Writes a plain message at `Level.Debug`.
+pub proc (l: &Logger) debug(msg: str): void {
+    l.log_msg(Level.Debug, msg);
+}
+
+/// Writes a plain message at `Level.Info`.
+pub proc (l: &Logger) info(msg: str): void {
+    l.log_msg(Level.Info, msg);
+}
+
+/// Writes a plain message at `Level.Warn`.
+pub proc (l: &Logger) warn(msg: str): void {
+    l.log_msg(Level.Warn, msg);
+}
+
+/// Writes a plain message at `Level.Error`.
+pub proc (l: &Logger) err(msg: str): void {
+    l.log_msg(Level.Error, msg);
+}
+
+/// Writes a formatted `{}` message at `Level.Trace`.
+pub proc (l: &Logger) tracef(tmpl: str, args: ...$Args): void {
+    l.logf(Level.Trace, tmpl, ...args);
+}
+
+/// Writes a formatted `{}` message at `Level.Debug`.
+pub proc (l: &Logger) debugf(tmpl: str, args: ...$Args): void {
+    l.logf(Level.Debug, tmpl, ...args);
+}
+
+/// Writes a formatted `{}` message at `Level.Info`.
+pub proc (l: &Logger) infof(tmpl: str, args: ...$Args): void {
+    l.logf(Level.Info, tmpl, ...args);
+}
+
+/// Writes a formatted `{}` message at `Level.Warn`.
+pub proc (l: &Logger) warnf(tmpl: str, args: ...$Args): void {
+    l.logf(Level.Warn, tmpl, ...args);
+}
+
+/// Writes a formatted `{}` message at `Level.Error`.
+pub proc (l: &Logger) errf(tmpl: str, args: ...$Args): void {
+    l.logf(Level.Error, tmpl, ...args);
+}
+
+// === Global Logger ===
+
+mut global_logger: Logger = .{
+    .fd = 2,
+    .level = Level.Info,
+    .use_color = false,
+    .show_time = false,
+    .prefix = "",
+};
+
+/// Sets the minimum log level on the default global logger.
+pub proc set_level(lvl: Level): void {
+    global_logger.level = lvl;
+}
+
+/// Returns the current minimum log level on the default global logger.
+pub proc get_level(): Level {
+    return global_logger.level;
+}
+
+/// Turns ANSI color output on or off for the default global logger.
+pub proc set_color(on: bool): void {
+    global_logger.use_color = on;
+}
+
+/// Turns Unix timestamps on or off for the default global logger.
+pub proc set_time(on: bool): void {
+    global_logger.show_time = on;
+}
+
+/// Sets the component prefix on the default global logger.
+pub proc set_prefix(p: str): void {
+    global_logger.prefix = p;
+}
+
+/// Changes the output file descriptor for the default global logger.
+pub proc set_fd(fd: i32): void {
+    global_logger.fd = fd;
+}
+
+/// Writes a plain `Level.Trace` message through the global logger.
+pub proc trace(msg: str): void {
+    global_logger.trace(msg);
+}
+
+/// Writes a plain `Level.Debug` message through the global logger.
+pub proc debug(msg: str): void {
+    global_logger.debug(msg);
+}
+
+/// Writes a plain `Level.Info` message through the global logger.
+pub proc info(msg: str): void {
+    global_logger.info(msg);
+}
+
+/// Writes a plain `Level.Warn` message through the global logger.
+pub proc warn(msg: str): void {
+    global_logger.warn(msg);
+}
+
+/// Writes a plain `Level.Error` message through the global logger.
+pub proc err(msg: str): void {
+    global_logger.err(msg);
+}
+
+/// Writes a formatted `Level.Trace` message through the global logger.
+pub proc tracef(tmpl: str, args: ...$Args): void {
+    global_logger.tracef(tmpl, ...args);
+}
+
+/// Writes a formatted `Level.Debug` message through the global logger.
+pub proc debugf(tmpl: str, args: ...$Args): void {
+    global_logger.debugf(tmpl, ...args);
+}
+
+/// Writes a formatted `Level.Info` message through the global logger.
+pub proc infof(tmpl: str, args: ...$Args): void {
+    global_logger.infof(tmpl, ...args);
+}
+
+/// Writes a formatted `Level.Warn` message through the global logger.
+pub proc warnf(tmpl: str, args: ...$Args): void {
+    global_logger.warnf(tmpl, ...args);
+}
+
+/// Writes a formatted `Level.Error` message through the global logger.
+pub proc errf(tmpl: str, args: ...$Args): void {
+    global_logger.errf(tmpl, ...args);
+}
+
+// --- Built-in tests ---
+
+proc make_pipe_fds(fds: &mut [2]i32): bool {
+    return c_pipe(@cast([*]mut i32, &mut fds.&[0])) == 0;
+}
+
+proc reset_global_logger(): void {
+    global_logger = .{
+        .fd = 2,
+        .level = Level.Info,
+        .use_color = false,
+        .show_time = false,
+        .prefix = "",
+    };
+}
+
+// --- Level tests ---
+
+#test "log: Level numeric ordering"
+proc test_log_01(): void {
+    @assert_eq(@cast(u8, Level.Trace), @cast(u8, 0));
+    @assert_eq(@cast(u8, Level.Debug), @cast(u8, 1));
+    @assert_eq(@cast(u8, Level.Info), @cast(u8, 2));
+    @assert_eq(@cast(u8, Level.Warn), @cast(u8, 3));
+    @assert_eq(@cast(u8, Level.Error), @cast(u8, 4));
+    @assert_eq(@cast(u8, Level.Off), @cast(u8, 5));
+}
+
+#test "log: Level.to_str values"
+proc test_log_02(): void {
+    @assert(str_util.eq(Level.Trace.to_str(), "TRACE"));
+    @assert(str_util.eq(Level.Debug.to_str(), "DEBUG"));
+    @assert(str_util.eq(Level.Info.to_str(), "INFO"));
+    @assert(str_util.eq(Level.Warn.to_str(), "WARN"));
+    @assert(str_util.eq(Level.Error.to_str(), "ERROR"));
+    @assert(str_util.eq(Level.Off.to_str(), "OFF"));
+}
+
+#test "log: Level.short_str values"
+proc test_log_03(): void {
+    @assert(str_util.eq(Level.Trace.short_str(), "TRC"));
+    @assert(str_util.eq(Level.Debug.short_str(), "DBG"));
+    @assert(str_util.eq(Level.Info.short_str(), "INF"));
+    @assert(str_util.eq(Level.Warn.short_str(), "WRN"));
+    @assert(str_util.eq(Level.Error.short_str(), "ERR"));
+    @assert(str_util.eq(Level.Off.short_str(), "OFF"));
+}
+
+#test "log: Level.from_str exact lowercase"
+proc test_log_04(): void {
+    @assert(Level.from_str("trace").unwrap() == Level.Trace);
+    @assert(Level.from_str("debug").unwrap() == Level.Debug);
+    @assert(Level.from_str("info").unwrap() == Level.Info);
+    @assert(Level.from_str("warn").unwrap() == Level.Warn);
+    @assert(Level.from_str("error").unwrap() == Level.Error);
+    @assert(Level.from_str("off").unwrap() == Level.Off);
+}
+
+#test "log: Level.from_str uppercase and mixed case"
+proc test_log_05(): void {
+    @assert(Level.from_str("TRACE").unwrap() == Level.Trace);
+    @assert(Level.from_str("DeBuG").unwrap() == Level.Debug);
+    @assert(Level.from_str("INFO").unwrap() == Level.Info);
+    @assert(Level.from_str("Warning").unwrap() == Level.Warn);
+    @assert(Level.from_str("ERROR").unwrap() == Level.Error);
+    @assert(Level.from_str("OFF").unwrap() == Level.Off);
+}
+
+#test "log: Level.from_str short aliases"
+proc test_log_06(): void {
+    @assert(Level.from_str("trc").unwrap() == Level.Trace);
+    @assert(Level.from_str("dbg").unwrap() == Level.Debug);
+    @assert(Level.from_str("inf").unwrap() == Level.Info);
+    @assert(Level.from_str("wrn").unwrap() == Level.Warn);
+    @assert(Level.from_str("err").unwrap() == Level.Error);
+    @assert(Level.from_str("none").unwrap() == Level.Off);
+}
+
+#test "log: Level.from_str trims surrounding whitespace"
+proc test_log_07(): void {
+    @assert(Level.from_str("  info  ").unwrap() == Level.Info);
+    @assert(Level.from_str("\tWARN\n").unwrap() == Level.Warn);
+    @assert(Level.from_str("  err ").unwrap() == Level.Error);
+}
+
+#test "log: Level.from_str invalid returns none"
+proc test_log_08(): void {
+    @assert(Level.from_str("").is_none());
+    @assert(Level.from_str("   ").is_none());
+    @assert(Level.from_str("verbose").is_none());
+    @assert(Level.from_str("fatal").is_none());
+    @assert(Level.from_str("123").is_none());
+}
+
+// --- Logger constructors and builders ---
+
+#test "log: Logger.stderr_logger defaults"
+proc test_log_09(): void {
+    let lg: Logger = Logger.stderr_logger();
+    @assert_eq(lg.fd, io.STDERR_FD);
+    @assert(lg.level == Level.Info);
+    @assert(!lg.show_time);
+    @assert_eq(lg.prefix.len, @cast(usize, 0));
+}
+
+#test "log: Logger.stdout_logger defaults"
+proc test_log_10(): void {
+    let lg: Logger = Logger.stdout_logger();
+    @assert_eq(lg.fd, io.STDOUT_FD);
+    @assert(lg.level == Level.Info);
+    @assert(!lg.show_time);
+    @assert_eq(lg.prefix.len, @cast(usize, 0));
+}
+
+#test "log: Logger.fd_logger defaults"
+proc test_log_11(): void {
+    let lg: Logger = Logger.fd_logger(9);
+    @assert_eq(lg.fd, 9);
+    @assert(lg.level == Level.Info);
+    @assert(!lg.use_color);
+    @assert(!lg.show_time);
+    @assert_eq(lg.prefix.len, @cast(usize, 0));
+}
+
+#test "log: Logger builder chain"
+proc test_log_12(): void {
+    let lg: Logger = Logger.fd_logger(5).with_level(Level.Debug).with_color(true).with_time(true).with_prefix("api");
+    @assert_eq(lg.fd, 5);
+    @assert(lg.level == Level.Debug);
+    @assert(lg.use_color);
+    @assert(lg.show_time);
+    @assert(str_util.eq(lg.prefix, "api"));
+}
+
+#test "log: Logger builders do not mutate original"
+proc test_log_13(): void {
+    let base: Logger = Logger.fd_logger(5);
+    let custom: Logger = base.with_level(Level.Error).with_prefix("db");
+    @assert(base.level == Level.Info);
+    @assert_eq(base.prefix.len, @cast(usize, 0));
+    @assert(custom.level == Level.Error);
+    @assert(str_util.eq(custom.prefix, "db"));
+}
+
+// --- Level filtering tests ---
+
+#test "log: enabled with Trace allows all except Off"
+proc test_log_14(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Trace);
+    @assert(lg.enabled(Level.Trace));
+    @assert(lg.enabled(Level.Debug));
+    @assert(lg.enabled(Level.Info));
+    @assert(lg.enabled(Level.Warn));
+    @assert(lg.enabled(Level.Error));
+    @assert(!lg.enabled(Level.Off));
+}
+
+#test "log: enabled with Debug filters Trace"
+proc test_log_15(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Debug);
+    @assert(!lg.enabled(Level.Trace));
+    @assert(lg.enabled(Level.Debug));
+    @assert(lg.enabled(Level.Info));
+    @assert(lg.enabled(Level.Warn));
+    @assert(lg.enabled(Level.Error));
+}
+
+#test "log: enabled with Info filters Trace and Debug"
+proc test_log_16(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Info);
+    @assert(!lg.enabled(Level.Trace));
+    @assert(!lg.enabled(Level.Debug));
+    @assert(lg.enabled(Level.Info));
+    @assert(lg.enabled(Level.Warn));
+    @assert(lg.enabled(Level.Error));
+}
+
+#test "log: enabled with Warn filters below Warn"
+proc test_log_17(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Warn);
+    @assert(!lg.enabled(Level.Trace));
+    @assert(!lg.enabled(Level.Debug));
+    @assert(!lg.enabled(Level.Info));
+    @assert(lg.enabled(Level.Warn));
+    @assert(lg.enabled(Level.Error));
+}
+
+#test "log: enabled with Error allows only Error"
+proc test_log_18(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Error);
+    @assert(!lg.enabled(Level.Trace));
+    @assert(!lg.enabled(Level.Debug));
+    @assert(!lg.enabled(Level.Info));
+    @assert(!lg.enabled(Level.Warn));
+    @assert(lg.enabled(Level.Error));
+    @assert(!lg.enabled(Level.Off));
+}
+
+#test "log: enabled with Off disables all levels"
+proc test_log_19(): void {
+    let lg: Logger = Logger.fd_logger(2).with_level(Level.Off);
+    @assert(!lg.enabled(Level.Trace));
+    @assert(!lg.enabled(Level.Debug));
+    @assert(!lg.enabled(Level.Info));
+    @assert(!lg.enabled(Level.Warn));
+    @assert(!lg.enabled(Level.Error));
+    @assert(!lg.enabled(Level.Off));
+}
+
+// --- format_entry tests ---
+
+#test "log: format_entry plain Info"
+proc test_log_20(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "ready");
+    @assert(out.eq("[INFO] ready\n"));
+}
+
+#test "log: format_entry plain Trace"
+proc test_log_21(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Trace, "step 1");
+    @assert(out.eq("[TRACE] step 1\n"));
+}
+
+#test "log: format_entry plain Debug"
+proc test_log_22(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Debug, "x=5");
+    @assert(out.eq("[DEBUG] x=5\n"));
+}
+
+#test "log: format_entry plain Warn"
+proc test_log_23(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Warn, "slow");
+    @assert(out.eq("[WARN] slow\n"));
+}
+
+#test "log: format_entry plain Error"
+proc test_log_24(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Error, "failed");
+    @assert(out.eq("[ERROR] failed\n"));
+}
+
+#test "log: format_entry empty message"
+proc test_log_25(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "");
+    @assert(out.eq("[INFO] \n"));
+}
+
+#test "log: format_entry with prefix"
+proc test_log_26(): void {
+    let lg: Logger = Logger.fd_logger(2).with_prefix("http");
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "GET /");
+    @assert(out.eq("[INFO] http: GET /\n"));
+}
+
+#test "log: format_entry with color Trace uses DIM"
+proc test_log_27(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Trace, "t");
+    @assert(out.starts_with(term.DIM));
+    @assert(out.contains("[TRACE]"));
+    @assert(out.contains(term.RESET));
+    @assert(out.ends_with(" t\n"));
+}
+
+#test "log: format_entry with color Debug uses CYAN"
+proc test_log_28(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Debug, "d");
+    @assert(out.starts_with(term.CYAN));
+    @assert(out.contains("[DEBUG]"));
+    @assert(out.contains(term.RESET));
+}
+
+#test "log: format_entry with color Info uses GREEN"
+proc test_log_29(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "ok");
+    @assert(out.starts_with(term.GREEN));
+    @assert(out.contains("[INFO]"));
+    @assert(out.contains(term.RESET));
+}
+
+#test "log: format_entry with color Warn uses YELLOW"
+proc test_log_30(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Warn, "careful");
+    @assert(out.starts_with(term.YELLOW));
+    @assert(out.contains("[WARN]"));
+    @assert(out.contains(term.RESET));
+}
+
+#test "log: format_entry with color Error uses RED"
+proc test_log_31(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Error, "boom");
+    @assert(out.starts_with(term.RED));
+    @assert(out.contains("[ERROR]"));
+    @assert(out.contains(term.RESET));
+}
+
+#test "log: format_entry without color has no ANSI escape"
+proc test_log_32(): void {
+    let lg: Logger = Logger.fd_logger(2).with_color(false);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Error, "plain");
+    @assert(!out.contains("\x1b["));
+    @assert(out.eq("[ERROR] plain\n"));
+}
+
+#test "log: format_entry with timestamp"
+proc test_log_33(): void {
+    let lg: Logger = Logger.fd_logger(2).with_time(true);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "tick");
+    @assert(out.starts_with("["));
+    @assert(out.contains("] [INFO] tick\n"));
+    @assert(out.len() > 16);
+}
+
+#test "log: format_entry with time, color, and prefix"
+proc test_log_34(): void {
+    let lg: Logger = Logger.fd_logger(2).with_time(true).with_color(true).with_prefix("db");
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Warn, "retry");
+    @assert(out.starts_with("["));
+    @assert(out.contains(term.YELLOW));
+    @assert(out.contains("[WARN]"));
+    @assert(out.contains(term.RESET));
+    @assert(out.ends_with(" db: retry\n"));
+}
+
+#test "log: format_entry appends to existing buffer"
+proc test_log_35(): void {
+    let lg: Logger = Logger.fd_logger(2);
+    mut out: String = String.init();
+    defer out.deinit();
+    lg.format_entry(&mut out, Level.Info, "one");
+    lg.format_entry(&mut out, Level.Warn, "two");
+    @assert(out.eq("[INFO] one\n[WARN] two\n"));
+}
+
+// --- Pipe-captured output tests ---
+
+#test "log: pipe capture info message"
+proc test_log_36(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.info("started");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] started\n"));
+}
+
+#test "log: pipe capture filters out debug at Info level"
+proc test_log_37(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Info);
+    lg.trace("hidden trace");
+    lg.debug("hidden debug");
+    lg.info("shown info");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] shown info\n"));
+}
+
+#test "log: pipe capture all five levels at Trace"
+proc test_log_38(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Trace);
+    lg.trace("a");
+    lg.debug("b");
+    lg.info("c");
+    lg.warn("d");
+    lg.err("e");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[TRACE] a\n[DEBUG] b\n[INFO] c\n[WARN] d\n[ERROR] e\n"));
+}
+
+#test "log: pipe capture Off silences everything"
+proc test_log_39(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Off);
+    lg.trace("a");
+    lg.debug("b");
+    lg.info("c");
+    lg.warn("d");
+    lg.err("e");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.is_empty());
+}
+
+#test "log: pipe capture prefix included"
+proc test_log_40(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_prefix("worker");
+    lg.warn("queue full");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[WARN] worker: queue full\n"));
+}
+
+#test "log: pipe capture ANSI color on"
+proc test_log_41(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_color(true);
+    lg.err("disk full");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.starts_with(term.RED));
+    @assert(got.contains("[ERROR]"));
+    @assert(got.contains(term.RESET));
+    @assert(got.ends_with(" disk full\n"));
+}
+
+#test "log: pipe capture timestamp on"
+proc test_log_42(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_time(true);
+    lg.info("ping");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.starts_with("["));
+    @assert(got.ends_with("] [INFO] ping\n"));
+}
+
+#test "log: invalid fd does not crash"
+proc test_log_43(): void {
+    let lg: Logger = Logger.fd_logger(-1);
+    lg.info("ignored error");
+    lg.errf("code={}", 500);
+}
+
+// --- Variadic format methods ---
+
+#test "log: infof single integer argument"
+proc test_log_44(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.infof("port={}", 8080);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] port=8080\n"));
+}
+
+#test "log: infof mixed types"
+proc test_log_45(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.infof("user={} retries={} ok={}", "ada", 3, true);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] user=ada retries=3 ok=true\n"));
+}
+
+#test "log: warnf formatting"
+proc test_log_46(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.warnf("latency={}ms limit={}ms", 250, 100);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[WARN] latency=250ms limit=100ms\n"));
+}
+
+#test "log: errf formatting"
+proc test_log_47(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.errf("status={} path={}", 404, "/missing");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[ERROR] status=404 path=/missing\n"));
+}
+
+#test "log: tracef and debugf formatting"
+proc test_log_48(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Trace);
+    lg.tracef("t={}", 1);
+    lg.debugf("d={}", 2);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[TRACE] t=1\n[DEBUG] d=2\n"));
+}
+
+#test "log: logf with escaped braces"
+proc test_log_49(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.logf(Level.Info, "{{id={}}}", 7);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] {id=7}\n"));
+}
+
+#test "log: logf filtered out writes nothing"
+proc test_log_50(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Error);
+    lg.infof("skip {}", 1);
+    lg.warnf("skip {}", 2);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.is_empty());
+}
+
+#test "log: infof with zero arguments"
+proc test_log_51(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]);
+    lg.infof("plain text");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] plain text\n"));
+}
+
+// --- Global logger tests ---
+
+#test "log: global set_level and get_level"
+proc test_log_52(): void {
+    defer reset_global_logger();
+    set_level(Level.Debug);
+    @assert(get_level() == Level.Debug);
+    set_level(Level.Error);
+    @assert(get_level() == Level.Error);
+    set_level(Level.Off);
+    @assert(get_level() == Level.Off);
+}
+
+#test "log: global info writes to configured fd"
+proc test_log_53(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_level(Level.Info);
+    info("global hello");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] global hello\n"));
+}
+
+#test "log: global trace and debug respect set_level"
+proc test_log_54(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_level(Level.Trace);
+    trace("t1");
+    debug("d1");
+    set_level(Level.Warn);
+    trace("t2");
+    debug("d2");
+    info("i2");
+    warn("w2");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[TRACE] t1\n[DEBUG] d1\n[WARN] w2\n"));
+}
+
+#test "log: global set_prefix"
+proc test_log_55(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_prefix("cli");
+    info("done");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[INFO] cli: done\n"));
+}
+
+#test "log: global set_color"
+proc test_log_56(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_color(true);
+    err("bad input");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.starts_with(term.RED));
+    @assert(got.contains("[ERROR]"));
+    @assert(got.contains(term.RESET));
+}
+
+#test "log: global set_time"
+proc test_log_57(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_time(true);
+    info("stamped");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.starts_with("["));
+    @assert(got.ends_with("] [INFO] stamped\n"));
+}
+
+#test "log: global variadic format helpers"
+proc test_log_58(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_level(Level.Trace);
+    tracef("a={}", 1);
+    debugf("b={}", 2);
+    infof("c={}", 3);
+    warnf("d={}", 4);
+    errf("e={}", 5);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.eq("[TRACE] a=1\n[DEBUG] b=2\n[INFO] c=3\n[WARN] d=4\n[ERROR] e=5\n"));
+}
+
+#test "log: global Off silences formatted calls"
+proc test_log_59(): void {
+    defer reset_global_logger();
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    set_fd(fds[1]);
+    set_level(Level.Off);
+    tracef("x={}", 1);
+    debugf("x={}", 2);
+    infof("x={}", 3);
+    warnf("x={}", 4);
+    errf("x={}", 5);
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.is_empty());
+}
+
+#test "log: log_msg with Level.Off writes nothing"
+proc test_log_60(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    let lg: Logger = Logger.fd_logger(fds[1]).with_level(Level.Trace);
+    lg.log_msg(Level.Off, "never printed");
+    c_close(fds[1]);
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    c_close(fds[0]);
+    @assert(got.is_empty());
+}

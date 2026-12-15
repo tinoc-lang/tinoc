@@ -1,11 +1,13 @@
 //! Tinoc Standard Library (`std`).
 //!
-//! `std` provides the core building blocks for everyday programs and
-//! self-hosted tools:
+//! `std` gives you the core building blocks for everyday programs, network tools,
+//! and self-hosted software:
 //! - Core types and memory: `std.option`, `std.mem`, `std.slice`, `std.testing`.
-//! - Numbers and data: `std.math`, `std.hash`, `std.rand`, `std.utf8`, `std.string`, `std.path`.
+//! - Numbers and text: `std.math`, `std.hash`, `std.rand`, `std.utf8`, `std.string`, `std.path`.
 //! - Collections (`std.collections`): `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`.
 //! - Formatting, I/O, and OS: `std.fmt`, `std.io`, `std.fs`, `std.os`, `std.term`, `std.time`.
+//! - Encoding, crypto, and JSON: `std.encoding`, `std.crypto`, `std.json`.
+//! - Networking, HTTP, concurrency, and logging: `std.net`, `std.http`, `std.sync`, `std.log`.
 //!
 //! Example:
 //!     import std;
@@ -37,6 +39,13 @@ pub import .fmt;
 pub import .io;
 pub import .fs;
 pub import .os;
+pub import .encoding;
+pub import .crypto;
+pub import .json;
+pub import .net;
+pub import .http;
+pub import .sync;
+pub import .log;
 
 // --- Built-in tests (top-level std facade & cross-module integration) ---
 
@@ -310,4 +319,70 @@ proc test_std_30(): void {
     sw.pause();
     testing.expect_eq(v, 10);
     @assert(sw.elapsed().ns >= 0);
+}
+
+#test "std: encoding re-export integration"
+proc test_std_31(): void {
+    let raw: [2]u8 = [0xde, 0xad];
+    mut h: String = encoding.hex.encode_to_string(raw[0..2]);
+    defer h.deinit();
+    testing.expect_str_eq(h.as_str(), "dead");
+}
+
+#test "std: crypto re-export integration"
+proc test_std_32(): void {
+    let msg: [3]u8 = [97, 98, 99];
+    mut digest: String = crypto.sha256.hash_hex(msg[0..3]);
+    defer digest.deinit();
+    testing.expect_str_eq(digest.as_str(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+#test "std: json re-export integration"
+proc test_std_33(): void {
+    mut a: Arena = Arena.create(4096);
+    defer a.destroy();
+    let doc: json.JsonValue = json.parse(&mut a, "{\"ok\":true,\"id\":7}") catch {
+        @assert(false);
+        return;
+    };
+    @assert(doc.get_bool("ok").unwrap());
+    testing.expect_eq(doc.get_i64("id").unwrap(), @cast(i64, 7));
+}
+
+#test "std: net re-export integration"
+proc test_std_34(): void {
+    let ip: net.Ipv4Addr = net.Ipv4Addr.parse("127.0.0.1") catch {
+        @assert(false);
+        return;
+    };
+    @assert(ip.is_loopback());
+}
+
+#test "std: http re-export integration"
+proc test_std_35(): void {
+    let u: http.Url = http.Url.parse("http://example.com:8080/ping?ok=1") catch {
+        @assert(false);
+        return;
+    };
+    testing.expect_str_eq(u.host, "example.com");
+    testing.expect_eq(u.effective_port(), @cast(u16, 8080));
+}
+
+#test "std: sync re-export integration"
+proc test_std_36(): void {
+    mut counter: sync.AtomicI64 = sync.AtomicI64.init(10) catch {
+        @assert(false);
+        return;
+    };
+    defer counter.deinit();
+    let prev: i64 = counter.fetch_add(5);
+    testing.expect_eq(prev, @cast(i64, 10));
+    testing.expect_eq(counter.load(), @cast(i64, 15));
+}
+
+#test "std: log re-export integration"
+proc test_std_37(): void {
+    let logger: log.Logger = log.Logger.stderr_logger().with_level(log.Level.Warn);
+    @assert(logger.enabled(log.Level.Error));
+    @assert(!logger.enabled(log.Level.Info));
 }

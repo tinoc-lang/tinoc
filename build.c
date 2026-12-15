@@ -383,9 +383,11 @@ static LibTccInfo detect_libtcc(void)
             sizeof(info.hdr_path),
             "third_party/tinycc/libtcc.h"
         );
-        (
-            void
-        )snprintf(info.inc_dir, sizeof(info.inc_dir), "third_party/tinycc");
+        (void)snprintf(
+            info.inc_dir,
+            sizeof(info.inc_dir),
+            "third_party/tinycc"
+        );
         (void)snprintf(
             info.lib_arg,
             sizeof(info.lib_arg),
@@ -403,11 +405,9 @@ static LibTccInfo detect_libtcc(void)
         char shar_s[MAX_PATH_LEN] = {};
         char shar_d[MAX_PATH_LEN] = {};
         int  n_hdr = snprintf(hdr, sizeof(hdr), "%s/include/libtcc.h", prefix);
-        int n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
-        int n_shr =
-            snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
-        int n_dy =
-            snprintf(shar_d, sizeof(shar_d), "%s/lib/libtcc.dylib", prefix);
+        int  n_sta = snprintf(stat_a, sizeof(stat_a), "%s/lib/libtcc.a", prefix);
+        int  n_shr = snprintf(shar_s, sizeof(shar_s), "%s/lib/libtcc.so", prefix);
+        int  n_dy  = snprintf(shar_d, sizeof(shar_d), "%s/lib/libtcc.dylib", prefix);
 
         if (n_hdr > 0 && (size_t)n_hdr < sizeof(hdr) && n_sta > 0 &&
             (size_t)n_sta < sizeof(stat_a) && n_shr > 0 &&
@@ -417,12 +417,18 @@ static LibTccInfo detect_libtcc(void)
         {
             info.enabled = true;
             (void)snprintf(info.hdr_path, sizeof(info.hdr_path), "%s", hdr);
-            (
-                void
-            )snprintf(info.inc_dir, sizeof(info.inc_dir), "%s/include", prefix);
-            (
-                void
-            )snprintf(info.lib_dir, sizeof(info.lib_dir), "-L%s/lib", prefix);
+            (void)snprintf(
+                info.inc_dir,
+                sizeof(info.inc_dir),
+                "%s/include",
+                prefix
+            );
+            (void)snprintf(
+                info.lib_dir,
+                sizeof(info.lib_dir),
+                "-L%s/lib",
+                prefix
+            );
             if (file_exists(stat_a))
             {
                 int n_lib =
@@ -453,9 +459,11 @@ static LibTccInfo detect_libtcc(void)
             sizeof(info.hdr_path),
             "/opt/homebrew/include/libtcc.h"
         );
-        (
-            void
-        )snprintf(info.inc_dir, sizeof(info.inc_dir), "/opt/homebrew/include");
+        (void)snprintf(
+            info.inc_dir,
+            sizeof(info.inc_dir),
+            "/opt/homebrew/include"
+        );
         if (file_exists("/opt/homebrew/lib/libtcc.a"))
         {
             info.is_path_arg = true;

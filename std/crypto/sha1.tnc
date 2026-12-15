@@ -1,0 +1,444 @@
+//! SHA-1 hash for legacy protocol interop (`std.crypto.sha1`).
+//!
+//! This module implements SHA-1 as defined in RFC 3174 in pure Tinoc.
+//!
+//! Warning: SHA-1 is NOT collision-resistant anymore, so do not use it for
+//! passwords, digital signatures, or security-sensitive integrity checks.
+//! It is included here for older protocols that still require it, such as the
+//! WebSocket `Sec-WebSocket-Accept` handshake (RFC 6455) and Git object IDs.
+//! For new security work, use `std.crypto.sha256` instead.
+//!
+//! Example:
+//!     import std.crypto.sha1;
+//!
+//!     mut hex = sha1.hash_str_hex("abc");
+//!     defer hex.deinit();
+
+import std.collections.string : String;
+
+// === Constants ===
+
+/// Length of a SHA-1 digest in bytes.
+pub const DIGEST_LEN: usize = 20;
+
+/// Internal block size of SHA-1 in bytes.
+pub const BLOCK_LEN: usize = 64;
+
+const HEX_DIGITS: str = "0123456789abcdef";
+
+// === Types ===
+
+/// Streaming SHA-1 hasher state.
+///
+/// Call `Sha1.init()` to start, feed bytes with `update()` or `update_str()`,
+/// and call `final()` to get the 20-byte digest. Use only for legacy interop.
+pub struct Sha1 {
+    state: [5]u32;
+    buf: [64]u8;
+    buf_len: usize;
+    total_len: u64;
+}
+
+// --- Internal helpers ---
+
+proc rotl32(x: u32, n: u32): u32 {
+    return (x << n) | (x >> (32 - n));
+}
+
+proc read_be32(b: []u8, off: usize): u32 {
+    let b0: u32 = @cast(u32, b[off]);
+    let b1: u32 = @cast(u32, b[off + 1]);
+    let b2: u32 = @cast(u32, b[off + 2]);
+    let b3: u32 = @cast(u32, b[off + 3]);
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+proc write_be32(dst: []mut u8, off: usize, val: u32): void {
+    dst[off] = @cast(u8, (val >> 24) & 0xff);
+    dst[off + 1] = @cast(u8, (val >> 16) & 0xff);
+    dst[off + 2] = @cast(u8, (val >> 8) & 0xff);
+    dst[off + 3] = @cast(u8, val & 0xff);
+}
+
+proc compress(state: &mut [5]u32, block: []u8): void {
+    mut w: [80]u32 = [0; 80];
+    for 0..16 -> i {
+        w[i] = read_be32(block, @cast(usize, i * 4));
+    }
+    for 16..80 -> i {
+        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    mut a: u32 = state.&[0];
+    mut b: u32 = state.&[1];
+    mut c: u32 = state.&[2];
+    mut d: u32 = state.&[3];
+    mut e: u32 = state.&[4];
+
+    for 0..80 -> i {
+        mut f: u32 = 0;
+        mut k: u32 = 0;
+        if i < 20 {
+            f = (b & c) | ((~b) & d);
+            k = 0x5a827999;
+        } else if i < 40 {
+            f = b ^ c ^ d;
+            k = 0x6ed9eba1;
+        } else if i < 60 {
+            f = (b & c) | (b & d) | (c & d);
+            k = 0x8f1bbcdc;
+        } else {
+            f = b ^ c ^ d;
+            k = 0xca62c1d6;
+        }
+
+        let temp: u32 = rotl32(a, 5) + f + e + k + w[i];
+        e = d;
+        d = c;
+        c = rotl32(b, 30);
+        b = a;
+        a = temp;
+    }
+
+    state.&[0] = state.&[0] + a;
+    state.&[1] = state.&[1] + b;
+    state.&[2] = state.&[2] + c;
+    state.&[3] = state.&[3] + d;
+    state.&[4] = state.&[4] + e;
+}
+
+// === Streaming API ===
+
+/// Creates a new `Sha1` hasher with the standard RFC 3174 starting values.
+pub proc Sha1.init(): Sha1 {
+    return .{
+        .state = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0],
+        .buf = [0; 64],
+        .buf_len = 0,
+        .total_len = 0,
+    };
+}
+
+/// Feeds a slice of bytes into the hasher.
+/// You can call this as many times as you need before calling `final()`.
+pub proc (s: &mut Sha1) update(data: []u8): void {
+    if data.len == 0 {
+        return;
+    }
+    s.&.total_len = s.&.total_len + @cast(u64, data.len);
+    mut off: usize = 0;
+
+    if s.&.buf_len > 0 {
+        let need: usize = BLOCK_LEN - s.&.buf_len;
+        if data.len < need {
+            for 0..data.len -> i {
+                s.&.buf[s.&.buf_len + i] = data[i];
+            }
+            s.&.buf_len = s.&.buf_len + data.len;
+            return;
+        }
+        for 0..need -> i {
+            s.&.buf[s.&.buf_len + i] = data[i];
+        }
+        compress(&mut s.&.state, s.&.buf[0..64]);
+        s.&.buf_len = 0;
+        off = need;
+    }
+
+    while off + BLOCK_LEN <= data.len {
+        compress(&mut s.&.state, data[off..(off + BLOCK_LEN)]);
+        off = off + BLOCK_LEN;
+    }
+
+    let rem: usize = data.len - off;
+    if rem > 0 {
+        for 0..rem -> i {
+            s.&.buf[i] = data[off + i];
+        }
+        s.&.buf_len = rem;
+    }
+}
+
+/// Feeds a string slice into the hasher.
+pub proc (s: &mut Sha1) update_str(data: str): void {
+    if data.len == 0 {
+        return;
+    }
+    s.update(data.ptr[0..data.len]);
+}
+
+/// Finishes the hash, applies standard padding, and returns the 20-byte digest.
+/// Do not call `update()` after `final()` because the internal buffer is padded.
+pub proc (s: &mut Sha1) final(): [20]u8 {
+    let bit_len: u64 = s.&.total_len * 8;
+
+    s.&.buf[s.&.buf_len] = 0x80;
+    s.&.buf_len = s.&.buf_len + 1;
+
+    if s.&.buf_len > 56 {
+        while s.&.buf_len < BLOCK_LEN {
+            s.&.buf[s.&.buf_len] = 0;
+            s.&.buf_len = s.&.buf_len + 1;
+        }
+        compress(&mut s.&.state, s.&.buf[0..64]);
+        s.&.buf_len = 0;
+    }
+
+    while s.&.buf_len < 56 {
+        s.&.buf[s.&.buf_len] = 0;
+        s.&.buf_len = s.&.buf_len + 1;
+    }
+
+    s.&.buf[56] = @cast(u8, (bit_len >> 56) & 0xff);
+    s.&.buf[57] = @cast(u8, (bit_len >> 48) & 0xff);
+    s.&.buf[58] = @cast(u8, (bit_len >> 40) & 0xff);
+    s.&.buf[59] = @cast(u8, (bit_len >> 32) & 0xff);
+    s.&.buf[60] = @cast(u8, (bit_len >> 24) & 0xff);
+    s.&.buf[61] = @cast(u8, (bit_len >> 16) & 0xff);
+    s.&.buf[62] = @cast(u8, (bit_len >> 8) & 0xff);
+    s.&.buf[63] = @cast(u8, bit_len & 0xff);
+
+    compress(&mut s.&.state, s.&.buf[0..64]);
+
+    mut out: [20]u8 = [0; 20];
+    for 0..5 -> i {
+        write_be32(out[0..20], @cast(usize, i * 4), s.&.state[i]);
+    }
+    return out;
+}
+
+// === One-Shot Helpers ===
+
+/// Computes the 20-byte SHA-1 digest of a byte slice.
+/// Use only for legacy protocol interop, not collision-resistant security.
+pub proc hash(data: []u8): [20]u8 {
+    mut h: Sha1 = Sha1.init();
+    h.update(data);
+    return h.final();
+}
+
+/// Computes the 20-byte SHA-1 digest of a string.
+/// Use only for legacy protocol interop, not collision-resistant security.
+pub proc hash_str(s: str): [20]u8 {
+    mut h: Sha1 = Sha1.init();
+    h.update_str(s);
+    return h.final();
+}
+
+/// Formats a 20-byte digest as a 40-character lowercase hex `String`.
+pub proc digest_to_hex(d: [20]u8): String {
+    mut out: String = String.with_capacity(40);
+    for 0..DIGEST_LEN -> i {
+        let b: u8 = d[i];
+        out.push_byte(HEX_DIGITS.ptr[@cast(usize, b >> 4)]);
+        out.push_byte(HEX_DIGITS.ptr[@cast(usize, b & 0x0f)]);
+    }
+    return out;
+}
+
+/// Computes the SHA-1 digest of a byte slice and returns it as lowercase hex.
+pub proc hash_hex(data: []u8): String {
+    return digest_to_hex(hash(data));
+}
+
+/// Computes the SHA-1 digest of a string and returns it as lowercase hex.
+pub proc hash_str_hex(s: str): String {
+    return digest_to_hex(hash_str(s));
+}
+
+// --- Built-in tests (18 tests) ---
+
+#test "sha1: constants have expected lengths"
+proc test_sha1_01(): void {
+    @assert_eq(DIGEST_LEN, 20);
+    @assert_eq(BLOCK_LEN, 64);
+}
+
+#test "sha1: RFC 3174 empty string vector"
+proc test_sha1_02(): void {
+    mut hex: String = hash_str_hex("");
+    defer hex.deinit();
+    @assert(hex.eq("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+}
+
+#test "sha1: RFC 3174 abc vector"
+proc test_sha1_03(): void {
+    mut hex: String = hash_str_hex("abc");
+    defer hex.deinit();
+    @assert(hex.eq("a9993e364706816aba3e25717850c26c9cd0d89d"));
+}
+
+#test "sha1: RFC 3174 448-bit two-block vector"
+proc test_sha1_04(): void {
+    mut hex: String = hash_str_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    defer hex.deinit();
+    @assert(hex.eq("84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
+}
+
+#test "sha1: FIPS 896-bit multi-block vector"
+proc test_sha1_05(): void {
+    mut hex: String = hash_str_hex(
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    );
+    defer hex.deinit();
+    @assert(hex.eq("a49b2446a02c645bf419f995b67091253a04a259"));
+}
+
+#test "sha1: RFC 3174 one million 'a' characters"
+proc test_sha1_06(): void {
+    let block: [1000]u8 = [97; 1000];
+    mut h: Sha1 = Sha1.init();
+    for 0..1000 -> _ {
+        h.update(block[0..1000]);
+    }
+    mut hex: String = digest_to_hex(h.final());
+    defer hex.deinit();
+    @assert(hex.eq("34aa973cd4c4daa4f61eeb2bdbad27316534016f"));
+}
+
+#test "sha1: RFC 6455 WebSocket Sec-WebSocket-Accept vector"
+proc test_sha1_07(): void {
+    let input: str = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    mut hex: String = hash_str_hex(input);
+    defer hex.deinit();
+    @assert(hex.eq("b37a4f2cc0624f1690f64606cf385945b2bec4ea"));
+}
+
+#test "sha1: RFC 6455 WebSocket raw digest bytes"
+proc test_sha1_08(): void {
+    let input: str = "dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let d: [20]u8 = hash_str(input);
+    @assert_eq(d[0], 0xb3);
+    @assert_eq(d[1], 0x7a);
+    @assert_eq(d[2], 0x4f);
+    @assert_eq(d[3], 0x2c);
+    @assert_eq(d[18], 0xc4);
+    @assert_eq(d[19], 0xea);
+}
+
+#test "sha1: hash empty byte slice matches empty string"
+proc test_sha1_09(): void {
+    let dummy: [1]u8 = [0];
+    let d1: [20]u8 = hash(dummy[0..0]);
+    let d2: [20]u8 = hash_str("");
+    for 0..20 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+}
+
+#test "sha1: streaming one byte at a time matches one-shot"
+proc test_sha1_10(): void {
+    let msg: str = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    mut h: Sha1 = Sha1.init();
+    for 0..msg.len -> i {
+        h.update(msg.ptr[i..(i + 1)]);
+    }
+    let d1: [20]u8 = h.final();
+    let d2: [20]u8 = hash_str(msg);
+    for 0..20 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+}
+
+#test "sha1: streaming uneven chunks with empty updates"
+proc test_sha1_11(): void {
+    let msg: str = "The quick brown fox jumps over the lazy dog";
+    mut h: Sha1 = Sha1.init();
+    h.update_str("The quick ");
+    h.update_str("");
+    h.update_str("brown fox ");
+    h.update_str("jumps over the lazy dog");
+    mut hex: String = digest_to_hex(h.final());
+    defer hex.deinit();
+    @assert(hex.eq("2fd4e1c67a2d28fced849ee1bb76e7391b93eb12"));
+}
+
+#test "sha1: 55-byte boundary"
+proc test_sha1_12(): void {
+    let buf: [55]u8 = [97; 55];
+    mut h: Sha1 = Sha1.init();
+    h.update(buf[0..25]);
+    h.update(buf[25..55]);
+    mut s_hex: String = digest_to_hex(h.final());
+    defer s_hex.deinit();
+    mut o_hex: String = hash_hex(buf[0..55]);
+    defer o_hex.deinit();
+    @assert(s_hex.eq(o_hex.as_str()));
+}
+
+#test "sha1: 56-byte boundary spills length to second block"
+proc test_sha1_13(): void {
+    let buf: [56]u8 = [97; 56];
+    mut h: Sha1 = Sha1.init();
+    h.update(buf[0..50]);
+    h.update(buf[50..56]);
+    mut s_hex: String = digest_to_hex(h.final());
+    defer s_hex.deinit();
+    mut o_hex: String = hash_hex(buf[0..56]);
+    defer o_hex.deinit();
+    @assert(s_hex.eq(o_hex.as_str()));
+}
+
+#test "sha1: exact 64-byte and 65-byte inputs"
+proc test_sha1_14(): void {
+    let b64: [64]u8 = [65; 64];
+    let b65: [65]u8 = [65; 65];
+    mut h64: String = hash_hex(b64[0..64]);
+    defer h64.deinit();
+    mut h65: String = hash_hex(b65[0..65]);
+    defer h65.deinit();
+    @assert(!h64.eq(h65.as_str()));
+}
+
+#test "sha1: 128-byte multi-block streaming matches one-shot"
+proc test_sha1_15(): void {
+    mut buf: [128]u8 = [0; 128];
+    for 0..128 -> i {
+        buf[i] = @cast(u8, i);
+    }
+    mut h: Sha1 = Sha1.init();
+    h.update(buf[0..19]);
+    h.update(buf[19..90]);
+    h.update(buf[90..128]);
+    let d1: [20]u8 = h.final();
+    let d2: [20]u8 = hash(buf[0..128]);
+    for 0..20 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+}
+
+#test "sha1: binary zero and 0xff bytes"
+proc test_sha1_16(): void {
+    let z: [4]u8 = [0, 0, 0, 0];
+    let f: [4]u8 = [0xff, 0xff, 0xff, 0xff];
+    mut hz: String = hash_hex(z[0..4]);
+    defer hz.deinit();
+    mut hf: String = hash_hex(f[0..4]);
+    defer hf.deinit();
+    @assert(hz.eq("9069ca78e7450a285173431b3e52c5c25299e473"));
+    @assert(!hz.eq(hf.as_str()));
+}
+
+#test "sha1: digest_to_hex produces 40 lowercase hex chars"
+proc test_sha1_17(): void {
+    mut hex: String = hash_str_hex("hello");
+    defer hex.deinit();
+    @assert_eq(hex.len(), 40);
+    let bytes: []u8 = hex.as_bytes();
+    for 0..bytes.len -> i {
+        let c: u8 = bytes[i];
+        let is_digit: bool = c >= 48 and c <= 57;
+        let is_lower_hex: bool = c >= 97 and c <= 102;
+        @assert(is_digit or is_lower_hex);
+    }
+}
+
+#test "sha1: hash_hex matches hash_str_hex"
+proc test_sha1_18(): void {
+    let s: str = "websocket-interop";
+    mut a: String = hash_hex(s.ptr[0..s.len]);
+    defer a.deinit();
+    mut b: String = hash_str_hex(s);
+    defer b.deinit();
+    @assert(a.eq(b.as_str()));
+}

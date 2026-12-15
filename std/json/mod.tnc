@@ -1,0 +1,497 @@
+//! Fast, arena-backed JSON parser, writer, and generic encoder (`std.json`).
+//!
+//! This package re-exports the core JSON types and procedures so you can import
+//! everything from `std.json`:
+//! - `value`: `JsonKind`, `JsonErr`, `JsonEntry`, and `JsonValue`.
+//! - `parser`: `parse`, `parse_with_depth`, and `DEFAULT_MAX_DEPTH`.
+//! - `writer`: `stringify`, `stringify_pretty`, `write_value`,
+//!   `write_value_pretty`, `JsonWriter`, `encode`, and `encode_into`.
+//!
+//! Parsed values live inside a caller-owned `Arena`, so you can parse an entire
+//! API response and free all of it at once with `defer arena.destroy()`.
+//!
+//! Example:
+//!     import std.mem : Arena, kb;
+//!     import std.json;
+//!
+//!     mut arena = Arena.create(kb(16));
+//!     defer arena.destroy();
+//!     let root = try json.parse(&mut arena, "{\"ok\":true,\"id\":42}");
+//!     let id = root.get_i64("id").unwrap();
+
+pub import .value : self, JsonKind, JsonErr, JsonEntry, JsonValue;
+pub import .parser : self, DEFAULT_MAX_DEPTH, parse, parse_with_depth;
+pub import .writer : self, JsonWriter, write_escaped_str, write_value, write_value_pretty, stringify, stringify_pretty, encode, encode_into;
+
+// --- Built-in integration tests ---
+
+import std.mem : Arena, TrackingAllocator, heap_allocator, kb;
+import std.option : Option;
+import std.collections.string : String;
+import std.testing as t;
+
+enum TaskState {
+    Pending,
+    Running,
+    Done,
+}
+
+struct Meta {
+    pub version: i32;
+    pub region: str;
+}
+
+struct JobPayload {
+    pub id: i64;
+    pub title: str;
+    pub state: TaskState;
+    pub priority: f64;
+    pub retries: Option(i32);
+    pub meta: Meta;
+}
+
+struct Envelope {
+    pub ok: bool;
+    pub data: JsonValue;
+}
+
+#test "json: facade re-exports work"
+proc test_jmod_01(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "{\"x\":1}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(v.kind, JsonKind.Object);
+    t.expect_eq(t.expect_some(v.get_i64("x")), @cast(i64, 1));
+    t.expect_eq(DEFAULT_MAX_DEPTH, @cast(usize, 128));
+    mut s: String = stringify(v);
+    defer s.deinit();
+    t.expect_str_eq(s.as_str(), "{\"x\":1}");
+}
+
+#test "json: parse realistic Telegram Bot API Update"
+proc test_jmod_02(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let payload: str = "{\"update_id\":100001234,\"message\":{\"message_id\":55,\"from\":{\"id\":424242,\"is_bot\":false,\"first_name\":\"Ada\",\"username\":\"ada_lovelace\"},\"chat\":{\"id\":-100998877,\"title\":\"Tinoc Dev\",\"type\":\"supergroup\"},\"date\":1734260000,\"text\":\"/deploy prod\",\"entities\":[{\"offset\":0,\"length\":7,\"type\":\"bot_command\"}]}}";
+    let root: JsonValue = parse(&mut arena, payload) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(root.get_i64("update_id")), @cast(i64, 100001234));
+    let msg: JsonValue = t.expect_some(root.get("message"));
+    t.expect_eq(t.expect_some(msg.get_i64("message_id")), @cast(i64, 55));
+    t.expect_str_eq(t.expect_some(msg.get_str("text")), "/deploy prod");
+
+    let from: JsonValue = t.expect_some(msg.get("from"));
+    t.expect_eq(t.expect_some(from.get_i64("id")), @cast(i64, 424242));
+    t.expect_false(t.expect_some(from.get_bool("is_bot")));
+    t.expect_str_eq(t.expect_some(from.get_str("username")), "ada_lovelace");
+
+    let chat: JsonValue = t.expect_some(msg.get("chat"));
+    t.expect_eq(t.expect_some(chat.get_i64("id")), @cast(i64, -100998877));
+    t.expect_str_eq(t.expect_some(chat.get_str("type")), "supergroup");
+
+    let entities: JsonValue = t.expect_some(msg.get("entities"));
+    t.expect_eq(entities.len(), @cast(usize, 1));
+    let ent0: JsonValue = t.expect_some(entities.at(0));
+    t.expect_eq(t.expect_some(ent0.get_i64("length")), @cast(i64, 7));
+    t.expect_str_eq(t.expect_some(ent0.get_str("type")), "bot_command");
+}
+
+#test "json: parse realistic Discord Gateway READY event"
+proc test_jmod_03(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let payload: str = "{\"op\":0,\"t\":\"READY\",\"s\":1,\"d\":{\"v\":10,\"user\":{\"id\":\"80351110224678912\",\"username\":\"tinoc_bot\",\"bot\":true,\"verified\":true},\"guilds\":[{\"id\":\"197038439483310086\",\"unavailable\":true},{\"id\":\"297038439483310099\",\"unavailable\":false}],\"session_id\":\"sess_abc123\",\"shard\":[0,4]}}";
+    let root: JsonValue = parse(&mut arena, payload) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(root.get_i64("op")), @cast(i64, 0));
+    t.expect_str_eq(t.expect_some(root.get_str("t")), "READY");
+    t.expect_eq(t.expect_some(root.get_i64("s")), @cast(i64, 1));
+
+    let d: JsonValue = t.expect_some(root.get("d"));
+    t.expect_eq(t.expect_some(d.get_i64("v")), @cast(i64, 10));
+    t.expect_str_eq(t.expect_some(d.get_str("session_id")), "sess_abc123");
+
+    let user: JsonValue = t.expect_some(d.get("user"));
+    t.expect_str_eq(t.expect_some(user.get_str("id")), "80351110224678912");
+    t.expect_str_eq(t.expect_some(user.get_str("username")), "tinoc_bot");
+    t.expect_true(t.expect_some(user.get_bool("bot")));
+
+    let guilds: JsonValue = t.expect_some(d.get("guilds"));
+    t.expect_eq(guilds.len(), @cast(usize, 2));
+    t.expect_true(t.expect_some(t.expect_some(guilds.at(0)).get_bool("unavailable")));
+    t.expect_false(t.expect_some(t.expect_some(guilds.at(1)).get_bool("unavailable")));
+
+    let shard: JsonValue = t.expect_some(d.get("shard"));
+    t.expect_eq(t.expect_some(shard.at(0)).as_i64().unwrap(), @cast(i64, 0));
+    t.expect_eq(t.expect_some(shard.at(1)).as_i64().unwrap(), @cast(i64, 4));
+}
+
+#test "json: compact stringify round-trip"
+proc test_jmod_04(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let src: str = "{\"a\":1,\"b\":[true,false,null,\"hi\\nthere\"],\"c\":{\"k\":2.5}}";
+    let v1: JsonValue = parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    mut out: String = stringify(v1);
+    defer out.deinit();
+    t.expect_str_eq(out.as_str(), src);
+
+    let v2: JsonValue = parse(&mut arena, out.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(v2.get_i64("a")), @cast(i64, 1));
+    let b: JsonValue = t.expect_some(v2.get("b"));
+    t.expect_str_eq(t.expect_some(b.at(3)).as_str().unwrap(), "hi\nthere");
+    t.expect_approx(t.expect_some(t.expect_some(v2.get("c")).get_f64("k")), 2.5, 1e-9);
+}
+
+#test "json: pretty stringify round-trip"
+proc test_jmod_05(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let src: str = "{\"items\":[1,{\"x\":\"y\"}],\"empty\":{}}";
+    let v1: JsonValue = parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    mut pretty: String = stringify_pretty(v1, 2);
+    defer pretty.deinit();
+    t.expect_str_contains(pretty.as_str(), "\n  \"items\": [\n");
+
+    let v2: JsonValue = parse(&mut arena, pretty.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    let items: JsonValue = t.expect_some(v2.get("items"));
+    t.expect_eq(t.expect_some(items.at(0)).as_i64().unwrap(), @cast(i64, 1));
+    t.expect_str_eq(t.expect_some(t.expect_some(items.at(1)).get_str("x")), "y");
+    t.expect_eq(t.expect_some(v2.get("empty")).len(), @cast(usize, 0));
+}
+
+#test "json: reflection encode struct then re-parse"
+proc test_jmod_06(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let job: JobPayload = .{
+        .id = 9001,
+        .title = "build \"std.json\"",
+        .state = TaskState.Running,
+        .priority = 0.75,
+        .retries = Option(i32).some(3),
+        .meta = .{ .version = 2, .region = "ap-south" },
+    };
+    mut encoded: String = encode(job);
+    defer encoded.deinit();
+
+    let parsed: JsonValue = parse(&mut arena, encoded.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(parsed.get_i64("id")), @cast(i64, 9001));
+    t.expect_str_eq(t.expect_some(parsed.get_str("title")), "build \"std.json\"");
+    t.expect_str_eq(t.expect_some(parsed.get_str("state")), "Running");
+    t.expect_approx(t.expect_some(parsed.get_f64("priority")), 0.75, 1e-9);
+    t.expect_eq(t.expect_some(parsed.get_i64("retries")), @cast(i64, 3));
+    let meta: JsonValue = t.expect_some(parsed.get("meta"));
+    t.expect_eq(t.expect_some(meta.get_i64("version")), @cast(i64, 2));
+    t.expect_str_eq(t.expect_some(meta.get_str("region")), "ap-south");
+}
+
+#test "json: reflection encode Option.none parses back as null"
+proc test_jmod_07(): void {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let job: JobPayload = .{
+        .id = 1,
+        .title = "idle",
+        .state = TaskState.Pending,
+        .priority = 1.0,
+        .retries = Option(i32).none(),
+        .meta = .{ .version = 1, .region = "us" },
+    };
+    mut encoded: String = encode(job);
+    defer encoded.deinit();
+    let parsed: JsonValue = parse(&mut arena, encoded.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(t.expect_some(parsed.get("retries")).is_null());
+}
+
+#test "json: JsonWriter output parses cleanly"
+proc test_jmod_08(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("msg", "hello\tworld");
+    w.field_i64("code", 200);
+    w.field_u64("bytes", 4096);
+    w.field_f64("ms", 12.5);
+    w.field_bool("cached", true);
+    w.field_null("err");
+    w.key("tags");
+    w.begin_array();
+    w.val_str("http");
+    w.val_str("json");
+    w.end_array();
+    w.end_object();
+
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let root: JsonValue = parse(&mut arena, w.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(root.get_str("msg")), "hello\tworld");
+    t.expect_eq(t.expect_some(root.get_i64("code")), @cast(i64, 200));
+    t.expect_eq(t.expect_some(root.get_i64("bytes")), @cast(i64, 4096));
+    t.expect_approx(t.expect_some(root.get_f64("ms")), 12.5, 1e-9);
+    t.expect_true(t.expect_some(root.get_bool("cached")));
+    t.expect_true(t.expect_some(root.get("err")).is_null());
+    t.expect_eq(t.expect_some(root.get("tags")).len(), @cast(usize, 2));
+}
+
+#test "json: unicode surrogate pair round-trip"
+proc test_jmod_09(): void {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    // U+1F680 rocket = \uD83D\uDE80 -> UTF-8: F0 9F 9A 80
+    let v1: JsonValue = parse(&mut arena, "\"go \\uD83D\\uDE80\"") catch {
+        @assert(false);
+        return;
+    };
+    mut out: String = stringify(v1);
+    defer out.deinit();
+    let v2: JsonValue = parse(&mut arena, out.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    let s1: str = t.expect_some(v1.as_str());
+    let s2: str = t.expect_some(v2.as_str());
+    t.expect_str_eq(s1, s2);
+    t.expect_eq(s2.len, @cast(usize, 7));
+    t.expect_eq(s2.ptr[3], 0xF0);
+    t.expect_eq(s2.ptr[4], 0x9F);
+    t.expect_eq(s2.ptr[5], 0x9A);
+    t.expect_eq(s2.ptr[6], 0x80);
+}
+
+#test "json: control characters round-trip"
+proc test_jmod_10(): void {
+    let raw: [7]u8 = [0, 8, 9, 10, 12, 13, 27];
+    let orig: str = @cast(str, raw[0..7]);
+    mut encoded: String = stringify(JsonValue.from_str(orig));
+    defer encoded.deinit();
+    t.expect_str_eq(encoded.as_str(), "\"\\u0000\\b\\t\\n\\f\\r\\u001b\"");
+
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let parsed: JsonValue = parse(&mut arena, encoded.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(parsed.as_str()), orig);
+}
+
+#test "json: large 100-element array build and parse"
+proc test_jmod_11(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+    w.begin_array();
+    mut i: i64 = 0;
+    while i < 100 {
+        w.val_i64(i * i);
+        i = i + 1;
+    }
+    w.end_array();
+
+    mut arena: Arena = Arena.create(kb(32));
+    defer arena.destroy();
+    let arr: JsonValue = parse(&mut arena, w.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(arr.len(), @cast(usize, 100));
+    t.expect_eq(t.expect_some(arr.at(0)).as_i64().unwrap(), @cast(i64, 0));
+    t.expect_eq(t.expect_some(arr.at(10)).as_i64().unwrap(), @cast(i64, 100));
+    t.expect_eq(t.expect_some(arr.at(99)).as_i64().unwrap(), @cast(i64, 9801));
+}
+
+#test "json: deeply nested object respects depth limit"
+proc test_jmod_12(): void {
+    mut w: JsonWriter = JsonWriter.init();
+    defer w.deinit();
+    mut d: usize = 0;
+    while d < 20 {
+        w.begin_object();
+        w.key("n");
+        d = d + 1;
+    }
+    w.val_i64(777);
+    d = 0;
+    while d < 20 {
+        w.end_object();
+        d = d + 1;
+    }
+
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    let ok_v: JsonValue = parse(&mut arena, w.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(ok_v.is_object());
+
+    let _: JsonValue = parse_with_depth(&mut arena, w.as_str(), 10) catch -> e {
+        @assert_eq(e, JsonErr.MaxDepthExceeded);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json: encode_into array of structs and re-parse"
+proc test_jmod_13(): void {
+    let items: [2]Meta = [
+        .{ .version = 1, .region = "eu" },
+        .{ .version = 2, .region = "us" },
+    ];
+    mut out: String = String.init();
+    defer out.deinit();
+    encode_into(&mut out, items[0..2]);
+
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let arr: JsonValue = parse(&mut arena, out.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(arr.len(), @cast(usize, 2));
+    t.expect_str_eq(t.expect_some(t.expect_some(arr.at(0)).get_str("region")), "eu");
+    t.expect_eq(t.expect_some(t.expect_some(arr.at(1)).get_i64("version")), @cast(i64, 2));
+}
+
+#test "json: write_value and write_value_pretty append to buffer"
+proc test_jmod_14(): void {
+    mut buf: String = String.from_str("v=");
+    defer buf.deinit();
+    write_value(&mut buf, JsonValue.from_i64(5));
+    buf.push_str("\n");
+    write_value_pretty(&mut buf, JsonValue.from_array([]), 2);
+    t.expect_str_eq(buf.as_str(), "v=5\n[]");
+}
+
+#test "json: duplicate keys in parsed object return last value"
+proc test_jmod_15(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+    let obj: JsonValue = parse(&mut arena, "{\"k\":1,\"k\":2,\"k\":3}") catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(obj.len(), @cast(usize, 3));
+    t.expect_eq(t.expect_some(obj.get_i64("k")), @cast(i64, 3));
+}
+
+#test "json: JsonWriter and parse sharing one Arena"
+proc test_jmod_16(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    mut w: JsonWriter = JsonWriter.init_in(arena.allocator());
+    defer w.deinit();
+    w.begin_object();
+    w.field_str("mode", "arena");
+    w.field_i64("count", 3);
+    w.end_object();
+
+    let v: JsonValue = parse(&mut arena, w.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_str_eq(t.expect_some(v.get_str("mode")), "arena");
+    t.expect_eq(t.expect_some(v.get_i64("count")), @cast(i64, 3));
+}
+
+#test "json: numeric extremes round-trip"
+proc test_jmod_17(): void {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let src: str = "[0,-1,9223372036854775807,-9223372036854775808,0.25,1e-06]";
+    let v1: JsonValue = parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    mut s: String = stringify(v1);
+    defer s.deinit();
+    let v2: JsonValue = parse(&mut arena, s.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_eq(t.expect_some(v2.at(2)).as_i64().unwrap(), @cast(i64, 9223372036854775807));
+    t.expect_eq(t.expect_some(v2.at(3)).as_i64().unwrap(), @cast(i64, -9223372036854775807 - 1));
+    t.expect_approx(t.expect_some(v2.at(4)).as_f64().unwrap(), 0.25, 1e-12);
+    t.expect_approx(t.expect_some(v2.at(5)).as_f64().unwrap(), 1e-6, 1e-12);
+}
+
+#test "json: JsonWriter with TrackingAllocator has zero leaks"
+proc test_jmod_18(): void {
+    mut tracker: TrackingAllocator = TrackingAllocator.init(heap_allocator());
+    mut w: JsonWriter = JsonWriter.init_in(tracker.allocator());
+    w.begin_object();
+    w.field_str("a", "hello");
+    w.field_i64("b", 123);
+    w.end_object();
+    t.expect_true(tracker.has_leaks());
+    w.deinit();
+    t.expect_false(tracker.has_leaks());
+    t.expect_eq(tracker.leaked_bytes(), @cast(usize, 0));
+}
+
+#test "json: reuse one Arena across 10 parses with reset"
+proc test_jmod_19(): void {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    mut i: i64 = 0;
+    while i < 10 {
+        arena.reset();
+        let v: JsonValue = parse(&mut arena, "{\"seq\":42,\"items\":[1,2,3]}") catch {
+            @assert(false);
+            return;
+        };
+        t.expect_eq(t.expect_some(v.get_i64("seq")), @cast(i64, 42));
+        t.expect_eq(t.expect_some(v.get("items")).len(), @cast(usize, 3));
+        i = i + 1;
+    }
+}
+
+#test "json: encode struct containing JsonValue then re-parse"
+proc test_jmod_20(): void {
+    mut arena: Arena = Arena.create(kb(8));
+    defer arena.destroy();
+    let inner: JsonValue = parse(&mut arena, "{\"items\":[10,20]}") catch {
+        @assert(false);
+        return;
+    };
+    let env: Envelope = .{ .ok = true, .data = inner };
+    mut encoded: String = encode(env);
+    defer encoded.deinit();
+    t.expect_str_eq(encoded.as_str(), "{\"ok\":true,\"data\":{\"items\":[10,20]}}");
+
+    let parsed: JsonValue = parse(&mut arena, encoded.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    t.expect_true(t.expect_some(parsed.get_bool("ok")));
+    let items: JsonValue = t.expect_some(t.expect_some(parsed.get("data")).get("items"));
+    t.expect_eq(t.expect_some(items.at(1)).as_i64().unwrap(), @cast(i64, 20));
+}

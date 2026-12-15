@@ -1,0 +1,422 @@
+//! HTTP header list with case-insensitive ASCII lookup (`std.http.headers`).
+//!
+//! Headers are stored in insertion order in a `Vec(Header)` so repeated headers
+//! like `Set-Cookie` stay intact. Name matching ignores ASCII letter case, and
+//! `parse_header_line` rejects CR/LF bytes to block header injection.
+//!
+//! Example:
+//!     import std.http.headers : Headers;
+//!
+//!     mut hdrs = Headers.init();
+//!     defer hdrs.deinit();
+//!     hdrs.set("Content-Type", "application/json");
+//!     let ct = hdrs.get("content-type");
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.http.url : HttpErr;
+import std.option : Option;
+import std.string as str_util;
+
+// === Internal Helpers ===
+
+proc has_crlf(s: str): bool {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b == 13 or b == 10 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+proc is_valid_header_name(name: str): bool {
+    if name.len == 0 {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < name.len {
+        let b: u8 = name.ptr[i];
+        if b <= 32 or b >= 127 or b == 58 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// === Header Entry ===
+
+/// A single owned HTTP header name and value pair.
+pub struct Header {
+    pub name: String;
+    pub value: String;
+}
+
+/// Frees the owned strings inside this header.
+pub proc (h: &mut Header) deinit(): void {
+    h.&.name.deinit();
+    h.&.value.deinit();
+}
+
+// === Header Collection ===
+
+/// An ordered list of HTTP headers with case-insensitive ASCII name lookup.
+pub struct Headers {
+    pub items: Vec(Header);
+}
+
+/// Creates an empty `Headers` list without allocating memory yet.
+pub proc Headers.init(): Headers {
+    return .{ .items = Vec(Header).init() };
+}
+
+/// Frees every header entry and the backing vector.
+pub proc (h: &mut Headers) deinit(): void {
+    let slice: []mut Header = h.&.items.as_mut_slice();
+    mut i: usize = 0;
+    while i < slice.len {
+        slice[i].deinit();
+        i = i + 1;
+    }
+    h.&.items.deinit();
+}
+
+/// Returns how many header entries are stored.
+pub proc (h: &Headers) len(): usize {
+    return h.&.items.len();
+}
+
+/// Returns true when no headers are stored.
+pub proc (h: &Headers) is_empty(): bool {
+    return h.&.items.is_empty();
+}
+
+/// Frees all stored header entries while keeping the vector capacity.
+pub proc (h: &mut Headers) clear(): void {
+    let slice: []mut Header = h.&.items.as_mut_slice();
+    mut i: usize = 0;
+    while i < slice.len {
+        slice[i].deinit();
+        i = i + 1;
+    }
+    h.&.items.clear();
+}
+
+/// Returns the first value whose header name matches `name` (ignoring ASCII case).
+pub proc (h: &Headers) get(name: str): Option(str) {
+    let slice: []Header = h.&.items.as_slice();
+    mut i: usize = 0;
+    while i < slice.len {
+        if str_util.eq_ignore_ascii_case(slice[i].name.as_str(), name) {
+            return Option(str).some(slice[i].value.as_str());
+        }
+        i = i + 1;
+    }
+    return Option(str).none();
+}
+
+/// Returns true when at least one header matches `name` (ignoring ASCII case).
+pub proc (h: &Headers) has(name: str): bool {
+    return h.get(name).is_some();
+}
+
+/// Appends a new header entry without replacing existing headers of the same name.
+pub proc (h: &mut Headers) add(name: str, value: str): void {
+    let entry: Header = .{
+        .name = String.from_str(name),
+        .value = String.from_str(value),
+    };
+    h.&.items.push(entry);
+}
+
+/// Sets `name` to `value`, replacing any existing header with the same name.
+/// Extra duplicate entries with the same name are removed.
+pub proc (h: &mut Headers) set(name: str, value: str): void {
+    mut replaced: bool = false;
+    mut i: usize = 0;
+    while i < h.&.items.len() {
+        let slice: []mut Header = h.&.items.as_mut_slice();
+        if str_util.eq_ignore_ascii_case(slice[i].name.as_str(), name) {
+            if !replaced {
+                slice[i].name.clear();
+                slice[i].name.push_str(name);
+                slice[i].value.clear();
+                slice[i].value.push_str(value);
+                replaced = true;
+                i = i + 1;
+            } else {
+                mut removed: Header = h.&.items.remove(i).unwrap();
+                removed.deinit();
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if !replaced {
+        h.add(name, value);
+    }
+}
+
+/// Removes all headers matching `name` (ignoring ASCII case).
+/// Returns true if at least one header was removed.
+pub proc (h: &mut Headers) remove(name: str): bool {
+    mut removed_any: bool = false;
+    mut i: usize = 0;
+    while i < h.&.items.len() {
+        let slice: []Header = h.&.items.as_slice();
+        if str_util.eq_ignore_ascii_case(slice[i].name.as_str(), name) {
+            mut entry: Header = h.&.items.remove(i).unwrap();
+            entry.deinit();
+            removed_any = true;
+        } else {
+            i = i + 1;
+        }
+    }
+    return removed_any;
+}
+
+/// Writes all headers to `dst` as `Name: Value\r\n` lines.
+pub proc (h: &Headers) write_to(dst: &mut String): void {
+    let slice: []Header = h.&.items.as_slice();
+    mut i: usize = 0;
+    while i < slice.len {
+        dst.push_str(slice[i].name.as_str());
+        dst.push_str(": ");
+        dst.push_str(slice[i].value.as_str());
+        dst.push_str("\r\n");
+        i = i + 1;
+    }
+}
+
+/// Parses one HTTP header line (`Name: Value`) and adds it to this list.
+/// Rejects missing colons, empty or invalid names, and any CR/LF bytes.
+pub proc (h: &mut Headers) parse_header_line(line: str): HttpErr!void {
+    if has_crlf(line) {
+        return HttpErr.InvalidHeader;
+    }
+    let colon_opt = str_util.index_of_byte(line, 58);
+    if colon_opt.is_none() {
+        return HttpErr.InvalidHeader;
+    }
+    let colon: usize = colon_opt.unwrap();
+    let name: str = line[0..colon];
+    if !is_valid_header_name(name) {
+        return HttpErr.InvalidHeader;
+    }
+    let val: str = str_util.trim(line[(colon + 1)..line.len]);
+    h.add(name, val);
+    return;
+}
+
+// --- Built-in tests ---
+
+proc expect_header_err(line: str): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.parse_header_line(line) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "headers: init starts empty"
+proc test_headers_01(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    @assert(h.is_empty());
+    @assert_eq(h.len(), 0);
+    @assert(!h.has("Host"));
+    @assert(h.get("Host").is_none());
+}
+
+#test "headers: add and get exact case"
+proc test_headers_02(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Host", "example.com");
+    @assert(!h.is_empty());
+    @assert_eq(h.len(), 1);
+    @assert(h.has("Host"));
+    @assert(str_util.eq(h.get("Host").unwrap(), "example.com"));
+}
+
+#test "headers: case-insensitive lookup"
+proc test_headers_03(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Content-Type", "application/json");
+    @assert(h.has("content-type"));
+    @assert(h.has("CONTENT-TYPE"));
+    @assert(h.has("CoNtEnT-tYpE"));
+    @assert(str_util.eq(h.get("content-type").unwrap(), "application/json"));
+}
+
+#test "headers: set inserts when missing"
+proc test_headers_04(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.set("Accept", "*/*");
+    @assert_eq(h.len(), 1);
+    @assert(str_util.eq(h.get("accept").unwrap(), "*/*"));
+}
+
+#test "headers: set replaces existing regardless of case"
+proc test_headers_05(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Content-Type", "text/plain");
+    h.set("content-type", "application/json");
+    @assert_eq(h.len(), 1);
+    @assert(str_util.eq(h.get("Content-Type").unwrap(), "application/json"));
+}
+
+#test "headers: set collapses duplicate headers"
+proc test_headers_06(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("X-Tag", "one");
+    h.add("X-Other", "keep");
+    h.add("x-tag", "two");
+    @assert_eq(h.len(), 3);
+
+    h.set("X-Tag", "final");
+    @assert_eq(h.len(), 2);
+    @assert(str_util.eq(h.get("x-tag").unwrap(), "final"));
+    @assert(str_util.eq(h.get("x-other").unwrap(), "keep"));
+}
+
+#test "headers: add preserves multiple values for same name"
+proc test_headers_07(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Set-Cookie", "a=1");
+    h.add("Set-Cookie", "b=2");
+    @assert_eq(h.len(), 2);
+    @assert(str_util.eq(h.get("set-cookie").unwrap(), "a=1"));
+}
+
+#test "headers: remove deletes matching header and returns true"
+proc test_headers_08(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Host", "example.com");
+    h.add("User-Agent", "tinoc");
+    @assert(h.remove("host"));
+    @assert_eq(h.len(), 1);
+    @assert(!h.has("Host"));
+    @assert(h.has("User-Agent"));
+}
+
+#test "headers: remove returns false when missing"
+proc test_headers_09(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Host", "example.com");
+    @assert(!h.remove("Authorization"));
+    @assert_eq(h.len(), 1);
+}
+
+#test "headers: remove deletes all duplicates of same name"
+proc test_headers_10(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Set-Cookie", "a=1");
+    h.add("Host", "example.com");
+    h.add("set-cookie", "b=2");
+    @assert(h.remove("SET-COOKIE"));
+    @assert_eq(h.len(), 1);
+    @assert(!h.has("Set-Cookie"));
+    @assert(h.has("Host"));
+}
+
+#test "headers: clear empties all entries and allows reuse"
+proc test_headers_11(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("A", "1");
+    h.add("B", "2");
+    h.clear();
+    @assert(h.is_empty());
+    @assert_eq(h.len(), 0);
+    h.add("C", "3");
+    @assert_eq(h.len(), 1);
+    @assert(str_util.eq(h.get("c").unwrap(), "3"));
+}
+
+#test "headers: write_to formats CRLF lines in order"
+proc test_headers_12(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.add("Host", "example.com");
+    h.add("Accept", "application/json");
+
+    mut out: String = String.init();
+    defer out.deinit();
+    h.write_to(&mut out);
+    @assert(out.eq("Host: example.com\r\nAccept: application/json\r\n"));
+}
+
+#test "headers: parse_header_line trims whitespace around value"
+proc test_headers_13(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.parse_header_line("Content-Type:   text/html; charset=utf-8  ") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(h.len(), 1);
+    @assert(str_util.eq(h.get("content-type").unwrap(), "text/html; charset=utf-8"));
+}
+
+#test "headers: parse_header_line keeps colons inside value"
+proc test_headers_14(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.parse_header_line("Location: http://example.com:8080/home") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(h.get("location").unwrap(), "http://example.com:8080/home"));
+}
+
+#test "headers: parse_header_line allows empty value"
+proc test_headers_15(): void {
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.parse_header_line("X-Empty:") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(h.get("x-empty").unwrap(), ""));
+}
+
+#test "headers: parse_header_line rejects missing colon and empty name"
+proc test_headers_16(): void {
+    expect_header_err("");
+    expect_header_err("NoColonHere");
+    expect_header_err(": value");
+    expect_header_err("Bad Name: value");
+}
+
+#test "headers: parse_header_line rejects CR and LF injection"
+proc test_headers_17(): void {
+    expect_header_err("X-Test: ok\r\nEvil: 1");
+    expect_header_err("X-Test: ok\nEvil: 1");
+    expect_header_err("X-Test: ok\r");
+    expect_header_err("X-Bad\rName: val");
+}
+
+#test "headers: Header.deinit is safe to call twice"
+proc test_headers_18(): void {
+    mut entry: Header = .{
+        .name = String.from_str("X-Key"),
+        .value = String.from_str("val"),
+    };
+    entry.deinit();
+    entry.deinit();
+    @assert(entry.name.is_empty());
+    @assert(entry.value.is_empty());
+}

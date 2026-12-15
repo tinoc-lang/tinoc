@@ -1,0 +1,484 @@
+//! SHA-256 cryptographic hash (`std.crypto.sha256`).
+//!
+//! This module implements SHA-256 as defined in NIST FIPS 180-4.
+//! It runs in pure Tinoc with no external C crypto libraries, so it is easy to
+//! inspect and works on any target.
+//!
+//! Use `Sha256` when your data arrives in chunks, or use one-shot helpers like
+//! `hash`, `hash_str`, `hash_hex`, and `hash_str_hex` when you already have all
+//! the bytes.
+//!
+//! Example:
+//!     import std.crypto.sha256;
+//!
+//!     mut hex = sha256.hash_str_hex("abc");
+//!     defer hex.deinit();
+
+import std.collections.string : String;
+
+// === Constants ===
+
+/// Length of a SHA-256 digest in bytes.
+pub const DIGEST_LEN: usize = 32;
+
+/// Internal block size of SHA-256 in bytes.
+pub const BLOCK_LEN: usize = 64;
+
+const K: [64]u32 = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+const HEX_DIGITS: str = "0123456789abcdef";
+
+// === Types ===
+
+/// Streaming SHA-256 hasher state.
+///
+/// Call `Sha256.init()` to start, feed bytes with `update()` or `update_str()`,
+/// and call `final()` to get the 32-byte digest.
+pub struct Sha256 {
+    state: [8]u32;
+    buf: [64]u8;
+    buf_len: usize;
+    total_len: u64;
+}
+
+// --- Internal helpers ---
+
+proc rotr32(x: u32, n: u32): u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+proc read_be32(b: []u8, off: usize): u32 {
+    let b0: u32 = @cast(u32, b[off]);
+    let b1: u32 = @cast(u32, b[off + 1]);
+    let b2: u32 = @cast(u32, b[off + 2]);
+    let b3: u32 = @cast(u32, b[off + 3]);
+    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
+}
+
+proc write_be32(dst: []mut u8, off: usize, val: u32): void {
+    dst[off] = @cast(u8, (val >> 24) & 0xff);
+    dst[off + 1] = @cast(u8, (val >> 16) & 0xff);
+    dst[off + 2] = @cast(u8, (val >> 8) & 0xff);
+    dst[off + 3] = @cast(u8, val & 0xff);
+}
+
+proc compress(state: &mut [8]u32, block: []u8): void {
+    mut w: [64]u32 = [0; 64];
+    for 0..16 -> i {
+        w[i] = read_be32(block, @cast(usize, i * 4));
+    }
+    for 16..64 -> i {
+        let s0: u32 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        let s1: u32 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    mut a: u32 = state.&[0];
+    mut b: u32 = state.&[1];
+    mut c: u32 = state.&[2];
+    mut d: u32 = state.&[3];
+    mut e: u32 = state.&[4];
+    mut f: u32 = state.&[5];
+    mut g: u32 = state.&[6];
+    mut h: u32 = state.&[7];
+
+    for 0..64 -> i {
+        let s1: u32 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch: u32 = (e & f) ^ ((~e) & g);
+        let temp1: u32 = h + s1 + ch + K[i] + w[i];
+        let s0: u32 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c);
+        let temp2: u32 = s0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state.&[0] = state.&[0] + a;
+    state.&[1] = state.&[1] + b;
+    state.&[2] = state.&[2] + c;
+    state.&[3] = state.&[3] + d;
+    state.&[4] = state.&[4] + e;
+    state.&[5] = state.&[5] + f;
+    state.&[6] = state.&[6] + g;
+    state.&[7] = state.&[7] + h;
+}
+
+// === Streaming API ===
+
+/// Creates a new `Sha256` hasher with the standard FIPS 180-4 starting values.
+pub proc Sha256.init(): Sha256 {
+    return .{
+        .state = [
+            0x6a09e667,
+            0xbb67ae85,
+            0x3c6ef372,
+            0xa54ff53a,
+            0x510e527f,
+            0x9b05688c,
+            0x1f83d9ab,
+            0x5be0cd19,
+        ],
+        .buf = [0; 64],
+        .buf_len = 0,
+        .total_len = 0,
+    };
+}
+
+/// Feeds a slice of bytes into the hasher.
+/// You can call this as many times as you need before calling `final()`.
+pub proc (s: &mut Sha256) update(data: []u8): void {
+    if data.len == 0 {
+        return;
+    }
+    s.&.total_len = s.&.total_len + @cast(u64, data.len);
+    mut off: usize = 0;
+
+    if s.&.buf_len > 0 {
+        let need: usize = BLOCK_LEN - s.&.buf_len;
+        if data.len < need {
+            for 0..data.len -> i {
+                s.&.buf[s.&.buf_len + i] = data[i];
+            }
+            s.&.buf_len = s.&.buf_len + data.len;
+            return;
+        }
+        for 0..need -> i {
+            s.&.buf[s.&.buf_len + i] = data[i];
+        }
+        compress(&mut s.&.state, s.&.buf[0..64]);
+        s.&.buf_len = 0;
+        off = need;
+    }
+
+    while off + BLOCK_LEN <= data.len {
+        compress(&mut s.&.state, data[off..(off + BLOCK_LEN)]);
+        off = off + BLOCK_LEN;
+    }
+
+    let rem: usize = data.len - off;
+    if rem > 0 {
+        for 0..rem -> i {
+            s.&.buf[i] = data[off + i];
+        }
+        s.&.buf_len = rem;
+    }
+}
+
+/// Feeds a string slice into the hasher.
+pub proc (s: &mut Sha256) update_str(data: str): void {
+    if data.len == 0 {
+        return;
+    }
+    s.update(data.ptr[0..data.len]);
+}
+
+/// Finishes the hash, applies standard padding, and returns the 32-byte digest.
+/// Do not call `update()` after `final()` because the internal buffer is padded.
+pub proc (s: &mut Sha256) final(): [32]u8 {
+    let bit_len: u64 = s.&.total_len * 8;
+
+    s.&.buf[s.&.buf_len] = 0x80;
+    s.&.buf_len = s.&.buf_len + 1;
+
+    if s.&.buf_len > 56 {
+        while s.&.buf_len < BLOCK_LEN {
+            s.&.buf[s.&.buf_len] = 0;
+            s.&.buf_len = s.&.buf_len + 1;
+        }
+        compress(&mut s.&.state, s.&.buf[0..64]);
+        s.&.buf_len = 0;
+    }
+
+    while s.&.buf_len < 56 {
+        s.&.buf[s.&.buf_len] = 0;
+        s.&.buf_len = s.&.buf_len + 1;
+    }
+
+    s.&.buf[56] = @cast(u8, (bit_len >> 56) & 0xff);
+    s.&.buf[57] = @cast(u8, (bit_len >> 48) & 0xff);
+    s.&.buf[58] = @cast(u8, (bit_len >> 40) & 0xff);
+    s.&.buf[59] = @cast(u8, (bit_len >> 32) & 0xff);
+    s.&.buf[60] = @cast(u8, (bit_len >> 24) & 0xff);
+    s.&.buf[61] = @cast(u8, (bit_len >> 16) & 0xff);
+    s.&.buf[62] = @cast(u8, (bit_len >> 8) & 0xff);
+    s.&.buf[63] = @cast(u8, bit_len & 0xff);
+
+    compress(&mut s.&.state, s.&.buf[0..64]);
+
+    mut out: [32]u8 = [0; 32];
+    for 0..8 -> i {
+        write_be32(out[0..32], @cast(usize, i * 4), s.&.state[i]);
+    }
+    return out;
+}
+
+// === One-Shot Helpers ===
+
+/// Computes the 32-byte SHA-256 digest of a byte slice.
+pub proc hash(data: []u8): [32]u8 {
+    mut h: Sha256 = Sha256.init();
+    h.update(data);
+    return h.final();
+}
+
+/// Computes the 32-byte SHA-256 digest of a string.
+pub proc hash_str(s: str): [32]u8 {
+    mut h: Sha256 = Sha256.init();
+    h.update_str(s);
+    return h.final();
+}
+
+/// Formats a 32-byte digest as a 64-character lowercase hex `String`.
+pub proc digest_to_hex(d: [32]u8): String {
+    mut out: String = String.with_capacity(64);
+    for 0..DIGEST_LEN -> i {
+        let b: u8 = d[i];
+        out.push_byte(HEX_DIGITS.ptr[@cast(usize, b >> 4)]);
+        out.push_byte(HEX_DIGITS.ptr[@cast(usize, b & 0x0f)]);
+    }
+    return out;
+}
+
+/// Computes the SHA-256 digest of a byte slice and returns it as lowercase hex.
+pub proc hash_hex(data: []u8): String {
+    return digest_to_hex(hash(data));
+}
+
+/// Computes the SHA-256 digest of a string and returns it as lowercase hex.
+pub proc hash_str_hex(s: str): String {
+    return digest_to_hex(hash_str(s));
+}
+
+// --- Built-in tests (20 tests) ---
+
+#test "sha256: constants have expected lengths"
+proc test_sha256_01(): void {
+    @assert_eq(DIGEST_LEN, 32);
+    @assert_eq(BLOCK_LEN, 64);
+}
+
+#test "sha256: NIST empty string vector"
+proc test_sha256_02(): void {
+    mut hex: String = hash_str_hex("");
+    defer hex.deinit();
+    @assert(hex.eq("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
+}
+
+#test "sha256: NIST abc vector"
+proc test_sha256_03(): void {
+    mut hex: String = hash_str_hex("abc");
+    defer hex.deinit();
+    @assert(hex.eq("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+#test "sha256: NIST 448-bit two-block vector"
+proc test_sha256_04(): void {
+    mut hex: String = hash_str_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    defer hex.deinit();
+    @assert(hex.eq("248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+}
+
+#test "sha256: NIST 896-bit multi-block vector"
+proc test_sha256_05(): void {
+    mut hex: String = hash_str_hex(
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"
+    );
+    defer hex.deinit();
+    @assert(hex.eq("cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"));
+}
+
+#test "sha256: NIST one million 'a' characters"
+proc test_sha256_06(): void {
+    mut block: [1000]u8 = [97; 1000];
+    mut h: Sha256 = Sha256.init();
+    for 0..1000 -> _ {
+        h.update(block[0..1000]);
+    }
+    let digest: [32]u8 = h.final();
+    mut hex: String = digest_to_hex(digest);
+    defer hex.deinit();
+    @assert(hex.eq("cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"));
+}
+
+#test "sha256: hash empty byte slice matches empty string"
+proc test_sha256_07(): void {
+    let dummy: [1]u8 = [0];
+    let d1: [32]u8 = hash(dummy[0..0]);
+    let d2: [32]u8 = hash_str("");
+    for 0..32 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+}
+
+#test "sha256: raw digest bytes for abc"
+proc test_sha256_08(): void {
+    let d: [32]u8 = hash_str("abc");
+    @assert_eq(d[0], 0xba);
+    @assert_eq(d[1], 0x78);
+    @assert_eq(d[2], 0x16);
+    @assert_eq(d[3], 0xbf);
+    @assert_eq(d[30], 0x15);
+    @assert_eq(d[31], 0xad);
+}
+
+#test "sha256: streaming one byte at a time matches one-shot"
+proc test_sha256_09(): void {
+    let msg: str = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    mut h: Sha256 = Sha256.init();
+    for 0..msg.len -> i {
+        h.update(msg.ptr[i..(i + 1)]);
+    }
+    let stream_d: [32]u8 = h.final();
+    let one_d: [32]u8 = hash_str(msg);
+    for 0..32 -> i {
+        @assert_eq(stream_d[i], one_d[i]);
+    }
+}
+
+#test "sha256: streaming uneven chunks matches one-shot"
+proc test_sha256_10(): void {
+    let msg: str = "The quick brown fox jumps over the lazy dog and runs away into the forest!";
+    mut h: Sha256 = Sha256.init();
+    h.update_str("The quick ");
+    h.update_str("");
+    h.update_str("brown fox jumps over the ");
+    h.update_str("lazy dog and runs ");
+    h.update_str("away into the forest!");
+    mut s_hex: String = digest_to_hex(h.final());
+    defer s_hex.deinit();
+    mut o_hex: String = hash_str_hex(msg);
+    defer o_hex.deinit();
+    @assert(s_hex.eq(o_hex.as_str()));
+}
+
+#test "sha256: quick brown fox known vector"
+proc test_sha256_11(): void {
+    mut hex: String = hash_str_hex("The quick brown fox jumps over the lazy dog");
+    defer hex.deinit();
+    @assert(hex.eq("d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"));
+}
+
+#test "sha256: 55-byte boundary (fits padding in single block)"
+proc test_sha256_12(): void {
+    let buf: [55]u8 = [97; 55];
+    mut h: Sha256 = Sha256.init();
+    h.update(buf[0..30]);
+    h.update(buf[30..55]);
+    mut s_hex: String = digest_to_hex(h.final());
+    defer s_hex.deinit();
+    mut o_hex: String = hash_hex(buf[0..55]);
+    defer o_hex.deinit();
+    @assert(s_hex.eq(o_hex.as_str()));
+    @assert(o_hex.eq("9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"));
+}
+
+#test "sha256: 56-byte boundary (spills length into second block)"
+proc test_sha256_13(): void {
+    let buf: [56]u8 = [97; 56];
+    mut hex: String = hash_hex(buf[0..56]);
+    defer hex.deinit();
+    @assert(hex.eq("b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"));
+}
+
+#test "sha256: exact 64-byte single block"
+proc test_sha256_14(): void {
+    let buf: [64]u8 = [97; 64];
+    mut hex: String = hash_hex(buf[0..64]);
+    defer hex.deinit();
+    @assert(hex.eq("ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"));
+}
+
+#test "sha256: 65-byte input crosses block boundary"
+proc test_sha256_15(): void {
+    let buf: [65]u8 = [97; 65];
+    mut h: Sha256 = Sha256.init();
+    h.update(buf[0..64]);
+    h.update(buf[64..65]);
+    mut s_hex: String = digest_to_hex(h.final());
+    defer s_hex.deinit();
+    mut o_hex: String = hash_hex(buf[0..65]);
+    defer o_hex.deinit();
+    @assert(s_hex.eq(o_hex.as_str()));
+}
+
+#test "sha256: exact 128-byte two-block input"
+proc test_sha256_16(): void {
+    mut buf: [128]u8 = [0; 128];
+    for 0..128 -> i {
+        buf[i] = @cast(u8, i);
+    }
+    mut h: Sha256 = Sha256.init();
+    h.update(buf[0..17]);
+    h.update(buf[17..80]);
+    h.update(buf[80..128]);
+    let d1: [32]u8 = h.final();
+    let d2: [32]u8 = hash(buf[0..128]);
+    for 0..32 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+}
+
+#test "sha256: binary zero bytes and 0xff bytes"
+proc test_sha256_17(): void {
+    let zeros: [4]u8 = [0, 0, 0, 0];
+    let ones: [4]u8 = [0xff, 0xff, 0xff, 0xff];
+    mut h0: String = hash_hex(zeros[0..4]);
+    defer h0.deinit();
+    mut h1: String = hash_hex(ones[0..4]);
+    defer h1.deinit();
+    @assert(h0.eq("df3f619804a92fdb4057192dc43dd748ea778adc52bc498ce80524c014b81119"));
+    @assert(!h0.eq(h1.as_str()));
+}
+
+#test "sha256: avalanche effect on single bit flip"
+proc test_sha256_18(): void {
+    let d1: [32]u8 = hash_str("tinoc-crypto-test-0");
+    let d2: [32]u8 = hash_str("tinoc-crypto-test-1");
+    mut diff_bytes: usize = 0;
+    for 0..32 -> i {
+        if d1[i] != d2[i] {
+            diff_bytes = diff_bytes + 1;
+        }
+    }
+    @assert(diff_bytes >= 20);
+}
+
+#test "sha256: digest_to_hex produces 64 lowercase hex chars"
+proc test_sha256_19(): void {
+    mut hex: String = hash_str_hex("hello");
+    defer hex.deinit();
+    @assert_eq(hex.len(), 64);
+    let bytes: []u8 = hex.as_bytes();
+    for 0..bytes.len -> i {
+        let c: u8 = bytes[i];
+        let is_digit: bool = c >= 48 and c <= 57;
+        let is_lower_hex: bool = c >= 97 and c <= 102;
+        @assert(is_digit or is_lower_hex);
+    }
+}
+
+#test "sha256: hash_hex matches hash_str_hex"
+proc test_sha256_20(): void {
+    let s: str = "pure tinoc sha256";
+    mut a: String = hash_hex(s.ptr[0..s.len]);
+    defer a.deinit();
+    mut b: String = hash_str_hex(s);
+    defer b.deinit();
+    @assert(a.eq(b.as_str()));
+}

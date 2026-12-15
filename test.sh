@@ -1290,10 +1290,10 @@ else
     passed=$((passed + 1))
 fi
 
-# 6. Standard Library built-in #test suites (all std/*.tnc and std/collections/*.tnc)
+# 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
-for std_file in std/*.tnc std/collections/*.tnc; do
+for std_file in std/*.tnc std/collections/*.tnc std/encoding/*.tnc std/crypto/*.tnc std/json/*.tnc std/net/*.tnc std/http/*.tnc; do
     run_cli_expect "std:$std_file" 0 "passed" test --cc "$CC" -std=std "$std_file"
 done
 

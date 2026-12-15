@@ -1,0 +1,290 @@
+//! HMAC-SHA256 message authentication (`std.crypto.hmac`).
+//!
+//! This module implements HMAC-SHA256 as defined in RFC 2104 and tested against
+//! RFC 4231. It handles keys of any length, so keys longer than 64 bytes are
+//! hashed first and shorter keys are zero-padded to the block size.
+//!
+//! Use `HmacSha256` to stream data in chunks, or use one-shot helpers like
+//! `sha256`, `sha256_str`, `sha256_hex`, and `verify_sha256`.
+//!
+//! Example:
+//!     import std.crypto.hmac;
+//!
+//!     let tag = hmac.sha256_str("secret", "hello");
+
+import std.collections.string : String;
+import .sha256 : BLOCK_LEN, Sha256, digest_to_hex, hash as sha256_hash;
+import .random : ct_eq_32;
+
+const IPAD_BYTE: u8 = 0x36;
+const OPAD_BYTE: u8 = 0x5c;
+
+// === Types ===
+
+/// Streaming HMAC-SHA256 state.
+///
+/// Call `HmacSha256.init(key)` or `HmacSha256.init_str(key)` to start, feed
+/// message bytes with `update()` or `update_str()`, and call `final()` to get
+/// the 32-byte tag.
+pub struct HmacSha256 {
+    inner: Sha256;
+    outer_pad: [64]u8;
+}
+
+// === Streaming API ===
+
+/// Creates a new `HmacSha256` state from a raw byte key.
+/// Keys longer than 64 bytes are hashed with SHA-256 first, as RFC 2104 requires.
+pub proc HmacSha256.init(key: []u8): HmacSha256 {
+    mut key_block: [64]u8 = [0; 64];
+    if key.len > BLOCK_LEN {
+        let hashed: [32]u8 = sha256_hash(key);
+        for 0..32 -> i {
+            key_block[i] = hashed[i];
+        }
+    } else {
+        for 0..key.len -> i {
+            key_block[i] = key[i];
+        }
+    }
+
+    mut inner_pad: [64]u8 = [0; 64];
+    mut outer_pad: [64]u8 = [0; 64];
+    for 0..BLOCK_LEN -> i {
+        inner_pad[i] = key_block[i] ^ IPAD_BYTE;
+        outer_pad[i] = key_block[i] ^ OPAD_BYTE;
+    }
+
+    mut inner: Sha256 = Sha256.init();
+    inner.update(inner_pad[0..64]);
+    return .{
+        .inner = inner,
+        .outer_pad = outer_pad,
+    };
+}
+
+/// Creates a new `HmacSha256` state from a string key.
+pub proc HmacSha256.init_str(key: str): HmacSha256 {
+    if key.len == 0 {
+        let dummy: [1]u8 = [0];
+        return HmacSha256.init(dummy[0..0]);
+    }
+    return HmacSha256.init(key.ptr[0..key.len]);
+}
+
+/// Feeds a slice of message bytes into the HMAC.
+pub proc (h: &mut HmacSha256) update(data: []u8): void {
+    h.&.inner.update(data);
+}
+
+/// Feeds a string slice into the HMAC.
+pub proc (h: &mut HmacSha256) update_str(s: str): void {
+    h.&.inner.update_str(s);
+}
+
+/// Finishes the HMAC and returns the 32-byte authentication tag.
+pub proc (h: &mut HmacSha256) final(): [32]u8 {
+    let inner_digest: [32]u8 = h.&.inner.final();
+    mut outer: Sha256 = Sha256.init();
+    outer.update(h.&.outer_pad[0..64]);
+    outer.update(inner_digest[0..32]);
+    return outer.final();
+}
+
+// === One-Shot Helpers ===
+
+/// Computes the 32-byte HMAC-SHA256 tag for `key` and `msg`.
+pub proc sha256(key: []u8, msg: []u8): [32]u8 {
+    mut h: HmacSha256 = HmacSha256.init(key);
+    h.update(msg);
+    return h.final();
+}
+
+/// Computes the 32-byte HMAC-SHA256 tag for string `key` and string `msg`.
+pub proc sha256_str(key: str, msg: str): [32]u8 {
+    mut h: HmacSha256 = HmacSha256.init_str(key);
+    h.update_str(msg);
+    return h.final();
+}
+
+/// Computes HMAC-SHA256 for `key` and `msg` and returns it as lowercase hex.
+pub proc sha256_hex(key: []u8, msg: []u8): String {
+    return digest_to_hex(sha256(key, msg));
+}
+
+/// Computes HMAC-SHA256 and checks it against `expected` in constant time.
+/// Always prefer this over plain equality when verifying signatures or tokens.
+pub proc verify_sha256(key: []u8, msg: []u8, expected: [32]u8): bool {
+    let computed: [32]u8 = sha256(key, msg);
+    return ct_eq_32(computed, expected);
+}
+
+// --- Built-in tests (18 tests) ---
+
+#test "hmac: RFC 4231 test case 1"
+proc test_hmac_01(): void {
+    let key: [20]u8 = [0x0b; 20];
+    let msg: str = "Hi There";
+    mut hex: String = sha256_hex(key[0..20], msg.ptr[0..msg.len]);
+    defer hex.deinit();
+    @assert(hex.eq("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"));
+}
+
+#test "hmac: RFC 4231 test case 2 (Jefe)"
+proc test_hmac_02(): void {
+    let tag: [32]u8 = sha256_str("Jefe", "what do ya want for nothing?");
+    mut hex: String = digest_to_hex(tag);
+    defer hex.deinit();
+    @assert(hex.eq("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+}
+
+#test "hmac: RFC 4231 test case 3"
+proc test_hmac_03(): void {
+    let key: [20]u8 = [0xaa; 20];
+    let msg: [50]u8 = [0xdd; 50];
+    mut hex: String = sha256_hex(key[0..20], msg[0..50]);
+    defer hex.deinit();
+    @assert(hex.eq("773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"));
+}
+
+#test "hmac: RFC 4231 test case 4"
+proc test_hmac_04(): void {
+    let key: [25]u8 = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+        0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19,
+    ];
+    let msg: [50]u8 = [0xcd; 50];
+    mut hex: String = sha256_hex(key[0..25], msg[0..50]);
+    defer hex.deinit();
+    @assert(hex.eq("82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"));
+}
+
+#test "hmac: RFC 4231 test case 6 (key > 64 bytes)"
+proc test_hmac_05(): void {
+    let key: [131]u8 = [0xaa; 131];
+    let msg: str = "Test Using Larger Than Block-Size Key - Hash Key First";
+    mut hex: String = sha256_hex(key[0..131], msg.ptr[0..msg.len]);
+    defer hex.deinit();
+    @assert(hex.eq("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"));
+}
+
+#test "hmac: RFC 4231 test case 7 (key > 64 bytes and long msg)"
+proc test_hmac_06(): void {
+    let key: [131]u8 = [0xaa; 131];
+    let msg: str = "This is a test using a larger than block-size key and a larger than block-size data. The key needs to be hashed before being used by the HMAC algorithm.";
+    mut hex: String = sha256_hex(key[0..131], msg.ptr[0..msg.len]);
+    defer hex.deinit();
+    @assert(hex.eq("9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"));
+}
+
+#test "hmac: key equal to block size (64 bytes)"
+proc test_hmac_07(): void {
+    let key: [64]u8 = [0x42; 64];
+    let msg: str = "block-sized key";
+    let tag: [32]u8 = sha256(key[0..64], msg.ptr[0..msg.len]);
+    @assert(verify_sha256(key[0..64], msg.ptr[0..msg.len], tag));
+}
+
+#test "hmac: key 65 bytes hashes key first"
+proc test_hmac_08(): void {
+    let key65: [65]u8 = [0x42; 65];
+    let hashed_key: [32]u8 = sha256_hash(key65[0..65]);
+    let msg: str = "over-block key";
+    let t1: [32]u8 = sha256(key65[0..65], msg.ptr[0..msg.len]);
+    let t2: [32]u8 = sha256(hashed_key[0..32], msg.ptr[0..msg.len]);
+    @assert(ct_eq_32(t1, t2));
+}
+
+#test "hmac: empty key and empty message"
+proc test_hmac_09(): void {
+    let tag: [32]u8 = sha256_str("", "");
+    mut hex: String = digest_to_hex(tag);
+    defer hex.deinit();
+    @assert(hex.eq("b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"));
+}
+
+#test "hmac: empty key with non-empty message"
+proc test_hmac_10(): void {
+    let dummy: [1]u8 = [0];
+    let msg: str = "hello";
+    let t1: [32]u8 = sha256(dummy[0..0], msg.ptr[0..msg.len]);
+    let t2: [32]u8 = sha256_str("", msg);
+    @assert(ct_eq_32(t1, t2));
+}
+
+#test "hmac: non-empty key with empty message"
+proc test_hmac_11(): void {
+    let key: str = "key";
+    let dummy: [1]u8 = [0];
+    let t1: [32]u8 = sha256(key.ptr[0..key.len], dummy[0..0]);
+    let t2: [32]u8 = sha256_str(key, "");
+    @assert(ct_eq_32(t1, t2));
+}
+
+#test "hmac: streaming chunks match one-shot"
+proc test_hmac_12(): void {
+    mut h: HmacSha256 = HmacSha256.init_str("Jefe");
+    h.update_str("what do ya ");
+    h.update_str("");
+    h.update_str("want for ");
+    h.update_str("nothing?");
+    let streamed: [32]u8 = h.final();
+    let oneshot: [32]u8 = sha256_str("Jefe", "what do ya want for nothing?");
+    @assert(ct_eq_32(streamed, oneshot));
+}
+
+#test "hmac: streaming one byte at a time matches one-shot"
+proc test_hmac_13(): void {
+    let key: str = "my-secret-key";
+    let msg: str = "The quick brown fox jumps over the lazy dog";
+    mut h: HmacSha256 = HmacSha256.init_str(key);
+    for 0..msg.len -> i {
+        h.update(msg.ptr[i..(i + 1)]);
+    }
+    let d1: [32]u8 = h.final();
+    let d2: [32]u8 = sha256_str(key, msg);
+    @assert(ct_eq_32(d1, d2));
+}
+
+#test "hmac: verify_sha256 accepts valid tag"
+proc test_hmac_14(): void {
+    let key: str = "signing-key";
+    let msg: str = "payload=42";
+    let tag: [32]u8 = sha256_str(key, msg);
+    @assert(verify_sha256(key.ptr[0..key.len], msg.ptr[0..msg.len], tag));
+}
+
+#test "hmac: verify_sha256 rejects single-bit flip in tag"
+proc test_hmac_15(): void {
+    let key: str = "signing-key";
+    let msg: str = "payload=42";
+    mut tag: [32]u8 = sha256_str(key, msg);
+    tag[15] = tag[15] ^ 0x01;
+    @assert(!verify_sha256(key.ptr[0..key.len], msg.ptr[0..msg.len], tag));
+}
+
+#test "hmac: verify_sha256 rejects wrong key"
+proc test_hmac_16(): void {
+    let key1: str = "key-a";
+    let key2: str = "key-b";
+    let msg: str = "same message";
+    let tag: [32]u8 = sha256_str(key1, msg);
+    @assert(!verify_sha256(key2.ptr[0..key2.len], msg.ptr[0..msg.len], tag));
+}
+
+#test "hmac: verify_sha256 rejects modified message"
+proc test_hmac_17(): void {
+    let key: str = "secret";
+    let msg1: str = "amount=100";
+    let msg2: str = "amount=101";
+    let tag: [32]u8 = sha256_str(key, msg1);
+    @assert(!verify_sha256(key.ptr[0..key.len], msg2.ptr[0..msg2.len], tag));
+}
+
+#test "hmac: known fox vector"
+proc test_hmac_18(): void {
+    let tag: [32]u8 = sha256_str("key", "The quick brown fox jumps over the lazy dog");
+    mut hex: String = digest_to_hex(tag);
+    defer hex.deinit();
+    @assert(hex.eq("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"));
+}

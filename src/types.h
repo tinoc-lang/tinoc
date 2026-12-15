@@ -273,8 +273,7 @@ static inline unsigned long long max_us(unsigned long long a, long long b)
 }
 
 #define TINOC_MIN_SAME(a, b) \
-    _Generic( \
-        (a) + (b), \
+    _Generic((a) + (b), \
         int: min_i, \
         unsigned int: min_u, \
         long: min_l, \
@@ -282,12 +281,10 @@ static inline unsigned long long max_us(unsigned long long a, long long b)
         long long: min_ll, \
         unsigned long long: min_ull, \
         float: min_f32, \
-        double: min_f64 \
-    )
+        double: min_f64)
 
 #define TINOC_MAX_SAME(a, b) \
-    _Generic( \
-        (a) + (b), \
+    _Generic((a) + (b), \
         int: max_i, \
         unsigned int: max_u, \
         long: max_l, \
@@ -295,19 +292,74 @@ static inline unsigned long long max_us(unsigned long long a, long long b)
         long long: max_ll, \
         unsigned long long: max_ull, \
         float: max_f32, \
-        double: max_f64 \
-    )
+        double: max_f64)
 
 #define MIN(a, b) \
-    _Generic((a) + 0, int: _Generic((b) + 0, unsigned int: min_su, unsigned long: min_su, unsigned long long: min_su, default: TINOC_MIN_SAME((a), (b))), long: _Generic((b) + 0, unsigned int: min_su, unsigned long: min_su, unsigned long long: min_su, default: TINOC_MIN_SAME((a), (b))), long long: _Generic((b) + 0, unsigned int: min_su, unsigned long: min_su, unsigned long long: min_su, default: TINOC_MIN_SAME((a), (b))), unsigned int: _Generic((b) + 0, int: min_us, long: min_us, long long: min_us, default: TINOC_MIN_SAME((a), (b))), unsigned long: _Generic((b) + 0, int: min_us, long: min_us, long long: min_us, default: TINOC_MIN_SAME((a), (b))), unsigned long long: _Generic((b) + 0, int: min_us, long: min_us, long long: min_us, default: TINOC_MIN_SAME((a), (b))), default: TINOC_MIN_SAME((a), (b)))( \
-        (a), \
-        (b) \
-    )
+    _Generic((a) + 0, \
+        int: _Generic((b) + 0, \
+            unsigned int: min_su, \
+            unsigned long: min_su, \
+            unsigned long long: min_su, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        long: _Generic((b) + 0, \
+            unsigned int: min_su, \
+            unsigned long: min_su, \
+            unsigned long long: min_su, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        long long: _Generic((b) + 0, \
+            unsigned int: min_su, \
+            unsigned long: min_su, \
+            unsigned long long: min_su, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        unsigned int: _Generic((b) + 0, \
+            int: min_us, \
+            long: min_us, \
+            long long: min_us, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        unsigned long: _Generic((b) + 0, \
+            int: min_us, \
+            long: min_us, \
+            long long: min_us, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        unsigned long long: _Generic((b) + 0, \
+            int: min_us, \
+            long: min_us, \
+            long long: min_us, \
+            default: TINOC_MIN_SAME((a), (b))), \
+        default: TINOC_MIN_SAME((a), (b)))((a), (b))
 
 #define MAX(a, b) \
-    _Generic((a) + 0, int: _Generic((b) + 0, unsigned int: max_su, unsigned long: max_su, unsigned long long: max_su, default: TINOC_MAX_SAME((a), (b))), long: _Generic((b) + 0, unsigned int: max_su, unsigned long: max_su, unsigned long long: max_su, default: TINOC_MAX_SAME((a), (b))), long long: _Generic((b) + 0, unsigned int: max_su, unsigned long: max_su, unsigned long long: max_su, default: TINOC_MAX_SAME((a), (b))), unsigned int: _Generic((b) + 0, int: max_us, long: max_us, long long: max_us, default: TINOC_MAX_SAME((a), (b))), unsigned long: _Generic((b) + 0, int: max_us, long: max_us, long long: max_us, default: TINOC_MAX_SAME((a), (b))), unsigned long long: _Generic((b) + 0, int: max_us, long: max_us, long long: max_us, default: TINOC_MAX_SAME((a), (b))), default: TINOC_MAX_SAME((a), (b)))( \
-        (a), \
-        (b) \
-    )
+    _Generic((a) + 0, \
+        int: _Generic((b) + 0, \
+            unsigned int: max_su, \
+            unsigned long: max_su, \
+            unsigned long long: max_su, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        long: _Generic((b) + 0, \
+            unsigned int: max_su, \
+            unsigned long: max_su, \
+            unsigned long long: max_su, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        long long: _Generic((b) + 0, \
+            unsigned int: max_su, \
+            unsigned long: max_su, \
+            unsigned long long: max_su, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        unsigned int: _Generic((b) + 0, \
+            int: max_us, \
+            long: max_us, \
+            long long: max_us, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        unsigned long: _Generic((b) + 0, \
+            int: max_us, \
+            long: max_us, \
+            long long: max_us, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        unsigned long long: _Generic((b) + 0, \
+            int: max_us, \
+            long: max_us, \
+            long long: max_us, \
+            default: TINOC_MAX_SAME((a), (b))), \
+        default: TINOC_MAX_SAME((a), (b)))((a), (b))
 
 #define CLAMP(val, lo, hi) MIN(MAX((val), (lo)), (hi))

@@ -1789,15 +1789,10 @@ NORETURN void diag_emit(const Diag *diag)
 
     if (sec_cross_file)
     {
-        const char *xsec_ls   = nullptr;
-        const char *xsec_le   = nullptr;
-        u32         xsec_line = locate_line_in_file(
-            sec_df,
-            sec_src,
-            diag->secondary.loc,
-            &xsec_ls,
-            &xsec_le
-        );
+        const char *xsec_ls = nullptr;
+        const char *xsec_le = nullptr;
+        u32         xsec_line =
+            locate_line_in_file(sec_df, sec_src, diag->secondary.loc, &xsec_ls, &xsec_le);
         u32 xsec_col = 0;
         u32 xsec_len = 1;
         span_vis_range(diag->secondary, xsec_ls, xsec_le, &xsec_col, &xsec_len);

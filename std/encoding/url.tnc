@@ -1,0 +1,436 @@
+//! URL percent-encoding and query encoding (`std.encoding.url`).
+//!
+//! This module encodes and decodes URL components using RFC 3986 rules, and
+//! also handles form query strings where spaces turn into `+`. All percent
+//! escapes use uppercase hex digits when encoding, and accept either case
+//! when decoding.
+//!
+//! Example:
+//!     import std.encoding.url;
+//!
+//!     mut s = url.encode_component("hello world/a?b=1");
+//!     defer s.deinit();
+//!     // s.as_str() == "hello%20world%2Fa%3Fb%3D1"
+
+import std.collections.string : String;
+
+const HEX_UPPER: str = "0123456789ABCDEF";
+
+// === Error Types ===
+
+/// Errors returned by URL decoding functions.
+pub enum UrlEncErr : error {
+    InvalidEscape,
+    BufferTooSmall,
+}
+
+// --- Internal Helpers ---
+
+proc hex_nibble(ch: u8): u8 {
+    if ch >= 48 and ch <= 57 {
+        return ch - 48;
+    }
+    if ch >= 97 and ch <= 102 {
+        return ch - 97 + 10;
+    }
+    if ch >= 65 and ch <= 70 {
+        return ch - 65 + 10;
+    }
+    return 0xFF;
+}
+
+proc push_pct(dst: &mut String, b: u8): void {
+    dst.push_byte(37);
+    dst.push_byte(HEX_UPPER.ptr[@cast(usize, b >> 4)]);
+    dst.push_byte(HEX_UPPER.ptr[@cast(usize, b & 0x0F)]);
+}
+
+proc decode_core(s: str, plus_as_space: bool): UrlEncErr!String {
+    mut out: String = String.with_capacity(s.len);
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b == 37 {
+            if i + 2 >= s.len {
+                out.deinit();
+                return UrlEncErr.InvalidEscape;
+            }
+            let hi: u8 = hex_nibble(s.ptr[i + 1]);
+            let lo: u8 = hex_nibble(s.ptr[i + 2]);
+            if hi == 0xFF or lo == 0xFF {
+                out.deinit();
+                return UrlEncErr.InvalidEscape;
+            }
+            out.push_byte((hi << 4) | lo);
+            i = i + 3;
+        } else if plus_as_space and b == 43 {
+            out.push_byte(32);
+            i = i + 1;
+        } else {
+            out.push_byte(b);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// === Character Classification ===
+
+/// Returns true when `b` is an RFC 3986 unreserved byte (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`).
+pub proc is_unreserved(b: u8): bool {
+    if b >= 65 and b <= 90 {
+        return true;
+    }
+    if b >= 97 and b <= 122 {
+        return true;
+    }
+    if b >= 48 and b <= 57 {
+        return true;
+    }
+    if b == 45 or b == 46 or b == 95 or b == 126 {
+        return true;
+    }
+    return false;
+}
+
+// === Encoding ===
+
+/// Appends the percent-encoded form of `s` onto `dst`.
+/// Unreserved bytes stay as they are, and all other bytes become `%XX`.
+pub proc encode_component_into(dst: &mut String, s: str): void {
+    dst.reserve(s.len);
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if is_unreserved(b) {
+            dst.push_byte(b);
+        } else {
+            push_pct(dst, b);
+        }
+        i = i + 1;
+    }
+}
+
+/// Percent-encodes `s` into a new `String` using RFC 3986 rules.
+pub proc encode_component(s: str): String {
+    mut out: String = String.with_capacity(s.len);
+    encode_component_into(&mut out, s);
+    return out;
+}
+
+/// Encodes `s` for a URL query string.
+/// Spaces become `+`, unreserved bytes stay unchanged, and all other bytes become `%XX`.
+pub proc encode_query(s: str): String {
+    mut out: String = String.with_capacity(s.len);
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b == 32 {
+            out.push_byte(43);
+        } else if is_unreserved(b) {
+            out.push_byte(b);
+        } else {
+            push_pct(&mut out, b);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// === Decoding ===
+
+/// Decodes `%XX` escapes in `s` and returns a new `String`.
+/// Literal `+` characters stay `+`. Returns `UrlEncErr.InvalidEscape` on bad `%` sequences.
+pub proc decode(s: str): UrlEncErr!String {
+    return decode_core(s, false);
+}
+
+/// Decodes a URL query string into a new `String`.
+/// Turns `+` into a space and decodes `%XX` escapes. Returns `UrlEncErr.InvalidEscape` on bad `%` sequences.
+pub proc decode_query(s: str): UrlEncErr!String {
+    return decode_core(s, true);
+}
+
+// --- Built-in tests ---
+
+#test "url: is_unreserved letters and digits"
+proc test_url_01(): void {
+    @assert(is_unreserved(65));
+    @assert(is_unreserved(90));
+    @assert(is_unreserved(97));
+    @assert(is_unreserved(122));
+    @assert(is_unreserved(48));
+    @assert(is_unreserved(57));
+}
+
+#test "url: is_unreserved punctuation"
+proc test_url_02(): void {
+    @assert(is_unreserved(45));
+    @assert(is_unreserved(46));
+    @assert(is_unreserved(95));
+    @assert(is_unreserved(126));
+}
+
+#test "url: is_unreserved rejects reserved and control bytes"
+proc test_url_03(): void {
+    @assert(!is_unreserved(0));
+    @assert(!is_unreserved(32));
+    @assert(!is_unreserved(37));
+    @assert(!is_unreserved(43));
+    @assert(!is_unreserved(47));
+    @assert(!is_unreserved(61));
+    @assert(!is_unreserved(63));
+    @assert(!is_unreserved(38));
+    @assert(!is_unreserved(35));
+    @assert(!is_unreserved(127));
+    @assert(!is_unreserved(128));
+    @assert(!is_unreserved(255));
+}
+
+#test "url: encode_component empty string"
+proc test_url_04(): void {
+    mut s: String = encode_component("");
+    defer s.deinit();
+    @assert(s.eq(""));
+}
+
+#test "url: encode_component leaves unreserved bytes unchanged"
+proc test_url_05(): void {
+    let raw: str = "AZaz09-._~";
+    mut s: String = encode_component(raw);
+    defer s.deinit();
+    @assert(s.eq(raw));
+}
+
+#test "url: encode_component encodes spaces as %20"
+proc test_url_06(): void {
+    mut s: String = encode_component("hello world  !");
+    defer s.deinit();
+    @assert(s.eq("hello%20world%20%20%21"));
+}
+
+#test "url: encode_component encodes reserved delimiters"
+proc test_url_07(): void {
+    mut s: String = encode_component("https://example.com/a?x=1&y=2#top");
+    defer s.deinit();
+    @assert(s.eq("https%3A%2F%2Fexample.com%2Fa%3Fx%3D1%26y%3D2%23top"));
+}
+
+#test "url: encode_component encodes percent sign"
+proc test_url_08(): void {
+    mut s: String = encode_component("100%20done");
+    defer s.deinit();
+    @assert(s.eq("100%2520done"));
+}
+
+#test "url: encode_component uses uppercase hex"
+proc test_url_09(): void {
+    mut s: String = encode_component("/:\n+");
+    defer s.deinit();
+    @assert(s.eq("%2F%3A%0A%2B"));
+}
+
+#test "url: encode_component UTF-8 multibyte bytes"
+proc test_url_10(): void {
+    // "café" in UTF-8 is [99, 97, 102, 0xC3, 0xA9]
+    let raw: [5]u8 = [99, 97, 102, 0xC3, 0xA9];
+    mut s: String = encode_component(@cast(str, raw[0..5]));
+    defer s.deinit();
+    @assert(s.eq("caf%C3%A9"));
+}
+
+#test "url: encode_component control and NUL bytes"
+proc test_url_11(): void {
+    let raw: [4]u8 = [0x00, 0x01, 0x1F, 0x7F];
+    mut s: String = encode_component(@cast(str, raw[0..4]));
+    defer s.deinit();
+    @assert(s.eq("%00%01%1F%7F"));
+}
+
+#test "url: encode_component_into appends to existing String"
+proc test_url_12(): void {
+    mut dst: String = String.from_str("/items/");
+    defer dst.deinit();
+    encode_component_into(&mut dst, "a b/c");
+    @assert(dst.eq("/items/a%20b%2Fc"));
+}
+
+#test "url: encode_query empty and unreserved"
+proc test_url_13(): void {
+    mut s0: String = encode_query("");
+    defer s0.deinit();
+    @assert(s0.eq(""));
+
+    mut s1: String = encode_query("abc-123_4.5~");
+    defer s1.deinit();
+    @assert(s1.eq("abc-123_4.5~"));
+}
+
+#test "url: encode_query turns space into + and escapes literal +"
+proc test_url_14(): void {
+    mut s: String = encode_query("a + b = c");
+    defer s.deinit();
+    @assert(s.eq("a+%2B+b+%3D+c"));
+}
+
+#test "url: encode_query special characters"
+proc test_url_15(): void {
+    mut s: String = encode_query("q=hello world&lang=en/us");
+    defer s.deinit();
+    @assert(s.eq("q%3Dhello+world%26lang%3Den%2Fus"));
+}
+
+#test "url: decode empty and plain text"
+proc test_url_16(): void {
+    mut s0: String = decode("") catch {
+        @assert(false);
+        return;
+    };
+    defer s0.deinit();
+    @assert(s0.eq(""));
+
+    mut s1: String = decode("hello-world_1.0~") catch {
+        @assert(false);
+        return;
+    };
+    defer s1.deinit();
+    @assert(s1.eq("hello-world_1.0~"));
+}
+
+#test "url: decode uppercase and lowercase hex escapes"
+proc test_url_17(): void {
+    mut s: String = decode("hello%20world%2f%3a%0a%ff") catch {
+        @assert(false);
+        return;
+    };
+    defer s.deinit();
+    @assert_eq(s.len(), 15);
+    @assert_eq(s.byte_at(5).unwrap(), 32);
+    @assert_eq(s.byte_at(11).unwrap(), 47);
+    @assert_eq(s.byte_at(12).unwrap(), 58);
+    @assert_eq(s.byte_at(13).unwrap(), 10);
+    @assert_eq(s.byte_at(14).unwrap(), 0xFF);
+}
+
+#test "url: decode keeps + literal"
+proc test_url_18(): void {
+    mut s: String = decode("a+b%20c%2Bd") catch {
+        @assert(false);
+        return;
+    };
+    defer s.deinit();
+    @assert(s.eq("a+b c+d"));
+}
+
+#test "url: decode rejects truncated trailing %"
+proc test_url_19(): void {
+    mut err1: bool = false;
+    let _s1: String = decode("abc%") catch {
+        err1 = true;
+        return;
+    };
+    @assert(err1);
+}
+
+#test "url: decode rejects single hex digit after %"
+proc test_url_20(): void {
+    mut err1: bool = false;
+    let _s1: String = decode("abc%2") catch {
+        err1 = true;
+        return;
+    };
+    @assert(err1);
+}
+
+#test "url: decode rejects invalid hex digits"
+proc test_url_21(): void {
+    mut err1: bool = false;
+    let _s1: String = decode("a%2Gb") catch {
+        err1 = true;
+        return;
+    };
+    @assert(err1);
+}
+
+#test "url: decode_query converts + and %20 to space and %2B to +"
+proc test_url_22(): void {
+    mut s: String = decode_query("hello+world%20%2B+more") catch {
+        @assert(false);
+        return;
+    };
+    defer s.deinit();
+    @assert(s.eq("hello world + more"));
+}
+
+#test "url: decode_query rejects bad escape"
+proc test_url_23(): void {
+    mut err1: bool = false;
+    let _s1: String = decode_query("a+b%ZZ") catch {
+        err1 = true;
+        return;
+    };
+    @assert(err1);
+}
+
+#test "url: UTF-8 roundtrip through component and query"
+proc test_url_24(): void {
+    // "café €" = [99, 97, 102, 0xC3, 0xA9, 32, 0xE2, 0x82, 0xAC]
+    let raw: [9]u8 = [99, 97, 102, 0xC3, 0xA9, 32, 0xE2, 0x82, 0xAC];
+    let text: str = @cast(str, raw[0..9]);
+
+    mut enc_c: String = encode_component(text);
+    defer enc_c.deinit();
+    @assert(enc_c.eq("caf%C3%A9%20%E2%82%AC"));
+    mut dec_c: String = decode(enc_c.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_c.deinit();
+    @assert(dec_c.eq(text));
+
+    mut enc_q: String = encode_query(text);
+    defer enc_q.deinit();
+    @assert(enc_q.eq("caf%C3%A9+%E2%82%AC"));
+    mut dec_q: String = decode_query(enc_q.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_q.deinit();
+    @assert(dec_q.eq(text));
+}
+
+#test "url: all 256 byte values roundtrip"
+proc test_url_25(): void {
+    mut raw: [256]u8 = [0; 256];
+    mut i: usize = 0;
+    while i < 256 {
+        raw[i] = @cast(u8, i);
+        i = i + 1;
+    }
+    let text: str = @cast(str, raw[0..256]);
+
+    mut enc_c: String = encode_component(text);
+    defer enc_c.deinit();
+    mut dec_c: String = decode(enc_c.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_c.deinit();
+    @assert_eq(dec_c.len(), 256);
+
+    mut enc_q: String = encode_query(text);
+    defer enc_q.deinit();
+    mut dec_q: String = decode_query(enc_q.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_q.deinit();
+    @assert_eq(dec_q.len(), 256);
+
+    i = 0;
+    while i < 256 {
+        @assert_eq(dec_c.byte_at(i).unwrap(), raw[i]);
+        @assert_eq(dec_q.byte_at(i).unwrap(), raw[i]);
+        i = i + 1;
+    }
+}

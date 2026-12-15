@@ -1,0 +1,1819 @@
+//! Threads, locks, condition variables, and thread-safe counters (`std.sync`).
+//!
+//! This module wraps POSIX threads (`<pthread.h>`) with a small, explicit API.
+//! `Mutex` and `CondVar` store their OS handles on the heap, so you can return
+//! them by value safely without breaking internal pointers. Always pair `init()`
+//! with `defer x.deinit()` and `lock()` with `defer m.unlock()`.
+//!
+//! Example:
+//!     import std.sync;
+//!
+//!     mut mu = try sync.Mutex.init();
+//!     defer mu.deinit();
+//!     mu.lock();
+//!     defer mu.unlock();
+
+import std.time;
+
+extern <stdlib.h> {
+    #cname "calloc"
+    proc c_calloc(nmemb: usize, size: usize): *mut void;
+    #cname "free"
+    proc c_free(ptr: *mut void): void;
+}
+
+extern <errno.h> {
+    #cname "EBUSY"
+    const C_EBUSY: i32;
+    #cname "ETIMEDOUT"
+    const C_ETIMEDOUT: i32;
+}
+
+extern <time.h> {
+    #c_struct
+    struct timespec {
+        tv_sec: i64;
+        tv_nsec: i64;
+    }
+    #cname "clock_gettime"
+    proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
+}
+
+extern <pthread.h> {
+    #cname "pthread_mutex_init"
+    proc c_mutex_init(m: *mut void, attr: *void): i32;
+    #cname "pthread_mutex_destroy"
+    proc c_mutex_destroy(m: *mut void): i32;
+    #cname "pthread_mutex_lock"
+    proc c_mutex_lock(m: *mut void): i32;
+    #cname "pthread_mutex_trylock"
+    proc c_mutex_trylock(m: *mut void): i32;
+    #cname "pthread_mutex_unlock"
+    proc c_mutex_unlock(m: *mut void): i32;
+
+    #cname "pthread_cond_init"
+    proc c_cond_init(c: *mut void, attr: *void): i32;
+    #cname "pthread_cond_destroy"
+    proc c_cond_destroy(c: *mut void): i32;
+    #cname "pthread_cond_wait"
+    proc c_cond_wait(c: *mut void, m: *mut void): i32;
+    #cname "pthread_cond_timedwait"
+    proc c_cond_timedwait(c: *mut void, m: *mut void, abstime: *timespec): i32;
+    #cname "pthread_cond_signal"
+    proc c_cond_signal(c: *mut void): i32;
+    #cname "pthread_cond_broadcast"
+    proc c_cond_broadcast(c: *mut void): i32;
+
+    #cname "pthread_create"
+    proc c_pthread_create(
+        tid: *mut u64,
+        attr: *void,
+        start: proc(*mut void): *mut void,
+        arg: *mut void,
+    ): i32;
+    #cname "pthread_join"
+    proc c_pthread_join(tid: u64, retval: *mut *mut void): i32;
+    #cname "pthread_detach"
+    proc c_pthread_detach(tid: u64): i32;
+}
+
+const PTHREAD_STORAGE_SIZE: usize = 64;
+const CLOCK_REALTIME: i32 = 0;
+const NS_PER_MS: i64 = 1000000;
+const NS_PER_SEC: i64 = 1000000000;
+
+// === Errors ===
+
+/// Errors returned by thread and lock operations.
+pub enum SyncErr : error {
+    InitFailed,
+    LockFailed,
+    Busy,
+    Timeout,
+    SpawnFailed,
+    JoinFailed,
+    OutOfMemory,
+}
+
+// === Mutex ===
+
+/// A mutual exclusion lock that lets only one thread enter a section at a time.
+///
+/// The OS lock lives in a fixed heap block, so moving `Mutex` by value is safe.
+/// Call `deinit()` when you are done with it.
+pub struct Mutex {
+    raw: *mut void;
+}
+
+/// Creates and initializes a new unlocked `Mutex`.
+pub proc Mutex.init(): SyncErr!Mutex {
+    let raw: *mut void = c_calloc(1, PTHREAD_STORAGE_SIZE);
+    if raw == nullptr {
+        return SyncErr.OutOfMemory;
+    }
+    if c_mutex_init(raw, nullptr) != 0 {
+        c_free(raw);
+        return SyncErr.InitFailed;
+    }
+    return .{ .raw = raw };
+}
+
+/// Acquires the lock, waiting until it is free if another thread holds it.
+pub proc (m: &mut Mutex) lock(): void {
+    if m.&.raw != nullptr {
+        c_mutex_lock(m.&.raw);
+    }
+}
+
+/// Tries to acquire the lock without waiting.
+/// Returns `true` if the lock was acquired, or `false` if another thread holds it.
+pub proc (m: &mut Mutex) try_lock(): bool {
+    if m.&.raw == nullptr {
+        return false;
+    }
+    return c_mutex_trylock(m.&.raw) == 0;
+}
+
+/// Releases the lock so another waiting thread can take it.
+pub proc (m: &mut Mutex) unlock(): void {
+    if m.&.raw != nullptr {
+        c_mutex_unlock(m.&.raw);
+    }
+}
+
+/// Destroys the OS lock and frees its memory. Safe to call more than once.
+pub proc (m: &mut Mutex) deinit(): void {
+    if m.&.raw != nullptr {
+        c_mutex_destroy(m.&.raw);
+        c_free(m.&.raw);
+        m.&.raw = nullptr;
+    }
+}
+
+// === CondVar ===
+
+/// A condition variable that lets threads wait until a condition becomes true.
+///
+/// Always pair `wait` or `wait_timeout_ms` with a locked `Mutex` and a loop
+/// that checks your condition, because wakeups can happen early.
+pub struct CondVar {
+    raw: *mut void;
+}
+
+/// Creates and initializes a new `CondVar`.
+pub proc CondVar.init(): SyncErr!CondVar {
+    let raw: *mut void = c_calloc(1, PTHREAD_STORAGE_SIZE);
+    if raw == nullptr {
+        return SyncErr.OutOfMemory;
+    }
+    if c_cond_init(raw, nullptr) != 0 {
+        c_free(raw);
+        return SyncErr.InitFailed;
+    }
+    return .{ .raw = raw };
+}
+
+/// Releases `m`, sleeps until signaled, and locks `m` again before returning.
+pub proc (cv: &mut CondVar) wait(m: &mut Mutex): void {
+    if cv.&.raw != nullptr and m.&.raw != nullptr {
+        c_cond_wait(cv.&.raw, m.&.raw);
+    }
+}
+
+/// Waits up to `ms` milliseconds for a signal while releasing and re-locking `m`.
+/// Returns `true` if woken up before the deadline, or `false` on timeout.
+pub proc (cv: &mut CondVar) wait_timeout_ms(m: &mut Mutex, ms: u64): bool {
+    if cv.&.raw == nullptr or m.&.raw == nullptr {
+        return false;
+    }
+    mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
+    let add_sec: i64 = @cast(i64, ms / 1000);
+    let add_nsec: i64 = @cast(i64, ms % 1000) * NS_PER_MS;
+    ts.tv_sec = ts.tv_sec + add_sec;
+    ts.tv_nsec = ts.tv_nsec + add_nsec;
+    if ts.tv_nsec >= NS_PER_SEC {
+        ts.tv_sec = ts.tv_sec + 1;
+        ts.tv_nsec = ts.tv_nsec - NS_PER_SEC;
+    }
+    let rc: i32 = c_cond_timedwait(cv.&.raw, m.&.raw, &raw ts);
+    return rc == 0;
+}
+
+/// Wakes up one thread that is waiting on this condition variable.
+pub proc (cv: &mut CondVar) signal(): void {
+    if cv.&.raw != nullptr {
+        c_cond_signal(cv.&.raw);
+    }
+}
+
+/// Wakes up all threads that are waiting on this condition variable.
+pub proc (cv: &mut CondVar) broadcast(): void {
+    if cv.&.raw != nullptr {
+        c_cond_broadcast(cv.&.raw);
+    }
+}
+
+/// Destroys the OS condition variable and frees its memory. Safe to call twice.
+pub proc (cv: &mut CondVar) deinit(): void {
+    if cv.&.raw != nullptr {
+        c_cond_destroy(cv.&.raw);
+        c_free(cv.&.raw);
+        cv.&.raw = nullptr;
+    }
+}
+
+// === Once ===
+
+/// Runs a setup procedure at most one time, even when many threads call it at once.
+pub struct Once {
+    mu: Mutex;
+    done: bool;
+}
+
+/// Creates a new `Once` guard in the not-yet-run state.
+pub proc Once.init(): SyncErr!Once {
+    let mu: Mutex = try Mutex.init();
+    return .{ .mu = mu, .done = false };
+}
+
+/// Runs `f` if it has not run yet. Other threads wait until `f` finishes.
+pub proc (o: &mut Once) call(f: proc(): void): void {
+    o.&.mu.lock();
+    defer o.&.mu.unlock();
+    if !o.&.done {
+        f();
+        o.&.done = true;
+    }
+}
+
+/// Returns `true` after `call` has finished running once.
+pub proc (o: &Once) is_done(): bool {
+    if o.&.mu.raw == nullptr {
+        return o.&.done;
+    }
+    c_mutex_lock(o.&.mu.raw);
+    let res: bool = o.&.done;
+    c_mutex_unlock(o.&.mu.raw);
+    return res;
+}
+
+/// Frees the internal lock used by `Once`.
+pub proc (o: &mut Once) deinit(): void {
+    o.&.mu.deinit();
+    o.&.done = false;
+}
+
+// === WaitGroup ===
+
+/// Waits for a group of background tasks to finish.
+///
+/// Call `add(n)` before starting workers, call `done()` when each worker ends,
+/// and call `wait()` on the thread that wants to wait for them all.
+pub struct WaitGroup {
+    mu: Mutex;
+    cv: CondVar;
+    count: i64;
+}
+
+/// Creates a new `WaitGroup` with its counter set to zero.
+pub proc WaitGroup.init(): SyncErr!WaitGroup {
+    mut mu: Mutex = try Mutex.init();
+    errdefer mu.deinit();
+    let cv: CondVar = try CondVar.init();
+    return .{ .mu = mu, .cv = cv, .count = 0 };
+}
+
+/// Adds `delta` to the counter. When the counter reaches zero, all waiters wake up.
+pub proc (wg: &mut WaitGroup) add(delta: i64): void {
+    wg.&.mu.lock();
+    defer wg.&.mu.unlock();
+    wg.&.count = wg.&.count + delta;
+    if wg.&.count <= 0 {
+        wg.&.count = 0;
+        wg.&.cv.broadcast();
+    }
+}
+
+/// Subtracts one from the counter and wakes waiters when it hits zero.
+pub proc (wg: &mut WaitGroup) done(): void {
+    wg.add(-1);
+}
+
+/// Blocks until the counter reaches zero.
+pub proc (wg: &mut WaitGroup) wait(): void {
+    wg.&.mu.lock();
+    defer wg.&.mu.unlock();
+    while wg.&.count > 0 {
+        wg.&.cv.wait(&mut wg.&.mu);
+    }
+}
+
+/// Frees the lock and condition variable inside `WaitGroup`.
+pub proc (wg: &mut WaitGroup) deinit(): void {
+    wg.&.cv.deinit();
+    wg.&.mu.deinit();
+    wg.&.count = 0;
+}
+
+// === Thread ===
+
+/// A handle to an OS thread started with `Thread.spawn`.
+///
+/// Always either `join()` or `detach()` a spawned thread so its OS resources
+/// are cleaned up properly.
+pub struct Thread {
+    tid: u64;
+    active: bool;
+}
+
+/// Starts a new OS thread running `entry(arg)`.
+pub proc Thread.spawn(entry: proc(*mut void): *mut void, arg: *mut void): SyncErr!Thread {
+    mut tid: u64 = 0;
+    if c_pthread_create(&raw mut tid, nullptr, entry, arg) != 0 {
+        return SyncErr.SpawnFailed;
+    }
+    return .{ .tid = tid, .active = true };
+}
+
+/// Waits for this thread to finish and returns the pointer returned by its entry proc.
+pub proc (t: &mut Thread) join(): SyncErr!*mut void {
+    if !t.&.active {
+        return SyncErr.JoinFailed;
+    }
+    mut ret: *mut void = nullptr;
+    if c_pthread_join(t.&.tid, &raw mut ret) != 0 {
+        return SyncErr.JoinFailed;
+    }
+    t.&.active = false;
+    return ret;
+}
+
+/// Detaches this thread so its resources are freed automatically when it exits.
+pub proc (t: &mut Thread) detach(): SyncErr!void {
+    if !t.&.active {
+        return SyncErr.JoinFailed;
+    }
+    if c_pthread_detach(t.&.tid) != 0 {
+        return SyncErr.JoinFailed;
+    }
+    t.&.active = false;
+    return;
+}
+
+/// Pauses the calling thread for `ms` milliseconds.
+pub proc Thread.sleep_ms(ms: u64): void {
+    time.sleep_ms(ms);
+}
+
+// === AtomicI64 ===
+
+/// A thread-safe 64-bit signed integer protected by an internal lock.
+///
+/// Every operation is safe to call from multiple threads without data races.
+/// Call `deinit()` when you no longer need it.
+pub struct AtomicI64 {
+    mu: Mutex;
+    value: i64;
+}
+
+/// Creates a new `AtomicI64` set to `initial`.
+pub proc AtomicI64.init(initial: i64): SyncErr!AtomicI64 {
+    let mu: Mutex = try Mutex.init();
+    return .{ .mu = mu, .value = initial };
+}
+
+/// Reads and returns the current value.
+pub proc (a: &AtomicI64) load(): i64 {
+    if a.&.mu.raw == nullptr {
+        return a.&.value;
+    }
+    c_mutex_lock(a.&.mu.raw);
+    let v: i64 = a.&.value;
+    c_mutex_unlock(a.&.mu.raw);
+    return v;
+}
+
+/// Replaces the current value with `val`.
+pub proc (a: &mut AtomicI64) store(val: i64): void {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    a.&.value = val;
+}
+
+/// Adds `delta` to the stored value and returns the previous value.
+pub proc (a: &mut AtomicI64) fetch_add(delta: i64): i64 {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    let prev: i64 = a.&.value;
+    a.&.value = prev + delta;
+    return prev;
+}
+
+/// Subtracts `delta` from the stored value and returns the previous value.
+pub proc (a: &mut AtomicI64) fetch_sub(delta: i64): i64 {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    let prev: i64 = a.&.value;
+    a.&.value = prev - delta;
+    return prev;
+}
+
+/// Sets the value to `desired` if it currently equals `expected`.
+/// Returns `true` when the swap happened, or `false` if the value did not match.
+pub proc (a: &mut AtomicI64) compare_exchange(expected: i64, desired: i64): bool {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    if a.&.value == expected {
+        a.&.value = desired;
+        return true;
+    }
+    return false;
+}
+
+/// Frees the internal lock used by `AtomicI64`.
+pub proc (a: &mut AtomicI64) deinit(): void {
+    a.&.mu.deinit();
+}
+
+// === AtomicBool ===
+
+/// A thread-safe boolean flag protected by an internal lock.
+///
+/// Use it for stop flags, ready signals, and simple state switches across threads.
+pub struct AtomicBool {
+    mu: Mutex;
+    value: bool;
+}
+
+/// Creates a new `AtomicBool` set to `initial`.
+pub proc AtomicBool.init(initial: bool): SyncErr!AtomicBool {
+    let mu: Mutex = try Mutex.init();
+    return .{ .mu = mu, .value = initial };
+}
+
+/// Reads and returns the current boolean value.
+pub proc (a: &AtomicBool) load(): bool {
+    if a.&.mu.raw == nullptr {
+        return a.&.value;
+    }
+    c_mutex_lock(a.&.mu.raw);
+    let v: bool = a.&.value;
+    c_mutex_unlock(a.&.mu.raw);
+    return v;
+}
+
+/// Replaces the current boolean value with `val`.
+pub proc (a: &mut AtomicBool) store(val: bool): void {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    a.&.value = val;
+}
+
+/// Replaces the stored value with `val` and returns the previous value.
+pub proc (a: &mut AtomicBool) swap(val: bool): bool {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    let prev: bool = a.&.value;
+    a.&.value = val;
+    return prev;
+}
+
+/// Sets the value to `desired` if it currently equals `expected`.
+/// Returns `true` when the swap happened, or `false` otherwise.
+pub proc (a: &mut AtomicBool) compare_exchange(expected: bool, desired: bool): bool {
+    a.&.mu.lock();
+    defer a.&.mu.unlock();
+    if a.&.value == expected {
+        a.&.value = desired;
+        return true;
+    }
+    return false;
+}
+
+/// Frees the internal lock used by `AtomicBool`.
+pub proc (a: &mut AtomicBool) deinit(): void {
+    a.&.mu.deinit();
+}
+
+// --- Built-in tests ---
+
+struct CounterTask {
+    mu: *mut Mutex;
+    total: *mut i64;
+    iters: i64;
+}
+
+struct TryLockCtx {
+    mu: *mut Mutex;
+    got_lock: bool;
+}
+
+struct SignalCtx {
+    mu: *mut Mutex;
+    cv: *mut CondVar;
+    ready: bool;
+    woken: i64;
+    delay_ms: u64;
+}
+
+struct WgTask {
+    wg: *mut WaitGroup;
+    counter: *mut AtomicI64;
+    delay_ms: u64;
+}
+
+struct QueueCtx {
+    mu: *mut Mutex;
+    not_empty: *mut CondVar;
+    not_full: *mut CondVar;
+    buf: [8]i64;
+    head: usize;
+    tail: usize;
+    len: usize;
+    sum: i64;
+    count: i64;
+}
+
+struct AtomicAddTask {
+    atom: *mut AtomicI64;
+    iters: i64;
+    delta: i64;
+}
+
+struct CasRaceTask {
+    flag: *mut AtomicBool;
+    winners: *mut AtomicI64;
+}
+
+struct DetachCtx {
+    done: *mut AtomicBool;
+}
+
+struct OnceThreadCtx {
+    once: *mut Once;
+    wg: *mut WaitGroup;
+}
+
+mut g_once_hits: i64 = 0;
+
+proc once_inc(): void {
+    g_once_hits = g_once_hits + 1;
+}
+
+proc once_slow_inc(): void {
+    Thread.sleep_ms(10);
+    g_once_hits = g_once_hits + 1;
+}
+
+proc worker_return_arg(arg: *mut void): *mut void {
+    return arg;
+}
+
+proc worker_noop(arg: *mut void): *mut void {
+    let _ = arg;
+    return nullptr;
+}
+
+proc worker_write_i64(arg: *mut void): *mut void {
+    let p: *mut i64 = @cast(*mut i64, arg);
+    p.* = 12345;
+    return arg;
+}
+
+proc worker_counter_add(arg: *mut void): *mut void {
+    let task: *mut CounterTask = @cast(*mut CounterTask, arg);
+    mut i: i64 = 0;
+    while i < task.*.iters {
+        task.*.mu.*.lock();
+        task.*.total.* = task.*.total.* + 1;
+        task.*.mu.*.unlock();
+        i = i + 1;
+    }
+    return nullptr;
+}
+
+proc worker_try_lock(arg: *mut void): *mut void {
+    let ctx: *mut TryLockCtx = @cast(*mut TryLockCtx, arg);
+    let ok: bool = ctx.*.mu.*.try_lock();
+    ctx.*.got_lock = ok;
+    if ok {
+        ctx.*.mu.*.unlock();
+    }
+    return nullptr;
+}
+
+proc worker_signal_after(arg: *mut void): *mut void {
+    let ctx: *mut SignalCtx = @cast(*mut SignalCtx, arg);
+    if ctx.*.delay_ms > 0 {
+        Thread.sleep_ms(ctx.*.delay_ms);
+    }
+    ctx.*.mu.*.lock();
+    ctx.*.ready = true;
+    ctx.*.cv.*.signal();
+    ctx.*.mu.*.unlock();
+    return nullptr;
+}
+
+proc worker_wait_broadcast(arg: *mut void): *mut void {
+    let ctx: *mut SignalCtx = @cast(*mut SignalCtx, arg);
+    ctx.*.mu.*.lock();
+    while !ctx.*.ready {
+        ctx.*.cv.*.wait(&mut ctx.*.mu.*);
+    }
+    ctx.*.woken = ctx.*.woken + 1;
+    ctx.*.mu.*.unlock();
+    return nullptr;
+}
+
+proc worker_once_call(arg: *mut void): *mut void {
+    let ctx: *mut OnceThreadCtx = @cast(*mut OnceThreadCtx, arg);
+    ctx.*.once.*.call(once_slow_inc);
+    ctx.*.wg.*.done();
+    return nullptr;
+}
+
+proc worker_wg_task(arg: *mut void): *mut void {
+    let task: *mut WgTask = @cast(*mut WgTask, arg);
+    if task.*.delay_ms > 0 {
+        Thread.sleep_ms(task.*.delay_ms);
+    }
+    task.*.counter.*.fetch_add(1);
+    task.*.wg.*.done();
+    return nullptr;
+}
+
+proc worker_producer(arg: *mut void): *mut void {
+    let q: *mut QueueCtx = @cast(*mut QueueCtx, arg);
+    mut i: i64 = 1;
+    while i <= q.*.count {
+        q.*.mu.*.lock();
+        while q.*.len == 8 {
+            q.*.not_full.*.wait(&mut q.*.mu.*);
+        }
+        q.*.buf[q.*.tail] = i;
+        q.*.tail = (q.*.tail + 1) % 8;
+        q.*.len = q.*.len + 1;
+        q.*.not_empty.*.signal();
+        q.*.mu.*.unlock();
+        i = i + 1;
+    }
+    return nullptr;
+}
+
+proc worker_consumer(arg: *mut void): *mut void {
+    let q: *mut QueueCtx = @cast(*mut QueueCtx, arg);
+    mut received: i64 = 0;
+    while received < q.*.count {
+        q.*.mu.*.lock();
+        while q.*.len == 0 {
+            q.*.not_empty.*.wait(&mut q.*.mu.*);
+        }
+        let v: i64 = q.*.buf[q.*.head];
+        q.*.head = (q.*.head + 1) % 8;
+        q.*.len = q.*.len - 1;
+        q.*.sum = q.*.sum + v;
+        q.*.not_full.*.signal();
+        q.*.mu.*.unlock();
+        received = received + 1;
+    }
+    return nullptr;
+}
+
+proc worker_atomic_add(arg: *mut void): *mut void {
+    let task: *mut AtomicAddTask = @cast(*mut AtomicAddTask, arg);
+    mut i: i64 = 0;
+    while i < task.*.iters {
+        task.*.atom.*.fetch_add(task.*.delta);
+        i = i + 1;
+    }
+    return nullptr;
+}
+
+proc worker_cas_race(arg: *mut void): *mut void {
+    let task: *mut CasRaceTask = @cast(*mut CasRaceTask, arg);
+    if task.*.flag.*.compare_exchange(false, true) {
+        task.*.winners.*.fetch_add(1);
+    }
+    return nullptr;
+}
+
+proc worker_detach_set(arg: *mut void): *mut void {
+    let ctx: *mut DetachCtx = @cast(*mut DetachCtx, arg);
+    Thread.sleep_ms(5);
+    ctx.*.done.*.store(true);
+    return nullptr;
+}
+
+// --- Mutex tests ---
+
+#test "sync: Mutex init and deinit"
+proc test_sync_01(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    @assert(m.raw != nullptr);
+    m.deinit();
+    @assert(m.raw == nullptr);
+}
+
+#test "sync: Mutex double deinit is safe"
+proc test_sync_02(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    m.deinit();
+    m.deinit();
+    @assert(m.raw == nullptr);
+}
+
+#test "sync: Mutex lock and unlock"
+proc test_sync_03(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    m.lock();
+    m.unlock();
+}
+
+#test "sync: Mutex repeated lock and unlock"
+proc test_sync_04(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut i: i32 = 0;
+    while i < 20 {
+        m.lock();
+        m.unlock();
+        i = i + 1;
+    }
+}
+
+#test "sync: Mutex try_lock succeeds when unlocked"
+proc test_sync_05(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    @assert(m.try_lock());
+    m.unlock();
+}
+
+#test "sync: Mutex try_lock fails when held by another thread"
+proc test_sync_06(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    m.lock();
+    mut ctx: TryLockCtx = .{ .mu = &raw mut m, .got_lock = true };
+    mut t: Thread = Thread.spawn(worker_try_lock, @cast(*mut void, &raw mut ctx)) catch {
+        m.unlock();
+        @assert(false);
+        return;
+    };
+    let _ = t.join() catch {
+        m.unlock();
+        @assert(false);
+        return;
+    };
+    m.unlock();
+    @assert(!ctx.got_lock);
+}
+
+#test "sync: Mutex try_lock succeeds after unlock from another thread"
+proc test_sync_07(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut ctx: TryLockCtx = .{ .mu = &raw mut m, .got_lock = false };
+    mut t: Thread = Thread.spawn(worker_try_lock, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    let _ = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert(ctx.got_lock);
+}
+
+#test "sync: Mutex moved by value stays usable"
+proc test_sync_08(): void {
+    mut m1: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    mut m2: Mutex = m1;
+    m2.lock();
+    m2.unlock();
+    m2.deinit();
+}
+
+#test "sync: Mutex defer unlock pattern"
+proc test_sync_09(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    {
+        m.lock();
+        defer m.unlock();
+    }
+    @assert(m.try_lock());
+    m.unlock();
+}
+
+#test "sync: Mutex try_lock on deinitialized returns false"
+proc test_sync_10(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    m.deinit();
+    @assert(!m.try_lock());
+}
+
+// --- CondVar tests ---
+
+#test "sync: CondVar init and deinit"
+proc test_sync_11(): void {
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    @assert(cv.raw != nullptr);
+    cv.deinit();
+    @assert(cv.raw == nullptr);
+}
+
+#test "sync: CondVar double deinit is safe"
+proc test_sync_12(): void {
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    cv.deinit();
+    cv.deinit();
+    @assert(cv.raw == nullptr);
+}
+
+#test "sync: CondVar signal with no waiters is safe"
+proc test_sync_13(): void {
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    cv.signal();
+}
+
+#test "sync: CondVar broadcast with no waiters is safe"
+proc test_sync_14(): void {
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    cv.broadcast();
+}
+
+#test "sync: CondVar wait_timeout_ms times out when never signaled"
+proc test_sync_15(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    m.lock();
+    let woken: bool = cv.wait_timeout_ms(&mut m, 15);
+    m.unlock();
+    @assert(!woken);
+}
+
+#test "sync: CondVar wait_timeout_ms zero ms times out"
+proc test_sync_16(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    m.lock();
+    let woken: bool = cv.wait_timeout_ms(&mut m, 0);
+    m.unlock();
+    @assert(!woken);
+}
+
+#test "sync: CondVar wait woken by signal"
+proc test_sync_17(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    mut ctx: SignalCtx = .{
+        .mu = &raw mut m,
+        .cv = &raw mut cv,
+        .ready = false,
+        .woken = 0,
+        .delay_ms = 10,
+    };
+    mut t: Thread = Thread.spawn(worker_signal_after, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    m.lock();
+    while !ctx.ready {
+        cv.wait(&mut m);
+    }
+    m.unlock();
+    let _ = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert(ctx.ready);
+}
+
+#test "sync: CondVar wait_timeout_ms woken before deadline"
+proc test_sync_18(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    mut ctx: SignalCtx = .{
+        .mu = &raw mut m,
+        .cv = &raw mut cv,
+        .ready = false,
+        .woken = 0,
+        .delay_ms = 10,
+    };
+    mut t: Thread = Thread.spawn(worker_signal_after, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    m.lock();
+    mut got_signal: bool = false;
+    while !ctx.ready {
+        if cv.wait_timeout_ms(&mut m, 500) {
+            got_signal = true;
+        }
+    }
+    m.unlock();
+    let _ = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert(ctx.ready);
+    @assert(got_signal);
+}
+
+#test "sync: CondVar broadcast wakes all waiters"
+proc test_sync_19(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    mut ctx: SignalCtx = .{
+        .mu = &raw mut m,
+        .cv = &raw mut cv,
+        .ready = false,
+        .woken = 0,
+        .delay_ms = 0,
+    };
+    mut t1: Thread = Thread.spawn(worker_wait_broadcast, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_wait_broadcast, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_wait_broadcast, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    Thread.sleep_ms(15);
+    m.lock();
+    ctx.ready = true;
+    cv.broadcast();
+    m.unlock();
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    @assert_eq(ctx.woken, 3);
+}
+
+#test "sync: CondVar wait_timeout_ms on deinitialized returns false"
+proc test_sync_20(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    cv.deinit();
+    @assert(!cv.wait_timeout_ms(&mut m, 5));
+}
+
+// --- Once tests ---
+
+#test "sync: Once starts not done"
+proc test_sync_21(): void {
+    mut o: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    defer o.deinit();
+    @assert(!o.is_done());
+}
+
+#test "sync: Once runs callback exactly once"
+proc test_sync_22(): void {
+    g_once_hits = 0;
+    mut o: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    defer o.deinit();
+    o.call(once_inc);
+    @assert(o.is_done());
+    @assert_eq(g_once_hits, 1);
+    o.call(once_inc);
+    o.call(once_inc);
+    @assert_eq(g_once_hits, 1);
+}
+
+#test "sync: Once multi-thread runs callback once"
+proc test_sync_23(): void {
+    g_once_hits = 0;
+    mut o: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    defer o.deinit();
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    wg.add(4);
+    mut ctx: OnceThreadCtx = .{ .once = &raw mut o, .wg = &raw mut wg };
+    mut t1: Thread = Thread.spawn(worker_once_call, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_once_call, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_once_call, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    mut t4: Thread = Thread.spawn(worker_once_call, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    wg.wait();
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    let _j4 = t4.join() catch nullptr;
+    @assert(o.is_done());
+    @assert_eq(g_once_hits, 1);
+}
+
+#test "sync: two independent Once guards run separately"
+proc test_sync_24(): void {
+    g_once_hits = 0;
+    mut a: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    mut b: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    defer b.deinit();
+    a.call(once_inc);
+    b.call(once_inc);
+    @assert_eq(g_once_hits, 2);
+}
+
+#test "sync: Once deinit resets done state"
+proc test_sync_25(): void {
+    g_once_hits = 0;
+    mut o: Once = Once.init() catch {
+        @assert(false);
+        return;
+    };
+    o.call(once_inc);
+    @assert(o.is_done());
+    o.deinit();
+    @assert(!o.is_done());
+}
+
+// --- WaitGroup tests ---
+
+#test "sync: WaitGroup wait returns immediately when zero"
+proc test_sync_26(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    wg.wait();
+}
+
+#test "sync: WaitGroup add and done on same thread"
+proc test_sync_27(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    wg.add(3);
+    wg.done();
+    wg.done();
+    wg.done();
+    wg.wait();
+}
+
+#test "sync: WaitGroup waits for one worker"
+proc test_sync_28(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    mut cnt: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer cnt.deinit();
+    wg.add(1);
+    mut task: WgTask = .{ .wg = &raw mut wg, .counter = &raw mut cnt, .delay_ms = 10 };
+    mut t: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    wg.wait();
+    @assert_eq(cnt.load(), 1);
+    let _j = t.join() catch nullptr;
+}
+
+#test "sync: WaitGroup waits for multiple workers"
+proc test_sync_29(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    mut cnt: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer cnt.deinit();
+    wg.add(4);
+    mut task: WgTask = .{ .wg = &raw mut wg, .counter = &raw mut cnt, .delay_ms = 5 };
+    mut t1: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t4: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    wg.wait();
+    @assert_eq(cnt.load(), 4);
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    let _j4 = t4.join() catch nullptr;
+}
+
+#test "sync: WaitGroup reusable across rounds"
+proc test_sync_30(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    mut cnt: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer cnt.deinit();
+    mut task: WgTask = .{ .wg = &raw mut wg, .counter = &raw mut cnt, .delay_ms = 2 };
+
+    wg.add(1);
+    mut t1: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    wg.wait();
+    let _j1 = t1.join() catch nullptr;
+    @assert_eq(cnt.load(), 1);
+
+    wg.add(1);
+    mut t2: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    wg.wait();
+    let _j2 = t2.join() catch nullptr;
+    @assert_eq(cnt.load(), 2);
+}
+
+#test "sync: WaitGroup negative clamp to zero"
+proc test_sync_31(): void {
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    wg.add(1);
+    wg.add(-5);
+    wg.wait();
+}
+
+// --- Thread tests ---
+
+#test "sync: Thread spawn and join nullptr"
+proc test_sync_32(): void {
+    mut t: Thread = Thread.spawn(worker_noop, nullptr) catch {
+        @assert(false);
+        return;
+    };
+    let ret: *mut void = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert(ret == nullptr);
+}
+
+#test "sync: Thread passes argument and returns pointer"
+proc test_sync_33(): void {
+    mut val: i64 = 77;
+    let ptr: *mut void = @cast(*mut void, &raw mut val);
+    mut t: Thread = Thread.spawn(worker_return_arg, ptr) catch {
+        @assert(false);
+        return;
+    };
+    let ret: *mut void = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert(ret == ptr);
+    @assert_eq(val, 77);
+}
+
+#test "sync: Thread mutates caller data"
+proc test_sync_34(): void {
+    mut val: i64 = 0;
+    mut t: Thread = Thread.spawn(worker_write_i64, @cast(*mut void, &raw mut val)) catch {
+        @assert(false);
+        return;
+    };
+    let _ = t.join() catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(val, 12345);
+}
+
+#test "sync: Thread double join returns error"
+proc test_sync_35(): void {
+    mut t: Thread = Thread.spawn(worker_noop, nullptr) catch {
+        @assert(false);
+        return;
+    };
+    let _r1 = t.join() catch {
+        @assert(false);
+        return;
+    };
+    mut failed: bool = false;
+    let _r2 = t.join() catch {
+        failed = true;
+        return;
+    };
+    @assert(failed);
+}
+
+#test "sync: Thread detach runs to completion"
+proc test_sync_36(): void {
+    mut done: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer done.deinit();
+    mut ctx: DetachCtx = .{ .done = &raw mut done };
+    mut t: Thread = Thread.spawn(worker_detach_set, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    t.detach() catch {
+        @assert(false);
+        return;
+    };
+    mut tries: i32 = 0;
+    while !done.load() and tries < 200 {
+        Thread.sleep_ms(5);
+        tries = tries + 1;
+    }
+    @assert(done.load());
+}
+
+#test "sync: Thread join after detach returns error"
+proc test_sync_37(): void {
+    mut done: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer done.deinit();
+    mut ctx: DetachCtx = .{ .done = &raw mut done };
+    mut t: Thread = Thread.spawn(worker_detach_set, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    t.detach() catch {
+        @assert(false);
+        return;
+    };
+    mut failed: bool = false;
+    let _r = t.join() catch {
+        failed = true;
+        while !done.load() {
+            Thread.sleep_ms(2);
+        }
+        return;
+    };
+    while !done.load() {
+        Thread.sleep_ms(2);
+    }
+    @assert(failed);
+}
+
+#test "sync: Thread double detach returns error"
+proc test_sync_38(): void {
+    mut done: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer done.deinit();
+    mut ctx: DetachCtx = .{ .done = &raw mut done };
+    mut t: Thread = Thread.spawn(worker_detach_set, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+    t.detach() catch {
+        @assert(false);
+        return;
+    };
+    mut failed: bool = false;
+    t.detach() catch {
+        failed = true;
+    };
+    @assert(failed);
+    while !done.load() {
+        Thread.sleep_ms(2);
+    }
+}
+
+#test "sync: Thread sleep_ms zero returns quickly"
+proc test_sync_39(): void {
+    let start: time.Instant = time.Instant.now();
+    Thread.sleep_ms(0);
+    let dt: time.Duration = start.elapsed();
+    @assert(dt.as_ms() < 500);
+}
+
+#test "sync: Thread sleep_ms waits at least requested duration"
+proc test_sync_40(): void {
+    let start: time.Instant = time.Instant.now();
+    Thread.sleep_ms(15);
+    let dt: time.Duration = start.elapsed();
+    @assert(dt.as_ms() >= 10);
+}
+
+// --- AtomicI64 tests ---
+
+#test "sync: AtomicI64 init and load"
+proc test_sync_41(): void {
+    mut a: AtomicI64 = AtomicI64.init(42) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert_eq(a.load(), 42);
+}
+
+#test "sync: AtomicI64 negative initial value"
+proc test_sync_42(): void {
+    mut a: AtomicI64 = AtomicI64.init(-999) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert_eq(a.load(), -999);
+}
+
+#test "sync: AtomicI64 store replaces value"
+proc test_sync_43(): void {
+    mut a: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    a.store(100);
+    @assert_eq(a.load(), 100);
+    a.store(-50);
+    @assert_eq(a.load(), -50);
+}
+
+#test "sync: AtomicI64 fetch_add returns previous value"
+proc test_sync_44(): void {
+    mut a: AtomicI64 = AtomicI64.init(10) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    let prev1: i64 = a.fetch_add(5);
+    let prev2: i64 = a.fetch_add(7);
+    @assert_eq(prev1, 10);
+    @assert_eq(prev2, 15);
+    @assert_eq(a.load(), 22);
+}
+
+#test "sync: AtomicI64 fetch_sub returns previous value"
+proc test_sync_45(): void {
+    mut a: AtomicI64 = AtomicI64.init(20) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    let prev1: i64 = a.fetch_sub(8);
+    let prev2: i64 = a.fetch_sub(15);
+    @assert_eq(prev1, 20);
+    @assert_eq(prev2, 12);
+    @assert_eq(a.load(), -3);
+}
+
+#test "sync: AtomicI64 compare_exchange succeeds on match"
+proc test_sync_46(): void {
+    mut a: AtomicI64 = AtomicI64.init(5) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert(a.compare_exchange(5, 99));
+    @assert_eq(a.load(), 99);
+}
+
+#test "sync: AtomicI64 compare_exchange fails on mismatch"
+proc test_sync_47(): void {
+    mut a: AtomicI64 = AtomicI64.init(5) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert(!a.compare_exchange(6, 99));
+    @assert_eq(a.load(), 5);
+}
+
+#test "sync: AtomicI64 multi-thread fetch_add stress"
+proc test_sync_48(): void {
+    mut a: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    mut task: AtomicAddTask = .{ .atom = &raw mut a, .iters = 2000, .delta = 1 };
+    mut t1: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t4: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    let _j4 = t4.join() catch nullptr;
+    @assert_eq(a.load(), 8000);
+}
+
+#test "sync: AtomicI64 concurrent add and sub balance to zero"
+proc test_sync_49(): void {
+    mut a: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    mut up: AtomicAddTask = .{ .atom = &raw mut a, .iters = 1500, .delta = 1 };
+    mut down: AtomicAddTask = .{ .atom = &raw mut a, .iters = 1500, .delta = -1 };
+    mut t1: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut up)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_atomic_add, @cast(*mut void, &raw mut down)) catch {
+        @assert(false);
+        return;
+    };
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    @assert_eq(a.load(), 0);
+}
+
+// --- AtomicBool tests ---
+
+#test "sync: AtomicBool init false and true"
+proc test_sync_50(): void {
+    mut a: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    mut b: AtomicBool = AtomicBool.init(true) catch {
+        @assert(false);
+        return;
+    };
+    defer b.deinit();
+    @assert(!a.load());
+    @assert(b.load());
+}
+
+#test "sync: AtomicBool store toggles value"
+proc test_sync_51(): void {
+    mut a: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    a.store(true);
+    @assert(a.load());
+    a.store(false);
+    @assert(!a.load());
+}
+
+#test "sync: AtomicBool swap returns old value"
+proc test_sync_52(): void {
+    mut a: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert(!a.swap(true));
+    @assert(a.load());
+    @assert(a.swap(false));
+    @assert(!a.load());
+}
+
+#test "sync: AtomicBool compare_exchange match and mismatch"
+proc test_sync_53(): void {
+    mut a: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert(!a.compare_exchange(true, false));
+    @assert(!a.load());
+    @assert(a.compare_exchange(false, true));
+    @assert(a.load());
+    @assert(!a.compare_exchange(false, false));
+    @assert(a.load());
+}
+
+#test "sync: AtomicBool compare_exchange single winner across threads"
+proc test_sync_54(): void {
+    mut flag: AtomicBool = AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer flag.deinit();
+    mut winners: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer winners.deinit();
+    mut task: CasRaceTask = .{ .flag = &raw mut flag, .winners = &raw mut winners };
+    mut t1: Thread = Thread.spawn(worker_cas_race, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_cas_race, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_cas_race, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t4: Thread = Thread.spawn(worker_cas_race, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    let _j4 = t4.join() catch nullptr;
+    @assert(flag.load());
+    @assert_eq(winners.load(), 1);
+}
+
+// --- Concurrency stress and integration tests ---
+
+#test "sync: multi-threaded Mutex counter stress test"
+proc test_sync_55(): void {
+    mut mu: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer mu.deinit();
+    mut total: i64 = 0;
+    mut task: CounterTask = .{ .mu = &raw mut mu, .total = &raw mut total, .iters = 3000 };
+    mut t1: Thread = Thread.spawn(worker_counter_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t2: Thread = Thread.spawn(worker_counter_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t3: Thread = Thread.spawn(worker_counter_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    mut t4: Thread = Thread.spawn(worker_counter_add, @cast(*mut void, &raw mut task)) catch {
+        @assert(false);
+        return;
+    };
+    let _j1 = t1.join() catch nullptr;
+    let _j2 = t2.join() catch nullptr;
+    let _j3 = t3.join() catch nullptr;
+    let _j4 = t4.join() catch nullptr;
+    @assert_eq(total, 12000);
+}
+
+#test "sync: producer-consumer bounded queue"
+proc test_sync_56(): void {
+    mut mu: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer mu.deinit();
+    mut not_empty: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer not_empty.deinit();
+    mut not_full: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer not_full.deinit();
+    mut q: QueueCtx = .{
+        .mu = &raw mut mu,
+        .not_empty = &raw mut not_empty,
+        .not_full = &raw mut not_full,
+        .buf = [0; 8],
+        .head = 0,
+        .tail = 0,
+        .len = 0,
+        .sum = 0,
+        .count = 200,
+    };
+    mut prod: Thread = Thread.spawn(worker_producer, @cast(*mut void, &raw mut q)) catch {
+        @assert(false);
+        return;
+    };
+    mut cons: Thread = Thread.spawn(worker_consumer, @cast(*mut void, &raw mut q)) catch {
+        @assert(false);
+        return;
+    };
+    let _jp = prod.join() catch nullptr;
+    let _jc = cons.join() catch nullptr;
+    // Sum of 1..=200 is 200 * 201 / 2 = 20100.
+    @assert_eq(q.sum, 20100);
+    @assert_eq(q.len, @cast(usize, 0));
+}
+
+#test "sync: multiple threads spawned in a loop"
+proc test_sync_57(): void {
+    mut cnt: AtomicI64 = AtomicI64.init(0) catch {
+        @assert(false);
+        return;
+    };
+    defer cnt.deinit();
+    mut wg: WaitGroup = WaitGroup.init() catch {
+        @assert(false);
+        return;
+    };
+    defer wg.deinit();
+    mut task: WgTask = .{ .wg = &raw mut wg, .counter = &raw mut cnt, .delay_ms = 0 };
+    mut i: i32 = 0;
+    while i < 8 {
+        wg.add(1);
+        mut t: Thread = Thread.spawn(worker_wg_task, @cast(*mut void, &raw mut task)) catch {
+            @assert(false);
+            return;
+        };
+        let _j = t.join() catch nullptr;
+        i = i + 1;
+    }
+    wg.wait();
+    @assert_eq(cnt.load(), 8);
+}
+
+#test "sync: AtomicI64 zero fetch_add and fetch_sub"
+proc test_sync_58(): void {
+    mut a: AtomicI64 = AtomicI64.init(123) catch {
+        @assert(false);
+        return;
+    };
+    defer a.deinit();
+    @assert_eq(a.fetch_add(0), 123);
+    @assert_eq(a.fetch_sub(0), 123);
+    @assert_eq(a.load(), 123);
+}
+
+#test "sync: AtomicI64 double deinit is safe"
+proc test_sync_59(): void {
+    mut a: AtomicI64 = AtomicI64.init(7) catch {
+        @assert(false);
+        return;
+    };
+    a.deinit();
+    a.deinit();
+    @assert_eq(a.load(), 7);
+}
+
+#test "sync: AtomicBool double deinit is safe"
+proc test_sync_60(): void {
+    mut a: AtomicBool = AtomicBool.init(true) catch {
+        @assert(false);
+        return;
+    };
+    a.deinit();
+    a.deinit();
+    @assert(a.load());
+}

@@ -534,7 +534,8 @@ static bool        try_eval_const_int(
            bool       *out_unsigned,
            u32         depth
        );
-static bool try_eval_const_float(const Node *node, double *out_val, u32 depth);
+static bool
+try_eval_const_float(const Node *node, double *out_val, u32 depth);
 static const Node *const_resolve_init(const Node *node, u32 depth);
 static i64         trunc_const_int_for_ty(const Type *ty, i64 val);
 static void gen_const_int_literal(StrBuilder *sb, const Type *ty, i64 val);
@@ -1113,7 +1114,7 @@ static const Node *const_resolve_init(const Node *node, u32 depth)
     }
     if (node->kind == ND_IDENT)
     {
-        Str key = node->c_name.len > 0 ? node->c_name : node->name;
+        Str key                = node->c_name.len > 0 ? node->c_name : node->name;
         const ConstBinding *cb = const_map_lookup(key);
         if (cb != nullptr && cb->init != nullptr)
         {
@@ -1168,10 +1169,10 @@ static bool try_eval_const_float(const Node *node, double *out_val, u32 depth)
                         {
                             return false;
                         }
-                        *out_val =
-                            (node->ty != nullptr && node->ty->kind == TY_F32)
-                                ? (double)(float)v
-                                : v;
+                        *out_val = (node->ty != nullptr &&
+                                    node->ty->kind == TY_F32)
+                                       ? (double)(float)v
+                                       : v;
                         return true;
                     }
                     i64  iv  = 0;
@@ -1179,10 +1180,10 @@ static bool try_eval_const_float(const Node *node, double *out_val, u32 depth)
                     if (try_eval_const_int(node->args, &iv, &isu, depth + 1))
                     {
                         double v = isu ? (double)(u64)iv : (double)iv;
-                        *out_val =
-                            (node->ty != nullptr && node->ty->kind == TY_F32)
-                                ? (double)(float)v
-                                : v;
+                        *out_val = (node->ty != nullptr &&
+                                    node->ty->kind == TY_F32)
+                                       ? (double)(float)v
+                                       : v;
                         return true;
                     }
                 }
@@ -3079,10 +3080,10 @@ static void emit_defer_item(
 {
     // Restore lexical local bindings visible when this defer was registered,
     // preserving the caller's tail entries so inner locals are unaffected.
-    usize saved_len  = g_defer.locals.len;
-    usize snap_len   = it->local_len <= saved_len ? it->local_len : saved_len;
-    usize tail_count = saved_len - snap_len;
-    LocalBinding *tail_copy = nullptr;
+    usize         saved_len  = g_defer.locals.len;
+    usize         snap_len   = it->local_len <= saved_len ? it->local_len : saved_len;
+    usize         tail_count = saved_len - snap_len;
+    LocalBinding *tail_copy  = nullptr;
     if (tail_count > 0)
     {
         tail_copy = (LocalBinding *)malloc(tail_count * sizeof(LocalBinding));
@@ -3296,9 +3297,10 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
     for (const Node *s = block->body; s != nullptr; s = s->next)
     {
         gen_stmt(sb, s, indent, tmp_id);
-        if (g_test_mode && !g_defer.in_defer && s->kind != ND_RETURN &&
-            s->kind != ND_BREAK && s->kind != ND_CONTINUE &&
-            s->kind != ND_DEFER && s->kind != ND_ERRDEFER && expr_may_assert(s))
+        if (g_test_mode && !g_defer.in_defer &&
+            s->kind != ND_RETURN && s->kind != ND_BREAK &&
+            s->kind != ND_CONTINUE && s->kind != ND_DEFER &&
+            s->kind != ND_ERRDEFER && expr_may_assert(s))
         {
             emit_test_fail_unwind(sb, indent, tmp_id);
         }
@@ -5725,7 +5727,12 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         bool is_eu = ty_is_err_union(fn->ret_ty);
         if (is_eu)
         {
-            sb_append_fmt(sb, "        %s err_%zu = ", fn->ret_ty->c_name, idx);
+            sb_append_fmt(
+                sb,
+                "        %s err_%zu = ",
+                fn->ret_ty->c_name,
+                idx
+            );
             gen_export_name(sb, fn);
             sb_append_cstr(sb, "();\n");
         }

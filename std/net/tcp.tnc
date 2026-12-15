@@ -1,0 +1,1004 @@
+//! TCP client streams and server listeners (`std.net.tcp`).
+//!
+//! This module wraps POSIX IPv4 TCP sockets in two types: `TcpStream` for
+//! reading and writing bytes, and `TcpListener` for accepting incoming
+//! connections. All blocking calls retry on `EINTR`, and there is no hidden
+//! runtime or background thread.
+//!
+//! Example:
+//!     import std.net.tcp : TcpListener, TcpStream;
+//!
+//!     mut listener = try TcpListener.bind("127.0.0.1", 0);
+//!     defer listener.close();
+//!     let port = try listener.local_port();
+//!     mut client = try TcpStream.connect("127.0.0.1", port);
+//!     defer client.close();
+
+import std.collections.vec : Vec;
+import std.net.addr : Ipv4Addr, NetErr, SockAddrIn, SocketAddrV4, resolve_ipv4;
+
+extern <sys/socket.h> {
+    #cname "AF_INET"
+    const C_AF_INET: i32;
+    #cname "SOCK_STREAM"
+    const C_SOCK_STREAM: i32;
+    #cname "SOL_SOCKET"
+    const C_SOL_SOCKET: i32;
+    #cname "SO_REUSEADDR"
+    const C_SO_REUSEADDR: i32;
+    #cname "SO_RCVTIMEO"
+    const C_SO_RCVTIMEO: i32;
+    #cname "SO_SNDTIMEO"
+    const C_SO_SNDTIMEO: i32;
+    #cname "SHUT_WR"
+    const C_SHUT_WR: i32;
+    #cname "SHUT_RDWR"
+    const C_SHUT_RDWR: i32;
+    #cname "MSG_NOSIGNAL"
+    const C_MSG_NOSIGNAL: i32;
+
+    #cname "socket"
+    proc c_socket(domain: i32, sock_type: i32, protocol: i32): i32;
+    #cname "bind"
+    proc c_bind(fd: i32, addr: *void, addrlen: u32): i32;
+    #cname "listen"
+    proc c_listen(fd: i32, backlog: i32): i32;
+    #cname "accept"
+    proc c_accept(fd: i32, addr: *mut void, addrlen: *mut u32): i32;
+    #cname "connect"
+    proc c_connect(fd: i32, addr: *void, addrlen: u32): i32;
+    #cname "send"
+    proc c_send(fd: i32, buf: *void, len: usize, flags: i32): isize;
+    #cname "recv"
+    proc c_recv(fd: i32, buf: *mut void, len: usize, flags: i32): isize;
+    #cname "shutdown"
+    proc c_shutdown(fd: i32, how: i32): i32;
+    #cname "setsockopt"
+    proc c_setsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: u32): i32;
+    #cname "getsockname"
+    proc c_getsockname(fd: i32, addr: *mut void, addrlen: *mut u32): i32;
+}
+
+extern <netinet/in.h> {
+    #cname "IPPROTO_TCP"
+    const C_IPPROTO_TCP: i32;
+}
+
+extern <netinet/tcp.h> {
+    #cname "TCP_NODELAY"
+    const C_TCP_NODELAY: i32;
+}
+
+extern <unistd.h> {
+    #cname "close"
+    proc c_close(fd: i32): i32;
+}
+
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
+    #cname "EAGAIN"
+    const C_EAGAIN: i32;
+    #cname "EWOULDBLOCK"
+    const C_EWOULDBLOCK: i32;
+}
+
+// === Internal Helpers ===
+
+struct CTimeVal {
+    tv_sec: i64;
+    tv_usec: i64;
+}
+
+proc make_timeval(ms: u64): CTimeVal {
+    return .{
+        .tv_sec = @cast(i64, ms / 1000),
+        .tv_usec = @cast(i64, (ms % 1000) * 1000),
+    };
+}
+
+// === TCP Stream ===
+
+/// A connected TCP socket. Always call `close()` when you are done with it.
+pub struct TcpStream {
+    pub fd: i32;
+}
+
+/// Connects to a TCP server by host name (or IPv4 string) and port.
+pub proc TcpStream.connect(host: str, port: u16): NetErr!TcpStream {
+    let addr: SocketAddrV4 = try resolve_ipv4(host, port);
+    return TcpStream.connect_addr(addr);
+}
+
+/// Connects to a TCP server at the given `SocketAddrV4`.
+pub proc TcpStream.connect_addr(addr: SocketAddrV4): NetErr!TcpStream {
+    let fd: i32 = c_socket(C_AF_INET, C_SOCK_STREAM, 0);
+    if fd < 0 {
+        return NetErr.SocketFailed;
+    }
+    let sa: SockAddrIn = addr.to_sockaddr_in();
+    while true {
+        let rc: i32 = c_connect(fd, @cast(*void, &sa), 16);
+        if rc == 0 {
+            return .{ .fd = fd };
+        }
+        if c_errno == C_EINTR {
+            continue;
+        }
+        c_close(fd);
+        return NetErr.ConnectFailed;
+    }
+    c_close(fd);
+    return NetErr.ConnectFailed;
+}
+
+/// Reads up to `buf.len` bytes from the stream. Returns `0` when the peer closes.
+pub proc (s: &mut TcpStream) read(buf: []mut u8): NetErr!usize {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if buf.len == 0 {
+        return 0;
+    }
+    while true {
+        let n: isize = c_recv(s.&.fd, @cast(*mut void, &mut buf[0]), buf.len, 0);
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            if c_errno == C_EAGAIN or c_errno == C_EWOULDBLOCK {
+                return NetErr.Timeout;
+            }
+            return NetErr.ReadFailed;
+        }
+        return @cast(usize, n);
+    }
+    return 0;
+}
+
+/// Fills all of `buf` from the stream, looping until every byte arrives.
+/// Returns `NetErr.Closed` if the peer closes before `buf` is full.
+pub proc (s: &mut TcpStream) read_exact(buf: []mut u8): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut offset: usize = 0;
+    while offset < buf.len {
+        let n: usize = try s.read(buf[offset..buf.len]);
+        if n == 0 {
+            return NetErr.Closed;
+        }
+        offset = offset + n;
+    }
+    return;
+}
+
+/// Reads all bytes from the stream until the peer closes and returns a `Vec(u8)`.
+pub proc (s: &mut TcpStream) read_all(): NetErr!Vec(u8) {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut out: Vec(u8) = Vec(u8).init();
+    errdefer out.deinit();
+    mut chunk: [4096]u8 = [0; 4096];
+    let slice: []mut u8 = chunk[0..4096];
+    while true {
+        let n: usize = try s.read(slice);
+        if n == 0 {
+            break;
+        }
+        out.append_slice(chunk[0..n]);
+    }
+    return out;
+}
+
+/// Writes up to `data.len` bytes to the stream and returns how many were sent.
+pub proc (s: &mut TcpStream) write(data: []u8): NetErr!usize {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if data.len == 0 {
+        return 0;
+    }
+    while true {
+        let n: isize = c_send(s.&.fd, @cast(*void, &data[0]), data.len, C_MSG_NOSIGNAL);
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            if c_errno == C_EAGAIN or c_errno == C_EWOULDBLOCK {
+                return NetErr.Timeout;
+            }
+            return NetErr.WriteFailed;
+        }
+        return @cast(usize, n);
+    }
+    return 0;
+}
+
+/// Writes all bytes of `data` to the stream, retrying short writes.
+pub proc (s: &mut TcpStream) write_all(data: []u8): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut offset: usize = 0;
+    while offset < data.len {
+        let n: usize = try s.write(data[offset..data.len]);
+        if n == 0 {
+            return NetErr.WriteFailed;
+        }
+        offset = offset + n;
+    }
+    return;
+}
+
+/// Writes all bytes of string `text` to the stream.
+pub proc (s: &mut TcpStream) write_str(text: str): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if text.len == 0 {
+        return;
+    }
+    return s.write_all(text.ptr[0..text.len]);
+}
+
+/// Sets the read timeout in milliseconds. Pass `0` to disable the timeout.
+pub proc (s: &mut TcpStream) set_read_timeout_ms(ms: u64): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    let tv: CTimeVal = make_timeval(ms);
+    if c_setsockopt(s.&.fd, C_SOL_SOCKET, C_SO_RCVTIMEO, @cast(*void, &tv), 16) < 0 {
+        return NetErr.SetOptFailed;
+    }
+    return;
+}
+
+/// Sets the write timeout in milliseconds. Pass `0` to disable the timeout.
+pub proc (s: &mut TcpStream) set_write_timeout_ms(ms: u64): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    let tv: CTimeVal = make_timeval(ms);
+    if c_setsockopt(s.&.fd, C_SOL_SOCKET, C_SO_SNDTIMEO, @cast(*void, &tv), 16) < 0 {
+        return NetErr.SetOptFailed;
+    }
+    return;
+}
+
+/// Turns `TCP_NODELAY` on or off to control Nagle's algorithm.
+pub proc (s: &mut TcpStream) set_nodelay(on: bool): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut flag: i32 = 0;
+    if on {
+        flag = 1;
+    }
+    if c_setsockopt(s.&.fd, C_IPPROTO_TCP, C_TCP_NODELAY, @cast(*void, &flag), 4) < 0 {
+        return NetErr.SetOptFailed;
+    }
+    return;
+}
+
+/// Closes the write half of the stream so the peer sees EOF, but reads still work.
+pub proc (s: &mut TcpStream) shutdown_write(): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if c_shutdown(s.&.fd, C_SHUT_WR) < 0 {
+        return NetErr.WriteFailed;
+    }
+    return;
+}
+
+/// Shuts down both reading and writing on the stream.
+pub proc (s: &mut TcpStream) shutdown_both(): NetErr!void {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if c_shutdown(s.&.fd, C_SHUT_RDWR) < 0 {
+        return NetErr.WriteFailed;
+    }
+    return;
+}
+
+/// Closes the socket descriptor. Calling `close()` more than once is safe.
+pub proc (s: &mut TcpStream) close(): void {
+    if s.&.fd >= 0 {
+        c_close(s.&.fd);
+        s.&.fd = -1;
+    }
+}
+
+/// Returns true while the stream has an open file descriptor.
+pub proc (s: &TcpStream) is_open(): bool {
+    return s.&.fd >= 0;
+}
+
+// === TCP Listener ===
+
+/// An accepted TCP connection together with the peer's address.
+pub struct TcpAccept {
+    pub stream: TcpStream;
+    pub peer: SocketAddrV4;
+}
+
+/// A listening TCP server socket. Always call `close()` when done.
+pub struct TcpListener {
+    pub fd: i32;
+}
+
+/// Binds a TCP listener to a host name (or IPv4 string) and port.
+pub proc TcpListener.bind(host: str, port: u16): NetErr!TcpListener {
+    let addr: SocketAddrV4 = try resolve_ipv4(host, port);
+    return TcpListener.bind_addr(addr);
+}
+
+/// Binds a TCP listener to `addr` with `SO_REUSEADDR` enabled and starts listening.
+pub proc TcpListener.bind_addr(addr: SocketAddrV4): NetErr!TcpListener {
+    let fd: i32 = c_socket(C_AF_INET, C_SOCK_STREAM, 0);
+    if fd < 0 {
+        return NetErr.SocketFailed;
+    }
+    let one: i32 = 1;
+    if c_setsockopt(fd, C_SOL_SOCKET, C_SO_REUSEADDR, @cast(*void, &one), 4) < 0 {
+        c_close(fd);
+        return NetErr.SetOptFailed;
+    }
+    let sa: SockAddrIn = addr.to_sockaddr_in();
+    if c_bind(fd, @cast(*void, &sa), 16) < 0 {
+        c_close(fd);
+        return NetErr.BindFailed;
+    }
+    if c_listen(fd, 128) < 0 {
+        c_close(fd);
+        return NetErr.ListenFailed;
+    }
+    return .{ .fd = fd };
+}
+
+/// Returns the local IPv4 address and port this listener is bound to.
+pub proc (l: &TcpListener) local_addr(): NetErr!SocketAddrV4 {
+    if l.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut sa: SockAddrIn = .{
+        .sin_family = 0,
+        .sin_port = 0,
+        .sin_addr = 0,
+        .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    mut len: u32 = 16;
+    if c_getsockname(l.&.fd, @cast(*mut void, &mut sa), @cast(*mut u32, &mut len)) < 0 {
+        return NetErr.SocketFailed;
+    }
+    return SocketAddrV4.from_sockaddr_in(sa);
+}
+
+/// Returns the local port this listener is bound to, which is useful after binding port `0`.
+pub proc (l: &TcpListener) local_port(): NetErr!u16 {
+    let addr: SocketAddrV4 = try l.local_addr();
+    return addr.port;
+}
+
+/// Accepts one incoming connection and returns the new `TcpStream`.
+pub proc (l: &TcpListener) accept(): NetErr!TcpStream {
+    let accepted: TcpAccept = try l.accept_with_addr();
+    return accepted.stream;
+}
+
+/// Accepts one incoming connection and returns both the stream and the peer address.
+pub proc (l: &TcpListener) accept_with_addr(): NetErr!TcpAccept {
+    if l.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut sa: SockAddrIn = .{
+        .sin_family = 0,
+        .sin_port = 0,
+        .sin_addr = 0,
+        .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    while true {
+        mut len: u32 = 16;
+        let client_fd: i32 = c_accept(
+            l.&.fd,
+            @cast(*mut void, &mut sa),
+            @cast(*mut u32, &mut len)
+        );
+        if client_fd < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            if c_errno == C_EAGAIN or c_errno == C_EWOULDBLOCK {
+                return NetErr.Timeout;
+            }
+            return NetErr.AcceptFailed;
+        }
+        return .{
+            .stream = .{ .fd = client_fd },
+            .peer = SocketAddrV4.from_sockaddr_in(sa),
+        };
+    }
+    return NetErr.AcceptFailed;
+}
+
+/// Closes the listener socket. Calling `close()` more than once is safe.
+pub proc (l: &mut TcpListener) close(): void {
+    if l.&.fd >= 0 {
+        c_close(l.&.fd);
+        l.&.fd = -1;
+    }
+}
+
+/// Returns true while the listener has an open file descriptor.
+pub proc (l: &TcpListener) is_open(): bool {
+    return l.&.fd >= 0;
+}
+
+// --- Built-in tests ---
+
+#test "tcp: listener bind on ephemeral port 0"
+proc test_tcp_01(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    @assert(l.is_open());
+    let addr: SocketAddrV4 = l.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    @assert(addr.ip.eq(Ipv4Addr.localhost()));
+    @assert(addr.port > 0);
+}
+
+#test "tcp: listener bind_addr and local_port"
+proc test_tcp_02(): void {
+    mut l: TcpListener = TcpListener.bind_addr(SocketAddrV4.localhost(0)) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    @assert(port > 0);
+}
+
+#test "tcp: listener close is idempotent and rejects later calls"
+proc test_tcp_03(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    @assert(l.is_open());
+    l.close();
+    @assert(!l.is_open());
+    l.close();
+    @assert(!l.is_open());
+
+    mut got_err: bool = false;
+    let _ = l.local_port() catch {
+        got_err = true;
+        return;
+    };
+    @assert(got_err);
+}
+
+#test "tcp: closed listener accept returns error"
+proc test_tcp_04(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    l.close();
+    let _ = l.accept() catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "tcp: connect and accept basic send and read"
+proc test_tcp_05(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.write_str("hello tcp") catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [32]u8 = [0; 32];
+    let n: usize = server.read(buf[0..32]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 9);
+    @assert_eq(buf[0], 104);
+    @assert_eq(buf[8], 112);
+}
+
+#test "tcp: connect_addr and accept_with_addr report peer"
+proc test_tcp_06(): void {
+    mut l: TcpListener = TcpListener.bind_addr(SocketAddrV4.localhost(0)) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let addr: SocketAddrV4 = l.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect_addr(addr) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut accepted: TcpAccept = l.accept_with_addr() catch {
+        @assert(false);
+        return;
+    };
+    defer accepted.stream.close();
+    @assert(accepted.peer.ip.eq(Ipv4Addr.localhost()));
+    @assert(accepted.peer.port > 0);
+}
+
+#test "tcp: bidirectional echo over loopback"
+proc test_tcp_07(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.write_str("ping") catch {
+        @assert(false);
+        return;
+    };
+    mut req: [4]u8 = [0; 4];
+    server.read_exact(req[0..4]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(req[0], 112);
+    @assert_eq(req[3], 103);
+
+    server.write_str("pong") catch {
+        @assert(false);
+        return;
+    };
+    mut resp: [4]u8 = [0; 4];
+    client.read_exact(resp[0..4]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(resp[0], 112);
+    @assert_eq(resp[1], 111);
+    @assert_eq(resp[2], 110);
+    @assert_eq(resp[3], 103);
+}
+
+#test "tcp: write_all and read_exact with 4096 bytes"
+proc test_tcp_08(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    mut payload: [4096]u8 = [0; 4096];
+    mut i: usize = 0;
+    while i < 4096 {
+        payload[i] = @cast(u8, (i * 13 + 7) & 255);
+        i = i + 1;
+    }
+    client.write_all(payload[0..4096]) catch {
+        @assert(false);
+        return;
+    };
+    mut got: [4096]u8 = [0; 4096];
+    server.read_exact(got[0..4096]) catch {
+        @assert(false);
+        return;
+    };
+    mut j: usize = 0;
+    while j < 4096 {
+        @assert_eq(got[j], payload[j]);
+        j = j + 1;
+    }
+}
+
+#test "tcp: shutdown_write signals EOF to read_all"
+proc test_tcp_09(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.write_str("part1-") catch {
+        @assert(false);
+        return;
+    };
+    client.write_str("part2") catch {
+        @assert(false);
+        return;
+    };
+    client.shutdown_write() catch {
+        @assert(false);
+        return;
+    };
+
+    mut all: Vec(u8) = server.read_all() catch {
+        @assert(false);
+        return;
+    };
+    defer all.deinit();
+    @assert_eq(all.len(), 11);
+    @assert_eq(all.at(0), 112);
+    @assert_eq(all.at(5), 45);
+    @assert_eq(all.at(10), 50);
+}
+
+#test "tcp: read_exact returns Closed on premature EOF"
+proc test_tcp_10(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.write_str("hi") catch {
+        @assert(false);
+        return;
+    };
+    client.shutdown_write() catch {
+        @assert(false);
+        return;
+    };
+
+    mut buf: [8]u8 = [0; 8];
+    server.read_exact(buf[0..8]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "tcp: set_nodelay toggles TCP_NODELAY"
+proc test_tcp_11(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.set_nodelay(true) catch {
+        @assert(false);
+        return;
+    };
+    client.set_nodelay(false) catch {
+        @assert(false);
+        return;
+    };
+}
+
+#test "tcp: set_read_timeout_ms triggers Timeout when peer is silent"
+proc test_tcp_12(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    server.set_read_timeout_ms(20) catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [16]u8 = [0; 16];
+    let _ = server.read(buf[0..16]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "tcp: set_write_timeout_ms succeeds on open stream"
+proc test_tcp_13(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.set_write_timeout_ms(100) catch {
+        @assert(false);
+        return;
+    };
+    client.set_write_timeout_ms(0) catch {
+        @assert(false);
+        return;
+    };
+}
+
+#test "tcp: shutdown_both stops connection cleanly"
+proc test_tcp_14(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.shutdown_both() catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [8]u8 = [0; 8];
+    let n: usize = server.read(buf[0..8]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, 0);
+}
+
+#test "tcp: stream close is idempotent and rejects reads and writes"
+proc test_tcp_15(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    mut server: TcpStream = l.accept() catch {
+        client.close();
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    @assert(client.is_open());
+    client.close();
+    @assert(!client.is_open());
+    client.close();
+
+    mut buf: [4]u8 = [0; 4];
+    mut read_err: bool = false;
+    let _ = client.read(buf[0..4]) catch {
+        read_err = true;
+        return;
+    };
+    @assert(read_err);
+}
+
+#test "tcp: empty read and write return 0"
+proc test_tcp_16(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+    mut client: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: TcpStream = l.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    let empty_in: []u8 = [];
+    let wn: usize = client.write(empty_in) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(wn, 0);
+
+    client.write_str("") catch {
+        @assert(false);
+        return;
+    };
+
+    mut tmp: [1]u8 = [0];
+    let rn: usize = server.read(tmp[0..0]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(rn, 0);
+}
+
+#test "tcp: multiple sequential connections on one listener"
+proc test_tcp_17(): void {
+    mut l: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer l.close();
+    let port: u16 = l.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut round: u8 = 0;
+    while round < 3 {
+        mut c: TcpStream = TcpStream.connect("127.0.0.1", port) catch {
+            @assert(false);
+            return;
+        };
+        mut s: TcpStream = l.accept() catch {
+            c.close();
+            @assert(false);
+            return;
+        };
+        let b: [1]u8 = [65 + round];
+        c.write_all(b[0..1]) catch {
+            c.close();
+            s.close();
+            @assert(false);
+            return;
+        };
+        mut got: [1]u8 = [0];
+        s.read_exact(got[0..1]) catch {
+            c.close();
+            s.close();
+            @assert(false);
+            return;
+        };
+        @assert_eq(got[0], 65 + round);
+        c.close();
+        s.close();
+        round = round + 1;
+    }
+}
+
+#test "tcp: connect rejects empty host"
+proc test_tcp_18(): void {
+    let _ = TcpStream.connect("", 80) catch {
+        return;
+    };
+    @assert(false);
+}

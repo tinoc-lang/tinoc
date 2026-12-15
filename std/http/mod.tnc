@@ -1,0 +1,572 @@
+//! HTTP/1.1 client, messages, headers, and URL parsing (`std.http`).
+//!
+//! This module re-exports the core HTTP types and helpers so you can import
+//! them from `std.http` directly. Everything is written in pure Tinoc on top
+//! of `std.net`, with explicit `deinit()` ownership and no hidden runtime.
+//!
+//! Available submodules:
+//! - `url`: `HttpErr` and `Url`.
+//! - `headers`: `Header` and `Headers`.
+//! - `message`: `Method`, `Request`, `Response`, `MultipartBuilder`, status codes, and parsers.
+//! - `client`: `Client`, `get`, and `post_json`.
+//!
+//! Example:
+//!     import std.http : Client, Response;
+//!
+//!     let client = Client.init();
+//!     mut resp: Response = try client.get("http://127.0.0.1:8080/ping");
+//!     defer resp.deinit();
+
+pub import .url : self, HttpErr, Url;
+pub import .headers : self, Header, Headers;
+pub import .message : self, Method, MultipartBuilder, Request, Response, STATUS_BAD_GATEWAY, STATUS_BAD_REQUEST, STATUS_CREATED, STATUS_FORBIDDEN, STATUS_FOUND, STATUS_INTERNAL_SERVER_ERROR, STATUS_METHOD_NOT_ALLOWED, STATUS_MOVED_PERMANENTLY, STATUS_NOT_FOUND, STATUS_NO_CONTENT, STATUS_OK, STATUS_SERVICE_UNAVAILABLE, STATUS_TOO_MANY_REQUESTS, STATUS_UNAUTHORIZED, decode_chunked, is_success, parse_request, parse_response, reason_phrase;
+pub import .client : self, Client, get, post_json;
+
+// --- Built-in tests (re-exports and loopback HTTP/1.1 integration) ---
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.net.tcp : TcpListener, TcpStream;
+import std.string as str_util;
+import std.sync : Thread;
+
+struct OneShotServer {
+    listener: *mut TcpListener;
+    reply_wire: str;
+    got_method: Method;
+    got_target: String;
+    got_custom_hdr: String;
+    got_body: String;
+    ok: bool;
+}
+
+proc read_http_request_from_stream(stream: &mut TcpStream): Vec(u8) {
+    mut buf: Vec(u8) = Vec(u8).init();
+    mut tmp: [1024]u8 = [0; 1024];
+    mut expected_total: usize = 0;
+    mut have_header_end: bool = false;
+
+    while true {
+        let n: usize = stream.read(tmp[0..1024]) catch {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        buf.append_slice(tmp[0..n]);
+
+        if !have_header_end {
+            let s: str = @cast(str, buf.as_slice());
+            let end_opt = str_util.index_of(s, "\r\n\r\n");
+            if end_opt.is_some() {
+                have_header_end = true;
+                let head_end: usize = end_opt.unwrap();
+                let header_block: str = s[0..head_end];
+                mut cl: usize = 0;
+                mut lines = str_util.lines(header_block);
+                mut first: bool = true;
+                while true {
+                    let line_opt = lines.next();
+                    if line_opt.is_none() {
+                        break;
+                    }
+                    let line: str = line_opt.unwrap();
+                    if first {
+                        first = false;
+                        continue;
+                    }
+                    let colon_opt = str_util.index_of_byte(line, 58);
+                    if colon_opt.is_some() {
+                        let c: usize = colon_opt.unwrap();
+                        if str_util.eq_ignore_ascii_case(line[0..c], "Content-Length") {
+                            let val_str: str = str_util.trim(line[(c + 1)..line.len]);
+                            cl = @cast(usize, str_util.parse_u64(val_str) catch 0);
+                        }
+                    }
+                }
+                expected_total = head_end + 4 + cl;
+            }
+        }
+
+        if have_header_end and buf.len() >= expected_total {
+            break;
+        }
+    }
+    return buf;
+}
+
+proc one_shot_server_worker(arg: *mut void): *mut void {
+    let ctx: *mut OneShotServer = @cast(*mut OneShotServer, arg);
+    mut conn: TcpStream = ctx.*.listener.*.accept() catch {
+        ctx.*.ok = false;
+        return nullptr;
+    };
+    defer conn.close();
+
+    mut raw: Vec(u8) = read_http_request_from_stream(&mut conn);
+    defer raw.deinit();
+
+    mut req: Request = parse_request(raw.as_slice()) catch {
+        ctx.*.ok = false;
+        return nullptr;
+    };
+    defer req.deinit();
+
+    ctx.*.got_method = req.method;
+    ctx.*.got_target.clear();
+    ctx.*.got_target.push_str(req.target.as_str());
+    ctx.*.got_custom_hdr.clear();
+    let custom_opt = req.headers.get("X-Test-Header");
+    if custom_opt.is_some() {
+        ctx.*.got_custom_hdr.push_str(custom_opt.unwrap());
+    }
+    ctx.*.got_body.clear();
+    if req.body.len() > 0 {
+        ctx.*.got_body.push_str(@cast(str, req.body.as_slice()));
+    }
+    ctx.*.ok = true;
+
+    conn.write_str(ctx.*.reply_wire) catch {
+        return nullptr;
+    };
+    conn.shutdown_write() catch {
+        return nullptr;
+    };
+    return nullptr;
+}
+
+proc make_local_url(port: u16, path: str): String {
+    mut s: String = String.from_str("http://127.0.0.1:");
+    s.push_u64(@cast(u64, port));
+    s.push_str(path);
+    return s;
+}
+
+#test "http: re-exports Url, Headers, Method, and status helpers"
+proc test_http_mod_01(): void {
+    let u: Url = Url.parse("http://127.0.0.1:8080/ping") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(u.effective_port(), 8080);
+
+    mut h: Headers = Headers.init();
+    defer h.deinit();
+    h.set("X-Mode", "fast");
+    @assert(str_util.eq(h.get("x-mode").unwrap(), "fast"));
+    @assert(str_util.eq(Method.Get.to_str(), "GET"));
+    @assert(str_util.eq(reason_phrase(STATUS_OK), "OK"));
+}
+
+#test "http: submodule access works for url, headers, message, and client"
+proc test_http_mod_02(): void {
+    let u: url.Url = url.Url.parse("https://example.com/a") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(u.effective_port(), 443);
+
+    mut h: headers.Headers = headers.Headers.init();
+    defer h.deinit();
+    h.add("Accept", "*/*");
+    @assert_eq(h.len(), 1);
+
+    mut r: message.Response = message.Response.ok_text("ok");
+    defer r.deinit();
+    @assert(r.is_ok());
+
+    let c: client.Client = client.Client.init();
+    @assert_eq(c.timeout_ms, 10000);
+}
+
+#test "http: loopback GET request and plain text response"
+proc test_http_mod_03(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\npong",
+        .got_method = Method.Options,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/ping?v=1");
+    defer target_url.deinit();
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.get(target_url.as_str()) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert(ctx.got_method == Method.Get);
+    @assert(ctx.got_target.eq("/ping?v=1"));
+    @assert_eq(resp.status, 200);
+    @assert(resp.is_ok());
+    @assert(str_util.eq(resp.body_str(), "pong"));
+}
+
+#test "http: loopback POST JSON request and JSON response"
+proc test_http_mod_04(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"created\":1}",
+        .got_method = Method.Get,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/api/items");
+    defer target_url.deinit();
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.post_json(target_url.as_str(), "{\"name\":\"tinoc\"}") catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert(ctx.got_method == Method.Post);
+    @assert(ctx.got_target.eq("/api/items"));
+    @assert(ctx.got_body.eq("{\"name\":\"tinoc\"}"));
+    @assert_eq(resp.status, STATUS_CREATED);
+    @assert(resp.is_ok());
+    @assert(str_util.eq(resp.body_str(), "{\"created\":1}"));
+}
+
+#test "http: loopback chunked transfer-encoding response"
+proc test_http_mod_05(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\ntinoc-\r\n4\r\nhttp\r\n0\r\n\r\n",
+        .got_method = Method.Options,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/stream");
+    defer target_url.deinit();
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.get(target_url.as_str()) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert_eq(resp.status, 200);
+    @assert(str_util.eq(resp.body_str(), "tinoc-http"));
+}
+
+#test "http: loopback custom request headers round-trip"
+proc test_http_mod_06(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 200 OK\r\nX-Reply: verified\r\nContent-Length: 2\r\n\r\nok",
+        .got_method = Method.Options,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/headers");
+    defer target_url.deinit();
+
+    mut req: Request = Request.init(Method.Get, "");
+    defer req.deinit();
+    req.set_header("X-Test-Header", "secret-123");
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.send(target_url.as_str(), &req) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert(ctx.got_custom_hdr.eq("secret-123"));
+    @assert(str_util.eq(resp.headers.get("x-reply").unwrap(), "verified"));
+    @assert(str_util.eq(resp.body_str(), "ok"));
+}
+
+#test "http: https scheme returns UnsupportedScheme"
+proc test_http_mod_07(): void {
+    let c: Client = Client.init();
+    mut _resp: Response = c.get("https://example.com/secure") catch -> err {
+        @assert(err == HttpErr.UnsupportedScheme);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "http: loopback top-level get and post_json helpers"
+proc test_http_mod_08(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+        .got_method = Method.Options,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/top");
+    defer target_url.deinit();
+
+    mut resp: Response = get(target_url.as_str()) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert(str_util.eq(resp.body_str(), "hello"));
+}
+
+#test "http: loopback 404 Not Found response"
+proc test_http_mod_09(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nmissing",
+        .got_method = Method.Options,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut target_url: String = make_local_url(port, "/nope");
+    defer target_url.deinit();
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.get(target_url.as_str()) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert_eq(resp.status, STATUS_NOT_FOUND);
+    @assert(!resp.is_ok());
+    @assert(str_util.eq(resp.body_str(), "missing"));
+}
+
+#test "http: loopback multipart upload with post_bytes"
+proc test_http_mod_10(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+
+    mut ctx: OneShotServer = .{
+        .listener = &raw mut listener,
+        .reply_wire = "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nuploaded",
+        .got_method = Method.Get,
+        .got_target = String.init(),
+        .got_custom_hdr = String.init(),
+        .got_body = String.init(),
+        .ok = false,
+    };
+    defer ctx.got_target.deinit();
+    defer ctx.got_custom_hdr.deinit();
+    defer ctx.got_body.deinit();
+
+    mut srv: Thread = Thread.spawn(one_shot_server_worker, @cast(*mut void, &raw mut ctx)) catch {
+        @assert(false);
+        return;
+    };
+
+    mut mb: MultipartBuilder = MultipartBuilder.init("bound99");
+    defer mb.deinit();
+    mb.add_field("caption", "hi");
+    let raw_file: str = "filedata";
+    mb.add_file("doc", "a.txt", "text/plain", raw_file.ptr[0..raw_file.len]);
+    mut ct: String = mb.content_type();
+    defer ct.deinit();
+    mut body: Vec(u8) = mb.finish();
+    defer body.deinit();
+
+    mut target_url: String = make_local_url(port, "/upload");
+    defer target_url.deinit();
+
+    let c: Client = Client.init().with_timeout_ms(3000);
+    mut resp: Response = c.post_bytes(target_url.as_str(), ct.as_str(), body.as_slice()) catch {
+        let _ = srv.join();
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+
+    let _ = srv.join() catch {
+        @assert(false);
+        return;
+    };
+
+    @assert(ctx.ok);
+    @assert(ctx.got_method == Method.Post);
+    @assert(ctx.got_body.contains("filename=\"a.txt\""));
+    @assert(ctx.got_body.contains("filedata"));
+    @assert_eq(resp.status, 200);
+    @assert(str_util.eq(resp.body_str(), "uploaded"));
+}

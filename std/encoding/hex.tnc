@@ -1,0 +1,516 @@
+//! Hexadecimal encoding and decoding (`std.encoding.hex`).
+//!
+//! This module turns raw bytes into hex text and reads hex text back into bytes.
+//! You can pass your own byte slice for zero-allocation work, or use the
+//! `String`, `Vec`, and `Arena` helpers when you want the module to allocate for you.
+//!
+//! Example:
+//!     import std.encoding.hex;
+//!
+//!     let raw: [2]u8 = [0xDE, 0xAD];
+//!     mut s = hex.encode_to_string(raw[0..2]);
+//!     defer s.deinit();
+//!     // s.as_str() == "dead"
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.mem : Arena;
+
+const USIZE_MAX: usize = ~@cast(usize, 0);
+const HEX_LOWER: str = "0123456789abcdef";
+const HEX_UPPER: str = "0123456789ABCDEF";
+
+// === Error Types ===
+
+/// Errors returned by hex encoding and decoding functions.
+pub enum HexErr : error {
+    OddLength,
+    InvalidChar,
+    BufferTooSmall,
+}
+
+// --- Internal Helpers ---
+
+proc hex_nibble(ch: u8): u8 {
+    if ch >= 48 and ch <= 57 {
+        return ch - 48;
+    }
+    if ch >= 97 and ch <= 102 {
+        return ch - 97 + 10;
+    }
+    if ch >= 65 and ch <= 70 {
+        return ch - 65 + 10;
+    }
+    return 0xFF;
+}
+
+proc encode_with_table(src: []u8, dst: []mut u8, table: str): HexErr!usize {
+    if src.len > USIZE_MAX / 2 {
+        return HexErr.BufferTooSmall;
+    }
+    let need: usize = src.len * 2;
+    if dst.len < need {
+        return HexErr.BufferTooSmall;
+    }
+    mut i: usize = 0;
+    while i < src.len {
+        let b: u8 = src[i];
+        dst[i * 2] = table.ptr[@cast(usize, b >> 4)];
+        dst[i * 2 + 1] = table.ptr[@cast(usize, b & 0x0F)];
+        i = i + 1;
+    }
+    return need;
+}
+
+proc encode_to_string_with_table(src: []u8, table: str): String {
+    let need: usize = encoded_len(src.len);
+    mut out: String = String.with_capacity(need);
+    mut i: usize = 0;
+    while i < src.len {
+        let b: u8 = src[i];
+        out.push_byte(table.ptr[@cast(usize, b >> 4)]);
+        out.push_byte(table.ptr[@cast(usize, b & 0x0F)]);
+        i = i + 1;
+    }
+    return out;
+}
+
+// === Length & Validation ===
+
+/// Returns how many hex characters are needed for `n` raw bytes.
+pub proc encoded_len(n: usize): usize {
+    @assert(n <= USIZE_MAX / 2);
+    return n * 2;
+}
+
+/// Returns how many raw bytes a hex string of length `n` decodes to.
+/// Returns `HexErr.OddLength` because valid hex always uses two characters per byte.
+pub proc decoded_len(n: usize): HexErr!usize {
+    if (n & 1) != 0 {
+        return HexErr.OddLength;
+    }
+    return n / 2;
+}
+
+/// Returns true when `s` has even length and only uses `0-9`, `a-f`, or `A-F`.
+pub proc is_valid(s: str): bool {
+    if (s.len & 1) != 0 {
+        return false;
+    }
+    mut i: usize = 0;
+    while i < s.len {
+        if hex_nibble(s.ptr[i]) == 0xFF {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// === Encoding ===
+
+/// Encodes `src` as lowercase hex into `dst` and returns how many bytes were written.
+/// Returns `HexErr.BufferTooSmall` if `dst` cannot hold `src.len * 2` bytes.
+pub proc encode(src: []u8, dst: []mut u8): HexErr!usize {
+    return encode_with_table(src, dst, HEX_LOWER);
+}
+
+/// Encodes `src` as uppercase hex into `dst` and returns how many bytes were written.
+/// Returns `HexErr.BufferTooSmall` if `dst` cannot hold `src.len * 2` bytes.
+pub proc encode_upper(src: []u8, dst: []mut u8): HexErr!usize {
+    return encode_with_table(src, dst, HEX_UPPER);
+}
+
+/// Encodes `src` into a new lowercase hex `String` on the heap.
+pub proc encode_to_string(src: []u8): String {
+    return encode_to_string_with_table(src, HEX_LOWER);
+}
+
+/// Encodes `src` into a new uppercase hex `String` on the heap.
+pub proc encode_upper_to_string(src: []u8): String {
+    return encode_to_string_with_table(src, HEX_UPPER);
+}
+
+/// Encodes `src` as lowercase hex into `a` and returns a NUL-terminated `str` slice.
+pub proc encode_arena(a: &mut Arena, src: []u8): str {
+    if src.len == 0 {
+        return "";
+    }
+    let need: usize = encoded_len(src.len);
+    @assert(need < USIZE_MAX);
+    let raw: *mut void = a.alloc_uninit(need + 1, 1);
+    let buf: [*]mut u8 = @cast([*]mut u8, raw);
+    mut i: usize = 0;
+    while i < src.len {
+        let b: u8 = src[i];
+        buf[i * 2] = HEX_LOWER.ptr[@cast(usize, b >> 4)];
+        buf[i * 2 + 1] = HEX_LOWER.ptr[@cast(usize, b & 0x0F)];
+        i = i + 1;
+    }
+    buf[need] = 0;
+    return @cast(str, buf[0..need]);
+}
+
+// === Decoding ===
+
+/// Decodes hex text `src` into `dst` and returns how many bytes were written.
+/// Accepts lowercase, uppercase, or mixed case, and returns `HexErr.OddLength`,
+/// `HexErr.BufferTooSmall`, or `HexErr.InvalidChar` if the input or buffer is bad.
+pub proc decode(src: str, dst: []mut u8): HexErr!usize {
+    let need: usize = try decoded_len(src.len);
+    if dst.len < need {
+        return HexErr.BufferTooSmall;
+    }
+    mut i: usize = 0;
+    while i < need {
+        let hi: u8 = hex_nibble(src.ptr[i * 2]);
+        let lo: u8 = hex_nibble(src.ptr[i * 2 + 1]);
+        if hi == 0xFF or lo == 0xFF {
+            return HexErr.InvalidChar;
+        }
+        dst[i] = (hi << 4) | lo;
+        i = i + 1;
+    }
+    return need;
+}
+
+/// Decodes hex text `src` into a new `Vec(u8)` on the heap.
+/// Returns `HexErr.OddLength` or `HexErr.InvalidChar` if `src` is not valid hex.
+pub proc decode_to_vec(src: str): HexErr!Vec(u8) {
+    let need: usize = try decoded_len(src.len);
+    mut out: Vec(u8) = Vec(u8).with_capacity(need);
+    mut i: usize = 0;
+    while i < need {
+        let hi: u8 = hex_nibble(src.ptr[i * 2]);
+        let lo: u8 = hex_nibble(src.ptr[i * 2 + 1]);
+        if hi == 0xFF or lo == 0xFF {
+            out.deinit();
+            return HexErr.InvalidChar;
+        }
+        out.push((hi << 4) | lo);
+        i = i + 1;
+    }
+    return out;
+}
+
+// --- Built-in tests ---
+
+import std.string as str_util;
+import std.mem : kb;
+
+#test "hex: encoded_len"
+proc test_hex_01(): void {
+    @assert_eq(encoded_len(0), 0);
+    @assert_eq(encoded_len(1), 2);
+    @assert_eq(encoded_len(16), 32);
+    @assert_eq(encoded_len(256), 512);
+}
+
+#test "hex: decoded_len even and odd"
+proc test_hex_02(): void {
+    let a: usize = decoded_len(0) catch 999;
+    let b: usize = decoded_len(2) catch 999;
+    let c: usize = decoded_len(12) catch 999;
+    let odd1: usize = decoded_len(1) catch 999;
+    let odd2: usize = decoded_len(7) catch 999;
+    @assert_eq(a, 0);
+    @assert_eq(b, 1);
+    @assert_eq(c, 6);
+    @assert_eq(odd1, 999);
+    @assert_eq(odd2, 999);
+}
+
+#test "hex: is_valid accepts empty lower upper and mixed"
+proc test_hex_03(): void {
+    @assert(is_valid(""));
+    @assert(is_valid("0123456789abcdef"));
+    @assert(is_valid("0123456789ABCDEF"));
+    @assert(is_valid("DeAdBeEf"));
+}
+
+#test "hex: is_valid rejects odd length and bad chars"
+proc test_hex_04(): void {
+    @assert(!is_valid("a"));
+    @assert(!is_valid("abc"));
+    @assert(!is_valid("0g"));
+    @assert(!is_valid("0G"));
+    @assert(!is_valid("  "));
+    @assert(!is_valid("/0"));
+    @assert(!is_valid(":0"));
+    @assert(!is_valid("@0"));
+}
+
+#test "hex: encode empty slice"
+proc test_hex_05(): void {
+    let src: [1]u8 = [0];
+    mut dst: [4]u8 = [0; 4];
+    let n: usize = encode(src[0..0], dst[0..4]) catch 999;
+    @assert_eq(n, 0);
+}
+
+#test "hex: encode RFC 4648 lowercase vectors"
+proc test_hex_06(): void {
+    let raw: str = "foobar";
+    mut dst: [16]u8 = [0; 16];
+
+    let n1: usize = encode(raw.ptr[0..1], dst[0..16]) catch 999;
+    @assert_eq(n1, 2);
+    @assert(str_util.eq(@cast(str, dst[0..n1]), "66"));
+
+    let n2: usize = encode(raw.ptr[0..2], dst[0..16]) catch 999;
+    @assert_eq(n2, 4);
+    @assert(str_util.eq(@cast(str, dst[0..n2]), "666f"));
+
+    let n3: usize = encode(raw.ptr[0..3], dst[0..16]) catch 999;
+    @assert_eq(n3, 6);
+    @assert(str_util.eq(@cast(str, dst[0..n3]), "666f6f"));
+
+    let n6: usize = encode(raw.ptr[0..6], dst[0..16]) catch 999;
+    @assert_eq(n6, 12);
+    @assert(str_util.eq(@cast(str, dst[0..n6]), "666f6f626172"));
+}
+
+#test "hex: encode_upper RFC 4648 vectors"
+proc test_hex_07(): void {
+    let raw: str = "foobar";
+    mut dst: [16]u8 = [0; 16];
+
+    let n4: usize = encode_upper(raw.ptr[0..4], dst[0..16]) catch 999;
+    @assert_eq(n4, 8);
+    @assert(str_util.eq(@cast(str, dst[0..n4]), "666F6F62"));
+
+    let n5: usize = encode_upper(raw.ptr[0..5], dst[0..16]) catch 999;
+    @assert_eq(n5, 10);
+    @assert(str_util.eq(@cast(str, dst[0..n5]), "666F6F6261"));
+
+    let n6: usize = encode_upper(raw.ptr[0..6], dst[0..16]) catch 999;
+    @assert_eq(n6, 12);
+    @assert(str_util.eq(@cast(str, dst[0..n6]), "666F6F626172"));
+}
+
+#test "hex: encode boundary byte values"
+proc test_hex_08(): void {
+    let raw: [5]u8 = [0x00, 0x0F, 0x10, 0xAB, 0xFF];
+    mut dst: [10]u8 = [0; 10];
+    let n: usize = encode(raw[0..5], dst[0..10]) catch 999;
+    @assert_eq(n, 10);
+    @assert(str_util.eq(@cast(str, dst[0..10]), "000f10abff"));
+}
+
+#test "hex: encode_upper boundary byte values"
+proc test_hex_09(): void {
+    let raw: [5]u8 = [0x00, 0x0F, 0x10, 0xAB, 0xFF];
+    mut dst: [10]u8 = [0; 10];
+    let n: usize = encode_upper(raw[0..5], dst[0..10]) catch 999;
+    @assert_eq(n, 10);
+    @assert(str_util.eq(@cast(str, dst[0..10]), "000F10ABFF"));
+}
+
+#test "hex: encode returns error when buffer is too small"
+proc test_hex_10(): void {
+    let raw: [3]u8 = [1, 2, 3];
+    mut small: [5]u8 = [0; 5];
+    let n: usize = encode(raw[0..3], small[0..5]) catch 999;
+    @assert_eq(n, 999);
+}
+
+#test "hex: encode_upper returns error when buffer is too small"
+proc test_hex_11(): void {
+    let raw: [2]u8 = [0xCA, 0xFE];
+    mut small: [3]u8 = [0; 3];
+    let n: usize = encode_upper(raw[0..2], small[0..3]) catch 999;
+    @assert_eq(n, 999);
+}
+
+#test "hex: encode does not overwrite past written bytes"
+proc test_hex_12(): void {
+    let raw: [2]u8 = [0x12, 0x34];
+    mut dst: [6]u8 = [88, 88, 88, 88, 88, 88];
+    let n: usize = encode(raw[0..2], dst[0..6]) catch 999;
+    @assert_eq(n, 4);
+    @assert(str_util.eq(@cast(str, dst[0..4]), "1234"));
+    @assert_eq(dst[4], 88);
+    @assert_eq(dst[5], 88);
+}
+
+#test "hex: encode_to_string empty and non-empty"
+proc test_hex_13(): void {
+    let empty_arr: [1]u8 = [0];
+    mut s0: String = encode_to_string(empty_arr[0..0]);
+    defer s0.deinit();
+    @assert(s0.eq(""));
+
+    let raw: [4]u8 = [0xDE, 0xAD, 0xBE, 0xEF];
+    mut s1: String = encode_to_string(raw[0..4]);
+    defer s1.deinit();
+    @assert(s1.eq("deadbeef"));
+}
+
+#test "hex: encode_upper_to_string empty and non-empty"
+proc test_hex_14(): void {
+    let empty_arr: [1]u8 = [0];
+    mut s0: String = encode_upper_to_string(empty_arr[0..0]);
+    defer s0.deinit();
+    @assert(s0.eq(""));
+
+    let raw: [4]u8 = [0xDE, 0xAD, 0xBE, 0xEF];
+    mut s1: String = encode_upper_to_string(raw[0..4]);
+    defer s1.deinit();
+    @assert(s1.eq("DEADBEEF"));
+}
+
+#test "hex: encode_arena empty and non-empty"
+proc test_hex_15(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+
+    let raw: [3]u8 = [0x01, 0x23, 0xAF];
+    let empty_s: str = encode_arena(&mut arena, raw[0..0]);
+    @assert(str_util.eq(empty_s, ""));
+    @assert_eq(arena.used(), 0);
+
+    let s: str = encode_arena(&mut arena, raw[0..3]);
+    @assert(str_util.eq(s, "0123af"));
+    @assert_eq(s.ptr[6], 0);
+    @assert(arena.used() > 0);
+}
+
+#test "hex: decode empty string"
+proc test_hex_16(): void {
+    mut dst: [4]u8 = [0; 4];
+    let n: usize = decode("", dst[0..4]) catch 999;
+    @assert_eq(n, 0);
+}
+
+#test "hex: decode RFC 4648 uppercase and lowercase vectors"
+proc test_hex_17(): void {
+    mut dst: [8]u8 = [0; 8];
+    let n1: usize = decode("666F6F626172", dst[0..8]) catch 999;
+    @assert_eq(n1, 6);
+    @assert(str_util.eq(@cast(str, dst[0..n1]), "foobar"));
+
+    let n2: usize = decode("666f6f", dst[0..8]) catch 999;
+    @assert_eq(n2, 3);
+    @assert(str_util.eq(@cast(str, dst[0..n2]), "foo"));
+}
+
+#test "hex: decode mixed case"
+proc test_hex_18(): void {
+    mut dst: [4]u8 = [0; 4];
+    let n: usize = decode("DeAdBeEf", dst[0..4]) catch 999;
+    @assert_eq(n, 4);
+    @assert_eq(dst[0], 0xDE);
+    @assert_eq(dst[1], 0xAD);
+    @assert_eq(dst[2], 0xBE);
+    @assert_eq(dst[3], 0xEF);
+}
+
+#test "hex: decode rejects odd length"
+proc test_hex_19(): void {
+    mut dst: [8]u8 = [0; 8];
+    let n1: usize = decode("a", dst[0..8]) catch 999;
+    let n2: usize = decode("abc", dst[0..8]) catch 999;
+    @assert_eq(n1, 999);
+    @assert_eq(n2, 999);
+}
+
+#test "hex: decode rejects invalid chars in high and low nibbles"
+proc test_hex_20(): void {
+    mut dst: [8]u8 = [0; 8];
+    let e1: usize = decode("zz", dst[0..8]) catch 999;
+    let e2: usize = decode("0g", dst[0..8]) catch 999;
+    let e3: usize = decode("g0", dst[0..8]) catch 999;
+    let e4: usize = decode("12 3", dst[0..8]) catch 999;
+    @assert_eq(e1, 999);
+    @assert_eq(e2, 999);
+    @assert_eq(e3, 999);
+    @assert_eq(e4, 999);
+}
+
+#test "hex: decode returns error when buffer is too small"
+proc test_hex_21(): void {
+    mut dst: [2]u8 = [0; 2];
+    let n: usize = decode("010203", dst[0..2]) catch 999;
+    @assert_eq(n, 999);
+}
+
+#test "hex: decode_to_vec valid inputs"
+proc test_hex_22(): void {
+    mut v0: Vec(u8) = decode_to_vec("") catch {
+        @assert(false);
+        return;
+    };
+    defer v0.deinit();
+    @assert_eq(v0.len(), 0);
+
+    mut v1: Vec(u8) = decode_to_vec("00ff7F80") catch {
+        @assert(false);
+        return;
+    };
+    defer v1.deinit();
+    @assert_eq(v1.len(), 4);
+    @assert_eq(v1.at(0), 0x00);
+    @assert_eq(v1.at(1), 0xFF);
+    @assert_eq(v1.at(2), 0x7F);
+    @assert_eq(v1.at(3), 0x80);
+}
+
+#test "hex: decode_to_vec rejects odd length and invalid chars"
+proc test_hex_23(): void {
+    mut got_err1: bool = false;
+    let _v1: Vec(u8) = decode_to_vec("abc") catch {
+        got_err1 = true;
+        return;
+    };
+    @assert(got_err1);
+}
+
+#test "hex: decode_to_vec rejects invalid char cleanly"
+proc test_hex_24(): void {
+    mut got_err: bool = false;
+    let _v: Vec(u8) = decode_to_vec("deadXXef") catch {
+        got_err = true;
+        return;
+    };
+    @assert(got_err);
+}
+
+#test "hex: all 256 byte values roundtrip lower and upper"
+proc test_hex_25(): void {
+    mut raw: [256]u8 = [0; 256];
+    mut i: usize = 0;
+    while i < 256 {
+        raw[i] = @cast(u8, i);
+        i = i + 1;
+    }
+
+    mut enc_buf: [512]u8 = [0; 512];
+    let enc_n: usize = encode(raw[0..256], enc_buf[0..512]) catch 999;
+    @assert_eq(enc_n, 512);
+    @assert(is_valid(@cast(str, enc_buf[0..512])));
+
+    mut dec_buf: [256]u8 = [0; 256];
+    let dec_n: usize = decode(@cast(str, enc_buf[0..512]), dec_buf[0..256]) catch 999;
+    @assert_eq(dec_n, 256);
+
+    i = 0;
+    while i < 256 {
+        @assert_eq(dec_buf[i], raw[i]);
+        i = i + 1;
+    }
+
+    mut upper_s: String = encode_upper_to_string(raw[0..256]);
+    defer upper_s.deinit();
+    @assert_eq(upper_s.len(), 512);
+    mut dec_vec: Vec(u8) = decode_to_vec(upper_s.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_vec.deinit();
+    @assert_eq(dec_vec.len(), 256);
+    i = 0;
+    while i < 256 {
+        @assert_eq(dec_vec.at(i), raw[i]);
+        i = i + 1;
+    }
+}

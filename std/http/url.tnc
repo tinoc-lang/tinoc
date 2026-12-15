@@ -1,0 +1,453 @@
+//! URL parsing and formatting (`std.http.url`).
+//!
+//! This module splits HTTP and WebSocket URLs into scheme, host, port, path,
+//! query, and fragment slices. Parsing borrows from the input string, so it
+//! does not allocate memory until you build a request target or format the URL
+//! back to a `String`.
+//!
+//! Example:
+//!     import std.http.url : Url;
+//!
+//!     let u = try Url.parse("http://example.com:8080/items?page=2#top");
+//!     let port = u.effective_port();
+
+import std.collections.string : String;
+import std.string as str_util;
+
+// === Error Type ===
+
+/// Error values returned by HTTP parsing, formatting, and client operations.
+pub enum HttpErr : error {
+    InvalidUrl,
+    InvalidMethod,
+    InvalidStatus,
+    InvalidHeader,
+    InvalidRequest,
+    InvalidResponse,
+    InvalidChunk,
+    UnsupportedScheme,
+    BodyTooLarge,
+    ConnectionFailed,
+    IoFailed,
+}
+
+// === Internal Helpers ===
+
+proc is_supported_scheme(scheme: str): bool {
+    if str_util.eq_ignore_ascii_case(scheme, "http") {
+        return true;
+    }
+    if str_util.eq_ignore_ascii_case(scheme, "https") {
+        return true;
+    }
+    if str_util.eq_ignore_ascii_case(scheme, "ws") {
+        return true;
+    }
+    if str_util.eq_ignore_ascii_case(scheme, "wss") {
+        return true;
+    }
+    return false;
+}
+
+proc has_bad_authority_char(s: str): bool {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b <= 32 or b >= 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+proc parse_port(s: str): HttpErr!u16 {
+    if s.len == 0 or s.len > 5 {
+        return HttpErr.InvalidUrl;
+    }
+    mut val: u32 = 0;
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b < 48 or b > 57 {
+            return HttpErr.InvalidUrl;
+        }
+        val = val * 10 + @cast(u32, b - 48);
+        i = i + 1;
+    }
+    if val == 0 or val > 65535 {
+        return HttpErr.InvalidUrl;
+    }
+    return @cast(u16, val);
+}
+
+// === URL Type ===
+
+/// A parsed URL whose string fields borrow directly from the original input.
+pub struct Url {
+    pub scheme: str;
+    pub host: str;
+    pub port: u16;
+    pub has_port: bool;
+    pub path: str;
+    pub query: str;
+    pub fragment: str;
+}
+
+/// Parses an `http://`, `https://`, `ws://`, or `wss://` URL into a `Url`.
+/// Rejects missing schemes, empty hosts, bad ports, and control characters in the authority.
+pub proc Url.parse(raw: str): HttpErr!Url {
+    let sep_opt = str_util.index_of(raw, "://");
+    if sep_opt.is_none() {
+        return HttpErr.InvalidUrl;
+    }
+    let sep: usize = sep_opt.unwrap();
+    if sep == 0 {
+        return HttpErr.InvalidUrl;
+    }
+    let scheme: str = raw[0..sep];
+    if !is_supported_scheme(scheme) {
+        return HttpErr.UnsupportedScheme;
+    }
+
+    let after_scheme: str = raw[(sep + 3)..raw.len];
+    mut auth_end: usize = after_scheme.len;
+    mut i: usize = 0;
+    while i < after_scheme.len {
+        let b: u8 = after_scheme.ptr[i];
+        if b == 47 or b == 63 or b == 35 {
+            auth_end = i;
+            break;
+        }
+        i = i + 1;
+    }
+
+    let authority: str = after_scheme[0..auth_end];
+    if authority.len == 0 or has_bad_authority_char(authority) {
+        return HttpErr.InvalidUrl;
+    }
+
+    mut host: str = authority;
+    mut port: u16 = 0;
+    mut has_port: bool = false;
+
+    let colon_opt = str_util.index_of_byte(authority, 58);
+    if colon_opt.is_some() {
+        let colon: usize = colon_opt.unwrap();
+        host = authority[0..colon];
+        let port_str: str = authority[(colon + 1)..authority.len];
+        if host.len == 0 or port_str.len == 0 {
+            return HttpErr.InvalidUrl;
+        }
+        if str_util.contains_byte(port_str, 58) {
+            return HttpErr.InvalidUrl;
+        }
+        port = try parse_port(port_str);
+        has_port = true;
+    }
+
+    if host.len == 0 {
+        return HttpErr.InvalidUrl;
+    }
+
+    mut rest: str = after_scheme[auth_end..after_scheme.len];
+    mut fragment: str = "";
+    let hash_opt = str_util.index_of_byte(rest, 35);
+    if hash_opt.is_some() {
+        let hash_idx: usize = hash_opt.unwrap();
+        fragment = rest[(hash_idx + 1)..rest.len];
+        rest = rest[0..hash_idx];
+    }
+
+    mut query: str = "";
+    let q_opt = str_util.index_of_byte(rest, 63);
+    if q_opt.is_some() {
+        let q_idx: usize = q_opt.unwrap();
+        query = rest[(q_idx + 1)..rest.len];
+        rest = rest[0..q_idx];
+    }
+
+    let path: str = rest;
+
+    return .{
+        .scheme = scheme,
+        .host = host,
+        .port = port,
+        .has_port = has_port,
+        .path = path,
+        .query = query,
+        .fragment = fragment,
+    };
+}
+
+/// Returns the explicit port if one was set, or the default port for the scheme (`80` or `443`).
+pub proc (u: &Url) effective_port(): u16 {
+    if u.&.has_port {
+        return u.&.port;
+    }
+    if str_util.eq_ignore_ascii_case(u.&.scheme, "https") or str_util.eq_ignore_ascii_case(u.&.scheme, "wss") {
+        return 443;
+    }
+    return 80;
+}
+
+/// Builds the HTTP request target (`path` plus optional `?query`), using `"/"` when `path` is empty.
+pub proc (u: &Url) request_target(): String {
+    mut out: String = String.init();
+    if u.&.path.len == 0 {
+        out.push_byte(47);
+    } else {
+        out.push_str(u.&.path);
+    }
+    if u.&.query.len > 0 {
+        out.push_byte(63);
+        out.push_str(u.&.query);
+    }
+    return out;
+}
+
+/// Formats the URL back into a heap-allocated `String`.
+pub proc (u: &Url) to_string(): String {
+    mut out: String = String.init();
+    out.push_str(u.&.scheme);
+    out.push_str("://");
+    out.push_str(u.&.host);
+    if u.&.has_port {
+        out.push_byte(58);
+        out.push_u64(@cast(u64, u.&.port));
+    }
+    if u.&.path.len > 0 {
+        out.push_str(u.&.path);
+    }
+    if u.&.query.len > 0 {
+        out.push_byte(63);
+        out.push_str(u.&.query);
+    }
+    if u.&.fragment.len > 0 {
+        out.push_byte(35);
+        out.push_str(u.&.fragment);
+    }
+    return out;
+}
+
+// --- Built-in tests ---
+
+proc expect_url_err(raw: str): void {
+    let _ = Url.parse(raw) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "url: parse basic http url"
+proc test_http_url_01(): void {
+    let u: Url = Url.parse("http://example.com") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.scheme, "http"));
+    @assert(str_util.eq(u.host, "example.com"));
+    @assert(!u.has_port);
+    @assert_eq(u.effective_port(), 80);
+    @assert(str_util.eq(u.path, ""));
+    @assert(str_util.eq(u.query, ""));
+    @assert(str_util.eq(u.fragment, ""));
+}
+
+#test "url: parse https url uses default port 443"
+proc test_http_url_02(): void {
+    let u: Url = Url.parse("https://api.example.com/v1/users") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.scheme, "https"));
+    @assert(str_util.eq(u.host, "api.example.com"));
+    @assert(!u.has_port);
+    @assert_eq(u.effective_port(), 443);
+    @assert(str_util.eq(u.path, "/v1/users"));
+}
+
+#test "url: parse ws and wss default ports"
+proc test_http_url_03(): void {
+    let u1: Url = Url.parse("ws://localhost/socket") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u1.scheme, "ws"));
+    @assert_eq(u1.effective_port(), 80);
+    @assert(str_util.eq(u1.path, "/socket"));
+
+    let u2: Url = Url.parse("wss://chat.example.com/live") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u2.scheme, "wss"));
+    @assert_eq(u2.effective_port(), 443);
+    @assert(str_util.eq(u2.path, "/live"));
+}
+
+#test "url: parse explicit port overrides default"
+proc test_http_url_04(): void {
+    let u: Url = Url.parse("http://127.0.0.1:8080/health") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.host, "127.0.0.1"));
+    @assert(u.has_port);
+    @assert_eq(u.port, 8080);
+    @assert_eq(u.effective_port(), 8080);
+    @assert(str_util.eq(u.path, "/health"));
+}
+
+#test "url: parse full url with query and fragment"
+proc test_http_url_05(): void {
+    let u: Url = Url.parse("https://example.com:8443/search?q=tinoc&lang=en#results") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.scheme, "https"));
+    @assert(str_util.eq(u.host, "example.com"));
+    @assert(u.has_port);
+    @assert_eq(u.port, 8443);
+    @assert(str_util.eq(u.path, "/search"));
+    @assert(str_util.eq(u.query, "q=tinoc&lang=en"));
+    @assert(str_util.eq(u.fragment, "results"));
+}
+
+#test "url: parse query without path"
+proc test_http_url_06(): void {
+    let u: Url = Url.parse("http://example.com?a=1&b=2") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.host, "example.com"));
+    @assert(str_util.eq(u.path, ""));
+    @assert(str_util.eq(u.query, "a=1&b=2"));
+    mut target: String = u.request_target();
+    defer target.deinit();
+    @assert(target.eq("/?a=1&b=2"));
+}
+
+#test "url: parse fragment without path or query"
+proc test_http_url_07(): void {
+    let u: Url = Url.parse("http://example.com#intro") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.host, "example.com"));
+    @assert(str_util.eq(u.path, ""));
+    @assert(str_util.eq(u.query, ""));
+    @assert(str_util.eq(u.fragment, "intro"));
+}
+
+#test "url: request_target defaults empty path to slash"
+proc test_http_url_08(): void {
+    let u: Url = Url.parse("http://example.com") catch {
+        @assert(false);
+        return;
+    };
+    mut target: String = u.request_target();
+    defer target.deinit();
+    @assert(target.eq("/"));
+}
+
+#test "url: request_target excludes fragment"
+proc test_http_url_09(): void {
+    let u: Url = Url.parse("http://example.com/docs/api?v=2#sec1") catch {
+        @assert(false);
+        return;
+    };
+    mut target: String = u.request_target();
+    defer target.deinit();
+    @assert(target.eq("/docs/api?v=2"));
+}
+
+#test "url: to_string round-trips full url"
+proc test_http_url_10(): void {
+    let raw: str = "https://example.com:9000/a/b?k=v#frag";
+    let u: Url = Url.parse(raw) catch {
+        @assert(false);
+        return;
+    };
+    mut s: String = u.to_string();
+    defer s.deinit();
+    @assert(s.eq(raw));
+}
+
+#test "url: to_string omits default port when not explicit"
+proc test_http_url_11(): void {
+    let u: Url = Url.parse("http://example.com/hello") catch {
+        @assert(false);
+        return;
+    };
+    mut s: String = u.to_string();
+    defer s.deinit();
+    @assert(s.eq("http://example.com/hello"));
+}
+
+#test "url: rejects missing scheme or empty string"
+proc test_http_url_12(): void {
+    expect_url_err("");
+    expect_url_err("example.com/path");
+    expect_url_err("://example.com");
+}
+
+#test "url: rejects unsupported scheme"
+proc test_http_url_13(): void {
+    mut got_unsupported: bool = false;
+    let _ = Url.parse("ftp://files.example.com/pub") catch -> err {
+        if err == HttpErr.UnsupportedScheme {
+            got_unsupported = true;
+        }
+        @assert(got_unsupported);
+        return;
+    };
+    @assert(false);
+}
+
+#test "url: rejects empty host"
+proc test_http_url_14(): void {
+    expect_url_err("http://");
+    expect_url_err("http:///path");
+    expect_url_err("http://:8080/path");
+}
+
+#test "url: rejects invalid ports"
+proc test_http_url_15(): void {
+    expect_url_err("http://example.com:");
+    expect_url_err("http://example.com:0");
+    expect_url_err("http://example.com:65536");
+    expect_url_err("http://example.com:abc");
+    expect_url_err("http://example.com:80:90");
+}
+
+#test "url: rejects whitespace and control bytes in authority"
+proc test_http_url_16(): void {
+    expect_url_err("http://exa mple.com/a");
+    expect_url_err("http://example.com\r\n/a");
+}
+
+#test "url: accepts max valid port 65535 and port 1"
+proc test_http_url_17(): void {
+    let u1: Url = Url.parse("http://localhost:1/") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(u1.effective_port(), 1);
+
+    let u2: Url = Url.parse("http://localhost:65535/") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(u2.effective_port(), 65535);
+}
+
+#test "url: accepts uppercase scheme names"
+proc test_http_url_18(): void {
+    let u: Url = Url.parse("HTTPS://example.com/test") catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(u.effective_port(), 443);
+    @assert(str_util.eq(u.host, "example.com"));
+}

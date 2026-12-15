@@ -1,0 +1,547 @@
+//! JSON value types and accessors (`std.json.value`).
+//!
+//! This module defines the in-memory JSON value (`JsonValue`), its kind tag
+//! (`JsonKind`), object key-value pairs (`JsonEntry`), and parse errors
+//! (`JsonErr`). Arrays and objects store plain slices, so all data can live
+//! inside one `Arena` and be freed at once.
+//!
+//! Example:
+//!     import std.json.value : JsonValue;
+//!
+//!     let v = JsonValue.from_i64(42);
+//!     let n = v.as_i64().unwrap();
+
+import std.option : Option;
+import std.string as str_util;
+
+// === Types ===
+
+/// Tag that tells which kind of value a `JsonValue` holds.
+pub enum JsonKind : u8 {
+    Null,
+    Bool,
+    Int,
+    Float,
+    Str,
+    Array,
+    Object,
+}
+
+/// Errors returned when parsing JSON text fails.
+pub enum JsonErr : error {
+    UnexpectedEof,
+    UnexpectedToken,
+    InvalidEscape,
+    InvalidUnicode,
+    InvalidNumber,
+    MaxDepthExceeded,
+    TrailingTokens,
+    OutOfMemory,
+}
+
+/// One key-value pair inside a JSON object.
+pub struct JsonEntry {
+    /// The unescaped field name.
+    pub key: str;
+    /// The value stored under `key`.
+    pub val: JsonValue;
+}
+
+/// A parsed or constructed JSON value.
+///
+/// Check `kind` (or use `is_*` and `as_*` helpers) before reading a payload
+/// field, because only the field matching `kind` holds active data.
+pub struct JsonValue {
+    /// Active JSON type tag.
+    pub kind: JsonKind;
+    /// Payload when `kind == JsonKind.Bool`.
+    pub bool_val: bool;
+    /// Payload when `kind == JsonKind.Int`.
+    pub int_val: i64;
+    /// Payload when `kind == JsonKind.Float`.
+    pub float_val: f64;
+    /// Payload when `kind == JsonKind.Str`.
+    pub str_val: str;
+    /// Payload when `kind == JsonKind.Array`.
+    pub items: []JsonValue;
+    /// Payload when `kind == JsonKind.Object`.
+    pub entries: []JsonEntry;
+}
+
+// === Constructors ===
+
+/// Creates a JSON `null` value.
+pub proc JsonValue.null(): JsonValue {
+    return .{
+        .kind = JsonKind.Null,
+        .bool_val = false,
+        .int_val = 0,
+        .float_val = 0.0,
+        .str_val = "",
+        .items = [],
+        .entries = [],
+    };
+}
+
+/// Creates a JSON boolean value.
+pub proc JsonValue.from_bool(b: bool): JsonValue {
+    return .{
+        .kind = JsonKind.Bool,
+        .bool_val = b,
+        .int_val = 0,
+        .float_val = 0.0,
+        .str_val = "",
+        .items = [],
+        .entries = [],
+    };
+}
+
+/// Creates a JSON integer value from an `i64`.
+pub proc JsonValue.from_i64(n: i64): JsonValue {
+    return .{
+        .kind = JsonKind.Int,
+        .bool_val = false,
+        .int_val = n,
+        .float_val = 0.0,
+        .str_val = "",
+        .items = [],
+        .entries = [],
+    };
+}
+
+/// Creates a JSON floating-point value from an `f64`.
+pub proc JsonValue.from_f64(f: f64): JsonValue {
+    return .{
+        .kind = JsonKind.Float,
+        .bool_val = false,
+        .int_val = 0,
+        .float_val = f,
+        .str_val = "",
+        .items = [],
+        .entries = [],
+    };
+}
+
+/// Creates a JSON string value.
+pub proc JsonValue.from_str(s: str): JsonValue {
+    return .{
+        .kind = JsonKind.Str,
+        .bool_val = false,
+        .int_val = 0,
+        .float_val = 0.0,
+        .str_val = s,
+        .items = [],
+        .entries = [],
+    };
+}
+
+/// Creates a JSON array value backed by `items`.
+pub proc JsonValue.from_array(items: []JsonValue): JsonValue {
+    return .{
+        .kind = JsonKind.Array,
+        .bool_val = false,
+        .int_val = 0,
+        .float_val = 0.0,
+        .str_val = "",
+        .items = items,
+        .entries = [],
+    };
+}
+
+/// Creates a JSON object value backed by `entries`.
+pub proc JsonValue.from_object(entries: []JsonEntry): JsonValue {
+    return .{
+        .kind = JsonKind.Object,
+        .bool_val = false,
+        .int_val = 0,
+        .float_val = 0.0,
+        .str_val = "",
+        .items = [],
+        .entries = entries,
+    };
+}
+
+// === Type Checks ===
+
+/// Returns `true` when `v` is `null`.
+pub proc (v: JsonValue) is_null(): bool {
+    return v.kind == JsonKind.Null;
+}
+
+/// Returns `true` when `v` is a boolean.
+pub proc (v: JsonValue) is_bool(): bool {
+    return v.kind == JsonKind.Bool;
+}
+
+/// Returns `true` when `v` is an integer number.
+pub proc (v: JsonValue) is_int(): bool {
+    return v.kind == JsonKind.Int;
+}
+
+/// Returns `true` when `v` is a floating-point number.
+pub proc (v: JsonValue) is_float(): bool {
+    return v.kind == JsonKind.Float;
+}
+
+/// Returns `true` when `v` is either an integer or a float.
+pub proc (v: JsonValue) is_number(): bool {
+    return v.kind == JsonKind.Int or v.kind == JsonKind.Float;
+}
+
+/// Returns `true` when `v` is a string.
+pub proc (v: JsonValue) is_str(): bool {
+    return v.kind == JsonKind.Str;
+}
+
+/// Returns `true` when `v` is an array.
+pub proc (v: JsonValue) is_array(): bool {
+    return v.kind == JsonKind.Array;
+}
+
+/// Returns `true` when `v` is an object.
+pub proc (v: JsonValue) is_object(): bool {
+    return v.kind == JsonKind.Object;
+}
+
+// === Typed Accessors ===
+
+/// Returns the boolean value, or `Option.none()` if `v` is not a boolean.
+pub proc (v: JsonValue) as_bool(): Option(bool) {
+    if v.kind != JsonKind.Bool {
+        return Option(bool).none();
+    }
+    return Option(bool).some(v.bool_val);
+}
+
+/// Returns the `i64` value, or `Option.none()` if `v` is not an integer.
+pub proc (v: JsonValue) as_i64(): Option(i64) {
+    if v.kind != JsonKind.Int {
+        return Option(i64).none();
+    }
+    return Option(i64).some(v.int_val);
+}
+
+/// Returns the number as `f64`, or `Option.none()` if `v` is not a number.
+///
+/// Both `JsonKind.Float` and `JsonKind.Int` values work here, so callers do
+/// not need to check the number kind first.
+pub proc (v: JsonValue) as_f64(): Option(f64) {
+    if v.kind == JsonKind.Float {
+        return Option(f64).some(v.float_val);
+    }
+    if v.kind == JsonKind.Int {
+        return Option(f64).some(@cast(f64, v.int_val));
+    }
+    return Option(f64).none();
+}
+
+/// Returns the string slice, or `Option.none()` if `v` is not a string.
+pub proc (v: JsonValue) as_str(): Option(str) {
+    if v.kind != JsonKind.Str {
+        return Option(str).none();
+    }
+    return Option(str).some(v.str_val);
+}
+
+/// Returns the array items slice, or `Option.none()` if `v` is not an array.
+pub proc (v: JsonValue) as_array(): Option([]JsonValue) {
+    if v.kind != JsonKind.Array {
+        return Option([]JsonValue).none();
+    }
+    return Option([]JsonValue).some(v.items);
+}
+
+/// Returns the object entries slice, or `Option.none()` if `v` is not an object.
+pub proc (v: JsonValue) as_object(): Option([]JsonEntry) {
+    if v.kind != JsonKind.Object {
+        return Option([]JsonEntry).none();
+    }
+    return Option([]JsonEntry).some(v.entries);
+}
+
+// === Collection & Object Helpers ===
+
+/// Returns the number of items in an array, fields in an object, or bytes in
+/// a string. Returns `0` for `null`, booleans, and numbers.
+pub proc (v: JsonValue) len(): usize {
+    if v.kind == JsonKind.Array {
+        return v.items.len;
+    }
+    if v.kind == JsonKind.Object {
+        return v.entries.len;
+    }
+    if v.kind == JsonKind.Str {
+        return v.str_val.len;
+    }
+    return 0;
+}
+
+/// Returns the item at `idx` in an array, or `Option.none()` if `v` is not an
+/// array or `idx` is out of bounds.
+pub proc (v: JsonValue) at(idx: usize): Option(JsonValue) {
+    if v.kind != JsonKind.Array or idx >= v.items.len {
+        return Option(JsonValue).none();
+    }
+    return Option(JsonValue).some(v.items[idx]);
+}
+
+/// Looks up `key` in an object and returns its value, or `Option.none()`.
+///
+/// If an object has duplicate keys, the last matching entry wins.
+pub proc (v: JsonValue) get(key: str): Option(JsonValue) {
+    if v.kind != JsonKind.Object {
+        return Option(JsonValue).none();
+    }
+    mut i: usize = v.entries.len;
+    while i > 0 {
+        i = i - 1;
+        if str_util.eq(v.entries[i].key, key) {
+            return Option(JsonValue).some(v.entries[i].val);
+        }
+    }
+    return Option(JsonValue).none();
+}
+
+/// Returns `true` when `v` is an object that contains `key`.
+pub proc (v: JsonValue) has(key: str): bool {
+    return v.get(key).is_some();
+}
+
+/// Looks up `key` in an object and returns it as a `str` if it is a string.
+pub proc (v: JsonValue) get_str(key: str): Option(str) {
+    let found: Option(JsonValue) = v.get(key);
+    if found.is_none() {
+        return Option(str).none();
+    }
+    return found.unwrap().as_str();
+}
+
+/// Looks up `key` in an object and returns it as an `i64` if it is an integer.
+pub proc (v: JsonValue) get_i64(key: str): Option(i64) {
+    let found: Option(JsonValue) = v.get(key);
+    if found.is_none() {
+        return Option(i64).none();
+    }
+    return found.unwrap().as_i64();
+}
+
+/// Looks up `key` in an object and returns it as an `f64` if it is a number.
+pub proc (v: JsonValue) get_f64(key: str): Option(f64) {
+    let found: Option(JsonValue) = v.get(key);
+    if found.is_none() {
+        return Option(f64).none();
+    }
+    return found.unwrap().as_f64();
+}
+
+/// Looks up `key` in an object and returns it as a `bool` if it is a boolean.
+pub proc (v: JsonValue) get_bool(key: str): Option(bool) {
+    let found: Option(JsonValue) = v.get(key);
+    if found.is_none() {
+        return Option(bool).none();
+    }
+    return found.unwrap().as_bool();
+}
+
+// --- Built-in tests ---
+
+import std.testing as t;
+
+#test "json.value: null constructor and type checks"
+proc test_jval_01(): void {
+    let v: JsonValue = JsonValue.null();
+    t.expect_true(v.is_null());
+    t.expect_false(v.is_bool());
+    t.expect_false(v.is_int());
+    t.expect_false(v.is_float());
+    t.expect_false(v.is_number());
+    t.expect_false(v.is_str());
+    t.expect_false(v.is_array());
+    t.expect_false(v.is_object());
+    t.expect_eq(v.len(), @cast(usize, 0));
+}
+
+#test "json.value: bool constructor and accessor"
+proc test_jval_02(): void {
+    let a: JsonValue = JsonValue.from_bool(true);
+    let b: JsonValue = JsonValue.from_bool(false);
+    t.expect_true(a.is_bool());
+    t.expect_true(t.expect_some(a.as_bool()));
+    t.expect_false(t.expect_some(b.as_bool()));
+    t.expect_none(a.as_i64());
+    t.expect_none(a.as_str());
+}
+
+#test "json.value: int constructor and accessors"
+proc test_jval_03(): void {
+    let v: JsonValue = JsonValue.from_i64(-12345);
+    t.expect_true(v.is_int());
+    t.expect_true(v.is_number());
+    t.expect_false(v.is_float());
+    t.expect_eq(t.expect_some(v.as_i64()), @cast(i64, -12345));
+    t.expect_approx(t.expect_some(v.as_f64()), -12345.0, 1e-9);
+    t.expect_none(v.as_bool());
+}
+
+#test "json.value: float constructor and accessors"
+proc test_jval_04(): void {
+    let v: JsonValue = JsonValue.from_f64(3.14159);
+    t.expect_true(v.is_float());
+    t.expect_true(v.is_number());
+    t.expect_false(v.is_int());
+    t.expect_approx(t.expect_some(v.as_f64()), 3.14159, 1e-9);
+    t.expect_none(v.as_i64());
+}
+
+#test "json.value: str constructor and len"
+proc test_jval_05(): void {
+    let v: JsonValue = JsonValue.from_str("tinoc");
+    t.expect_true(v.is_str());
+    t.expect_str_eq(t.expect_some(v.as_str()), "tinoc");
+    t.expect_eq(v.len(), @cast(usize, 5));
+    t.expect_none(v.as_i64());
+    t.expect_none(v.as_array());
+}
+
+#test "json.value: array constructor, len, at, as_array"
+proc test_jval_06(): void {
+    let elems: [3]JsonValue = [
+        JsonValue.from_i64(10),
+        JsonValue.from_str("two"),
+        JsonValue.from_bool(true),
+    ];
+    let arr: JsonValue = JsonValue.from_array(elems[0..3]);
+    t.expect_true(arr.is_array());
+    t.expect_eq(arr.len(), @cast(usize, 3));
+    t.expect_eq(t.expect_some(arr.at(0)).as_i64().unwrap(), @cast(i64, 10));
+    t.expect_str_eq(t.expect_some(arr.at(1)).as_str().unwrap(), "two");
+    t.expect_true(t.expect_some(arr.at(2)).as_bool().unwrap());
+    t.expect_none(arr.at(3));
+    let sl: []JsonValue = t.expect_some(arr.as_array());
+    t.expect_eq(sl.len, @cast(usize, 3));
+}
+
+#test "json.value: empty array"
+proc test_jval_07(): void {
+    let arr: JsonValue = JsonValue.from_array([]);
+    t.expect_true(arr.is_array());
+    t.expect_eq(arr.len(), @cast(usize, 0));
+    t.expect_none(arr.at(0));
+}
+
+#test "json.value: object constructor, get, has, as_object"
+proc test_jval_08(): void {
+    let fields: [4]JsonEntry = [
+        .{ .key = "name", .val = JsonValue.from_str("ada") },
+        .{ .key = "age", .val = JsonValue.from_i64(36) },
+        .{ .key = "score", .val = JsonValue.from_f64(98.5) },
+        .{ .key = "active", .val = JsonValue.from_bool(true) },
+    ];
+    let obj: JsonValue = JsonValue.from_object(fields[0..4]);
+    t.expect_true(obj.is_object());
+    t.expect_eq(obj.len(), @cast(usize, 4));
+    t.expect_true(obj.has("name"));
+    t.expect_false(obj.has("missing"));
+    t.expect_str_eq(t.expect_some(obj.get_str("name")), "ada");
+    t.expect_eq(t.expect_some(obj.get_i64("age")), @cast(i64, 36));
+    t.expect_approx(t.expect_some(obj.get_f64("score")), 98.5, 1e-9);
+    t.expect_approx(t.expect_some(obj.get_f64("age")), 36.0, 1e-9);
+    t.expect_true(t.expect_some(obj.get_bool("active")));
+    let entries: []JsonEntry = t.expect_some(obj.as_object());
+    t.expect_eq(entries.len, @cast(usize, 4));
+}
+
+#test "json.value: typed get helpers return none on wrong type or missing key"
+proc test_jval_09(): void {
+    let fields: [2]JsonEntry = [
+        .{ .key = "n", .val = JsonValue.from_i64(7) },
+        .{ .key = "s", .val = JsonValue.from_str("hi") },
+    ];
+    let obj: JsonValue = JsonValue.from_object(fields[0..2]);
+    t.expect_none(obj.get_str("n"));
+    t.expect_none(obj.get_bool("n"));
+    t.expect_none(obj.get_i64("s"));
+    t.expect_none(obj.get_f64("s"));
+    t.expect_none(obj.get_str("nope"));
+    t.expect_none(obj.get_i64("nope"));
+    t.expect_none(obj.get_f64("nope"));
+    t.expect_none(obj.get_bool("nope"));
+}
+
+#test "json.value: object helpers on non-object return none or false"
+proc test_jval_10(): void {
+    let v: JsonValue = JsonValue.from_i64(1);
+    t.expect_false(v.has("k"));
+    t.expect_none(v.get("k"));
+    t.expect_none(v.get_str("k"));
+    t.expect_none(v.get_i64("k"));
+    t.expect_none(v.get_f64("k"));
+    t.expect_none(v.get_bool("k"));
+    t.expect_none(v.at(0));
+    t.expect_none(v.as_object());
+}
+
+#test "json.value: duplicate object keys return last entry"
+proc test_jval_11(): void {
+    let fields: [2]JsonEntry = [
+        .{ .key = "x", .val = JsonValue.from_i64(1) },
+        .{ .key = "x", .val = JsonValue.from_i64(2) },
+    ];
+    let obj: JsonValue = JsonValue.from_object(fields[0..2]);
+    t.expect_eq(t.expect_some(obj.get_i64("x")), @cast(i64, 2));
+}
+
+#test "json.value: nested object inside array inside object"
+proc test_jval_12(): void {
+    let leaf_fields: [1]JsonEntry = [
+        .{ .key = "id", .val = JsonValue.from_i64(99) },
+    ];
+    let arr_items: [1]JsonValue = [
+        JsonValue.from_object(leaf_fields[0..1]),
+    ];
+    let root_fields: [1]JsonEntry = [
+        .{ .key = "items", .val = JsonValue.from_array(arr_items[0..1]) },
+    ];
+    let root: JsonValue = JsonValue.from_object(root_fields[0..1]);
+    let item0: JsonValue = t.expect_some(t.expect_some(root.get("items")).at(0));
+    t.expect_eq(t.expect_some(item0.get_i64("id")), @cast(i64, 99));
+}
+
+#test "json.value: empty object"
+proc test_jval_13(): void {
+    let obj: JsonValue = JsonValue.from_object([]);
+    t.expect_true(obj.is_object());
+    t.expect_eq(obj.len(), @cast(usize, 0));
+    t.expect_false(obj.has("a"));
+    t.expect_none(obj.get("a"));
+}
+
+#test "json.value: as_f64 on non-number returns none"
+proc test_jval_14(): void {
+    t.expect_none(JsonValue.null().as_f64());
+    t.expect_none(JsonValue.from_bool(true).as_f64());
+    t.expect_none(JsonValue.from_str("1.5").as_f64());
+    t.expect_none(JsonValue.from_array([]).as_f64());
+    t.expect_none(JsonValue.from_object([]).as_f64());
+}
+
+#test "json.value: null value inside object"
+proc test_jval_15(): void {
+    let fields: [1]JsonEntry = [
+        .{ .key = "next", .val = JsonValue.null() },
+    ];
+    let obj: JsonValue = JsonValue.from_object(fields[0..1]);
+    t.expect_true(obj.has("next"));
+    t.expect_true(t.expect_some(obj.get("next")).is_null());
+    t.expect_none(obj.get_str("next"));
+}
+
+#test "json.value: zero and extreme i64 values"
+proc test_jval_16(): void {
+    let z: JsonValue = JsonValue.from_i64(0);
+    let mx: JsonValue = JsonValue.from_i64(9223372036854775807);
+    let mn: JsonValue = JsonValue.from_i64(-9223372036854775807 - 1);
+    t.expect_eq(t.expect_some(z.as_i64()), @cast(i64, 0));
+    t.expect_eq(t.expect_some(mx.as_i64()), @cast(i64, 9223372036854775807));
+    t.expect_eq(t.expect_some(mn.as_i64()), @cast(i64, -9223372036854775807 - 1));
+}

@@ -1,0 +1,322 @@
+//! Simple HTTP/1.1 client over `std.net.TcpStream` (`std.http.client`).
+//!
+//! This module sends plain HTTP/1.1 requests with `Connection: close`, reads
+//! the full response until EOF, and parses it into a `Response`. It does not
+//! bundle TLS, so `https://` URLs return `HttpErr.UnsupportedScheme`.
+//!
+//! Example:
+//!     import std.http.client : Client;
+//!
+//!     let client = Client.init().with_timeout_ms(5000);
+//!     mut resp = try client.get("http://127.0.0.1:8080/health");
+//!     defer resp.deinit();
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.http.message : Method, Request, Response, parse_response;
+import std.http.url : HttpErr, Url;
+import std.net.tcp : TcpStream;
+import std.string as str_util;
+
+// === Internal Helpers ===
+
+proc format_host_header(url: &Url): String {
+    mut out: String = String.from_str(url.&.host);
+    if url.&.has_port and url.&.port != 80 {
+        out.push_byte(58);
+        out.push_u64(@cast(u64, url.&.port));
+    }
+    return out;
+}
+
+proc build_wire_request(client: &Client, url: &Url, req: &Request): String {
+    mut out: String = String.init();
+    out.push_str(req.&.method.to_str());
+    out.push_byte(32);
+    if req.&.target.is_empty() {
+        mut target: String = url.request_target();
+        out.push_str(target.as_str());
+        target.deinit();
+    } else {
+        out.push_str(req.&.target.as_str());
+    }
+    out.push_str(" HTTP/1.1\r\n");
+
+    if !req.&.headers.has("Host") {
+        mut host_hdr: String = format_host_header(url);
+        out.push_str("Host: ");
+        out.push_str(host_hdr.as_str());
+        out.push_str("\r\n");
+        host_hdr.deinit();
+    }
+
+    if !req.&.headers.has("User-Agent") and client.&.user_agent.len > 0 {
+        out.push_str("User-Agent: ");
+        out.push_str(client.&.user_agent);
+        out.push_str("\r\n");
+    }
+
+    if !req.&.headers.has("Connection") {
+        out.push_str("Connection: close\r\n");
+    }
+
+    req.&.headers.write_to(&mut out);
+
+    if req.&.body.len() > 0 and !req.&.headers.has("Content-Length") {
+        out.push_str("Content-Length: ");
+        out.push_u64(@cast(u64, req.&.body.len()));
+        out.push_str("\r\n");
+    }
+
+    out.push_str("\r\n");
+    if req.&.body.len() > 0 {
+        out.push_str(@cast(str, req.&.body.as_slice()));
+    }
+    return out;
+}
+
+// === HTTP Client ===
+
+/// Settings for sending HTTP/1.1 requests over TCP.
+pub struct Client {
+    pub timeout_ms: u64;
+    pub user_agent: str;
+}
+
+/// Creates a `Client` with a 10-second timeout and `"tinoc-http/1.0"` user agent.
+pub proc Client.init(): Client {
+    return .{
+        .timeout_ms = 10000,
+        .user_agent = "tinoc-http/1.0",
+    };
+}
+
+/// Returns a copy of this client with its read and write timeout set to `ms` milliseconds.
+pub proc (c: Client) with_timeout_ms(ms: u64): Client {
+    return .{
+        .timeout_ms = ms,
+        .user_agent = c.user_agent,
+    };
+}
+
+/// Sends `req` to `url_str` over TCP and returns the parsed HTTP/1.1 `Response`.
+/// Rejects non-`http://` schemes with `HttpErr.UnsupportedScheme`.
+pub proc (c: &Client) send(url_str: str, req: &Request): HttpErr!Response {
+    let url: Url = try Url.parse(url_str);
+    if !str_util.eq_ignore_ascii_case(url.scheme, "http") {
+        return HttpErr.UnsupportedScheme;
+    }
+
+    mut wire: String = build_wire_request(c, &url, req);
+    defer wire.deinit();
+
+    let port: u16 = url.effective_port();
+    mut stream: TcpStream = TcpStream.connect(url.host, port) catch {
+        return HttpErr.ConnectionFailed;
+    };
+    defer stream.close();
+
+    if c.&.timeout_ms > 0 {
+        stream.set_read_timeout_ms(c.&.timeout_ms) catch {
+            return HttpErr.IoFailed;
+        };
+        stream.set_write_timeout_ms(c.&.timeout_ms) catch {
+            return HttpErr.IoFailed;
+        };
+    }
+
+    stream.write_all(wire.as_bytes()) catch {
+        return HttpErr.IoFailed;
+    };
+
+    mut raw: Vec(u8) = stream.read_all() catch {
+        return HttpErr.IoFailed;
+    };
+    defer raw.deinit();
+
+    return parse_response(raw.as_slice());
+}
+
+/// Sends an HTTP `GET` request to `url_str` and returns the response.
+pub proc (c: &Client) get(url_str: str): HttpErr!Response {
+    mut req: Request = Request.init(Method.Get, "");
+    defer req.deinit();
+    return c.send(url_str, &req);
+}
+
+/// Sends an HTTP `POST` request with a JSON body and `Content-Type: application/json`.
+pub proc (c: &Client) post_json(url_str: str, json_body: str): HttpErr!Response {
+    mut req: Request = Request.init(Method.Post, "");
+    defer req.deinit();
+    req.set_header("Content-Type", "application/json");
+    req.set_body_str(json_body);
+    return c.send(url_str, &req);
+}
+
+/// Sends an HTTP `POST` request with raw bytes and the given `content_type`.
+pub proc (c: &Client) post_bytes(url_str: str, content_type: str, body: []u8): HttpErr!Response {
+    mut req: Request = Request.init(Method.Post, "");
+    defer req.deinit();
+    req.set_header("Content-Type", content_type);
+    req.set_body_bytes(body);
+    return c.send(url_str, &req);
+}
+
+// === Top-Level Helpers ===
+
+/// Sends a one-off HTTP `GET` request using a default `Client`.
+pub proc get(url_str: str): HttpErr!Response {
+    let client: Client = Client.init();
+    return client.get(url_str);
+}
+
+/// Sends a one-off HTTP `POST` JSON request using a default `Client`.
+pub proc post_json(url_str: str, json_body: str): HttpErr!Response {
+    let client: Client = Client.init();
+    return client.post_json(url_str, json_body);
+}
+
+// --- Built-in tests ---
+
+#test "client: Client.init sets default timeout and user agent"
+proc test_client_01(): void {
+    let c: Client = Client.init();
+    @assert_eq(c.timeout_ms, 10000);
+    @assert(str_util.eq(c.user_agent, "tinoc-http/1.0"));
+}
+
+#test "client: with_timeout_ms updates timeout and keeps user agent"
+proc test_client_02(): void {
+    let c: Client = Client.init().with_timeout_ms(2500);
+    @assert_eq(c.timeout_ms, 2500);
+    @assert(str_util.eq(c.user_agent, "tinoc-http/1.0"));
+}
+
+#test "client: send rejects https with UnsupportedScheme"
+proc test_client_03(): void {
+    let c: Client = Client.init();
+    mut req: Request = Request.init(Method.Get, "/");
+    defer req.deinit();
+    mut got_err: bool = false;
+    mut _resp: Response = c.send("https://example.com/", &req) catch -> err {
+        if err == HttpErr.UnsupportedScheme {
+            got_err = true;
+        }
+        @assert(got_err);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "client: get rejects ws and wss with UnsupportedScheme"
+proc test_client_04(): void {
+    let c: Client = Client.init();
+    mut _r1: Response = c.get("ws://localhost:8080/ws") catch -> err {
+        @assert(err == HttpErr.UnsupportedScheme);
+        mut _r2: Response = c.get("wss://localhost:8443/ws") catch -> err2 {
+            @assert(err2 == HttpErr.UnsupportedScheme);
+            return;
+        };
+        _r2.deinit();
+        @assert(false);
+        return;
+    };
+    _r1.deinit();
+    @assert(false);
+}
+
+#test "client: send rejects malformed URL with InvalidUrl"
+proc test_client_05(): void {
+    let c: Client = Client.init();
+    mut _resp: Response = c.get("not-a-valid-url") catch -> err {
+        @assert(err == HttpErr.InvalidUrl);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "client: top-level get rejects https with UnsupportedScheme"
+proc test_client_06(): void {
+    mut _resp: Response = get("https://example.com/api") catch -> err {
+        @assert(err == HttpErr.UnsupportedScheme);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "client: top-level post_json rejects https with UnsupportedScheme"
+proc test_client_07(): void {
+    mut _resp: Response = post_json("https://example.com/api", "{\"a\":1}") catch -> err {
+        @assert(err == HttpErr.UnsupportedScheme);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "client: post_bytes rejects invalid url"
+proc test_client_08(): void {
+    let c: Client = Client.init();
+    let data: [3]u8 = [1, 2, 3];
+    mut _resp: Response = c.post_bytes("http://:80/x", "application/octet-stream", data[0..3]) catch -> err {
+        @assert(err == HttpErr.InvalidUrl);
+        return;
+    };
+    _resp.deinit();
+    @assert(false);
+}
+
+#test "client: build_wire_request fills target, Host, User-Agent, and Connection"
+proc test_client_09(): void {
+    let c: Client = Client.init();
+    let u: Url = Url.parse("http://127.0.0.1:8080/items?limit=5") catch {
+        @assert(false);
+        return;
+    };
+    mut req: Request = Request.init(Method.Get, "");
+    defer req.deinit();
+    mut wire: String = build_wire_request(&c, &u, &req);
+    defer wire.deinit();
+    @assert(wire.starts_with("GET /items?limit=5 HTTP/1.1\r\n"));
+    @assert(wire.contains("Host: 127.0.0.1:8080\r\n"));
+    @assert(wire.contains("User-Agent: tinoc-http/1.0\r\n"));
+    @assert(wire.contains("Connection: close\r\n"));
+}
+
+#test "client: build_wire_request omits port 80 in Host header"
+proc test_client_10(): void {
+    let c: Client = Client.init();
+    let u: Url = Url.parse("http://example.com:80/hello") catch {
+        @assert(false);
+        return;
+    };
+    mut req: Request = Request.init(Method.Get, "");
+    defer req.deinit();
+    mut wire: String = build_wire_request(&c, &u, &req);
+    defer wire.deinit();
+    @assert(wire.contains("Host: example.com\r\n"));
+}
+
+#test "client: build_wire_request respects caller custom headers and target"
+proc test_client_11(): void {
+    let c: Client = Client.init();
+    let u: Url = Url.parse("http://127.0.0.1:9000/ignored") catch {
+        @assert(false);
+        return;
+    };
+    mut req: Request = Request.init(Method.Post, "/custom");
+    defer req.deinit();
+    req.set_header("Host", "override.local");
+    req.set_header("User-Agent", "my-app/2.0");
+    req.set_body_str("abc");
+    mut wire: String = build_wire_request(&c, &u, &req);
+    defer wire.deinit();
+    @assert(wire.starts_with("POST /custom HTTP/1.1\r\n"));
+    @assert(wire.contains("Host: override.local\r\n"));
+    @assert(wire.contains("User-Agent: my-app/2.0\r\n"));
+    @assert(wire.contains("Content-Length: 3\r\n"));
+    @assert(wire.ends_with("\r\n\r\nabc"));
+}

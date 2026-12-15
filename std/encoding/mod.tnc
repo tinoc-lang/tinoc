@@ -1,0 +1,197 @@
+//! Data encoding and decoding utilities (`std.encoding`).
+//!
+//! This package groups common text-to-bytes encodings so you can import them
+//! from one place. Everything is written in pure Tinoc with no C dependencies.
+//!
+//! Available submodules:
+//! - `hex`: lowercase and uppercase hexadecimal encoding and decoding.
+//! - `base64`: RFC 4648 standard and URL-safe Base64 (padded and unpadded).
+//! - `url`: RFC 3986 percent-encoding and form query encoding.
+//!
+//! Example:
+//!     import std.encoding : hex, base64, url;
+//!
+//!     let raw: [2]u8 = [0xCA, 0xFE];
+//!     mut h = hex.encode_to_string(raw[0..2]);
+//!     defer h.deinit();
+
+pub import .hex : self, HexErr;
+pub import .base64 : self, Base64Err;
+pub import .url : self, UrlEncErr;
+
+// --- Built-in tests (facade re-exports & cross-submodule integration) ---
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.mem : Arena, kb;
+import std.string as str_util;
+
+#test "encoding: hex submodule re-export works"
+proc test_enc_01(): void {
+    let raw: [2]u8 = [0xCA, 0xFE];
+    mut h: String = hex.encode_to_string(raw[0..2]);
+    defer h.deinit();
+    @assert(h.eq("cafe"));
+    mut v: Vec(u8) = hex.decode_to_vec(h.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer v.deinit();
+    @assert_eq(v.len(), 2);
+    @assert_eq(v.at(0), 0xCA);
+    @assert_eq(v.at(1), 0xFE);
+}
+
+#test "encoding: base64 submodule re-export works"
+proc test_enc_02(): void {
+    let raw: str = "tinoc";
+    mut b: String = base64.encode_to_string(raw.ptr[0..raw.len]);
+    defer b.deinit();
+    @assert(b.eq("dGlub2M="));
+    mut v: Vec(u8) = base64.decode_to_vec(b.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer v.deinit();
+    @assert(str_util.eq(@cast(str, v.as_slice()), "tinoc"));
+}
+
+#test "encoding: url submodule re-export works"
+proc test_enc_03(): void {
+    mut u: String = url.encode_component("hello/world?x=1");
+    defer u.deinit();
+    @assert(u.eq("hello%2Fworld%3Fx%3D1"));
+    mut d: String = url.decode(u.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer d.deinit();
+    @assert(d.eq("hello/world?x=1"));
+}
+
+#test "encoding: error enum re-exports work"
+proc test_enc_04(): void {
+    let he: HexErr = HexErr.OddLength;
+    let be: Base64Err = Base64Err.InvalidPadding;
+    let ue: UrlEncErr = UrlEncErr.InvalidEscape;
+    @assert(he == HexErr.OddLength);
+    @assert(be == Base64Err.InvalidPadding);
+    @assert(ue == UrlEncErr.InvalidEscape);
+}
+
+#test "encoding: standard base64 inside URL component roundtrip"
+proc test_enc_05(): void {
+    // Bytes whose standard Base64 contains '+', '/', and '='.
+    let raw: [4]u8 = [0xFB, 0xEF, 0xFF, 0xFC];
+    mut b64: String = base64.encode_to_string(raw[0..4]);
+    defer b64.deinit();
+    @assert(b64.eq("++///A=="));
+
+    mut escaped: String = url.encode_component(b64.as_str());
+    defer escaped.deinit();
+    @assert(escaped.eq("%2B%2B%2F%2F%2FA%3D%3D"));
+
+    mut unescaped: String = url.decode(escaped.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer unescaped.deinit();
+    @assert(unescaped.eq(b64.as_str()));
+
+    mut decoded: Vec(u8) = base64.decode_to_vec(unescaped.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer decoded.deinit();
+    @assert_eq(decoded.len(), 4);
+    @assert_eq(decoded.at(0), 0xFB);
+    @assert_eq(decoded.at(3), 0xFC);
+}
+
+#test "encoding: URL-safe unpadded base64 needs no percent-encoding"
+proc test_enc_06(): void {
+    mut raw: [32]u8 = [0; 32];
+    mut i: usize = 0;
+    while i < 32 {
+        raw[i] = @cast(u8, 255 - i * 7);
+        i = i + 1;
+    }
+    mut tok: String = base64.encode_url_nopad_to_string(raw[0..32]);
+    defer tok.deinit();
+
+    mut escaped: String = url.encode_component(tok.as_str());
+    defer escaped.deinit();
+    @assert(escaped.eq(tok.as_str()));
+}
+
+#test "encoding: hex output is always URL-unreserved"
+proc test_enc_07(): void {
+    let raw: [6]u8 = [0x00, 0x3F, 0x7F, 0x80, 0xAB, 0xFF];
+    mut h: String = hex.encode_to_string(raw[0..6]);
+    defer h.deinit();
+    mut i: usize = 0;
+    while i < h.len() {
+        @assert(url.is_unreserved(h.byte_at(i).unwrap()));
+        i = i + 1;
+    }
+}
+
+#test "encoding: hex to base64 to hex cross-conversion"
+proc test_enc_08(): void {
+    let hex_in: str = "48656c6c6f2c2054696e6f6321";
+    mut raw: Vec(u8) = hex.decode_to_vec(hex_in) catch {
+        @assert(false);
+        return;
+    };
+    defer raw.deinit();
+    @assert(str_util.eq(@cast(str, raw.as_slice()), "Hello, Tinoc!"));
+
+    mut b64: String = base64.encode_to_string(raw.as_slice());
+    defer b64.deinit();
+    @assert(b64.eq("SGVsbG8sIFRpbm9jIQ=="));
+
+    mut back: Vec(u8) = base64.decode_to_vec(b64.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer back.deinit();
+
+    mut hex_out: String = hex.encode_to_string(back.as_slice());
+    defer hex_out.deinit();
+    @assert(hex_out.eq(hex_in));
+}
+
+#test "encoding: query string carrying standard base64 token"
+proc test_enc_09(): void {
+    let raw: [3]u8 = [0xFB, 0xEF, 0xFF];
+    mut b64: String = base64.encode_to_string(raw[0..3]);
+    defer b64.deinit();
+
+    // In query strings, '+' must be escaped to '%2B' so decode_query does not turn it into space.
+    mut q: String = url.encode_query(b64.as_str());
+    defer q.deinit();
+    @assert(q.eq("%2B%2B%2F%2F"));
+
+    mut dec_q: String = url.decode_query(q.as_str()) catch {
+        @assert(false);
+        return;
+    };
+    defer dec_q.deinit();
+    @assert(dec_q.eq("++//"));
+}
+
+#test "encoding: arena hex combined with url encode_component_into"
+proc test_enc_10(): void {
+    mut arena: Arena = Arena.create(kb(4));
+    defer arena.destroy();
+
+    let digest: [4]u8 = [0x01, 0x23, 0x45, 0x67];
+    let digest_hex: str = hex.encode_arena(&mut arena, digest[0..4]);
+
+    mut path: String = String.from_str("/blobs/");
+    defer path.deinit();
+    url.encode_component_into(&mut path, digest_hex);
+    path.push_str("?name=");
+    url.encode_component_into(&mut path, "my file.bin");
+    @assert(path.eq("/blobs/01234567?name=my%20file.bin"));
+}

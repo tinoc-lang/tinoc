@@ -1,0 +1,1167 @@
+//! HTTP/1.1 methods, status codes, messages, chunked decoding, and multipart bodies (`std.http.message`).
+//!
+//! This module gives you `Method`, `Request`, `Response`, `MultipartBuilder`,
+//! and parsers for HTTP/1.1 requests, responses, and chunked transfer bodies.
+//! Every heap-owning struct has an explicit `deinit()` method, so memory stays
+//! predictable and easy to free with `defer`.
+//!
+//! Example:
+//!     import std.http.message : Method, Request, Response;
+//!
+//!     mut req = Request.init(Method.Get, "/ping");
+//!     defer req.deinit();
+//!     mut wire = req.format_http1("localhost");
+//!     defer wire.deinit();
+
+import std.collections.string : String;
+import std.collections.vec : Vec;
+import std.http.headers : Headers;
+import std.http.url : HttpErr;
+import std.option : Option;
+import std.string as str_util;
+import std.utf8;
+
+/// Maximum body size accepted by parsers (64 MiB).
+const MAX_BODY_SIZE: usize = 67108864;
+
+// === HTTP Methods ===
+
+/// Standard HTTP request methods.
+pub enum Method : u8 {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+/// Returns the uppercase wire name for this HTTP method, such as `"GET"`.
+pub proc (m: Method) to_str(): str {
+    if m == Method.Get {
+        return "GET";
+    }
+    if m == Method.Post {
+        return "POST";
+    }
+    if m == Method.Put {
+        return "PUT";
+    }
+    if m == Method.Patch {
+        return "PATCH";
+    }
+    if m == Method.Delete {
+        return "DELETE";
+    }
+    if m == Method.Head {
+        return "HEAD";
+    }
+    return "OPTIONS";
+}
+
+/// Parses an uppercase HTTP method string like `"POST"` into a `Method`.
+pub proc Method.from_str(s: str): HttpErr!Method {
+    if str_util.eq(s, "GET") {
+        return Method.Get;
+    }
+    if str_util.eq(s, "POST") {
+        return Method.Post;
+    }
+    if str_util.eq(s, "PUT") {
+        return Method.Put;
+    }
+    if str_util.eq(s, "PATCH") {
+        return Method.Patch;
+    }
+    if str_util.eq(s, "DELETE") {
+        return Method.Delete;
+    }
+    if str_util.eq(s, "HEAD") {
+        return Method.Head;
+    }
+    if str_util.eq(s, "OPTIONS") {
+        return Method.Options;
+    }
+    return HttpErr.InvalidMethod;
+}
+
+// === Status Codes ===
+
+pub const STATUS_OK: u16 = 200;
+pub const STATUS_CREATED: u16 = 201;
+pub const STATUS_NO_CONTENT: u16 = 204;
+pub const STATUS_MOVED_PERMANENTLY: u16 = 301;
+pub const STATUS_FOUND: u16 = 302;
+pub const STATUS_BAD_REQUEST: u16 = 400;
+pub const STATUS_UNAUTHORIZED: u16 = 401;
+pub const STATUS_FORBIDDEN: u16 = 403;
+pub const STATUS_NOT_FOUND: u16 = 404;
+pub const STATUS_METHOD_NOT_ALLOWED: u16 = 405;
+pub const STATUS_TOO_MANY_REQUESTS: u16 = 429;
+pub const STATUS_INTERNAL_SERVER_ERROR: u16 = 500;
+pub const STATUS_BAD_GATEWAY: u16 = 502;
+pub const STATUS_SERVICE_UNAVAILABLE: u16 = 503;
+
+/// Returns the standard English reason phrase for an HTTP status code.
+pub proc reason_phrase(code: u16): str {
+    if code == 200 {
+        return "OK";
+    }
+    if code == 201 {
+        return "Created";
+    }
+    if code == 202 {
+        return "Accepted";
+    }
+    if code == 204 {
+        return "No Content";
+    }
+    if code == 301 {
+        return "Moved Permanently";
+    }
+    if code == 302 {
+        return "Found";
+    }
+    if code == 304 {
+        return "Not Modified";
+    }
+    if code == 400 {
+        return "Bad Request";
+    }
+    if code == 401 {
+        return "Unauthorized";
+    }
+    if code == 403 {
+        return "Forbidden";
+    }
+    if code == 404 {
+        return "Not Found";
+    }
+    if code == 405 {
+        return "Method Not Allowed";
+    }
+    if code == 408 {
+        return "Request Timeout";
+    }
+    if code == 409 {
+        return "Conflict";
+    }
+    if code == 413 {
+        return "Payload Too Large";
+    }
+    if code == 429 {
+        return "Too Many Requests";
+    }
+    if code == 500 {
+        return "Internal Server Error";
+    }
+    if code == 502 {
+        return "Bad Gateway";
+    }
+    if code == 503 {
+        return "Service Unavailable";
+    }
+    if code == 504 {
+        return "Gateway Timeout";
+    }
+    return "Unknown";
+}
+
+/// Returns true when `code` is in the 2xx success range (`200..299`).
+pub proc is_success(code: u16): bool {
+    return code >= 200 and code < 300;
+}
+
+// === Internal Helpers ===
+
+proc push_str_bytes(dst: &mut Vec(u8), s: str): void {
+    if s.len == 0 {
+        return;
+    }
+    dst.append_slice(s.ptr[0..s.len]);
+}
+
+proc find_crlf(data: []u8, start: usize): Option(usize) {
+    if start + 1 >= data.len {
+        return Option(usize).none();
+    }
+    mut i: usize = start;
+    while i + 1 < data.len {
+        if data[i] == 13 and data[i + 1] == 10 {
+            return Option(usize).some(i);
+        }
+        i = i + 1;
+    }
+    return Option(usize).none();
+}
+
+proc find_header_end(data: []u8): Option(usize) {
+    if data.len < 4 {
+        return Option(usize).none();
+    }
+    mut i: usize = 0;
+    while i + 3 < data.len {
+        if data[i] == 13 and data[i + 1] == 10 and data[i + 2] == 13 and data[i + 3] == 10 {
+            return Option(usize).some(i);
+        }
+        i = i + 1;
+    }
+    return Option(usize).none();
+}
+
+proc contains_ignore_ascii_case(haystack: str, needle: str): bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if needle.len > haystack.len {
+        return false;
+    }
+    let last: usize = haystack.len - needle.len;
+    mut i: usize = 0;
+    while i <= last {
+        mut ok: bool = true;
+        mut j: usize = 0;
+        while j < needle.len {
+            if utf8.to_lower_ascii(haystack.ptr[i + j]) != utf8.to_lower_ascii(needle.ptr[j]) {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if ok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+proc is_chunked_headers(headers: &Headers): bool {
+    let te_opt: Option(str) = headers.get("Transfer-Encoding");
+    if te_opt.is_none() {
+        return false;
+    }
+    return contains_ignore_ascii_case(te_opt.unwrap(), "chunked");
+}
+
+proc parse_content_length(s: str): HttpErr!usize {
+    let trimmed: str = str_util.trim(s);
+    if trimmed.len == 0 {
+        return HttpErr.InvalidHeader;
+    }
+    let n: u64 = str_util.parse_u64(trimmed) catch {
+        return HttpErr.InvalidHeader;
+    };
+    if n > @cast(u64, MAX_BODY_SIZE) {
+        return HttpErr.BodyTooLarge;
+    }
+    return @cast(usize, n);
+}
+
+proc parse_status_code(s: str): HttpErr!u16 {
+    if s.len != 3 {
+        return HttpErr.InvalidStatus;
+    }
+    mut code: u16 = 0;
+    mut i: usize = 0;
+    while i < 3 {
+        let b: u8 = s.ptr[i];
+        if b < 48 or b > 57 {
+            return HttpErr.InvalidStatus;
+        }
+        code = code * 10 + @cast(u16, b - 48);
+        i = i + 1;
+    }
+    if code < 100 or code > 599 {
+        return HttpErr.InvalidStatus;
+    }
+    return code;
+}
+
+proc hex_digit(b: u8): i32 {
+    if b >= 48 and b <= 57 {
+        return @cast(i32, b - 48);
+    }
+    if b >= 97 and b <= 102 {
+        return @cast(i32, b - 97) + 10;
+    }
+    if b >= 65 and b <= 70 {
+        return @cast(i32, b - 65) + 10;
+    }
+    return -1;
+}
+
+proc parse_chunk_size(line: str): HttpErr!usize {
+    mut size_part: str = line;
+    let semi_opt: Option(usize) = str_util.index_of_byte(line, 59);
+    if semi_opt.is_some() {
+        size_part = line[0..semi_opt.unwrap()];
+    }
+    size_part = str_util.trim(size_part);
+    if size_part.len == 0 {
+        return HttpErr.InvalidChunk;
+    }
+    mut val: usize = 0;
+    mut i: usize = 0;
+    while i < size_part.len {
+        let d: i32 = hex_digit(size_part.ptr[i]);
+        if d < 0 {
+            return HttpErr.InvalidChunk;
+        }
+        if val > MAX_BODY_SIZE / 16 {
+            return HttpErr.BodyTooLarge;
+        }
+        val = val * 16 + @cast(usize, d);
+        if val > MAX_BODY_SIZE {
+            return HttpErr.BodyTooLarge;
+        }
+        i = i + 1;
+    }
+    return val;
+}
+
+// === Request ===
+
+/// An HTTP/1.1 request with a method, request target, headers, and body bytes.
+pub struct Request {
+    pub method: Method;
+    pub target: String;
+    pub headers: Headers;
+    pub body: Vec(u8);
+}
+
+/// Creates a new `Request` with the given `method` and `target` path.
+pub proc Request.init(method: Method, target: str): Request {
+    return .{
+        .method = method,
+        .target = String.from_str(target),
+        .headers = Headers.init(),
+        .body = Vec(u8).init(),
+    };
+}
+
+/// Sets or replaces a header on this request.
+pub proc (r: &mut Request) set_header(name: str, value: str): void {
+    r.&.headers.set(name, value);
+}
+
+/// Replaces the request body with the bytes of `text`.
+pub proc (r: &mut Request) set_body_str(text: str): void {
+    r.&.body.clear();
+    push_str_bytes(&mut r.&.body, text);
+}
+
+/// Replaces the request body with a copy of `data`.
+pub proc (r: &mut Request) set_body_bytes(data: []u8): void {
+    r.&.body.clear();
+    r.&.body.append_slice(data);
+}
+
+/// Formats this request as an HTTP/1.1 wire message for `host`.
+/// Adds `Host` and `Content-Length` automatically if they are not already set.
+pub proc (r: &Request) format_http1(host: str): String {
+    mut out: String = String.init();
+    out.push_str(r.&.method.to_str());
+    out.push_byte(32);
+    if r.&.target.is_empty() {
+        out.push_byte(47);
+    } else {
+        out.push_str(r.&.target.as_str());
+    }
+    out.push_str(" HTTP/1.1\r\n");
+
+    if !r.&.headers.has("Host") and host.len > 0 {
+        out.push_str("Host: ");
+        out.push_str(host);
+        out.push_str("\r\n");
+    }
+
+    r.&.headers.write_to(&mut out);
+
+    if r.&.body.len() > 0 and !r.&.headers.has("Content-Length") {
+        out.push_str("Content-Length: ");
+        out.push_u64(@cast(u64, r.&.body.len()));
+        out.push_str("\r\n");
+    }
+
+    out.push_str("\r\n");
+    if r.&.body.len() > 0 {
+        out.push_str(@cast(str, r.&.body.as_slice()));
+    }
+    return out;
+}
+
+/// Frees the target string, headers, and body buffer of this request.
+pub proc (r: &mut Request) deinit(): void {
+    r.&.target.deinit();
+    r.&.headers.deinit();
+    r.&.body.deinit();
+}
+
+// === Response ===
+
+/// An HTTP/1.1 response with status code, reason phrase, headers, and body bytes.
+pub struct Response {
+    pub status: u16;
+    pub reason: String;
+    pub headers: Headers;
+    pub body: Vec(u8);
+}
+
+/// Creates a new `Response` with `status` and its default reason phrase.
+pub proc Response.init(status: u16): Response {
+    return .{
+        .status = status,
+        .reason = String.from_str(reason_phrase(status)),
+        .headers = Headers.init(),
+        .body = Vec(u8).init(),
+    };
+}
+
+/// Creates a `200 OK` plain-text response with `text` as its body.
+pub proc Response.ok_text(text: str): Response {
+    mut resp: Response = Response.init(STATUS_OK);
+    resp.headers.set("Content-Type", "text/plain; charset=utf-8");
+    push_str_bytes(&mut resp.body, text);
+    return resp;
+}
+
+/// Creates a `200 OK` JSON response with `json_text` as its body.
+pub proc Response.ok_json(json_text: str): Response {
+    mut resp: Response = Response.init(STATUS_OK);
+    resp.headers.set("Content-Type", "application/json");
+    push_str_bytes(&mut resp.body, json_text);
+    return resp;
+}
+
+/// Borrows the response body bytes as a `str` slice.
+pub proc (r: &Response) body_str(): str {
+    if r.&.body.is_empty() {
+        return "";
+    }
+    return @cast(str, r.&.body.as_slice());
+}
+
+/// Returns true when the response status is in the 2xx success range.
+pub proc (r: &Response) is_ok(): bool {
+    return is_success(r.&.status);
+}
+
+/// Formats this response as an HTTP/1.1 wire message.
+/// Adds `Content-Length` automatically unless `Content-Length` or `Transfer-Encoding` is set.
+pub proc (r: &Response) format_http1(): String {
+    mut out: String = String.init();
+    out.push_str("HTTP/1.1 ");
+    out.push_u64(@cast(u64, r.&.status));
+    out.push_byte(32);
+    out.push_str(r.&.reason.as_str());
+    out.push_str("\r\n");
+
+    r.&.headers.write_to(&mut out);
+
+    if !r.&.headers.has("Content-Length") and !r.&.headers.has("Transfer-Encoding") {
+        out.push_str("Content-Length: ");
+        out.push_u64(@cast(u64, r.&.body.len()));
+        out.push_str("\r\n");
+    }
+
+    out.push_str("\r\n");
+    if r.&.body.len() > 0 {
+        out.push_str(@cast(str, r.&.body.as_slice()));
+    }
+    return out;
+}
+
+/// Frees the reason string, headers, and body buffer of this response.
+pub proc (r: &mut Response) deinit(): void {
+    r.&.reason.deinit();
+    r.&.headers.deinit();
+    r.&.body.deinit();
+}
+
+// === Chunked Decoding ===
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into a flat `Vec(u8)`.
+pub proc decode_chunked(raw: []u8): HttpErr!Vec(u8) {
+    mut out: Vec(u8) = Vec(u8).init();
+    errdefer out.deinit();
+
+    mut pos: usize = 0;
+    while true {
+        let line_end_opt: Option(usize) = find_crlf(raw, pos);
+        if line_end_opt.is_none() {
+            return HttpErr.InvalidChunk;
+        }
+        let line_end: usize = line_end_opt.unwrap();
+        let size_line: str = @cast(str, raw[pos..line_end]);
+        let chunk_size: usize = try parse_chunk_size(size_line);
+        pos = line_end + 2;
+
+        if chunk_size == 0 {
+            if pos + 1 < raw.len and raw[pos] == 13 and raw[pos + 1] == 10 {
+                return out;
+            }
+            // Skip optional trailer headers ending in \r\n\r\n.
+            mut found_end: bool = false;
+            while pos < raw.len {
+                let tr_end_opt: Option(usize) = find_crlf(raw, pos);
+                if tr_end_opt.is_none() {
+                    return HttpErr.InvalidChunk;
+                }
+                let tr_end: usize = tr_end_opt.unwrap();
+                if tr_end == pos {
+                    found_end = true;
+                    break;
+                }
+                pos = tr_end + 2;
+            }
+            if !found_end {
+                return HttpErr.InvalidChunk;
+            }
+            return out;
+        }
+
+        if chunk_size > MAX_BODY_SIZE or out.len() + chunk_size > MAX_BODY_SIZE {
+            return HttpErr.BodyTooLarge;
+        }
+        if pos + chunk_size + 2 > raw.len {
+            return HttpErr.InvalidChunk;
+        }
+        if raw[pos + chunk_size] != 13 or raw[pos + chunk_size + 1] != 10 {
+            return HttpErr.InvalidChunk;
+        }
+        out.append_slice(raw[pos..(pos + chunk_size)]);
+        pos = pos + chunk_size + 2;
+    }
+    return out;
+}
+
+// === Message Parsers ===
+
+/// Parses raw HTTP/1.1 request bytes into an owned `Request`.
+pub proc parse_request(raw: []u8): HttpErr!Request {
+    let head_end_opt: Option(usize) = find_header_end(raw);
+    if head_end_opt.is_none() {
+        return HttpErr.InvalidRequest;
+    }
+    let head_end: usize = head_end_opt.unwrap();
+    let head_bytes: []u8 = raw[0..head_end];
+    let body_bytes: []u8 = raw[(head_end + 4)..raw.len];
+
+    let first_crlf_opt: Option(usize) = find_crlf(head_bytes, 0);
+    mut line_end: usize = head_bytes.len;
+    if first_crlf_opt.is_some() {
+        line_end = first_crlf_opt.unwrap();
+    }
+    let req_line: str = @cast(str, head_bytes[0..line_end]);
+
+    let sp1_opt: Option(usize) = str_util.index_of_byte(req_line, 32);
+    if sp1_opt.is_none() {
+        return HttpErr.InvalidRequest;
+    }
+    let sp1: usize = sp1_opt.unwrap();
+    let method_str: str = req_line[0..sp1];
+    let method: Method = try Method.from_str(method_str);
+
+    let after_sp1: str = req_line[(sp1 + 1)..req_line.len];
+    let sp2_opt: Option(usize) = str_util.index_of_byte(after_sp1, 32);
+    if sp2_opt.is_none() {
+        return HttpErr.InvalidRequest;
+    }
+    let sp2: usize = sp2_opt.unwrap();
+    let target_str: str = after_sp1[0..sp2];
+    let version_str: str = after_sp1[(sp2 + 1)..after_sp1.len];
+    if target_str.len == 0 or !str_util.starts_with(version_str, "HTTP/1.") {
+        return HttpErr.InvalidRequest;
+    }
+
+    mut req: Request = Request.init(method, target_str);
+    errdefer req.deinit();
+
+    mut pos: usize = line_end;
+    if pos + 2 <= head_bytes.len {
+        pos = pos + 2;
+        while pos < head_bytes.len {
+            let next_opt: Option(usize) = find_crlf(head_bytes, pos);
+            mut cur_end: usize = head_bytes.len;
+            if next_opt.is_some() {
+                cur_end = next_opt.unwrap();
+            }
+            let hline: str = @cast(str, head_bytes[pos..cur_end]);
+            try req.headers.parse_header_line(hline);
+            if next_opt.is_none() {
+                break;
+            }
+            pos = cur_end + 2;
+        }
+    }
+
+    if is_chunked_headers(&req.headers) {
+        req.body.deinit();
+        req.body = try decode_chunked(body_bytes);
+    } else if req.headers.has("Content-Length") {
+        let cl: usize = try parse_content_length(req.headers.get("Content-Length").unwrap());
+        if body_bytes.len < cl {
+            return HttpErr.InvalidRequest;
+        }
+        req.body.append_slice(body_bytes[0..cl]);
+    } else if body_bytes.len > 0 {
+        if body_bytes.len > MAX_BODY_SIZE {
+            return HttpErr.BodyTooLarge;
+        }
+        req.body.append_slice(body_bytes);
+    }
+
+    return req;
+}
+
+/// Parses raw HTTP/1.1 response bytes into an owned `Response`.
+/// Handles both `Content-Length` and `Transfer-Encoding: chunked` bodies.
+pub proc parse_response(raw: []u8): HttpErr!Response {
+    let head_end_opt: Option(usize) = find_header_end(raw);
+    if head_end_opt.is_none() {
+        return HttpErr.InvalidResponse;
+    }
+    let head_end: usize = head_end_opt.unwrap();
+    let head_bytes: []u8 = raw[0..head_end];
+    let body_bytes: []u8 = raw[(head_end + 4)..raw.len];
+
+    let first_crlf_opt: Option(usize) = find_crlf(head_bytes, 0);
+    mut line_end: usize = head_bytes.len;
+    if first_crlf_opt.is_some() {
+        line_end = first_crlf_opt.unwrap();
+    }
+    let status_line: str = @cast(str, head_bytes[0..line_end]);
+
+    let sp1_opt: Option(usize) = str_util.index_of_byte(status_line, 32);
+    if sp1_opt.is_none() {
+        return HttpErr.InvalidResponse;
+    }
+    let sp1: usize = sp1_opt.unwrap();
+    let version_str: str = status_line[0..sp1];
+    if !str_util.starts_with(version_str, "HTTP/1.") {
+        return HttpErr.InvalidResponse;
+    }
+
+    let after_ver: str = status_line[(sp1 + 1)..status_line.len];
+    mut code_str: str = after_ver;
+    mut reason_str: str = "";
+    let sp2_opt: Option(usize) = str_util.index_of_byte(after_ver, 32);
+    if sp2_opt.is_some() {
+        let sp2: usize = sp2_opt.unwrap();
+        code_str = after_ver[0..sp2];
+        reason_str = after_ver[(sp2 + 1)..after_ver.len];
+    }
+
+    let status_code: u16 = try parse_status_code(code_str);
+    mut resp: Response = .{
+        .status = status_code,
+        .reason = String.from_str(reason_str),
+        .headers = Headers.init(),
+        .body = Vec(u8).init(),
+    };
+    errdefer resp.deinit();
+
+    mut pos: usize = line_end;
+    if pos + 2 <= head_bytes.len {
+        pos = pos + 2;
+        while pos < head_bytes.len {
+            let next_opt: Option(usize) = find_crlf(head_bytes, pos);
+            mut cur_end: usize = head_bytes.len;
+            if next_opt.is_some() {
+                cur_end = next_opt.unwrap();
+            }
+            let hline: str = @cast(str, head_bytes[pos..cur_end]);
+            try resp.headers.parse_header_line(hline);
+            if next_opt.is_none() {
+                break;
+            }
+            pos = cur_end + 2;
+        }
+    }
+
+    if is_chunked_headers(&resp.headers) {
+        resp.body.deinit();
+        resp.body = try decode_chunked(body_bytes);
+    } else if resp.headers.has("Content-Length") {
+        let cl: usize = try parse_content_length(resp.headers.get("Content-Length").unwrap());
+        if body_bytes.len < cl {
+            return HttpErr.InvalidResponse;
+        }
+        resp.body.append_slice(body_bytes[0..cl]);
+    } else if body_bytes.len > 0 {
+        if body_bytes.len > MAX_BODY_SIZE {
+            return HttpErr.BodyTooLarge;
+        }
+        resp.body.append_slice(body_bytes);
+    }
+
+    return resp;
+}
+
+// === Multipart Builder ===
+
+/// Builds a `multipart/form-data` request body for text fields and file uploads.
+pub struct MultipartBuilder {
+    pub boundary: String;
+    buf: Vec(u8);
+    finished: bool;
+}
+
+/// Creates a new `MultipartBuilder` using `boundary` to separate parts.
+pub proc MultipartBuilder.init(boundary: str): MultipartBuilder {
+    return .{
+        .boundary = String.from_str(boundary),
+        .buf = Vec(u8).init(),
+        .finished = false,
+    };
+}
+
+/// Returns the `Content-Type` header value including the boundary parameter.
+pub proc (b: &MultipartBuilder) content_type(): String {
+    mut out: String = String.from_str("multipart/form-data; boundary=");
+    out.push_str(b.&.boundary.as_str());
+    return out;
+}
+
+/// Appends a plain text form field to the multipart body.
+pub proc (b: &mut MultipartBuilder) add_field(name: str, value: str): void {
+    push_str_bytes(&mut b.&.buf, "--");
+    push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+    push_str_bytes(&mut b.&.buf, "\r\nContent-Disposition: form-data; name=\"");
+    push_str_bytes(&mut b.&.buf, name);
+    push_str_bytes(&mut b.&.buf, "\"\r\n\r\n");
+    push_str_bytes(&mut b.&.buf, value);
+    push_str_bytes(&mut b.&.buf, "\r\n");
+}
+
+/// Appends a file part with its filename, content type, and raw bytes.
+pub proc (b: &mut MultipartBuilder) add_file(name: str, filename: str, content_type: str, data: []u8): void {
+    push_str_bytes(&mut b.&.buf, "--");
+    push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+    push_str_bytes(&mut b.&.buf, "\r\nContent-Disposition: form-data; name=\"");
+    push_str_bytes(&mut b.&.buf, name);
+    push_str_bytes(&mut b.&.buf, "\"; filename=\"");
+    push_str_bytes(&mut b.&.buf, filename);
+    push_str_bytes(&mut b.&.buf, "\"\r\nContent-Type: ");
+    push_str_bytes(&mut b.&.buf, content_type);
+    push_str_bytes(&mut b.&.buf, "\r\n\r\n");
+    b.&.buf.append_slice(data);
+    push_str_bytes(&mut b.&.buf, "\r\n");
+}
+
+/// Writes the closing boundary and returns ownership of the finished byte buffer.
+pub proc (b: &mut MultipartBuilder) finish(): Vec(u8) {
+    if !b.&.finished {
+        push_str_bytes(&mut b.&.buf, "--");
+        push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+        push_str_bytes(&mut b.&.buf, "--\r\n");
+        b.&.finished = true;
+    }
+    let out: Vec(u8) = b.&.buf;
+    b.&.buf = Vec(u8).init();
+    return out;
+}
+
+/// Frees the boundary string and any unfinished buffer bytes.
+pub proc (b: &mut MultipartBuilder) deinit(): void {
+    b.&.boundary.deinit();
+    b.&.buf.deinit();
+}
+
+// --- Built-in tests ---
+
+#test "message: Method.to_str covers all variants"
+proc test_msg_01(): void {
+    @assert(str_util.eq(Method.Get.to_str(), "GET"));
+    @assert(str_util.eq(Method.Post.to_str(), "POST"));
+    @assert(str_util.eq(Method.Put.to_str(), "PUT"));
+    @assert(str_util.eq(Method.Patch.to_str(), "PATCH"));
+    @assert(str_util.eq(Method.Delete.to_str(), "DELETE"));
+    @assert(str_util.eq(Method.Head.to_str(), "HEAD"));
+    @assert(str_util.eq(Method.Options.to_str(), "OPTIONS"));
+}
+
+#test "message: Method.from_str parses all valid methods"
+proc test_msg_02(): void {
+    @assert((Method.from_str("GET") catch Method.Options) == Method.Get);
+    @assert((Method.from_str("POST") catch Method.Options) == Method.Post);
+    @assert((Method.from_str("PUT") catch Method.Options) == Method.Put);
+    @assert((Method.from_str("PATCH") catch Method.Options) == Method.Patch);
+    @assert((Method.from_str("DELETE") catch Method.Options) == Method.Delete);
+    @assert((Method.from_str("HEAD") catch Method.Options) == Method.Head);
+    @assert((Method.from_str("OPTIONS") catch Method.Get) == Method.Options);
+}
+
+#test "message: Method.from_str rejects unknown or lowercase methods"
+proc test_msg_03(): void {
+    let _1 = Method.from_str("get") catch {
+        let _2 = Method.from_str("TRACE") catch {
+            let _3 = Method.from_str("") catch {
+                return;
+            };
+            @assert(false);
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: status constants and reason_phrase"
+proc test_msg_04(): void {
+    @assert_eq(STATUS_OK, 200);
+    @assert_eq(STATUS_CREATED, 201);
+    @assert_eq(STATUS_NO_CONTENT, 204);
+    @assert_eq(STATUS_MOVED_PERMANENTLY, 301);
+    @assert_eq(STATUS_FOUND, 302);
+    @assert_eq(STATUS_BAD_REQUEST, 400);
+    @assert_eq(STATUS_UNAUTHORIZED, 401);
+    @assert_eq(STATUS_FORBIDDEN, 403);
+    @assert_eq(STATUS_NOT_FOUND, 404);
+    @assert_eq(STATUS_METHOD_NOT_ALLOWED, 405);
+    @assert_eq(STATUS_TOO_MANY_REQUESTS, 429);
+    @assert_eq(STATUS_INTERNAL_SERVER_ERROR, 500);
+    @assert_eq(STATUS_BAD_GATEWAY, 502);
+    @assert_eq(STATUS_SERVICE_UNAVAILABLE, 503);
+    @assert(str_util.eq(reason_phrase(200), "OK"));
+    @assert(str_util.eq(reason_phrase(404), "Not Found"));
+    @assert(str_util.eq(reason_phrase(500), "Internal Server Error"));
+    @assert(str_util.eq(reason_phrase(599), "Unknown"));
+}
+
+#test "message: is_success checks 2xx range"
+proc test_msg_05(): void {
+    @assert(!is_success(199));
+    @assert(is_success(200));
+    @assert(is_success(201));
+    @assert(is_success(204));
+    @assert(is_success(299));
+    @assert(!is_success(300));
+    @assert(!is_success(404));
+    @assert(!is_success(500));
+}
+
+#test "message: Request.format_http1 for GET adds Host"
+proc test_msg_06(): void {
+    mut req: Request = Request.init(Method.Get, "/api/v1/ping");
+    defer req.deinit();
+    req.set_header("Accept", "application/json");
+    mut wire: String = req.format_http1("example.com");
+    defer wire.deinit();
+    @assert(wire.eq("GET /api/v1/ping HTTP/1.1\r\nHost: example.com\r\nAccept: application/json\r\n\r\n"));
+}
+
+#test "message: Request.format_http1 for POST adds Content-Length"
+proc test_msg_07(): void {
+    mut req: Request = Request.init(Method.Post, "/items");
+    defer req.deinit();
+    req.set_header("Content-Type", "application/json");
+    req.set_body_str("{\"ok\":true}");
+    mut wire: String = req.format_http1("api.local");
+    defer wire.deinit();
+    @assert(wire.starts_with("POST /items HTTP/1.1\r\nHost: api.local\r\n"));
+    @assert(wire.contains("Content-Length: 11\r\n"));
+    @assert(wire.ends_with("\r\n\r\n{\"ok\":true}"));
+}
+
+#test "message: Request.format_http1 defaults empty target to slash"
+proc test_msg_08(): void {
+    mut req: Request = Request.init(Method.Get, "");
+    defer req.deinit();
+    mut wire: String = req.format_http1("example.com");
+    defer wire.deinit();
+    @assert(wire.starts_with("GET / HTTP/1.1\r\n"));
+}
+
+#test "message: Request.set_body_bytes copies binary payload"
+proc test_msg_09(): void {
+    mut req: Request = Request.init(Method.Put, "/bin");
+    defer req.deinit();
+    let payload: [4]u8 = [0, 1, 254, 255];
+    req.set_body_bytes(payload[0..4]);
+    @assert_eq(req.body.len(), 4);
+    @assert_eq(req.body.at(0), 0);
+    @assert_eq(req.body.at(3), 255);
+}
+
+#test "message: Response.ok_text formats properly"
+proc test_msg_10(): void {
+    mut resp: Response = Response.ok_text("hello world");
+    defer resp.deinit();
+    @assert_eq(resp.status, 200);
+    @assert(resp.is_ok());
+    @assert(str_util.eq(resp.body_str(), "hello world"));
+    @assert(str_util.eq(resp.headers.get("content-type").unwrap(), "text/plain; charset=utf-8"));
+    mut wire: String = resp.format_http1();
+    defer wire.deinit();
+    @assert(wire.starts_with("HTTP/1.1 200 OK\r\n"));
+    @assert(wire.contains("Content-Length: 11\r\n"));
+    @assert(wire.ends_with("\r\n\r\nhello world"));
+}
+
+#test "message: Response.ok_json formats properly"
+proc test_msg_11(): void {
+    mut resp: Response = Response.ok_json("{\"id\":7}");
+    defer resp.deinit();
+    @assert(resp.is_ok());
+    @assert(str_util.eq(resp.headers.get("content-type").unwrap(), "application/json"));
+    @assert(str_util.eq(resp.body_str(), "{\"id\":7}"));
+}
+
+#test "message: Response.init non-2xx is_ok is false"
+proc test_msg_12(): void {
+    mut resp: Response = Response.init(STATUS_NOT_FOUND);
+    defer resp.deinit();
+    @assert_eq(resp.status, 404);
+    @assert(!resp.is_ok());
+    @assert(resp.reason.eq("Not Found"));
+    @assert(str_util.eq(resp.body_str(), ""));
+}
+
+#test "message: parse_request parses GET with headers"
+proc test_msg_13(): void {
+    let raw: str = "GET /hello?x=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: test\r\n\r\n";
+    mut req: Request = parse_request(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer req.deinit();
+    @assert(req.method == Method.Get);
+    @assert(req.target.eq("/hello?x=1"));
+    @assert(str_util.eq(req.headers.get("host").unwrap(), "localhost"));
+    @assert(str_util.eq(req.headers.get("user-agent").unwrap(), "test"));
+    @assert_eq(req.body.len(), 0);
+}
+
+#test "message: parse_request parses POST with Content-Length"
+proc test_msg_14(): void {
+    let raw: str = "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello";
+    mut req: Request = parse_request(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer req.deinit();
+    @assert(req.method == Method.Post);
+    @assert_eq(req.body.len(), 5);
+    @assert(str_util.eq(@cast(str, req.body.as_slice()), "hello"));
+}
+
+#test "message: parse_request rejects missing header terminator"
+proc test_msg_15(): void {
+    let raw: str = "GET / HTTP/1.1\r\nHost: localhost\r\n";
+    let _ = parse_request(raw.ptr[0..raw.len]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: parse_request rejects truncated Content-Length body"
+proc test_msg_16(): void {
+    let raw: str = "POST /x HTTP/1.1\r\nContent-Length: 20\r\n\r\nshort";
+    let _ = parse_request(raw.ptr[0..raw.len]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: parse_request rejects bad version or method"
+proc test_msg_17(): void {
+    let r1: str = "BOGUS / HTTP/1.1\r\n\r\n";
+    let _1 = parse_request(r1.ptr[0..r1.len]) catch {
+        let r2: str = "GET / HTTP/2.0\r\n\r\n";
+        let _2 = parse_request(r2.ptr[0..r2.len]) catch {
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: parse_response parses Content-Length response"
+proc test_msg_18(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\n\r\npong";
+    mut resp: Response = parse_response(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+    @assert_eq(resp.status, 200);
+    @assert(resp.reason.eq("OK"));
+    @assert(resp.is_ok());
+    @assert(str_util.eq(resp.body_str(), "pong"));
+}
+
+#test "message: parse_response parses response without Content-Length"
+proc test_msg_19(): void {
+    let raw: str = "HTTP/1.0 201 Created\r\nX-Custom: yes\r\n\r\ncreated-body";
+    mut resp: Response = parse_response(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+    @assert_eq(resp.status, 201);
+    @assert(str_util.eq(resp.headers.get("x-custom").unwrap(), "yes"));
+    @assert(str_util.eq(resp.body_str(), "created-body"));
+}
+
+#test "message: parse_response parses chunked transfer encoding"
+proc test_msg_20(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n";
+    mut resp: Response = parse_response(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer resp.deinit();
+    @assert_eq(resp.status, 200);
+    @assert(str_util.eq(resp.body_str(), "Hello, world"));
+}
+
+#test "message: parse_response rejects bad status code"
+proc test_msg_21(): void {
+    let r1: str = "HTTP/1.1 999 Weird\r\n\r\n";
+    let _1 = parse_response(r1.ptr[0..r1.len]) catch {
+        let r2: str = "HTTP/1.1 abc Bad\r\n\r\n";
+        let _2 = parse_response(r2.ptr[0..r2.len]) catch {
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: parse_response rejects missing separator and truncated body"
+proc test_msg_22(): void {
+    let r1: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n";
+    let _1 = parse_response(r1.ptr[0..r1.len]) catch {
+        let r2: str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
+        let _2 = parse_response(r2.ptr[0..r2.len]) catch {
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: decode_chunked handles hex sizes and chunk extensions"
+proc test_msg_23(): void {
+    let raw: str = "a;ext=1\r\n0123456789\r\n4\r\nabcd\r\n0\r\n\r\n";
+    mut out: Vec(u8) = decode_chunked(raw.ptr[0..raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer out.deinit();
+    @assert_eq(out.len(), 14);
+    @assert(str_util.eq(@cast(str, out.as_slice()), "0123456789abcd"));
+}
+
+#test "message: decode_chunked handles empty body and trailer headers"
+proc test_msg_24(): void {
+    let r1: str = "0\r\n\r\n";
+    mut out1: Vec(u8) = decode_chunked(r1.ptr[0..r1.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer out1.deinit();
+    @assert_eq(out1.len(), 0);
+
+    let r2: str = "2\r\nok\r\n0\r\nX-Checksum: abc\r\n\r\n";
+    mut out2: Vec(u8) = decode_chunked(r2.ptr[0..r2.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer out2.deinit();
+    @assert(str_util.eq(@cast(str, out2.as_slice()), "ok"));
+}
+
+#test "message: decode_chunked rejects malformed chunks"
+proc test_msg_25(): void {
+    let b1: str = "zz\r\nhi\r\n0\r\n\r\n";
+    let _1 = decode_chunked(b1.ptr[0..b1.len]) catch {
+        let b2: str = "5\r\nhi\r\n";
+        let _2 = decode_chunked(b2.ptr[0..b2.len]) catch {
+            let b3: str = "3\r\nabcXX0\r\n\r\n";
+            let _3 = decode_chunked(b3.ptr[0..b3.len]) catch {
+                return;
+            };
+            @assert(false);
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "message: Request and Response round-trip through format and parse"
+proc test_msg_26(): void {
+    mut req: Request = Request.init(Method.Patch, "/users/42");
+    defer req.deinit();
+    req.set_header("Authorization", "Bearer tok");
+    req.set_body_str("{\"name\":\"tino\"}");
+    mut req_wire: String = req.format_http1("api.example.com");
+    defer req_wire.deinit();
+
+    mut parsed_req: Request = parse_request(req_wire.as_bytes()) catch {
+        @assert(false);
+        return;
+    };
+    defer parsed_req.deinit();
+    @assert(parsed_req.method == Method.Patch);
+    @assert(parsed_req.target.eq("/users/42"));
+    @assert(str_util.eq(parsed_req.headers.get("host").unwrap(), "api.example.com"));
+    @assert(str_util.eq(@cast(str, parsed_req.body.as_slice()), "{\"name\":\"tino\"}"));
+
+    mut resp: Response = Response.ok_json("{\"saved\":true}");
+    defer resp.deinit();
+    mut resp_wire: String = resp.format_http1();
+    defer resp_wire.deinit();
+    mut parsed_resp: Response = parse_response(resp_wire.as_bytes()) catch {
+        @assert(false);
+        return;
+    };
+    defer parsed_resp.deinit();
+    @assert_eq(parsed_resp.status, 200);
+    @assert(str_util.eq(parsed_resp.body_str(), "{\"saved\":true}"));
+}
+
+#test "message: MultipartBuilder builds fields and file upload"
+proc test_msg_27(): void {
+    mut mb: MultipartBuilder = MultipartBuilder.init("tinocBoundary42");
+    defer mb.deinit();
+
+    mut ct: String = mb.content_type();
+    defer ct.deinit();
+    @assert(ct.eq("multipart/form-data; boundary=tinocBoundary42"));
+
+    mb.add_field("chat_id", "12345");
+    let png: [4]u8 = [137, 80, 78, 71];
+    mb.add_file("photo", "pic.png", "image/png", png[0..4]);
+
+    mut body: Vec(u8) = mb.finish();
+    defer body.deinit();
+    let s: str = @cast(str, body.as_slice());
+    @assert(str_util.contains(s, "--tinocBoundary42\r\n"));
+    @assert(str_util.contains(s, "name=\"chat_id\"\r\n\r\n12345\r\n"));
+    @assert(str_util.contains(s, "name=\"photo\"; filename=\"pic.png\"\r\nContent-Type: image/png\r\n\r\n"));
+    @assert(str_util.ends_with(s, "--tinocBoundary42--\r\n"));
+}
+
+#test "message: parse_response rejects oversized Content-Length"
+proc test_msg_28(): void {
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\nhi";
+    mut got_too_large: bool = false;
+    let _ = parse_response(raw.ptr[0..raw.len]) catch -> err {
+        if err == HttpErr.BodyTooLarge {
+            got_too_large = true;
+        }
+        @assert(got_too_large);
+        return;
+    };
+    @assert(false);
+}

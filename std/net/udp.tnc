@@ -1,0 +1,604 @@
+//! Connectionless UDP datagram sockets (`std.net.udp`).
+//!
+//! This module wraps POSIX IPv4 UDP sockets in `UdpSocket`. You can bind to a
+//! local address, send datagrams to any IPv4 target with `send_to` or
+//! `send_str_to`, and receive packets along with the sender's address using
+//! `recv_from`.
+//!
+//! Example:
+//!     import std.net.udp : UdpSocket;
+//!
+//!     mut sock = try UdpSocket.bind("127.0.0.1", 0);
+//!     defer sock.close();
+//!     let me = try sock.local_addr();
+//!     let _r1: usize = try sock.send_str_to("hi", me);
+
+import std.net.addr : Ipv4Addr, NetErr, SockAddrIn, SocketAddrV4, resolve_ipv4;
+
+extern <sys/socket.h> {
+    #cname "AF_INET"
+    const C_AF_INET: i32;
+    #cname "SOCK_DGRAM"
+    const C_SOCK_DGRAM: i32;
+    #cname "SOL_SOCKET"
+    const C_SOL_SOCKET: i32;
+    #cname "SO_RCVTIMEO"
+    const C_SO_RCVTIMEO: i32;
+    #cname "MSG_NOSIGNAL"
+    const C_MSG_NOSIGNAL: i32;
+
+    #cname "socket"
+    proc c_socket(domain: i32, sock_type: i32, protocol: i32): i32;
+    #cname "bind"
+    proc c_bind(fd: i32, addr: *void, addrlen: u32): i32;
+    #cname "sendto"
+    proc c_sendto(fd: i32, buf: *void, len: usize, flags: i32, dst: *void, dstlen: u32): isize;
+    #cname "recvfrom"
+    proc c_recvfrom(
+        fd: i32,
+        buf: *mut void,
+        len: usize,
+        flags: i32,
+        src: *mut void,
+        srclen: *mut u32
+    ): isize;
+    #cname "setsockopt"
+    proc c_setsockopt(fd: i32, level: i32, optname: i32, optval: *void, optlen: u32): i32;
+    #cname "getsockname"
+    proc c_getsockname(fd: i32, addr: *mut void, addrlen: *mut u32): i32;
+}
+
+extern <unistd.h> {
+    #cname "close"
+    proc c_close(fd: i32): i32;
+}
+
+extern <errno.h> {
+    #cname "errno"
+    const c_errno: i32;
+    #cname "EINTR"
+    const C_EINTR: i32;
+    #cname "EAGAIN"
+    const C_EAGAIN: i32;
+    #cname "EWOULDBLOCK"
+    const C_EWOULDBLOCK: i32;
+}
+
+// === Internal Helpers ===
+
+struct CTimeVal {
+    tv_sec: i64;
+    tv_usec: i64;
+}
+
+proc make_timeval(ms: u64): CTimeVal {
+    return .{
+        .tv_sec = @cast(i64, ms / 1000),
+        .tv_usec = @cast(i64, (ms % 1000) * 1000),
+    };
+}
+
+// === UDP Socket ===
+
+/// Result of `recv_from`, holding the byte count and the sender's address.
+pub struct UdpRecv {
+    pub n: usize;
+    pub peer: SocketAddrV4;
+}
+
+/// A bound IPv4 UDP socket. Always call `close()` when you are done with it.
+pub struct UdpSocket {
+    pub fd: i32;
+}
+
+/// Creates a UDP socket and binds it to a host name (or IPv4 string) and port.
+pub proc UdpSocket.bind(host: str, port: u16): NetErr!UdpSocket {
+    let addr: SocketAddrV4 = try resolve_ipv4(host, port);
+    return UdpSocket.bind_addr(addr);
+}
+
+/// Creates a UDP socket and binds it to `addr`.
+pub proc UdpSocket.bind_addr(addr: SocketAddrV4): NetErr!UdpSocket {
+    let fd: i32 = c_socket(C_AF_INET, C_SOCK_DGRAM, 0);
+    if fd < 0 {
+        return NetErr.SocketFailed;
+    }
+    let sa: SockAddrIn = addr.to_sockaddr_in();
+    if c_bind(fd, @cast(*void, &sa), 16) < 0 {
+        c_close(fd);
+        return NetErr.BindFailed;
+    }
+    return .{ .fd = fd };
+}
+
+/// Returns the local IPv4 address and port this socket is bound to.
+pub proc (u: &UdpSocket) local_addr(): NetErr!SocketAddrV4 {
+    if u.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut sa: SockAddrIn = .{
+        .sin_family = 0,
+        .sin_port = 0,
+        .sin_addr = 0,
+        .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    mut len: u32 = 16;
+    if c_getsockname(u.&.fd, @cast(*mut void, &mut sa), @cast(*mut u32, &mut len)) < 0 {
+        return NetErr.SocketFailed;
+    }
+    return SocketAddrV4.from_sockaddr_in(sa);
+}
+
+/// Returns the local port this socket is bound to, which is useful after binding port `0`.
+pub proc (u: &UdpSocket) local_port(): NetErr!u16 {
+    let addr: SocketAddrV4 = try u.local_addr();
+    return addr.port;
+}
+
+/// Sends a datagram with `data` to `dst` and returns how many bytes were sent.
+pub proc (u: &mut UdpSocket) send_to(data: []u8, dst: SocketAddrV4): NetErr!usize {
+    if u.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    let sa: SockAddrIn = dst.to_sockaddr_in();
+    let dummy: u8 = 0;
+    mut ptr: *void = @cast(*void, &dummy);
+    if data.len > 0 {
+        ptr = @cast(*void, &data[0]);
+    }
+    while true {
+        let n: isize = c_sendto(
+            u.&.fd,
+            ptr,
+            data.len,
+            C_MSG_NOSIGNAL,
+            @cast(*void, &sa),
+            16
+        );
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            if c_errno == C_EAGAIN or c_errno == C_EWOULDBLOCK {
+                return NetErr.Timeout;
+            }
+            return NetErr.WriteFailed;
+        }
+        return @cast(usize, n);
+    }
+    return 0;
+}
+
+/// Sends a string datagram to `dst` and returns how many bytes were sent.
+pub proc (u: &mut UdpSocket) send_str_to(s: str, dst: SocketAddrV4): NetErr!usize {
+    if u.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    if s.len == 0 {
+        let empty: []u8 = [];
+        return u.send_to(empty, dst);
+    }
+    return u.send_to(s.ptr[0..s.len], dst);
+}
+
+/// Receives one datagram into `buf` and returns the byte count and sender address.
+pub proc (u: &mut UdpSocket) recv_from(buf: []mut u8): NetErr!UdpRecv {
+    if u.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut sa: SockAddrIn = .{
+        .sin_family = 0,
+        .sin_port = 0,
+        .sin_addr = 0,
+        .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
+    };
+    mut dummy: u8 = 0;
+    mut ptr: *mut void = @cast(*mut void, &mut dummy);
+    if buf.len > 0 {
+        ptr = @cast(*mut void, &mut buf[0]);
+    }
+    while true {
+        mut len: u32 = 16;
+        let n: isize = c_recvfrom(
+            u.&.fd,
+            ptr,
+            buf.len,
+            0,
+            @cast(*mut void, &mut sa),
+            @cast(*mut u32, &mut len)
+        );
+        if n < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            if c_errno == C_EAGAIN or c_errno == C_EWOULDBLOCK {
+                return NetErr.Timeout;
+            }
+            return NetErr.ReadFailed;
+        }
+        return .{
+            .n = @cast(usize, n),
+            .peer = SocketAddrV4.from_sockaddr_in(sa),
+        };
+    }
+    return NetErr.ReadFailed;
+}
+
+/// Sets the receive timeout in milliseconds. Pass `0` to disable the timeout.
+pub proc (u: &mut UdpSocket) set_read_timeout_ms(ms: u64): NetErr!void {
+    if u.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    let tv: CTimeVal = make_timeval(ms);
+    if c_setsockopt(u.&.fd, C_SOL_SOCKET, C_SO_RCVTIMEO, @cast(*void, &tv), 16) < 0 {
+        return NetErr.SetOptFailed;
+    }
+    return;
+}
+
+/// Closes the socket descriptor. Calling `close()` more than once is safe.
+pub proc (u: &mut UdpSocket) close(): void {
+    if u.&.fd >= 0 {
+        c_close(u.&.fd);
+        u.&.fd = -1;
+    }
+}
+
+/// Returns true while the socket has an open file descriptor.
+pub proc (u: &UdpSocket) is_open(): bool {
+    return u.&.fd >= 0;
+}
+
+// --- Built-in tests ---
+
+#test "udp: bind on ephemeral port 0"
+proc test_udp_01(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer u.close();
+    @assert(u.is_open());
+    let addr: SocketAddrV4 = u.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    @assert(addr.ip.eq(Ipv4Addr.localhost()));
+    @assert(addr.port > 0);
+}
+
+#test "udp: bind_addr and local_port"
+proc test_udp_02(): void {
+    mut u: UdpSocket = UdpSocket.bind_addr(SocketAddrV4.localhost(0)) catch {
+        @assert(false);
+        return;
+    };
+    defer u.close();
+    let port: u16 = u.local_port() catch {
+        @assert(false);
+        return;
+    };
+    @assert(port > 0);
+}
+
+#test "udp: close is idempotent and marks socket closed"
+proc test_udp_03(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    @assert(u.is_open());
+    u.close();
+    @assert(!u.is_open());
+    u.close();
+    @assert(!u.is_open());
+
+    let _r2 = u.local_port() catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "udp: closed socket rejects send_to"
+proc test_udp_04(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    let dst: SocketAddrV4 = u.local_addr() catch {
+        u.close();
+        @assert(false);
+        return;
+    };
+    u.close();
+    let _r3: usize = u.send_str_to("nope", dst) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "udp: closed socket rejects recv_from"
+proc test_udp_05(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    u.close();
+    mut buf: [16]u8 = [0; 16];
+    let _r4 = u.recv_from(buf[0..16]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "udp: send_to and recv_from between two sockets"
+proc test_udp_06(): void {
+    mut a: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.close();
+    mut b: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer b.close();
+
+    let a_addr: SocketAddrV4 = a.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let b_addr: SocketAddrV4 = b.local_addr() catch {
+        @assert(false);
+        return;
+    };
+
+    let msg: [5]u8 = [104, 101, 108, 108, 111];
+    let sent: usize = a.send_to(msg[0..5], b_addr) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(sent, 5);
+
+    mut buf: [32]u8 = [0; 32];
+    let r: UdpRecv = b.recv_from(buf[0..32]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 5);
+    @assert(r.peer.eq(a_addr));
+    @assert_eq(buf[0], 104);
+    @assert_eq(buf[4], 111);
+}
+
+#test "udp: send_str_to and recv_from"
+proc test_udp_07(): void {
+    mut a: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.close();
+    mut b: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer b.close();
+
+    let b_addr: SocketAddrV4 = b.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let sent: usize = a.send_str_to("tinoc udp", b_addr) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(sent, 9);
+
+    mut buf: [32]u8 = [0; 32];
+    let r: UdpRecv = b.recv_from(buf[0..32]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 9);
+    @assert_eq(buf[0], 116);
+    @assert_eq(buf[8], 112);
+}
+
+#test "udp: bidirectional ping-pong"
+proc test_udp_08(): void {
+    mut client: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+    mut server: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    let server_addr: SocketAddrV4 = server.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let _r5: usize = client.send_str_to("ping", server_addr) catch {
+        @assert(false);
+        return;
+    };
+
+    mut buf: [16]u8 = [0; 16];
+    let req: UdpRecv = server.recv_from(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(req.n, 4);
+
+    let _r6: usize = server.send_str_to("pong", req.peer) catch {
+        @assert(false);
+        return;
+    };
+
+    let resp: UdpRecv = client.recv_from(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(resp.n, 4);
+    @assert(resp.peer.eq(server_addr));
+    @assert_eq(buf[0], 112);
+    @assert_eq(buf[1], 111);
+}
+
+#test "udp: multiple datagrams keep packet boundaries"
+proc test_udp_09(): void {
+    mut a: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.close();
+    mut b: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer b.close();
+
+    let b_addr: SocketAddrV4 = b.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let _r7: usize = a.send_str_to("one", b_addr) catch {
+        @assert(false);
+        return;
+    };
+    let _r8: usize = a.send_str_to("two!", b_addr) catch {
+        @assert(false);
+        return;
+    };
+
+    mut buf: [16]u8 = [0; 16];
+    let r1: UdpRecv = b.recv_from(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r1.n, 3);
+    let r2: UdpRecv = b.recv_from(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r2.n, 4);
+}
+
+#test "udp: zero-byte datagram send and receive"
+proc test_udp_10(): void {
+    mut a: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.close();
+    mut b: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer b.close();
+
+    let b_addr: SocketAddrV4 = b.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let sent: usize = a.send_str_to("", b_addr) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(sent, 0);
+
+    mut buf: [8]u8 = [0; 8];
+    let r: UdpRecv = b.recv_from(buf[0..8]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 0);
+}
+
+#test "udp: set_read_timeout_ms triggers Timeout on idle socket"
+proc test_udp_11(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer u.close();
+
+    u.set_read_timeout_ms(20) catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [16]u8 = [0; 16];
+    let _r9 = u.recv_from(buf[0..16]) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "udp: binary payload with NUL and high bytes"
+proc test_udp_12(): void {
+    mut a: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer a.close();
+    mut b: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer b.close();
+
+    let b_addr: SocketAddrV4 = b.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let raw: [6]u8 = [0, 1, 255, 0, 128, 42];
+    let _r10: usize = a.send_to(raw[0..6], b_addr) catch {
+        @assert(false);
+        return;
+    };
+
+    mut buf: [16]u8 = [0; 16];
+    let r: UdpRecv = b.recv_from(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 6);
+    @assert_eq(buf[0], 0);
+    @assert_eq(buf[2], 255);
+    @assert_eq(buf[5], 42);
+}
+
+#test "udp: socket can send a datagram to itself"
+proc test_udp_13(): void {
+    mut u: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer u.close();
+    let me: SocketAddrV4 = u.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let _r11: usize = u.send_str_to("self", me) catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [8]u8 = [0; 8];
+    let r: UdpRecv = u.recv_from(buf[0..8]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 4);
+    @assert(r.peer.eq(me));
+}
+
+#test "udp: bind rejects empty host"
+proc test_udp_14(): void {
+    let _r12 = UdpSocket.bind("", 0) catch {
+        return;
+    };
+    @assert(false);
+}
