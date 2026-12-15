@@ -306,6 +306,7 @@ struct Proc
     bool       is_exported;    // true if #export / #cname / main
     bool       is_test;        // true if #test
     bool       is_entry_mod;   // true if defined in the entry module
+    bool       is_std_mod;     // true if defined in a std module (PKG_STD)
     bool       is_live;        // true if reachable (set by liveness pass)
     bool       is_generic;     // true if proc has any `$T` / `$N` generic param
     bool       is_variadic;    // true if parameter list ends with `...`

@@ -142,7 +142,7 @@ tinoc pkg remove json
 - `tinoc init [--bin|--lib]` — add `tinoc.tncc` to the current folder
 - `tinoc build [--release|--fast]` — compile to a native binary
 - `tinoc run [file] [-- args]` — build (or JIT) and run
-- `tinoc test [--filter <str>]` — run `#test` functions
+- `tinoc test [--all] [--include-std] [--filter <str>]` — run `#test` functions (`--all` includes imported non-`std` modules; `--include-std` includes imported `std` modules)
 - `tinoc check [file]` — check syntax and types without building
 - `tinoc emit [file] [-o out.c]` — output the generated C11 file
 - `tinoc fmt [paths] [--check]` — format `.tnc` files

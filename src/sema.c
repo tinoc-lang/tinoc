@@ -3594,8 +3594,8 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                 {
                     return lvalue_is_local_storage(scope, n->lhs);
                 }
-                if ((n->lhs->ty->kind == TY_SLICE ||
-                     n->lhs->ty->kind == TY_STR) &&
+                if ((n->lhs->ty->kind == TY_SLICE || n->lhs->ty->kind == TY_STR
+                    ) &&
                     str_eq_cstr(n->name, "ptr"))
                 {
                     return expr_has_local_provenance(scope, n->lhs);
@@ -16621,8 +16621,8 @@ static void analyze_proc(SemaCtx *ctx, ModInfo *mi, Proc *fn)
     LspLocalDef *prev_locals_head  = g_lsp_locals_head;
     LspLocalDef *prev_locals_tail  = g_lsp_locals_tail;
     bool         track_locals =
-        (g_lsp_index != nullptr && diag_is_collecting() &&
-         !diag_is_suppressed());
+        (g_lsp_index != nullptr && diag_is_collecting() && !diag_is_suppressed()
+        );
     LspEntry *entries_before = track_locals ? g_lsp_index->tail : nullptr;
     g_lsp_track_locals       = track_locals;
     g_lsp_locals_head        = nullptr;
@@ -17855,8 +17855,7 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                                 use_sp,
                                                 span_make(
                                                     exp->type_entry->name.ptr,
-                                                    (
-                                                        u32
+                                                    (u32
                                                     )exp->type_entry->name.len
                                                 ),
                                                 sb_as_str(&hsb),
@@ -17926,8 +17925,7 @@ static void bind_module_imports(SemaCtx *ctx, ModInfo *mi)
                                                 use_sp,
                                                 span_make(
                                                     exp->global->decl->name.ptr,
-                                                    (
-                                                        u32
+                                                    (u32
                                                     )exp->global->decl->name.len
                                                 ),
                                                 sb_as_str(&hsb),
@@ -19032,10 +19030,12 @@ Program sema_analyze_modules(Arena *arena, Module *first_mod)
             ed = next;
         }
         bool is_entry = (mi == ctx.mods_tail);
+        bool is_std   = (mi->mod->pkg == PKG_STD);
         for (Proc *fn = prg->procs; fn != nullptr;)
         {
             Proc *next       = fn->next;
             fn->is_entry_mod = is_entry;
+            fn->is_std_mod   = is_std;
             fn->next         = nullptr;
             if (!fn->is_generic)
             {

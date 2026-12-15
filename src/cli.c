@@ -613,8 +613,7 @@ static void write_file_bytes(const char *path, const char *data, usize len)
     if (fd < 0)
     {
         char title_buf[512] = {};
-        (
-            void
+        (void
         )snprintf(title_buf, sizeof(title_buf), "cannot write file '%s'", path);
         Diag d = {
             .stage = DIAG_BUILD,
@@ -1000,10 +999,17 @@ static void print_help(void)
     );
     help_row(
         t,
-        true,
+        false,
         t.yellow,
         "--all",
-        "test: imported mods | clean: wipe .tinoc/"
+        "test: imported non-std mods | clean: wipe .tinoc/"
+    );
+    help_row(
+        t,
+        true,
+        t.yellow,
+        "--include-std",
+        "test: include imported std '#test' procs"
     );
 
     help_section(t, "general");
@@ -1357,6 +1363,11 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.test_all = true;
             continue;
         }
+        if (strcmp(arg, "--include-std") == 0)
+        {
+            plan.test_include_std = true;
+            continue;
+        }
         if (strncmp(arg, "--filter=", 9) == 0)
         {
             plan.test_filter = arg + 9;
@@ -1541,8 +1552,7 @@ static BuildPlan parse_cli(int argc, char **argv)
         if (arg[0] == '-')
         {
             char title_buf[96] = {};
-            (
-                void
+            (void
             )snprintf(title_buf, sizeof(title_buf), "unknown flag '%s'", arg);
             Diag d = {
                 .stage = DIAG_BUILD,
@@ -1695,6 +1705,53 @@ static void dir_of_path(const char *path, char *out, usize out_cap)
     }
     memcpy(out, path, len);
     out[len] = '\0';
+}
+
+// If `file_path` lives inside a local `std/` tree (a directory named `std`
+// containing both `mod.tnc` and `mem.tnc`), return that `std` directory path.
+// This prevents duplicate-module type mismatches when running `tinoc test`
+// directly on files inside a repo's `std/` while another `~/.tinoc/std`
+// installation exists.
+static const char *find_enclosing_std_root(Arena *arena, const char *file_path)
+{
+    if (file_path == nullptr || file_path[0] == '\0')
+    {
+        return nullptr;
+    }
+
+    char resolved[PATH_MAX] = {};
+    char dir[PATH_MAX]      = {};
+    if (realpath(file_path, resolved) != nullptr)
+    {
+        dir_of_path(resolved, dir, sizeof(dir));
+    }
+    else
+    {
+        dir_of_path(file_path, dir, sizeof(dir));
+    }
+
+    for (usize depth = 0; depth < 32; depth++)
+    {
+        const char *slash = strrchr(dir, '/');
+        const char *base  = slash != nullptr ? slash + 1 : dir;
+        if (strcmp(base, "std") == 0)
+        {
+            char mod_p[PATH_MAX] = {};
+            char mem_p[PATH_MAX] = {};
+            (void)snprintf(mod_p, sizeof(mod_p), "%s/mod.tnc", dir);
+            (void)snprintf(mem_p, sizeof(mem_p), "%s/mem.tnc", dir);
+            if (file_exists(mod_p) && file_exists(mem_p))
+            {
+                return arena_push_cstr(arena, str_from_cstr(dir));
+            }
+        }
+        if (slash == nullptr || slash == dir)
+        {
+            break;
+        }
+        dir[slash - dir] = '\0';
+    }
+    return nullptr;
 }
 
 // === persistent module lex & canonical-path cache (LSP) ===
@@ -2676,8 +2733,7 @@ static void resolve_import_target(
             {
                 sb_append_char(&sb2, tail.ptr[i] == '.' ? '/' : tail.ptr[i]);
             }
-            (
-                void
+            (void
             )try_module_file_candidates(arena, sb_as_str(&sb2), out, out_cap);
             return;
         }
@@ -3203,12 +3259,15 @@ collect_program_links(Arena *arena, const Program *prg, StrVec *libs)
     }
 }
 
-static usize count_program_tests(const Program *prg, bool all_mods)
+static usize
+count_program_tests(const Program *prg, bool all_mods, bool include_std)
 {
     usize cnt = 0;
     for (const Proc *fn = prg->procs; fn != nullptr; fn = fn->next)
     {
-        if (fn->is_test && !fn->is_extern && (all_mods || fn->is_entry_mod))
+        bool selected = fn->is_entry_mod || (all_mods && !fn->is_std_mod) ||
+                        (include_std && fn->is_std_mod);
+        if (fn->is_test && !fn->is_extern && selected)
         {
             cnt++;
         }
@@ -3245,13 +3304,28 @@ static Str run_frontend_ext(
     char project_root[PATH_MAX] = {};
     dir_of_path(diag_file, project_root, sizeof(project_root));
 
+    const char *enclosing_std = find_enclosing_std_root(arena, diag_file);
+    const char *explicit_std  = (plan != nullptr && plan->std_path != nullptr &&
+                                plan->std_path[0] != '\0')
+                                    ? plan->std_path
+                                    : nullptr;
+    const char *std_root =
+        explicit_std != nullptr
+            ? explicit_std
+            : (enclosing_std != nullptr ? enclosing_std
+                                        : resolve_std_path(arena, plan));
+    if (enclosing_std != nullptr && cg_opts.test_all_mods)
+    {
+        cg_opts.test_include_std = true;
+    }
+
     ModuleLoader ldr = {
         .arena          = arena,
         .project_root   = project_root,
         .workspace_root = plan != nullptr ? plan->workspace_root : nullptr,
         .config_root    = plan != nullptr ? plan->project_root : nullptr,
         .deps           = plan != nullptr ? plan->config_deps : nullptr,
-        .std_path       = resolve_std_path(arena, plan),
+        .std_path       = std_root,
         .by_canon       = strmap_init(arena),
         .state          = strmap_init(arena),
         .dep_pkg_ids    = strmap_init(arena),
@@ -3292,7 +3366,11 @@ static Str run_frontend_ext(
 
     if (out_test_count != nullptr)
     {
-        *out_test_count = count_program_tests(&prg, cg_opts.test_all_mods);
+        *out_test_count = count_program_tests(
+            &prg,
+            cg_opts.test_all_mods,
+            cg_opts.test_include_std
+        );
     }
 
     mark_live_program(arena, &prg, cg_opts);
@@ -3756,7 +3834,11 @@ static bool run_with_libtcc_jit(
 
     apply_libtcc_link_libs(arena, tcc, plan, &err_buf);
 
+#ifdef TCC_RELOCATE_AUTO
+    if (tcc_relocate(tcc, TCC_RELOCATE_AUTO) < 0)
+#else
     if (tcc_relocate(tcc) < 0)
+#endif
     {
         tcc_delete(tcc);
         return false;
@@ -4560,8 +4642,7 @@ static const char *build_native_binary(
     if (plan->verbose && !plan->quiet)
     {
         UiTheme t = ui_theme();
-        (
-            void
+        (void
         )fprintf(stderr, "  %s├─%s %scmd:%s", t.dim, t.reset, t.dim, t.reset);
         for (usize i = 0; i < ac; i++)
         {
@@ -5090,20 +5171,26 @@ static int run_single_test_file(
     usize           *out_suites_run
 )
 {
-    Arena       arena      = arena_create(mb(64));
-    const char *source     = read_file_text(&arena, file_path);
-    StageTimes  times      = {};
-    StrVec      link_libs  = {};
-    usize       test_count = 0;
+    Arena       arena  = arena_create(mb(64));
+    const char *source = read_file_text(&arena, file_path);
+    if (skip_if_no_tests && strstr(source, "#test") == nullptr)
+    {
+        arena_destroy(&arena);
+        return 0;
+    }
+    StageTimes times      = {};
+    StrVec     link_libs  = {};
+    usize      test_count = 0;
 
     CodegenOpts cg_opts = {
-        .test_mode       = true,
-        .test_all_mods   = plan->test_all,
-        .test_suite_name = str_from_cstr(file_path),
-        .test_filter     = plan->test_filter != nullptr
-                               ? str_from_cstr(plan->test_filter)
-                               : STR_EMPTY,
-        .use_color       = term_has_color(STDERR_FILENO),
+        .test_mode        = true,
+        .test_all_mods    = plan->test_all,
+        .test_include_std = plan->test_include_std,
+        .test_suite_name  = str_from_cstr(file_path),
+        .test_filter      = plan->test_filter != nullptr
+                                ? str_from_cstr(plan->test_filter)
+                                : STR_EMPTY,
+        .use_color        = term_has_color(STDERR_FILENO),
     };
 
     Str c_src = run_frontend_ext(
@@ -7090,8 +7177,7 @@ static int run_pkg_command(const BuildPlan *plan)
         );
         if (plan->config_deps == nullptr)
         {
-            (
-                void
+            (void
             )fprintf(stderr, "  %s╰─%s (no dependencies)\n", t.dim, t.reset);
             arena_destroy(&arena);
             return 0;
@@ -7245,8 +7331,7 @@ static int run_pkg_command(const BuildPlan *plan)
     if (!is_valid_dep_name(target_name))
     {
         char bad_name[128] = {};
-        (
-            void
+        (void
         )snprintf(bad_name, sizeof(bad_name), STR_FMT, STR_ARG(target_name));
         arena_destroy(&arena);
         diag_fatal(
@@ -7315,8 +7400,7 @@ static int run_pkg_command(const BuildPlan *plan)
              !is_allowed_git_url(plan->pkg_git)))
         {
             char dep_buf[128] = {};
-            (
-                void
+            (void
             )snprintf(dep_buf, sizeof(dep_buf), STR_FMT, STR_ARG(target_name));
             const char *bad_url = plan->pkg_git;
             arena_destroy(&arena);
@@ -7716,8 +7800,7 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_CHECK)
     {
-        (
-            void
+        (void
         )run_frontend(&arena, &plan, diag_file, source, false, nullptr, &times);
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);

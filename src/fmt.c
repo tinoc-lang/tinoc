@@ -955,8 +955,7 @@ Str tinoc_format_source(
 
             if (bk == BRACE_STRUCT_LIT_INLINE)
             {
-                (
-                    void
+                (void
                 )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
                 vec_pop(&f.brace_stack);
                 if (need_space_between(&f, prev, prev2, prev3, tok))
@@ -1366,8 +1365,8 @@ Str tinoc_format_source(
         if (tok_is(prev, "#"))
         {
             const Token *nxt = tok->next;
-            if (!(nxt != nullptr &&
-                  (nxt->kind == TK_STR || nxt->kind == TK_NUM)))
+            if (!(nxt != nullptr && (nxt->kind == TK_STR || nxt->kind == TK_NUM)
+                ))
             {
                 end_tag_line = true;
             }

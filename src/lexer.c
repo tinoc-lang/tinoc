@@ -60,7 +60,7 @@ bool equal(const Token *tok, const char *op)
     return strncmp(tok->loc, op, (size_t)tok->len) == 0 && op[tok->len] == '\0';
 }
 
-Token *skip(Token *tok, const char *op)
+Token *lex_skip(Token *tok, const char *op)
 {
     if (!equal(tok, op))
     {
@@ -618,8 +618,8 @@ Token *lexme(Arena *arena, const char *p)
                     p++;
                 }
                 const char *line_raw_end = p;
-                while (line_raw_end > line_raw_start &&
-                       line_raw_end[-1] == '\r')
+                while (line_raw_end > line_raw_start && line_raw_end[-1] == '\r'
+                )
                 {
                     line_raw_end--;
                 }

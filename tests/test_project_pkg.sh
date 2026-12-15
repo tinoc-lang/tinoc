@@ -805,6 +805,52 @@ if command -v git > /dev/null 2>&1; then
     assert_contains "$WORK_DIR/fp_consumer/tinoc.lock" "0xdeadbeefcafebabe" "tinoc.lock records dependency fingerprint"
 fi
 
+# ---------------------------------------------------------------------------
+# tinoc test --all excludes std by default; --include-std opts in
+# ---------------------------------------------------------------------------
+assert_contains "$WORK_DIR/help.txt" "--include-std" "help lists --include-std"
+
+mkdir -p "$WORK_DIR/test_std_filter/src"
+printf '{ package: { name: "test_std_filter", version: "0.1.0", kind: "lib", entry: "src/mod.tnc" } }\n' \
+    > "$WORK_DIR/test_std_filter/tinoc.tncc"
+cat > "$WORK_DIR/test_std_filter/src/helper.tnc" << 'TNC_EOF'
+pub proc add1(x: i32): i32 {
+    return x + 1;
+}
+
+#test "helper_ok"
+proc test_helper_ok(): void {
+    @assert(add1(41) == 42);
+}
+TNC_EOF
+cat > "$WORK_DIR/test_std_filter/src/mod.tnc" << 'TNC_EOF'
+import .helper;
+import std.hash;
+
+pub proc sample(): u64 {
+    return hash.fnv1a_str("ok");
+}
+
+#test "entry_ok"
+proc test_entry_ok(): void {
+    @assert(helper.add1(1) == 2);
+    @assert(sample() != 0);
+}
+TNC_EOF
+
+(
+    cd "$WORK_DIR/test_std_filter"
+    "$BIN" test -std="$REPO_ROOT/std" > "$WORK_DIR/test_entry_only.log" 2>&1
+    "$BIN" test --all -std="$REPO_ROOT/std" > "$WORK_DIR/test_all_no_std.log" 2>&1
+    "$BIN" test --all --include-std -std="$REPO_ROOT/std" > "$WORK_DIR/test_all_with_std.log" 2>&1
+)
+assert_contains "$WORK_DIR/test_entry_only.log" "1/1 passed" "tinoc test runs entry module only"
+assert_contains "$WORK_DIR/test_all_no_std.log" "2/2 passed" "tinoc test --all runs entry + local modules and excludes std"
+assert_not_contains "$WORK_DIR/test_all_no_std.log" "hash:" "tinoc test --all excludes std.hash tests by default"
+assert_contains "$WORK_DIR/test_all_with_std.log" "entry_ok" "tinoc test --all --include-std runs entry tests"
+assert_contains "$WORK_DIR/test_all_with_std.log" "helper_ok" "tinoc test --all --include-std runs local module tests"
+assert_contains "$WORK_DIR/test_all_with_std.log" "hash:" "tinoc test --all --include-std includes std.hash tests"
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

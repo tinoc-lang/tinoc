@@ -51,7 +51,7 @@ void error_tok(const Token *tok, const char *fmt, ...);
 NODISCARD bool equal(const Token *tok, const char *op);
 
 // Expects `tok` to match `op` and returns `tok->next` (errors otherwise).
-Token *skip(Token *tok, const char *op);
+Token *lex_skip(Token *tok, const char *op);
 
 // Builds a diagnostic `Span` covering `tok`.
 NODISCARD Span tok_span(const Token *tok);

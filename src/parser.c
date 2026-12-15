@@ -2900,8 +2900,7 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
     }
     else
     {
-        (
-            void
+        (void
         )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
     }
 
@@ -4217,8 +4216,7 @@ Program parse(Arena *arena, Token *tok)
 
         char found_buf[64] = {};
         char help_buf[96]  = {};
-        (
-            void
+        (void
         )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
 
         const char *help = nullptr;

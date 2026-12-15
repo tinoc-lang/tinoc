@@ -1355,8 +1355,8 @@ static bool try_eval_const_int(
             }
         case ND_BUILTIN:
             {
-                if ((node->builtin == BLT_CAST ||
-                     node->builtin == BLT_BIT_CAST) &&
+                if ((node->builtin == BLT_CAST || node->builtin == BLT_BIT_CAST
+                    ) &&
                     node->args != nullptr && node->ty != nullptr &&
                     (ty_is_integer(node->ty) || node->ty->kind == TY_BOOL))
                 {
@@ -1675,8 +1675,8 @@ static bool is_array_lvalue(const Node *node)
             return true;
         case ND_FIELD:
             if (node->lhs != nullptr && node->lhs->ty != nullptr &&
-                (node->lhs->ty->kind == TY_PTR ||
-                 node->lhs->ty->kind == TY_REF))
+                (node->lhs->ty->kind == TY_PTR || node->lhs->ty->kind == TY_REF
+                ))
             {
                 return true;
             }
@@ -5706,7 +5706,10 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         {
             continue;
         }
-        if (!opts.test_all_mods && !fn->is_entry_mod)
+        bool selected = fn->is_entry_mod ||
+                        (opts.test_all_mods && !fn->is_std_mod) ||
+                        (opts.test_include_std && fn->is_std_mod);
+        if (!selected)
         {
             continue;
         }
@@ -6022,8 +6025,10 @@ void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts)
     {
         if (opts.test_mode)
         {
-            if (fn->is_test && !fn->is_extern &&
-                (opts.test_all_mods || fn->is_entry_mod))
+            bool selected = fn->is_entry_mod ||
+                            (opts.test_all_mods && !fn->is_std_mod) ||
+                            (opts.test_include_std && fn->is_std_mod);
+            if (fn->is_test && !fn->is_extern && selected)
             {
                 live_mark_proc(&lc, fn);
             }

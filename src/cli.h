@@ -62,11 +62,13 @@ typedef struct
     bool        fmt_check;     // Exit non-zero if any file needs formatting
     bool        fmt_stdin; // Read from stdin, write formatted source to stdout
     const char *test_filter; // Optional substring filter for `tinoc test`
-    bool test_all; // Include `#test` procs from imported modules / clean --all
-    bool init_lib; // `tinoc init/new --lib`
-    bool init_force;           // `tinoc init --force`
-    const char    *init_name;  // `tinoc init --name <name>`
-    const char    *c_std;      // "c23" | "c11" (nullptr = default c11)
+    bool test_all; // Include `#test` procs from imported non-std modules /
+                   // clean --all
+    bool test_include_std;    // Include `#test` procs from imported std modules
+    bool init_lib;            // `tinoc init/new --lib`
+    bool init_force;          // `tinoc init --force`
+    const char    *init_name; // `tinoc init --name <name>`
+    const char    *c_std;     // "c23" | "c11" (nullptr = default c11)
     bool           has_config; // true if loaded from `tinoc.tncc`
     const char    *project_name;
     const char    *project_entry;
