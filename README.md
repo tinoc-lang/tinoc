@@ -164,7 +164,7 @@ python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 ## Standard Library & Docs
 
 - **Standard Library (`std/`)**: Covers I/O, formatting, strings, UTF-8, slices, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS, time, math, terminal, and testing. See [std/README.md](std/README.md) for the full module map.
-- **Examples (`examples/`)**: Runnable `.tnc` programs showing C interop, allocators, file I/O, and CLI apps.
+- **Examples (`examples/`)**: Runnable `.tnc` programs showing C interop, allocators, file I/O, and a full multi-file CLI project in [`examples/tstat/`](examples/tstat/README.md).
 
 ## Compiler Layout (for Contributors)
 

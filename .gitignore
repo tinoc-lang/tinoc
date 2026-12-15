@@ -7,7 +7,8 @@
 # === clangd & lsp ===
 /compile_commands.json
 /.cache/
-/.tinoc/
+.tinoc/
+tinoc-out/
 
 # === compiled objects & binaries ===
 *.o

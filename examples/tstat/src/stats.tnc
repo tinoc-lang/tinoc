@@ -125,7 +125,7 @@ pub proc top_words(arena: &mut Arena, out_alloc: Allocator, text: str, limit: us
         out.push(.{ .word = e.key, .count = e.val });
     }
 
-    // Simple insertion sort descending by count (and lexicographically on ties).
+    // Sort by count (highest first), then alphabetically on ties.
     mut k: usize = 1;
     while k < out.len() {
         let key_item: WordCount = out.at(k);
@@ -148,6 +148,8 @@ pub proc top_words(arena: &mut Arena, out_alloc: Allocator, text: str, limit: us
     }
     return out;
 }
+
+// --- Built-in tests ---
 
 #test "stats: analyze counts lines, words, bytes, and non-empty lines"
 proc test_stats_analyze(): void {

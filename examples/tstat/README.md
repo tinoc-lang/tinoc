@@ -5,6 +5,7 @@
 ## Quick Start
 
 ```sh
+cd examples/tstat
 tinoc run -- sample.txt
 tinoc run -- sample.txt --match tinoc
 tinoc run -- sample.txt --top 5

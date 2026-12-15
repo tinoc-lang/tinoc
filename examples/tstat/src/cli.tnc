@@ -82,6 +82,8 @@ pub proc parse_args(args: &Vec(str)): CliErr!CliConfig {
     return cfg;
 }
 
+// --- Built-in tests ---
+
 #test "cli: parses path, --match, and --top"
 proc test_cli_parse_full(): void {
     mut args: Vec(str) = Vec(str).init();

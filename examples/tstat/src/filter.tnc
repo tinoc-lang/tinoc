@@ -10,7 +10,7 @@ pub struct MatchLine {
     pub text: str;
 }
 
-/// Case-insensitive substring check using a stack-only `FixedBufferAllocator`.
+/// Checks if `haystack` contains `needle` (ASCII case-insensitive, zero allocations).
 pkg proc contains_ignore_case(haystack: str, needle: str): bool {
     if needle.len == 0 {
         return true;
@@ -71,6 +71,8 @@ pub proc format_match_line(alloc: Allocator, m: MatchLine): String {
     s.push_str(m.text);
     return s;
 }
+
+// --- Built-in tests ---
 
 #test "filter: case-insensitive line matches with TrackingAllocator"
 proc test_filter_matches_no_leaks(): void {
