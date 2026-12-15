@@ -13,17 +13,6 @@
 import std.collections.string : String;
 import std.option : Option;
 
-extern <arpa/inet.h> {
-    #cname "htons"
-    proc c_htons(v: u16): u16;
-    #cname "ntohs"
-    proc c_ntohs(v: u16): u16;
-    #cname "htonl"
-    proc c_htonl(v: u32): u32;
-    #cname "ntohl"
-    proc c_ntohl(v: u32): u32;
-}
-
 extern <sys/socket.h> {
     #cname "AF_INET"
     const C_AF_INET: i32;
@@ -81,24 +70,36 @@ struct CAddrInfo {
 
 // === Byte-Order Helpers ===
 
+proc is_little_endian(): bool {
+    let probe: u16 = 1;
+    let bytes: *u8 = @cast(*u8, &probe);
+    return bytes.* == 1;
+}
+
 /// Converts a 16-bit integer from host byte order to network byte order.
 pub proc htons(v: u16): u16 {
-    return c_htons(v);
+    if !is_little_endian() {
+        return v;
+    }
+    return ((v & 0x00FF) << 8) | ((v >> 8) & 0x00FF);
 }
 
 /// Converts a 16-bit integer from network byte order to host byte order.
 pub proc ntohs(v: u16): u16 {
-    return c_ntohs(v);
+    return htons(v);
 }
 
 /// Converts a 32-bit integer from host byte order to network byte order.
 pub proc htonl(v: u32): u32 {
-    return c_htonl(v);
+    if !is_little_endian() {
+        return v;
+    }
+    return ((v & 0x000000FF) << 24) | ((v & 0x0000FF00) << 8) | ((v >> 8) & 0x0000FF00) | ((v >> 24) & 0x000000FF);
 }
 
 /// Converts a 32-bit integer from network byte order to host byte order.
 pub proc ntohl(v: u32): u32 {
-    return c_ntohl(v);
+    return htonl(v);
 }
 
 // === IPv4 Address ===
