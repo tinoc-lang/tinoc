@@ -1,3 +1,7 @@
+// lsp.c — Full Language Server Protocol (LSP) implementation over stdio:
+// diagnostics, hover, go-to-definition, completions, rename, semantic
+// tokens, inlay hints, and formatting.
+
 #ifndef TINOC_UNITY_BUILD
 #include "lsp.h"
 #include "arena.h"

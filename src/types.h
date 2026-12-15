@@ -1,3 +1,6 @@
+// types.h — Core C23 primitive type aliases, limits, slices (`Str`),
+// compiler version (`TINOC_VERSION`), and helper macros used everywhere.
+
 #pragma once
 
 #define TINOC_VERSION "beta-v1.0-p1"

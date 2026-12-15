@@ -1,3 +1,6 @@
+// parser.c — Recursive-descent parser turning tokens into Tinoc AST nodes,
+// declarations, generics, imports, and `#` tags.
+
 #ifndef TINOC_UNITY_BUILD
 #include "parser.h"
 #include "cli.h"

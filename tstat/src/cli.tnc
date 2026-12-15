@@ -1,0 +1,131 @@
+//! Command-line argument parsing for `tstat`.
+
+import std.collections : Vec;
+import std.string as str_util;
+
+/// Parsed CLI options for `tstat`.
+pub struct CliConfig {
+    pub path: str;
+    pub match_query: str;
+    pub has_match: bool;
+    pub top_n: usize;
+    pub show_help: bool;
+}
+
+/// Errors returned while parsing CLI arguments.
+pub enum CliErr : error {
+    MissingFile,
+    MissingValue,
+    InvalidNumber,
+    UnknownFlag,
+}
+
+/// Parses a positive decimal integer from `s`.
+pkg proc parse_usize_arg(s: str): CliErr!usize {
+    if s.len == 0 {
+        return CliErr.InvalidNumber;
+    }
+    mut val: usize = 0;
+    mut i: usize = 0;
+    while i < s.len {
+        let ch: u8 = s.ptr[i];
+        if ch < 48 or ch > 57 {
+            return CliErr.InvalidNumber;
+        }
+        val = val * 10 + @cast(usize, ch - 48);
+        i = i + 1;
+    }
+    return val;
+}
+
+/// Parses `args` (where `args[0]` is the program name) into a `CliConfig`.
+pub proc parse_args(args: &Vec(str)): CliErr!CliConfig {
+    mut cfg: CliConfig = .{
+        .path = "",
+        .match_query = "",
+        .has_match = false,
+        .top_n = 0,
+        .show_help = false,
+    };
+
+    mut i: usize = 1;
+    let n: usize = args.len();
+    while i < n {
+        let arg: str = args.at(i);
+        if str_util.eq(arg, "-h") or str_util.eq(arg, "--help") {
+            cfg.show_help = true;
+            return cfg;
+        } else if str_util.eq(arg, "--match") or str_util.eq(arg, "-m") {
+            if i + 1 >= n {
+                return CliErr.MissingValue;
+            }
+            i = i + 1;
+            cfg.match_query = args.at(i);
+            cfg.has_match = true;
+        } else if str_util.eq(arg, "--top") or str_util.eq(arg, "-t") {
+            if i + 1 >= n {
+                return CliErr.MissingValue;
+            }
+            i = i + 1;
+            cfg.top_n = try parse_usize_arg(args.at(i));
+        } else if str_util.starts_with(arg, "-") {
+            return CliErr.UnknownFlag;
+        } else {
+            cfg.path = arg;
+        }
+        i = i + 1;
+    }
+
+    if cfg.path.len == 0 {
+        return CliErr.MissingFile;
+    }
+    return cfg;
+}
+
+#test "cli: parses path, --match, and --top"
+proc test_cli_parse_full(): void {
+    mut args: Vec(str) = Vec(str).init();
+    defer args.deinit();
+    args.push("tstat");
+    args.push("sample.txt");
+    args.push("--match");
+    args.push("tinoc");
+    args.push("--top");
+    args.push("5");
+
+    let cfg: CliConfig = parse_args(&args) catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(cfg.path, "sample.txt"));
+    @assert(cfg.has_match);
+    @assert(str_util.eq(cfg.match_query, "tinoc"));
+    @assert_eq(cfg.top_n, 5);
+    @assert(!cfg.show_help);
+}
+
+#test "cli: --help succeeds without file"
+proc test_cli_help(): void {
+    mut args: Vec(str) = Vec(str).init();
+    defer args.deinit();
+    args.push("tstat");
+    args.push("--help");
+
+    let cfg: CliConfig = parse_args(&args) catch {
+        @assert(false);
+        return;
+    };
+    @assert(cfg.show_help);
+}
+
+#test "cli: missing file returns CliErr.MissingFile"
+proc test_cli_missing_file(): void {
+    mut args: Vec(str) = Vec(str).init();
+    defer args.deinit();
+    args.push("tstat");
+
+    let _cfg: CliConfig = parse_args(&args) catch {
+        return;
+    };
+    @assert(false);
+}

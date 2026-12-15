@@ -317,9 +317,7 @@ pub proc (it: &mut HashMapIter($K, $V)) next(): Option(MapEntry($K, $V)) {
     return Option(MapEntry($K, $V)).none();
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 enum TokenKind {
     Ident,

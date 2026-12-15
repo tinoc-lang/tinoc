@@ -38,9 +38,7 @@ pub import .io;
 pub import .fs;
 pub import .os;
 
-// ---------------------------------------------------------------------------
-// Built-in tests (top-level std facade & cross-module integration)
-// ---------------------------------------------------------------------------
+// --- Built-in tests (top-level std facade & cross-module integration) ---
 
 #test "std: STD_VERSION matches beta-v1.0-p1"
 proc test_std_01(): void {

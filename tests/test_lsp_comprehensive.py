@@ -538,9 +538,7 @@ class TestRunner:
                 raise
 
 
-# =============================================================================
-# CATEGORY 1: tinoc pkg, tinoc.tncc, Path/Git/Workspace Deps & Hot-Reload
-# =============================================================================
+# === CATEGORY 1: tinoc pkg, tinoc.tncc, Path/Git/Workspace Deps & Hot-Reload ===
 def run_category_1_pkg(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "1. tinoc pkg & tinoc.tncc"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_pkg_") as td:
@@ -798,9 +796,7 @@ proc net_priv_fn(): i32 { return 3; }
             ws_sess.close()
 
 
-# =============================================================================
-# CATEGORY 2: switch & Leading-Dot Enum / Contextual Completion
-# =============================================================================
+# === CATEGORY 2: switch & Leading-Dot Enum / Contextual Completion ===
 def run_category_2_switch(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "2. switch & Leading-Dot Enum"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_sw_") as td:
@@ -1035,9 +1031,7 @@ proc take_three(n: i32, s: Status, d: Dir): void {}
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 3: Dot Completion Precision, Receivers, Generics, Chaining & Guards
-# =============================================================================
+# === CATEGORY 3: Dot Completion Precision, Receivers, Generics, Chaining & Guards ===
 def run_category_3_dot(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "3. Dot Completion & Precision"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_dot_") as td:
@@ -1205,9 +1199,7 @@ proc Kind.tag(): i32 {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 4: Bare Completion, @builtins, #tags, $generics, Type-Pos & Imports
-# =============================================================================
+# === CATEGORY 4: Bare Completion, @builtins, #tags, $generics, Type-Pos & Imports ===
 def run_category_4_bare_imports(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "4. Bare, Builtins, Tags, Visibility & Imports"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_bare_") as td:
@@ -1330,9 +1322,7 @@ proc test_fn(): void {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 5: Hover Across Every Tinoc Feature
-# =============================================================================
+# === CATEGORY 5: Hover Across Every Tinoc Feature ===
 def run_category_5_hover(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "5. Hover (Every Tinoc Feature)"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_hov_") as td:
@@ -1483,9 +1473,7 @@ proc demo(): i32 {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 6: Definition, TypeDefinition, References, Highlight, DocumentSymbol
-# =============================================================================
+# === CATEGORY 6: Definition, TypeDefinition, References, Highlight, DocumentSymbol ===
 def run_category_6_nav(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "6. Def, TypeDef, Refs, Highlight & DocSym"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_nav_") as td:
@@ -1647,9 +1635,7 @@ proc demo(m: Mode): i32 {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 7: Safe Rename & PrepareRename
-# =============================================================================
+# === CATEGORY 7: Safe Rename & PrepareRename ===
 def run_category_7_rename(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "7. Safe Rename & PrepareRename"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_ren_") as td:
@@ -1771,10 +1757,7 @@ proc main(): i32 {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 8: SignatureHelp, InlayHints, CodeActions, Formatting, Tokens,
-#             Folding, Selection, CodeLens, Hierarchies, Workspace Symbols & Recovery
-# =============================================================================
+# === CATEGORY 8: SignatureHelp, InlayHints, CodeActions, Formatting, Tokens, — Folding, Selection, CodeLens, Hierarchies, Workspace Symbols & Recovery ===
 def run_category_8_features(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "8. SigHelp, Inlay, CodeAction, Fmt, Tokens & More"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_feat_") as td:
@@ -2027,9 +2010,7 @@ proc use_defer(ok: bool): E!i32 {
             sess.close()
 
 
-# =============================================================================
-# CATEGORY 9: Extended Edge Cases & Stress Matrix (to exceed 350+ thorough tests)
-# =============================================================================
+# === CATEGORY 9: Extended Edge Cases & Stress Matrix (to exceed 350+ thorough tests) ===
 def run_category_9_edge_cases(runner: TestRunner, bin_path: str, std_dir: str):
     cat = "9. Edge Cases, Generics, UTF-16 & Multi-Feature Matrix"
     with tempfile.TemporaryDirectory(prefix="tinoc_lsp_edge_") as td:
@@ -2393,9 +2374,7 @@ proc (p: &mut Pt) move_by(dx: i32, dy: i32): void { p.&.x += dx; p.&.y += dy; }
             sess.close()
 
 
-# =============================================================================
-# Assertion helpers
-# =============================================================================
+# === Assertion helpers ===
 def assert_true(cond: bool, msg: str = "assertion failed"):
     if not cond:
         raise AssertionError(msg)

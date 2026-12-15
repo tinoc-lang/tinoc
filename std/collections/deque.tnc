@@ -213,9 +213,7 @@ pub proc (d: &Deque($T)) contains(needle: $T): bool {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "Deque: init empty"
 proc test_deque_01(): void {

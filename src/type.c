@@ -1,3 +1,6 @@
+// type.c — Primitive type singletons, type constructors, compatibility
+// checks, formatting, and C ABI size/alignment layout calculation.
+
 #ifndef TINOC_UNITY_BUILD
 #include "type.h"
 #include "str.h"

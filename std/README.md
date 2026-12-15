@@ -36,7 +36,7 @@ proc main(): void {
 ### Core and memory
 - `std.mod` (`import std;`): Re-exports `STD_VERSION`, `Option`, `Arena`, `ArenaTemp`, `MemErr`, and all `std.collections` types.
 - `std.option`: Generic `Option($T)` with `some`, `none`, `is_some`, `is_none`, `unwrap`, `unwrap_or`, `expect`, `map`, and `or_else`.
-- `std.mem`: Bump allocator `Arena` (`try_create`, `create`, `from_buf`, `alloc_one`, `alloc_slice`, `dupe`, `temp`), alignment helpers, and generic `swap`.
+- `std.mem`: Explicit `Allocator` interface (`heap_allocator`, `Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), alignment helpers, byte ops (`copy`, `move_bytes`, `set`, `zero`, `eql`), and generic `swap`.
 - `std.slice`: Zero-allocation generic slice algorithms (`sort`, `sort_by`, `binary_search`, `reverse`, `rotate_left`, `dedup`, `copy`, `fill`, `eq`, `min_val`, `max_val`, `sum`).
 - `std.testing`: Assertion helpers for `#test` blocks (`expect_eq`, `expect_ne`, `expect_approx`, `expect_str_*`, `expect_slice_eq`, `expect_some`, `expect_none`).
 
@@ -49,7 +49,7 @@ proc main(): void {
 - `std.path`: POSIX path inspection (`dirname`, `basename`, `stem`, `extension`, `has_ext`, `split_ext`) and `Arena`-backed builders (`join`, `join_many`, `with_ext`, `normalize`).
 
 ### Collections (`std.collections`)
-All collections are published directly by `std/collections/mod.tnc`, so `import std.collections : Vec, String, HashMap;` works out of the box.
+All collections are published directly by `std/collections/mod.tnc`, so `import std.collections : Vec, String, HashMap;` works right away.
 - `std.collections.vec`: `Vec($T)` dynamic growable array.
 - `std.collections.string`: `String` owned, growable, NUL-terminated UTF-8 string builder.
 - `std.collections.hash_map`: `HashMap($K, $V)` open-addressing hash map with linear probing, tombstones, `get_ptr`, and `iter()`.
@@ -104,6 +104,7 @@ If you want to add or edit a module in `std/`, follow these rules so the library
 5. **Document every public item clearly**:
    - Start each file with a `//!` module doc comment and a short runnable example.
    - Write plain, direct `///` comments on every `pub` type, constant, and procedure.
+   - Use single-line section comments (`// --- Section ---`) instead of multi-line banner boxes.
 6. **Add thorough built-in tests**:
    - Every module must have at least 30 `#test` procedures covering normal usage, empty inputs, boundary values, and error paths.
    - Keep tests self-contained and clean up any temporary files in `/tmp` using `defer`.

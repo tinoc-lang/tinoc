@@ -1,3 +1,6 @@
+// tncc.h — `tinoc.tncc` project manifest and `tinoc.lock` lockfile
+// structures, version parsing, and fingerprint helpers.
+
 #pragma once
 
 #include "arena.h"

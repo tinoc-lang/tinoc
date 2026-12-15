@@ -290,9 +290,7 @@ pub proc codepoint_count(s: str): Utf8Err!usize {
     return count;
 }
 
-// -----------------------------------------------------------------------------
-// Built-in tests (35 tests)
-// -----------------------------------------------------------------------------
+// --- Built-in tests (35 tests) ---
 
 #test "utf8: is_ascii"
 proc test_utf8_01(): void {

@@ -1,3 +1,5 @@
+// main.c — Program entry point forwarding directly to `tinoc_cli_main`.
+
 #ifndef TINOC_UNITY_BUILD
 #include "cli.h"
 #endif

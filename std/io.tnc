@@ -33,9 +33,11 @@ extern <stdio.h> {
     proc c_fflush(stream: *mut void): i32;
 }
 
-/// Standard POSIX file descriptors.
+/// Standard input file descriptor (`0`).
 pub const STDIN_FD: i32 = 0;
+/// Standard output file descriptor (`1`).
 pub const STDOUT_FD: i32 = 1;
+/// Standard error file descriptor (`2`).
 pub const STDERR_FD: i32 = 2;
 
 /// Error values returned by fallible I/O procedures.
@@ -253,9 +255,7 @@ pub proc eprintlnf(tmpl: str, args: ...$Args): void {
     fprintlnf(STDERR_FD, tmpl, ...args);
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 enum IoTestMode {
     Fast,

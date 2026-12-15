@@ -704,9 +704,7 @@ pub proc replace(a: &mut Arena, s: str, old_s: str, new_s: str): str {
     return @cast(str, buf[0..total]);
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "string: is_empty"
 proc test_string_01(): void {

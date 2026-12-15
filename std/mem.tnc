@@ -451,9 +451,7 @@ pub proc (t: ArenaTemp) end(): void {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Explicit Allocator Interface & Concrete Allocators
-// -----------------------------------------------------------------------------
+// --- Explicit Allocator Interface & Concrete Allocators ---
 
 /// Explicit memory allocator interface (zero hidden globals).
 ///
@@ -1065,9 +1063,7 @@ pub proc (t: &mut TrackingAllocator) allocator(): Allocator {
     };
 }
 
-// -----------------------------------------------------------------------------
-// Built-in tests (46 tests)
-// -----------------------------------------------------------------------------
+// --- Built-in tests (46 tests) ---
 
 #test "mem: kb mb gb constants"
 proc test_mem_01(): void {

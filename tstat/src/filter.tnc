@@ -1,0 +1,92 @@
+//! Line filtering and stack-buffered formatting for `tstat`.
+
+import std.collections : String, Vec;
+import std.mem : Allocator, FixedBufferAllocator, TrackingAllocator, heap_allocator;
+import std.string as str_util;
+
+/// A single matching line with its 1-based line number.
+pub struct MatchLine {
+    pub line_no: usize;
+    pub text: str;
+}
+
+/// Case-insensitive substring check using a stack-only `FixedBufferAllocator`.
+pkg proc contains_ignore_case(haystack: str, needle: str): bool {
+    if needle.len == 0 {
+        return true;
+    }
+    if needle.len > haystack.len {
+        return false;
+    }
+    mut i: usize = 0;
+    let max_start: usize = haystack.len - needle.len;
+    while i <= max_start {
+        let window: str = str_util.slice_range(haystack, i, i + needle.len);
+        if str_util.eq_ignore_ascii_case(window, needle) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Finds all lines in `text` containing `query` (case-insensitive) into `alloc`.
+pub proc find_matches(alloc: Allocator, text: str, query: str): Vec(MatchLine) {
+    mut matches: Vec(MatchLine) = Vec(MatchLine).init_in(alloc);
+    if text.len == 0 {
+        return matches;
+    }
+
+    mut line_no: usize = 1;
+    mut line_start: usize = 0;
+    mut i: usize = 0;
+    while i <= text.len {
+        let at_end: bool = i == text.len;
+        let is_nl: bool = !at_end and text.ptr[i] == 10;
+        if at_end or is_nl {
+            if !(at_end and line_start == text.len) {
+                mut line_end: usize = i;
+                if line_end > line_start and text.ptr[line_end - 1] == 13 {
+                    line_end = line_end - 1;
+                }
+                let line: str = str_util.slice_range(text, line_start, line_end);
+                if contains_ignore_case(line, query) {
+                    matches.push(.{ .line_no = line_no, .text = line });
+                }
+                line_no = line_no + 1;
+            }
+            line_start = i + 1;
+        }
+        i = i + 1;
+    }
+    return matches;
+}
+
+/// Formats a single match line using `alloc` (for example a stack-only `FixedBufferAllocator`).
+pub proc format_match_line(alloc: Allocator, m: MatchLine): String {
+    mut s: String = String.init_in(alloc);
+    s.push_str("  ");
+    s.push_u64(@cast(u64, m.line_no));
+    s.push_str(" | ");
+    s.push_str(m.text);
+    return s;
+}
+
+#test "filter: case-insensitive line matches with TrackingAllocator"
+proc test_filter_matches_no_leaks(): void {
+    mut tracker: TrackingAllocator = TrackingAllocator.init(heap_allocator());
+    let doc: str = "Alpha line\nTinoc is fast\nNothing here\ntinoc allocators\n";
+    mut found: Vec(MatchLine) = find_matches(tracker.allocator(), doc, "TINOC");
+
+    @assert_eq(found.len(), 2);
+    @assert_eq(found.at(0).line_no, 2);
+    @assert_eq(found.at(1).line_no, 4);
+
+    mut stack_buf: [128]u8 = [];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(stack_buf[0..128]);
+    let formatted: String = format_match_line(fba.allocator(), found.at(0));
+    @assert(str_util.eq(formatted.as_str(), "  2 | Tinoc is fast"));
+
+    found.deinit();
+    @assert(!tracker.has_leaks());
+}

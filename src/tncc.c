@@ -1,3 +1,6 @@
+// tncc.c — Parses and schema-validates `tinoc.tncc` manifests and
+// `tinoc.lock` files, with typo suggestions for unknown keys.
+
 #ifndef TINOC_UNITY_BUILD
 #include "tncc.h"
 #include "diag.h"

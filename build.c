@@ -1,3 +1,6 @@
+// build.c — Self-contained C build tool for Tinoc (compiles the compiler,
+// runs unit tests, formats C files, and manages debug/release builds).
+
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>

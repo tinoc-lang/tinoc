@@ -1,3 +1,6 @@
+// diag.c — Renders structured diagnostics to stderr with source snippets,
+// tracks source line tables, and collects errors for LSP mode.
+
 #ifndef TINOC_UNITY_BUILD
 #include "diag.h"
 #include "term.h"

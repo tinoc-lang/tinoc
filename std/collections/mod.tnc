@@ -27,9 +27,7 @@ pub import .deque : self, Deque;
 pub import .bitset : self, BitSet;
 pub import .str_pool : self, StrPool;
 
-// ---------------------------------------------------------------------------
-// Built-in tests (facade re-exports & cross-collection integration)
-// ---------------------------------------------------------------------------
+// --- Built-in tests (facade re-exports & cross-collection integration) ---
 
 import std.option : Option;
 import std.string as str_util;

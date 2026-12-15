@@ -161,6 +161,21 @@ python3 tests/test_lsp.py --bin ./out/tinoc
 python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 ```
 
+## Standard Library & Docs
+
+- **Standard Library (`std/`)**: Covers I/O, formatting, strings, UTF-8, slices, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS, time, math, terminal, and testing. See [std/README.md](std/README.md) for the full module map.
+- **Examples (`examples/`)**: Runnable `.tnc` programs showing C interop, allocators, file I/O, and CLI apps.
+
+## Compiler Layout (for Contributors)
+
+The compiler is a small C23 codebase with zero external dependencies, compiled as a unity build (`src/unity.c`):
+
+- **Base layer**: `types.h`, `arena.h`, `vec.h`, `str.h`, `map.h`, `term.h`
+- **Pipeline**: `lexer.c` -> `parser.c` -> `sema.c` -> `codegen.c` (with `type.c` and `diag.c`)
+- **Tooling**: `cli.c` (CLI, module loader, cache, `libtcc` JIT), `fmt.c`, `tncc.c`, `lsp.c`
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full file map, build commands, and doc style guide.
+
 ## Public Beta
 
 This is the `beta-v1.0-p1` public beta, so you can try Tinoc on real code and report bugs before `v1.0-p1`. See [CONTRIBUTING.md](CONTRIBUTING.md) if you find an issue or want to send a fix.

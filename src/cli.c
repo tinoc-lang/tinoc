@@ -1,3 +1,7 @@
+// cli.c — Implements all `tinoc` subcommands (`build`, `run`, `test`,
+// `check`, `emit`, `fmt`, `pkg`, `new`, `init`, `clean`, `lsp`),
+// multi-file module loading, caching, and C backend / `libtcc` JIT runs.
+
 #ifndef TINOC_UNITY_BUILD
 #include "cli.h"
 #include "arena.h"
@@ -3539,7 +3543,7 @@ static void print_build_report(
 
 // Compiles and executes `c_src` directly in memory (`TCC_OUTPUT_MEMORY` +
 // `tcc_run`), skipping binary file emission and fork/exec. Returns false if
-// the host OS denies executable memory mapping so caller can fall back cleanly.
+// the host OS denies executable memory mapping so caller can fall back safely.
 static bool run_with_libtcc_jit(
     Arena           *arena,
     const BuildPlan *plan,

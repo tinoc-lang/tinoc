@@ -1,3 +1,6 @@
+// codegen.h — C11/C23 code generator options (`CodegenOpts`), dead-code
+// liveness marking, and codegen entry points.
+
 #pragma once
 
 #include "arena.h"
@@ -6,7 +9,7 @@
 
 typedef struct
 {
-    bool test_mode;     // true for `tinoc test`: skip user `main`, emit harness
+    bool test_mode;     // true for `tinoc test`: skip user `main`, emit test runner
     bool test_all_mods; // include `#test` procs from imported modules
     Str  test_suite_name; // Display path shown in `tinoc[TEST]: <suite>`
     Str  test_filter;     // Optional substring filter on test name
@@ -18,5 +21,8 @@ typedef struct
 // (`main`, `#export`, or `#test` roots in `test_mode`) and global initializers.
 void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts);
 
+// Emits C source code for `prog` with default options.
 Str codegen(Arena *arena, const Program *prog);
+
+// Emits C source code for `prog` using explicit `opts` (e.g. test mode).
 Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts);

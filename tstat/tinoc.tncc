@@ -1,0 +1,22 @@
+{
+    package: {
+        name: "tstat",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+
+    build: {
+        c_std: "c11",
+        out_dir: "tinoc-out",
+        links: [],
+        c_flags: [],
+    },
+
+    fmt: {
+        style: "modern",
+        ignore: ["tinoc-out", ".tinoc"],
+    },
+
+    deps: {},
+}

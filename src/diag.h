@@ -1,3 +1,6 @@
+// diag.h — Structured compiler diagnostics (error/warning spans, notes,
+// fix hints, multi-error collection for LSP, and typo suggestions).
+
 #pragma once
 
 #include <setjmp.h>

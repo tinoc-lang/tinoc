@@ -1,3 +1,6 @@
+// unity.c — Single-translation-unit (unity) build file that includes the
+// entire Tinoc compiler for fast, zero-dependency compilation.
+
 #define TINOC_UNITY_BUILD
 
 // === base layer ===

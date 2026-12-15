@@ -1,3 +1,5 @@
+// lsp.h — Entry point for the built-in Tinoc Language Server (`tinoc lsp`).
+
 #pragma once
 
 #include "cli.h"

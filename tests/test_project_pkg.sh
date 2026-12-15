@@ -74,18 +74,14 @@ assert_not_contains() {
 
 printf "=== tinoc project, .tncc & pkg suite ===\n"
 
-# ---------------------------------------------------------------------------
-# 1. CLI help & C11 defaults
-# ---------------------------------------------------------------------------
+# --- 1. CLI help & C11 defaults ---
 "$BIN" --help > "$WORK_DIR/help.txt" 2>&1
 assert_contains "$WORK_DIR/help.txt" "Tinoc compiler & toolchain" "help banner"
 assert_contains "$WORK_DIR/help.txt" "pkg <subcmd>" "help lists pkg subcommand"
 assert_contains "$WORK_DIR/help.txt" "--c11 / --c23" "help lists --c11 / --c23"
 assert_contains "$WORK_DIR/help.txt" "--offline" "help lists --offline"
 
-# ---------------------------------------------------------------------------
-# 2. `tinoc new` (binary project) lifecycle
-# ---------------------------------------------------------------------------
+# --- 2. `tinoc new` (binary project) lifecycle ---
 "$BIN" new "$WORK_DIR/app_bin" > "$WORK_DIR/new_bin.log" 2>&1
 assert_file_exists "$WORK_DIR/app_bin/tinoc.tncc" "new creates tinoc.tncc"
 assert_file_exists "$WORK_DIR/app_bin/.gitignore" "new creates .gitignore"
@@ -129,9 +125,7 @@ assert_dir_exists "$WORK_DIR/app_bin/.tinoc" "clean preserves .tinoc cache"
 )
 assert_file_missing "$WORK_DIR/app_bin/.tinoc" "clean --all removes .tinoc"
 
-# ---------------------------------------------------------------------------
-# 3. `tinoc init --lib`, `--force`, config discovery & CLI overrides
-# ---------------------------------------------------------------------------
+# --- 3. `tinoc init --lib`, `--force`, config discovery & CLI overrides ---
 mkdir -p "$WORK_DIR/lib_init"
 (
     cd "$WORK_DIR/lib_init"
@@ -165,9 +159,7 @@ assert_contains "$WORK_DIR/lib_test.log" "1/1 passed" "library template #test pa
 )
 assert_file_exists "$WORK_DIR/app_bin/override_bin" "CLI -o overrides tinoc.tncc out_dir"
 
-# ---------------------------------------------------------------------------
-# 4. `.tncc` schema validation & diagnostics
-# ---------------------------------------------------------------------------
+# --- 4. `.tncc` schema validation & diagnostics ---
 mkdir -p "$WORK_DIR/bad_cfg"
 printf '{ package: { name: "bad", entyr: "src/main.tnc" } }\n' > "$WORK_DIR/bad_cfg/tinoc.tncc"
 printf 'proc main(): c_int { return 0; }\n' > "$WORK_DIR/bad_cfg/main.tnc"
@@ -191,9 +183,7 @@ else
     assert_contains "$WORK_DIR/dup_key.log" "duplicate" "reports duplicate key"
 fi
 
-# ---------------------------------------------------------------------------
-# 5. Phase 2A: `tinoc pkg` local path & workspace dependencies
-# ---------------------------------------------------------------------------
+# --- 5. Phase 2A: `tinoc pkg` local path & workspace dependencies ---
 "$BIN" new "$WORK_DIR/pkg_local/vec_lib" --lib > /dev/null 2>&1
 "$BIN" new "$WORK_DIR/pkg_local/consumer" > /dev/null 2>&1
 
@@ -269,9 +259,7 @@ printf '%s\n' \
 )
 assert_contains "$WORK_DIR/ws_run.log" "ws_dep=3" "resolves workspace member dependency"
 
-# ---------------------------------------------------------------------------
-# 6. Phase 2B: Git deps, `tinoc.lock`, tag/branch updates, `sync` & `--offline`
-# ---------------------------------------------------------------------------
+# --- 6. Phase 2B: Git deps, `tinoc.lock`, tag/branch updates, `sync` & `--offline` ---
 if command -v git > /dev/null 2>&1; then
     "$BIN" new "$WORK_DIR/git_remote" --lib > /dev/null 2>&1
     (
@@ -344,9 +332,7 @@ if command -v git > /dev/null 2>&1; then
 fi
 
 
-# ---------------------------------------------------------------------------
-# 7. Security hardening: path traversal, dep name, git arg injection, format-string
-# ---------------------------------------------------------------------------
+# --- 7. Security hardening: path traversal, dep name, git arg injection, format-string ---
 
 # 7a. build.out_dir path traversal rejection in `tinoc clean` (external dirs preserved)
 mkdir -p "$WORK_DIR/outside_rel" "$WORK_DIR/outside_abs" "$WORK_DIR/clean_trav/src"
@@ -436,9 +422,7 @@ printf '%s\n' \
 )
 assert_contains "$WORK_DIR/fmt_str_test.log" "1/1 passed" "tinoc test handles %s%n filename safely"
 
-# ---------------------------------------------------------------------------
-# 8. CLI & .tncc edge cases: trailing slash, fmt override, offline, sub-clean, escapes
-# ---------------------------------------------------------------------------
+# --- 8. CLI & .tncc edge cases: trailing slash, fmt override, offline, sub-clean, escapes ---
 
 # 8a. `tinoc new trailing_app/` strips trailing slash for project name
 "$BIN" new "$WORK_DIR/trailing_app/" > "$WORK_DIR/new_trailing.log" 2>&1
@@ -562,10 +546,7 @@ else
     assert_contains "$WORK_DIR/dir_as_file.log" "is a directory" "reports directory passed where file expected"
 fi
 
-# ---------------------------------------------------------------------------
-# 9. Wave 1 regressions: UTF-16 surrogates, corrupt lockfile, deps: insert,
-#    fd:: git protocol rejection, git URL change & git->path lock cleanup
-# ---------------------------------------------------------------------------
+# --- 9. Wave 1 regressions: UTF-16 surrogates, corrupt lockfile, deps: insert, — fd:: git protocol rejection, git URL change & git->path lock cleanup ---
 
 # 9a. UTF-16 surrogate pair in tinoc.tncc accepted; lone surrogate rejected
 mkdir -p "$WORK_DIR/tncc_utf16/src"
@@ -687,9 +668,7 @@ if command -v git > /dev/null 2>&1; then
 fi
 
 
-# ---------------------------------------------------------------------------
-# 10. package.min_tinoc_version check
-# ---------------------------------------------------------------------------
+# --- 10. package.min_tinoc_version check ---
 "$BIN" new "$WORK_DIR/minver_proj" > /dev/null 2>&1
 assert_contains "$WORK_DIR/minver_proj/tinoc.tncc" "min_tinoc_version" "tinoc new includes min_tinoc_version"
 
@@ -755,9 +734,7 @@ else
 fi
 
 
-# ---------------------------------------------------------------------------
-# 11. package.fingerprint generation, validation, and tinoc.lock recording
-# ---------------------------------------------------------------------------
+# --- 11. package.fingerprint generation, validation, and tinoc.lock recording ---
 "$BIN" new "$WORK_DIR/fp_proj" > /dev/null 2>&1
 assert_contains "$WORK_DIR/fp_proj/tinoc.tncc" "fingerprint: \"0x" "tinoc new generates hex fingerprint"
 

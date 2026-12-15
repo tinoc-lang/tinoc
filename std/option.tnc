@@ -124,9 +124,7 @@ pub proc (o: Option($T)) eq(other: Option($T)): bool {
     return o.val == other.val;
 }
 
-// -----------------------------------------------------------------------------
-// Built-in tests (32 tests)
-// -----------------------------------------------------------------------------
+// --- Built-in tests (32 tests) ---
 
 proc dbl_i32(x: i32): i32 {
     return x * 2;

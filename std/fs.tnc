@@ -337,9 +337,7 @@ pub proc rmdir(path: str): FsErr!void {
     return;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 proc test_tmp_dir(): str {
     let p: c_str = c_fs_getenv("TMPDIR");

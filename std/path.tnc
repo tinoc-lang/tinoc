@@ -255,9 +255,7 @@ pub proc normalize(a: &mut Arena, p: str): str {
     return joined;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "path: is_abs and is_rel"
 proc test_path_01(): void {

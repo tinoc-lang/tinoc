@@ -1,3 +1,6 @@
+// str.h — Non-owning string slices (`Str`), FNV-1a hashing, arena-backed
+// `StrBuilder`, and `StrPool` string interning.
+
 #pragma once
 
 #include "arena.h"

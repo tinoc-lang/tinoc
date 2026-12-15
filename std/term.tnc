@@ -239,9 +239,7 @@ pub proc write_colored(fd: i32, fg: Color, text: str): void {
     write_styled(fd, fg.fg_code(), text);
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 proc str_eq_local(a: str, b: str): bool {
     if a.len != b.len {

@@ -1,3 +1,6 @@
+// parser.h — AST node kinds (`NodeKind`), `Node`, `Proc`, `Module`,
+// `Program`, and parser entry points.
+
 #pragma once
 
 #include "arena.h"

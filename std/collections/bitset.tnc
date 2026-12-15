@@ -277,9 +277,7 @@ pub proc (b: &BitSet) clone(): BitSet {
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "BitSet: init empty"
 proc test_bset_01(): void {

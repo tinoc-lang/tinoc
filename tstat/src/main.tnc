@@ -1,0 +1,71 @@
+//! `tstat` — small file stats, top-word, and line-filter CLI in Tinoc.
+
+import std;
+import std.collections : String, Vec;
+import std.mem : Arena, FixedBufferAllocator, kb;
+import .cli : CliConfig, parse_args;
+import .filter : MatchLine, find_matches, format_match_line;
+import .stats : FileStats, WordCount, analyze, top_words;
+
+proc print_usage(): void {
+    std.io.println("tstat — fast text stats & filter tool (Tinoc)");
+    std.io.println("usage: tstat <file> [--match <query>] [--top <n>]");
+}
+
+proc main(argc: c_int, argv: [*]c_str): c_int {
+    mut args: Vec(str) = std.os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    defer args.deinit();
+
+    let cfg: CliConfig = parse_args(&args) catch {
+        print_usage();
+        return 1;
+    };
+    if cfg.show_help {
+        print_usage();
+        return 0;
+    }
+
+    mut arena: Arena = Arena.create(kb(512));
+    defer arena.destroy();
+
+    let content: str = std.fs.read_file(&mut arena, cfg.path) catch {
+        std.io.printlnf("error: could not read '{}'", cfg.path);
+        return 1;
+    };
+
+    let s: FileStats = analyze(content);
+    std.io.printlnf("file:  {}", cfg.path);
+    std.io.printlnf(
+        "stats: {} lines ({} non-empty) · {} words · {} bytes",
+        s.lines,
+        s.non_empty_lines,
+        s.words,
+        s.bytes
+    );
+
+    if cfg.has_match {
+        let matches: Vec(MatchLine) = find_matches(arena.allocator(), content, cfg.match_query);
+        std.io.printlnf("\nmatches for '{}' ({}):", cfg.match_query, matches.len());
+        mut i: usize = 0;
+        while i < matches.len() {
+            mut line_buf: [512]u8 = [];
+            mut fba: FixedBufferAllocator = FixedBufferAllocator.init(line_buf[0..512]);
+            let line_out: String = format_match_line(fba.allocator(), matches.at(i));
+            std.io.println(line_out.as_str());
+            i = i + 1;
+        }
+    }
+
+    if cfg.top_n > 0 {
+        let top: Vec(WordCount) = top_words(&mut arena, arena.allocator(), content, cfg.top_n);
+        std.io.printlnf("\ntop {} words:", top.len());
+        mut i: usize = 0;
+        while i < top.len() {
+            let item: WordCount = top.at(i);
+            std.io.printlnf("  {}. {} ({})", i + 1, item.word, item.count);
+            i = i + 1;
+        }
+    }
+
+    return 0;
+}

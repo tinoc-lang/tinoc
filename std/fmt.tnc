@@ -291,9 +291,7 @@ pub proc format_arena(a: &mut Arena, tmpl: str, args: ...$Args): str {
     return str_util.clone(a, tmp.as_str());
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 enum Level {
     Info,

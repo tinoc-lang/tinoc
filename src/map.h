@@ -1,3 +1,6 @@
+// map.h — Arena-backed open-addressing hash maps (`StrMap` and `U64Map`)
+// used for symbol tables, module caches, and LSP indexes.
+
 #pragma once
 
 #include "arena.h"

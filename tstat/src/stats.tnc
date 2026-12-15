@@ -1,0 +1,179 @@
+//! Text statistics and top-word frequency counter for `tstat`.
+
+import std.collections : HashMap, String, Vec;
+import std.mem : Allocator, Arena, TrackingAllocator, heap_allocator, kb;
+import std.string as str_util;
+
+/// Basic file metrics computed in a single pass.
+pub struct FileStats {
+    pub lines: usize;
+    pub words: usize;
+    pub bytes: usize;
+    pub non_empty_lines: usize;
+}
+
+/// A word and how many times it appeared.
+pub struct WordCount {
+    pub word: str;
+    pub count: usize;
+}
+
+proc is_space(b: u8): bool {
+    return b == 32 or b == 9 or b == 10 or b == 13;
+}
+
+proc is_word_byte(b: u8): bool {
+    let is_lower: bool = b >= 97 and b <= 122;
+    let is_upper: bool = b >= 65 and b <= 90;
+    let is_digit: bool = b >= 48 and b <= 57;
+    return is_lower or is_upper or is_digit or b == 95;
+}
+
+proc to_lower_ascii(b: u8): u8 {
+    if b >= 65 and b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+/// Computes line, word, byte, and non-empty line counts for `text`.
+pub proc analyze(text: str): FileStats {
+    mut stats: FileStats = .{
+        .lines = 0,
+        .words = 0,
+        .bytes = text.len,
+        .non_empty_lines = 0,
+    };
+    if text.len == 0 {
+        return stats;
+    }
+
+    mut in_word: bool = false;
+    mut line_has_text: bool = false;
+    mut i: usize = 0;
+    while i < text.len {
+        let ch: u8 = text.ptr[i];
+        if ch == 10 {
+            stats.lines = stats.lines + 1;
+            if line_has_text {
+                stats.non_empty_lines = stats.non_empty_lines + 1;
+            }
+            line_has_text = false;
+            in_word = false;
+        } else if is_space(ch) {
+            in_word = false;
+        } else {
+            line_has_text = true;
+            if !in_word {
+                stats.words = stats.words + 1;
+                in_word = true;
+            }
+        }
+        i = i + 1;
+    }
+    if text.ptr[text.len - 1] != 10 {
+        stats.lines = stats.lines + 1;
+        if line_has_text {
+            stats.non_empty_lines = stats.non_empty_lines + 1;
+        }
+    }
+    return stats;
+}
+
+/// Extracts lowercased words into `arena` and returns the top `limit` most frequent words
+/// stored inside a `Vec(WordCount)` allocated from `out_alloc`.
+pub proc top_words(arena: &mut Arena, out_alloc: Allocator, text: str, limit: usize): Vec(WordCount) {
+    mut out: Vec(WordCount) = Vec(WordCount).init_in(out_alloc);
+    if limit == 0 or text.len == 0 {
+        return out;
+    }
+
+    mut counts: HashMap(str, usize) = HashMap(str, usize).init();
+    defer counts.deinit();
+
+    let arena_alloc: Allocator = arena.allocator();
+    mut i: usize = 0;
+    while i < text.len {
+        while i < text.len and !is_word_byte(text.ptr[i]) {
+            i = i + 1;
+        }
+        let start: usize = i;
+        while i < text.len and is_word_byte(text.ptr[i]) {
+            i = i + 1;
+        }
+        let word_len: usize = i - start;
+        if word_len > 0 {
+            mut lower: String = String.with_capacity_in(arena_alloc, word_len);
+            mut j: usize = start;
+            while j < i {
+                lower.push_byte(to_lower_ascii(text.ptr[j]));
+                j = j + 1;
+            }
+            let key: str = lower.as_str();
+            let cur: usize = counts.get_or(key, 0);
+            counts.put(key, cur + 1);
+        }
+    }
+
+    mut it = counts.iter();
+    while true {
+        let next_entry = it.next();
+        if next_entry.is_none() {
+            break;
+        }
+        let e = next_entry.unwrap();
+        out.push(.{ .word = e.key, .count = e.val });
+    }
+
+    // Simple insertion sort descending by count (and lexicographically on ties).
+    mut k: usize = 1;
+    while k < out.len() {
+        let key_item: WordCount = out.at(k);
+        mut pos: usize = k;
+        while pos > 0 {
+            let prev: WordCount = out.at(pos - 1);
+            let should_swap: bool = (prev.count < key_item.count) or (prev.count == key_item.count and str_util.cmp(prev.word, key_item.word) > 0);
+            if !should_swap {
+                break;
+            }
+            out.set(pos, prev);
+            pos = pos - 1;
+        }
+        out.set(pos, key_item);
+        k = k + 1;
+    }
+
+    if out.len() > limit {
+        out.truncate(limit);
+    }
+    return out;
+}
+
+#test "stats: analyze counts lines, words, bytes, and non-empty lines"
+proc test_stats_analyze(): void {
+    let sample: str = "hello world\n\ntinoc fast\n";
+    let s: FileStats = analyze(sample);
+    @assert_eq(s.lines, 3);
+    @assert_eq(s.non_empty_lines, 2);
+    @assert_eq(s.words, 4);
+    @assert_eq(s.bytes, sample.len);
+}
+
+#test "stats: top_words with TrackingAllocator has zero leaks"
+proc test_stats_top_words_no_leaks(): void {
+    mut arena: Arena = Arena.create(kb(16));
+    defer arena.destroy();
+    mut tracker: TrackingAllocator = TrackingAllocator.init(heap_allocator());
+
+    let text: str = "Tinoc fast tinoc clean C23 tinoc fast";
+    mut top: Vec(WordCount) = top_words(&mut arena, tracker.allocator(), text, 2);
+    @assert_eq(top.len(), 2);
+    @assert(str_util.eq(top.at(0).word, "tinoc"));
+    @assert_eq(top.at(0).count, 3);
+    @assert(str_util.eq(top.at(1).word, "fast"));
+    @assert_eq(top.at(1).count, 2);
+
+    top.deinit();
+    @assert(!tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 0);
+}

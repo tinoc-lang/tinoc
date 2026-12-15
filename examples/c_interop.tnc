@@ -1,6 +1,4 @@
-// ============================================================================
-// C Interop - Calling printf and libc functions
-// ============================================================================
+// === C Interop - Calling printf and libc functions ===
 // Run with:
 //   ./out/tinoc run examples/c_interop.tnc
 //
@@ -9,7 +7,6 @@
 //   2. Call variadic C functions like `printf`.
 //   3. Print both C strings (`c_str`) and Tinoc strings (`str`).
 //   4. Link extra C libraries with `#link` (like `-lm` for `<math.h>`).
-// ============================================================================
 
 #link "c"
 extern <stdio.h> {

@@ -1,0 +1,6 @@
+Tinoc is a fast procedural systems language.
+Tinoc compiles to clean C11 or C23 with zero hidden magic.
+Explicit allocators let you pick heap, arena, stack buffer, or pool memory.
+Every module in Tinoc has clear pub, pkg, and private visibility.
+Fast compile times make Tinoc fun for small CLI tools and big compilers alike.
+Tinoc ships with a formatter, test runner, package manager, and LSP in one binary.

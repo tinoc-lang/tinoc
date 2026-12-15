@@ -1,3 +1,6 @@
+// lexer.h — Token kinds (`TokenKind`), `Token` struct, and lexer entry
+// point (`lexme`) plus token matching helpers.
+
 #pragma once
 
 #include "arena.h"
@@ -32,21 +35,28 @@ struct Token
     int         len;      // Token length in source
 };
 
+// Reports a fatal lexer error without a source span.
 NORETURN [[gnu::format(printf, 1, 2)]]
 void error(const char *fmt, ...);
 
+// Reports a fatal lexer error pointing at `loc`.
 NORETURN [[gnu::format(printf, 2, 3)]]
 void error_at(const char *loc, const char *fmt, ...);
 
+// Reports a fatal lexer/parser error pointing at `tok`.
 NORETURN [[gnu::format(printf, 2, 3)]]
 void error_tok(const Token *tok, const char *fmt, ...);
 
+// Returns true if `tok` matches the exact text `op`.
 NODISCARD bool equal(const Token *tok, const char *op);
 
+// Expects `tok` to match `op` and returns `tok->next` (errors otherwise).
 Token *skip(Token *tok, const char *op);
 
+// Builds a diagnostic `Span` covering `tok`.
 NODISCARD Span tok_span(const Token *tok);
 
+// Expects `tok` to be `TK_NUM` and returns its integer value.
 NODISCARD i64 get_number(const Token *tok);
 
 // Tokenizes `p` into `arena` and returns a linked list of tokens.

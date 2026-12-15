@@ -1,6 +1,6 @@
 //! Test assertion helpers for `#test` blocks (`std.testing`).
 //!
-//! Tinoc gives you `@assert` and `@assert_eq` out of the box, and this module
+//! Tinoc gives you `@assert` and `@assert_eq` by default, and this module
 //! adds higher-level checks for strings, slices, floats, pointers, ordering,
 //! and `Option` values.
 //!
@@ -207,9 +207,7 @@ pub proc expect_none(opt: Option($T)): void {
     @assert(opt.is_none());
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 enum SampleKind {
     Alpha,

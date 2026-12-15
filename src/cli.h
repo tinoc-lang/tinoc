@@ -1,3 +1,6 @@
+// cli.h — CLI command enum (`CliCmd`), `BuildPlan` configuration,
+// LSP overlay/cache hooks, and `tinoc_cli_main` entry point.
+
 #pragma once
 
 #include "fmt.h"

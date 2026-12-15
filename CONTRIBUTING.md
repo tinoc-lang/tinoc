@@ -1,6 +1,36 @@
 # Contributing to Tinoc
 
-Thanks for testing the `beta-v1.0-p1` public beta. Bug reports, edge cases, and small fixes are all very welcome because real code on real machines is the fastest way to make `v1.0-p1` rock solid.
+Thanks for testing the `beta-v1.0-p1` public beta. Bug reports, edge cases, and small fixes are all very welcome because real code on real machines is the fastest way to make `v1.0-p1` stable.
+
+## Compiler Architecture & File Map
+
+Tinoc compiles as a single unity build (`src/unity.c`) using `build.c`. Every file in `src/` has a short header comment explaining its job:
+
+- **Base layer (`src/`)**:
+  - `types.h` — C23 primitive type aliases (`u8..u64`, `i8..i64`, `f32`, `f64`, `Str`), limits, and `TINOC_VERSION`.
+  - `arena.h` — Bump-pointer arena allocator for AST, types, and strings.
+  - `vec.h`, `str.h`, `map.h` — Arena-backed dynamic arrays, string builders/interning, and hash maps.
+  - `term.h` — ANSI terminal color helpers and `NO_COLOR` checks.
+- **Compiler pipeline (`src/`)**:
+  - `lexer.h` / `lexer.c` — Turns `.tnc` source text into tokens and attaches `///` and `//!` doc comments.
+  - `parser.h` / `parser.c` — Recursive-descent parser building the AST (`Node`, `Proc`, `Module`, `Program`).
+  - `type.h` / `type.c` — Type representation, primitive singletons, and C ABI size/alignment layout.
+  - `sema.h` / `sema.c` — Name/module resolution, type checking, generics, comptime `when`/`where`, and LSP symbol indexing.
+  - `codegen.h` / `codegen.c` — Dead-code liveness marking and C11/C23 code emission (`defer`, `errdefer`, error unions, `#test` runner).
+  - `diag.h` / `diag.c` — Structured error/warning rendering with source spans, notes, and typo suggestions.
+- **Tooling & CLI (`src/`)**:
+  - `cli.h` / `cli.c` — All `tinoc` subcommands, module loading, incremental caching, and C backend / builtin `libtcc` JIT execution.
+  - `tncc.h` / `tncc.c` — `tinoc.tncc` manifest and `tinoc.lock` parsing and schema validation.
+  - `fmt.h` / `fmt.c` — Source formatter (`modern` and `classic` styles).
+  - `lsp.h` / `lsp.c` — Language Server Protocol (LSP) server over stdio.
+  - `main.c`, `unity.c` — Entry point and unity build file.
+- **Standard library (`std/`)**: Written in Tinoc with built-in `#test` suites. See [std/README.md](std/README.md) for layer rules and guidelines.
+
+## Comment & Documentation Style
+
+- Keep comments short, direct, and in plain English.
+- Use single-line section headers: `// === Section ===` for major sections and `// --- Section ---` for subsections (avoid multi-line ASCII banner boxes).
+- Put a short file header comment at the top of every C/header file, and use `//!` (module doc) and `///` (public declaration doc) in `.tnc` files.
 
 ## Reporting a Bug
 

@@ -1,3 +1,7 @@
+// type.h — Tinoc type representation (`Type`), primitive singletons,
+// compound types (arrays, slices, pointers, structs, enums, error unions),
+// and ABI size/alignment helpers.
+
 #pragma once
 
 #include "arena.h"

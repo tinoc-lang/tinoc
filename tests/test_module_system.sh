@@ -202,9 +202,7 @@ check_proj_c11_clean() {
 printf "=== Tinoc Module System Comprehensive Test Suite ===\n"
 printf "TINOC=%s\nCC=%s\nTINOC_STD=%s\n" "$TINOC" "$CC" "$TINOC_STD"
 
-# ===========================================================================
-# CATEGORY 1: Full `std` Facade (std/mod.tnc, std/collections/mod.tnc)
-# ===========================================================================
+# === CATEGORY 1: Full `std` Facade (std/mod.tnc, std/collections/mod.tnc) ===
 begin_cat "1. Full std Facade"
 
 # 1.1 std.STD_VERSION
@@ -623,9 +621,7 @@ proc main(): i32 {
 EOF
 run_tnc_ok "selective import from std facade" "$D/main.tnc" "sel_std_ok"
 
-# ===========================================================================
-# CATEGORY 2: Reachability / Dead-Proc & `#link` Pruning (`mark_live_program`)
-# ===========================================================================
+# === CATEGORY 2: Reachability / Dead-Proc & `#link` Pruning (`mark_live_program`) ===
 begin_cat "2. Reachability, Dead-Proc & #link Pruning"
 
 # 2.1 `import std;` without std.math does NOT link -lm
@@ -904,9 +900,7 @@ proc main(): i32 {
 EOF
 run_tnc_ok "defer keeps referenced cleanup proc live" "$D/main.tnc" "defer_live_ok"
 
-# ===========================================================================
-# CATEGORY 3: True Per-Package `PackageId` + `pkg_root` Isolation
-# ===========================================================================
+# === CATEGORY 3: True Per-Package `PackageId` + `pkg_root` Isolation ===
 begin_cat "3. Per-Package PackageId & pkg_root Isolation"
 
 # Shared multi-package fixture: dep_a, dep_b, user_app
@@ -1238,9 +1232,7 @@ proc main(): i32 {
 EOF
 check_tnc_fail "user cannot access private symbol in std.math" "$D/main.tnc" "private"
 
-# ===========================================================================
-# CATEGORY 4: `import pkg;` / `import pkg.foo.bar;` Relative to Own `pkg_root`
-# ===========================================================================
+# === CATEGORY 4: `import pkg;` / `import pkg.foo.bar;` Relative to Own `pkg_root` ===
 begin_cat "4. import pkg & import pkg.foo.bar (pkg_root)"
 
 mk_dir
@@ -1492,9 +1484,7 @@ check_proj_fail "import pkg.util private proc rejected" "$PK" "private"
 # 4.18 C11 -Wall -Wextra clean on multi-package pkg_root build
 check_proj_c11_clean "multi-package pkg_root C11 -Wall -Wextra clean" "$MPI/app"
 
-# ===========================================================================
-# CATEGORY 5: Relative Grouped Imports (`import . { ... }` and `import .. { ... }`)
-# ===========================================================================
+# === CATEGORY 5: Relative Grouped Imports (`import . { ... }` and `import .. { ... }`) ===
 begin_cat "5. Relative Grouped Imports (. { } & .. { })"
 
 mk_dir
@@ -1742,9 +1732,7 @@ proc main(): i32 { return 0; }
 EOF
 check_tnc_fail "missing module in import . { } fails" "$RG/t18_bad.tnc" "no_such_mod"
 
-# ===========================================================================
-# CATEGORY 6: `: self` and `: self as alias` in Selective Imports
-# ===========================================================================
+# === CATEGORY 6: `: self` and `: self as alias` in Selective Imports ===
 begin_cat "6. : self & : self as alias in Selective Imports"
 
 mk_dir
@@ -1942,9 +1930,7 @@ proc main(): i32 { return 0; }
 EOF
 check_tnc_fail "import .sub : self, nonexistent fails" "$SF/t16_bad.tnc" "nonexistent"
 
-# ===========================================================================
-# CATEGORY 7: Multi-Level Chained Re-Exports & Private Submodule Diagnostics
-# ===========================================================================
+# === CATEGORY 7: Multi-Level Chained Re-Exports & Private Submodule Diagnostics ===
 begin_cat "7. Chained Re-Exports & Private Submodule Diags"
 
 mk_dir
@@ -2189,9 +2175,7 @@ check_tnc_fail "private submodule type access diagnostic" "$CH/t17_bad.tnc" "sub
 # 7.18 C11 -Wall -Wextra clean on 4-level chained re-export
 check_c11_clean "4-level chained re-export C11 -Wall -Wextra clean" "$CH/t7.tnc"
 
-# ===========================================================================
-# CATEGORY 8: Hard Collision Diagnostics & Idempotency
-# ===========================================================================
+# === CATEGORY 8: Hard Collision Diagnostics & Idempotency ===
 begin_cat "8. Hard Collision Diagnostics & Idempotency"
 
 mk_dir
@@ -2398,9 +2382,7 @@ proc main(): i32 {
 EOF
 run_tnc_ok "diamond selective import of same symbol is idempotent" "$COL/t18.tnc" "idemp_diamond_sel_ok"
 
-# ===========================================================================
-# CATEGORY 9: Rust-Style Glob Ambiguity & Shadowing
-# ===========================================================================
+# === CATEGORY 9: Rust-Style Glob Ambiguity & Shadowing ===
 begin_cat "9. Rust-Style Glob Ambiguity & Shadowing"
 
 mk_dir
@@ -2618,9 +2600,7 @@ proc main(): i32 {
 EOF
 run_tnc_ok "explicit namespace import shadows glob namespace" "$GL/t16.tnc" "ns_shadows_glob_ok"
 
-# ===========================================================================
-# CATEGORY 10: Full Cycle-Chain Diagnostics & Diamond DAGs
-# ===========================================================================
+# === CATEGORY 10: Full Cycle-Chain Diagnostics & Diamond DAGs ===
 begin_cat "10. Cycle-Chain Diagnostics & Diamond DAGs"
 
 # 10.1 Self-cycle (a -> a)
@@ -2941,9 +2921,7 @@ run_proj_ok "diamond DAG via pkg. imports" "$D" "pkg_dag_ok"
 # 10.16 Diamond DAG C11 -Wall -Wextra clean
 check_proj_c11_clean "diamond DAG C11 -Wall -Wextra clean" "$D"
 
-# ===========================================================================
-# CATEGORY 11: Formatter Idempotency & LSP Module Features
-# ===========================================================================
+# === CATEGORY 11: Formatter Idempotency & LSP Module Features ===
 begin_cat "11. Formatter Idempotency & LSP Module Features"
 
 fmt_idemp_test() {
@@ -3421,9 +3399,7 @@ else
     fail_case "LSP python3 test runner" "did not produce results file"
 fi
 
-# ===========================================================================
-# Final Summary
-# ===========================================================================
+# === Final Summary ===
 flush_cat
 
 printf "\n=====================================================================\n"

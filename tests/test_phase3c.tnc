@@ -8,9 +8,7 @@ import std.collections : String;
 import std.option : Option;
 import std.mem : Arena;
 
-// ============================================================================
-// Test Types
-// ============================================================================
+// === Test Types ===
 
 struct Empty {}
 
@@ -65,9 +63,7 @@ enum MyErr : error {
     Denied,
 }
 
-// ============================================================================
-// Variadic Generic Pack Helpers
-// ============================================================================
+// === Variadic Generic Pack Helpers ===
 
 proc count_args(args: ...$Args): usize {
     return args.len;
@@ -147,9 +143,7 @@ proc (self: &mut Accumulator) push_many(vals: ...$Vals): void {
     }
 }
 
-// ============================================================================
-// Compile-Time Reflection Helpers
-// ============================================================================
+// === Compile-Time Reflection Helpers ===
 
 proc field_count($T): usize {
     mut n: usize = 0;
@@ -212,9 +206,7 @@ proc borrow_x(v: &Vec2): &i32 {
     return &@field(v, "x");
 }
 
-// ============================================================================
-// Built-in #test Suite
-// ============================================================================
+// === Built-in #test Suite ===
 
 proc run_p3c_01(): void {
     @assert(count_args() == 0);

@@ -1,3 +1,6 @@
+// vec.h — Arena-backed dynamic array (`Vec(T)`) macro and common vector
+// typedefs (`ByteVec`, `U32Vec`, `StrVec`, etc.).
+
 #pragma once
 
 #include "arena.h"

@@ -1,3 +1,6 @@
+// arena.h — Bump-pointer arena allocator with growing chunks and scratch
+// checkpoints. Almost all compiler AST, type, and string memory lives here.
+
 #pragma once
 
 #include "types.h"

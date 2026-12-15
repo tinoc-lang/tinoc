@@ -1,3 +1,6 @@
+// lexer.c — Converts Tinoc source text into a linked list of tokens,
+// attaching `///` doc comments and `//!` module doc comments.
+
 #ifndef TINOC_UNITY_BUILD
 #include "lexer.h"
 #include "diag.h"

@@ -484,9 +484,7 @@ pub proc div_checked_u64(a: u64, b: u64): MathErr!u64 {
     return a / b;
 }
 
-// -----------------------------------------------------------------------------
-// Built-in tests (36 tests)
-// -----------------------------------------------------------------------------
+// --- Built-in tests (36 tests) ---
 
 #test "math: constants"
 proc test_math_01(): void {

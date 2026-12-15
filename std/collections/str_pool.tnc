@@ -92,9 +92,7 @@ pub proc (p: &StrPool) arena_used(): usize {
     return p.&.arena.used();
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "StrPool: init empty"
 proc test_pool_01(): void {

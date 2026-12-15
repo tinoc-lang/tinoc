@@ -252,9 +252,7 @@ pub proc sleep_us(us: u64): void {
     sleep(Duration.from_us(@cast(i64, us)));
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "time: unit constants"
 proc test_time_01(): void {

@@ -1,3 +1,6 @@
+// sema.h — Semantic analysis entry points (`sema_analyze`,
+// `sema_analyze_modules`) and the `LspIndex` symbol index structures.
+
 #pragma once
 
 #include "arena.h"
@@ -169,5 +172,8 @@ NODISCARD const LspEntry *const *lsp_index_find_members_by_owner(
 NODISCARD const LspEntry *
 lsp_index_find_at(const LspIndex *idx, Str path, u32 line, u32 col);
 
+// Type-checks a single-module `Program` in place.
 void    sema_analyze(Arena *arena, Program *prog);
+
+// Resolves imports and type-checks a multi-module program starting at `entry_mod`.
 Program sema_analyze_modules(Arena *arena, Module *entry_mod);

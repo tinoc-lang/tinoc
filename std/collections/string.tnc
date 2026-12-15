@@ -381,9 +381,7 @@ pub proc (s: &String) clone(): String {
     return String.from_str_in(s.&.alloc, s.as_str());
 }
 
-// ---------------------------------------------------------------------------
-// Built-in tests
-// ---------------------------------------------------------------------------
+// --- Built-in tests ---
 
 #test "String: init empty"
 proc test_ostring_01(): void {

@@ -1,3 +1,5 @@
+// term.h — Minimal ANSI terminal color codes and TTY / `NO_COLOR` checks.
+
 #pragma once
 
 #include "types.h"
@@ -19,6 +21,7 @@
 #define ANSI_YELLOW "\033[33m"
 #define ANSI_CYAN   "\033[36m"
 
+// Returns true if `fd` is a TTY and colors are not disabled by `NO_COLOR` or `TERM=dumb`.
 NODISCARD static inline bool term_has_color(int fd)
 {
     const char *no_color = getenv("NO_COLOR");
@@ -40,6 +43,7 @@ NODISCARD static inline bool term_has_color(int fd)
 #endif
 }
 
+// Returns `code` when `enabled` is true, or an empty string otherwise.
 NODISCARD static inline const char *term_code(bool enabled, const char *code)
 {
     return enabled ? code : "";

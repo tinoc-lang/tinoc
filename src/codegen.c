@@ -1,3 +1,6 @@
+// codegen.c — Emits C11/C23 source code from the typed Tinoc AST,
+// including `defer`/`errdefer` lowering, error unions, and `#test` runners.
+
 #ifndef TINOC_UNITY_BUILD
 #include "codegen.h"
 #include "diag.h"
@@ -5573,7 +5576,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
 
     // Complete definitions for structs, arrays, and error unions in dependency
     // order (so e.g. `struct Foo { r: Err!i32; }`, `Err!Foo`, `[4]Foo`,
-    // `struct Bar { a: [4]i32; }` all compile cleanly).
+    // `struct Bar { a: [4]i32; }` all compile with no errors).
     usize scount = 0;
     for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
     {

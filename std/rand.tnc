@@ -109,9 +109,7 @@ pub proc (r: &mut Rng) shuffle($T, items: []mut $T): void {
     }
 }
 
-// -----------------------------------------------------------------------------
-// Built-in tests (30 tests)
-// -----------------------------------------------------------------------------
+// --- Built-in tests (30 tests) ---
 
 #test "rand: same seed produces same sequence"
 proc test_rand_01(): void {

@@ -1,3 +1,6 @@
+// fmt.c — Parses and formats `.tnc` files in `modern` or `classic` style
+// while preserving comments and doc comments.
+
 #ifndef TINOC_UNITY_BUILD
 #include "fmt.h"
 #include "diag.h"

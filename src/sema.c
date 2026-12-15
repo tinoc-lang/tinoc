@@ -1,3 +1,7 @@
+// sema.c — Type checking, name and module resolution, generic
+// monomorphization, compile-time `when`/`where` evaluation, and LSP
+// symbol indexing.
+
 #ifndef TINOC_UNITY_BUILD
 #include "sema.h"
 #include "cli.h"
@@ -3030,7 +3034,7 @@ static void scope_define_or_error(Scope *scope, Symbol *sym)
 // === type checking helpers ===
 
 // Checks whether an integer literal with unsigned magnitude `mag` and optional
-// unary minus `is_neg` fits cleanly within target integer type `ty`.
+// unary minus `is_neg` fits within target integer type `ty`.
 static bool int_lit_fits_in_type(u64 mag, bool is_neg, const Type *ty)
 {
     if (ty == nullptr)
@@ -16803,7 +16807,7 @@ static void bind_imported_export(
                     {
                         if (prev_is_glob)
                         {
-                            // Explicit import shadows a glob import cleanly
+                            // Explicit import shadows a glob import
                             strmap_put_ptr(
                                 &mi->types,
                                 local_name,

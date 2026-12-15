@@ -1,6 +1,4 @@
-// ============================================================================
-// Tinoc (p3) - Generic Syntax Specification & Reference
-// ============================================================================
+// === Tinoc (p3) - Generic Syntax Specification & Reference ===
 //
 // Core Rules:
 //   1. `$Name` is always a compile-time generic parameter (type or const).
@@ -35,13 +33,9 @@
 
 import std.mem;
 
-// ============================================================================
-// PHASE 3A: Core Monomorphized Generics
-// ============================================================================
+// === PHASE 3A: Core Monomorphized Generics ===
 
-// ----------------------------------------------------------------------------
-// 1. Generic Structs & Unions
-// ----------------------------------------------------------------------------
+// --- 1. Generic Structs & Unions ---
 
 /// Generic dynamic array backed by an optional `mem.Arena`.
 pub struct Vec($T) {
@@ -70,9 +64,7 @@ pub union Either($A, $B) {
     pub right: $B;
 }
 
-// ----------------------------------------------------------------------------
-// 2. Generic Enums
-// ----------------------------------------------------------------------------
+// --- 2. Generic Enums ---
 
 /// Integer-backed enum with a generic backing integer type.
 pub enum Flags($T) : $T {
@@ -82,9 +74,7 @@ pub enum Flags($T) : $T {
     Exec = 4,
 }
 
-// ----------------------------------------------------------------------------
-// 3. Generic Type Aliases
-// ----------------------------------------------------------------------------
+// --- 3. Generic Type Aliases ---
 
 /// Homogeneous pair alias.
 pub type Pair($T) = Person($T, $T);
@@ -95,9 +85,7 @@ pub type MutSlice($T) = []mut $T;
 /// Generic function pointer comparator.
 pub type Comparator($T) = proc(a: &$T, b: &$T): i32;
 
-// ----------------------------------------------------------------------------
-// 4. Generic Procedures
-// ----------------------------------------------------------------------------
+// --- 4. Generic Procedures ---
 
 /// Type parameter `$T` inferred from `val` and returned as `$T`.
 pub proc identity(val: $T): $T {
@@ -145,9 +133,7 @@ pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
     return .{};
 }
 
-// ----------------------------------------------------------------------------
-// 5. Associated & Receiver Procs (Planned right after Phase 3A)
-// ----------------------------------------------------------------------------
+// --- 5. Associated & Receiver Procs (Planned right after Phase 3A) ---
 //
 // Rules:
 //   - Associated proc: `proc Type($T).name(...)` (no receiver).
@@ -175,9 +161,7 @@ pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
 //     return v.&.len == 0;
 // }
 
-// ============================================================================
-// PHASE 3B: Compile-Time Branching, `where` Concepts & Default Args
-// ============================================================================
+// === PHASE 3B: Compile-Time Branching, `where` Concepts & Default Args ===
 //
 // // Reusable concepts are just generic compile-time `const` booleans:
 // pub const Numeric($T): bool = @is_int($T) or @is_float($T);
@@ -213,9 +197,7 @@ pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
 //     }
 // }
 
-// ============================================================================
-// PHASE 3C: Compile-Time Reflection, Variadic Packs & Tagged Enums
-// ============================================================================
+// === PHASE 3C: Compile-Time Reflection, Variadic Packs & Tagged Enums ===
 //
 // // Data-carrying tagged enum:
 // pub enum Option($T) {
@@ -244,9 +226,7 @@ pub proc make_ring($T, $N: usize): RingBuf($T, $N) {
 //     }
 // }
 
-// ============================================================================
-// 6. Phase 3A Instantiation & Call-Site Usage
-// ============================================================================
+// === 6. Phase 3A Instantiation & Call-Site Usage ===
 
 struct Node {
     id: u32;

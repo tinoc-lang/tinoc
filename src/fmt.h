@@ -1,3 +1,6 @@
+// fmt.h — Tinoc source code formatter styles (`modern`, `classic`) and
+// `tinoc_format_source` entry point.
+
 #pragma once
 
 #include "arena.h"
