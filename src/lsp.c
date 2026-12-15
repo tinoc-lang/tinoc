@@ -17634,8 +17634,7 @@ static void supervisor_record_ws_folders_msg(
             return;
         }
         sup->ws_folder_msgs = nm;
-        usize *nl =
-            (usize *)realloc(sup->ws_folder_lens, ncap * sizeof(usize));
+        usize *nl = (usize *)realloc(sup->ws_folder_lens, ncap * sizeof(usize));
         if (nl == nullptr)
         {
             return;
@@ -17649,7 +17648,7 @@ static void supervisor_record_ws_folders_msg(
         return;
     }
     memcpy(copy, raw, raw_len);
-    copy[raw_len] = '\0';
+    copy[raw_len]                             = '\0';
     sup->ws_folder_msgs[sup->ws_folder_count] = copy;
     sup->ws_folder_lens[sup->ws_folder_count] = raw_len;
     sup->ws_folder_count++;
@@ -18545,11 +18544,10 @@ int tinoc_lsp_main(BuildPlan *plan)
             made_progress = true;
             if (sup.replay_phase == REPLAY_WAIT_INIT)
             {
-                Str  id_raw = STR_EMPTY;
-                bool matched =
-                    (sup.init_id == nullptr) ||
-                    (lsp_extract_top_level_id(wmsg, wlen, &id_raw) &&
-                     str_eq_cstr(id_raw, sup.init_id));
+                Str  id_raw  = STR_EMPTY;
+                bool matched = (sup.init_id == nullptr) ||
+                               (lsp_extract_top_level_id(wmsg, wlen, &id_raw) &&
+                                str_eq_cstr(id_raw, sup.init_id));
                 free(wmsg);
                 if (matched)
                 {

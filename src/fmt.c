@@ -25,19 +25,19 @@ typedef enum
 
 typedef struct
 {
-    Arena     *arena;
-    StrBuilder sb;
-    FmtStyle   style;
-    u32        indent;
-    bool       at_line_start;
-    bool       pending_space;
-    bool       just_opened_block;
-    bool       in_sys_header;
-    bool       in_import_stmt;
-    bool       in_extern_import;
-    bool       in_enum_decl;
-    bool       in_for_header;
-    bool       last_closed_bracket_is_index;
+    Arena       *arena;
+    StrBuilder   sb;
+    FmtStyle     style;
+    u32          indent;
+    bool         at_line_start;
+    bool         pending_space;
+    bool         just_opened_block;
+    bool         in_sys_header;
+    bool         in_import_stmt;
+    bool         in_extern_import;
+    bool         in_enum_decl;
+    bool         in_for_header;
+    bool         last_closed_bracket_is_index;
     u32          paren_depth;
     u32          bracket_depth;
     const Token *paren_before_lparen[64];
@@ -927,9 +927,7 @@ Str tinoc_format_source(
 
         if (tok->kind == TK_MOD_DOC)
         {
-            (
-                void
-            )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
+            (void)fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
             if (!f.at_line_start)
             {
                 fmt_newline(&f);
@@ -970,9 +968,7 @@ Str tinoc_format_source(
                 continue;
             }
 
-            (
-                void
-            )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
+            (void)fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
 
             vec_pop(&f.brace_stack);
             if (f.indent > 0)
@@ -1125,17 +1121,17 @@ Str tinoc_format_source(
                 {
                     const Token *nxt   = tok->next;
                     const char  *after = tok->loc + tok->len;
-                    const char  *limit =
-                        (nxt != nullptr && nxt->kind != TK_EOF) ? nxt->loc
-                                                                : source_end;
+                    const char  *limit = (nxt != nullptr && nxt->kind != TK_EOF)
+                                             ? nxt->loc
+                                             : source_end;
                     if (!has_same_line_comment(after, limit))
                     {
                         fmt_newline(&f);
                     }
                 }
                 f.indent++;
-                f.just_opened_block = true;
-                f.ident_chain_before = nullptr;
+                f.just_opened_block                 = true;
+                f.ident_chain_before                = nullptr;
                 f.last_rparen_is_generic_struct_lit = false;
                 continue;
             }
@@ -1187,17 +1183,17 @@ Str tinoc_format_source(
 
             {
                 const char *after = tok->loc + tok->len;
-                const char *limit =
-                    (nxt != nullptr && nxt->kind != TK_EOF) ? nxt->loc
-                                                            : source_end;
+                const char *limit = (nxt != nullptr && nxt->kind != TK_EOF)
+                                        ? nxt->loc
+                                        : source_end;
                 if (!has_same_line_comment(after, limit))
                 {
                     fmt_newline(&f);
                 }
             }
             f.indent++;
-            f.just_opened_block = true;
-            f.ident_chain_before = nullptr;
+            f.just_opened_block                 = true;
+            f.ident_chain_before                = nullptr;
             f.last_rparen_is_generic_struct_lit = false;
             continue;
         }
@@ -1315,7 +1311,8 @@ Str tinoc_format_source(
             if (f.paren_track_depth < 64)
             {
                 f.paren_before_lparen[f.paren_track_depth] = prev;
-                f.paren_before_chain[f.paren_track_depth]  = f.ident_chain_before;
+                f.paren_before_chain[f.paren_track_depth] =
+                    f.ident_chain_before;
             }
             f.paren_track_depth++;
             f.paren_depth++;
@@ -1385,9 +1382,8 @@ Str tinoc_format_source(
         {
             const Token *nxt   = tok->next;
             const char  *after = tok->loc + tok->len;
-            const char  *limit = (nxt != nullptr && nxt->kind != TK_EOF)
-                                     ? nxt->loc
-                                     : source_end;
+            const char  *limit =
+                (nxt != nullptr && nxt->kind != TK_EOF) ? nxt->loc : source_end;
             if (!has_same_line_comment(after, limit))
             {
                 fmt_newline(&f);
@@ -1418,9 +1414,8 @@ Str tinoc_format_source(
         {
             const Token *nxt   = tok->next;
             const char  *after = tok->loc + tok->len;
-            const char  *limit = (nxt != nullptr && nxt->kind != TK_EOF)
-                                     ? nxt->loc
-                                     : source_end;
+            const char  *limit =
+                (nxt != nullptr && nxt->kind != TK_EOF) ? nxt->loc : source_end;
             if (!has_same_line_comment(after, limit))
             {
                 fmt_newline(&f);

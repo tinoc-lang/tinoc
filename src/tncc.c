@@ -1111,11 +1111,8 @@ static bool tncc_parse_version_parts(Str text, TnccVersionParts *out)
     return true;
 }
 
-static bool tncc_next_pre_ident(
-    const TnccVersionParts *v,
-    usize                  *state,
-    Str                    *out_ident
-)
+static bool
+tncc_next_pre_ident(const TnccVersionParts *v, usize *state, Str *out_ident)
 {
     if (*state == 0)
     {
@@ -1241,8 +1238,8 @@ int tncc_compare_versions(Str a, Str b, bool *ok)
 {
     TnccVersionParts pa = {};
     TnccVersionParts pb = {};
-    bool valid = tncc_parse_version_parts(a, &pa) &&
-                 tncc_parse_version_parts(b, &pb);
+    bool             valid =
+        tncc_parse_version_parts(a, &pa) && tncc_parse_version_parts(b, &pb);
     if (ok != nullptr)
     {
         *ok = valid;
@@ -1386,8 +1383,8 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "package");
     static const char *const ALLOWED[] = {
-        "name",  "version",     "min_tinoc_version", "fingerprint",
-        "kind",  "entry",       "description",       "license",
+        "name", "version", "min_tinoc_version", "fingerprint",
+        "kind", "entry",   "description",       "license",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
