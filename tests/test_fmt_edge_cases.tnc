@@ -23,7 +23,7 @@ proc sum_ref_slice(rs: []&i32): i32 {
 
 proc main(): c_int {
     // Inline struct literal with block comment
-    let p = Point { .x = 1 /* note */, .y = 2 };
+    let p = Point { .x = 1 /* note */ , .y = 2 };
     @assert_eq(p.x + p.y, 3);
 
     // Unary `+ +x` must stay separated and NOT fuse into `++x`

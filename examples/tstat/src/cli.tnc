@@ -55,9 +55,9 @@ pub proc parse_args(args: &Vec(str)): CliErr!CliConfig {
     };
 
     mut i: usize = 1;
-    let n: usize = args.len();
+    let n: usize = args.&.len();
     while i < n {
-        let arg: str = args.at(i);
+        let arg: str = args.&.at(i);
         if str_util.eq(arg, "-h") or str_util.eq(arg, "--help") {
             cfg.show_help = true;
             return cfg;
@@ -66,14 +66,14 @@ pub proc parse_args(args: &Vec(str)): CliErr!CliConfig {
                 return CliErr.MissingValue;
             }
             i = i + 1;
-            cfg.match_query = args.at(i);
+            cfg.match_query = args.&.at(i);
             cfg.has_match = true;
         } else if str_util.eq(arg, "--top") or str_util.eq(arg, "-t") {
             if i + 1 >= n {
                 return CliErr.MissingValue;
             }
             i = i + 1;
-            cfg.top_n = try parse_usize_arg(args.at(i));
+            cfg.top_n = try parse_usize_arg(args.&.at(i));
         } else if str_util.starts_with(arg, "-") {
             return CliErr.UnknownFlag;
         } else {
