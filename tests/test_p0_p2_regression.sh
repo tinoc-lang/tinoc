@@ -215,6 +215,59 @@ else
     ok "sema_typed_var_still_strict"
 fi
 
+
+# 25. Bitwise NOT (~) on narrow integers preserves width (no C int promotion)
+cat > "$WORK/bitnot_width.tnc" << 'EOF'
+proc main(): c_int {
+    let a: u8 = 0;
+    let b: u8 = ~a;
+    @assert_eq(b, 255);
+    @assert_eq(~a, 255);
+    let c: u16 = 0;
+    @assert_eq(~c, 65535);
+    return 0;
+}
+EOF
+if "$BIN" run "$WORK/bitnot_width.tnc" > "$WORK/bitnot_width.log" 2>&1; then
+    ok "codegen_bitnot_narrow_int_width"
+else
+    bad "codegen_bitnot_narrow_int_width" "$WORK/bitnot_width.log"
+fi
+
+# 26. Raw pointer (*T / *mut T) dot-method call rejected (requires UFCS)
+cat > "$WORK/raw_ptr_dot.tnc" << 'EOF'
+struct Box { v: i32; }
+proc (b: *Box) get(): i32 { return b.*.v; }
+proc main(): c_int {
+    let b = Box { .v = 7 };
+    let p: *Box = &raw b;
+    let _ = p.get();
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/raw_ptr_dot.tnc" > "$WORK/raw_ptr_dot.log" 2>&1; then
+    bad "sema_raw_ptr_method_without_ufcs_rejected (expected rejection)" "$WORK/raw_ptr_dot.log"
+else
+    ok "sema_raw_ptr_method_without_ufcs_rejected"
+fi
+
+# 27. Array literal element inference + index/slice usize propagation
+cat > "$WORK/arr_idx_usize.tnc" << 'EOF'
+proc main(): c_int {
+    let x: usize = 3;
+    let a = [1, 2, x];
+    @assert_eq(a[0 + 2], 3);
+    let sl = a[0 .. 1 + 1];
+    @assert_eq(sl.len, 2);
+    return 0;
+}
+EOF
+if "$BIN" run "$WORK/arr_idx_usize.tnc" > "$WORK/arr_idx_usize.log" 2>&1; then
+    ok "sema_array_lit_infer_and_slice_usize"
+else
+    bad "sema_array_lit_infer_and_slice_usize" "$WORK/arr_idx_usize.log"
+fi
+
 echo "────────────────────────────────────────"
 
 # 1. Forward-referenced struct layout (@size_of / [N]B before B is declared)

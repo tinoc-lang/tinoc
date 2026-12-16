@@ -6567,24 +6567,7 @@ static bool lsp_type_has_len_ptr(Str ty)
     {
         p++;
     }
-    // Strip leading `&` / `&mut ` (references to str/slice/array expose
-    // .len/.ptr)
-    if (p < end && *p == '&')
-    {
-        p++;
-        while (p < end && (*p == ' ' || *p == '\t'))
-        {
-            p++;
-        }
-        if (end - p >= 4 && memcmp(p, "mut ", 4) == 0)
-        {
-            p += 4;
-            while (p < end && (*p == ' ' || *p == '\t'))
-            {
-                p++;
-            }
-        }
-    }
+
     usize rem = (usize)(end - p);
     if (rem == 3 && memcmp(p, "str", 3) == 0)
     {
@@ -7062,25 +7045,10 @@ static bool lsp_recv_mode_compatible(
     {
         return false;
     }
-    if (str_starts_with(obj_ty, STR_LIT("*mut ")))
-    {
-        Str inner = lsp_strip_one_ptr_or_ref(obj_ty);
-        if (str_starts_with(inner, STR_LIT("*")) ||
-            str_starts_with(inner, STR_LIT("&")))
-        {
-            return false;
-        }
-        return meth_rk == RECV_PTR || meth_rk == RECV_MUT_PTR;
-    }
+    // Raw pointers require explicit `.*` or UFCS (`Type.method(ptr, ...)`).
     if (str_starts_with(obj_ty, STR_LIT("*")))
     {
-        Str inner = lsp_strip_one_ptr_or_ref(obj_ty);
-        if (str_starts_with(inner, STR_LIT("*")) ||
-            str_starts_with(inner, STR_LIT("&")))
-        {
-            return false;
-        }
-        return meth_rk == RECV_PTR;
+        return false;
     }
     // References require explicit `.&` before field or method access.
     if (str_starts_with(obj_ty, STR_LIT("&")))
@@ -9217,6 +9185,35 @@ static void lsp_handle_completion(
                         if (ty.len > 0)
                         {
                             handled = true;
+                            if (str_starts_with(ty, STR_LIT("&")))
+                            {
+                                if (prefix.len == 0 ||
+                                    str_starts_with_ci(STR_LIT("&"), prefix))
+                                {
+                                    emit_completion_item(
+                                        &sb,
+                                        &first,
+                                        STR_LIT("&"),
+                                        24,
+                                        STR_LIT("dereference reference")
+                                    );
+                                }
+                            }
+                            else if (str_starts_with(ty, STR_LIT("*")) ||
+                                     str_starts_with(ty, STR_LIT("[*]")))
+                            {
+                                if (prefix.len == 0 ||
+                                    str_starts_with_ci(STR_LIT("*"), prefix))
+                                {
+                                    emit_completion_item(
+                                        &sb,
+                                        &first,
+                                        STR_LIT("*"),
+                                        24,
+                                        STR_LIT("dereference raw pointer")
+                                    );
+                                }
+                            }
                             if (lsp_type_has_len_ptr(ty))
                             {
                                 if (str_starts_with_ci(STR_LIT("len"), prefix))

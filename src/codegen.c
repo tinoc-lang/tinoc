@@ -2382,8 +2382,19 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 {
                     sb_append_char(sb, '(');
                 }
-                sb_append_char(sb, '~');
-                gen_expr_opt(sb, node->lhs, true, in_const);
+                if (node->ty != nullptr && ty_is_integer(node->ty))
+                {
+                    sb_append_cstr(sb, "((");
+                    gen_c_type(sb, node->ty);
+                    sb_append_cstr(sb, ")(~");
+                    gen_expr_opt(sb, node->lhs, true, in_const);
+                    sb_append_cstr(sb, "))");
+                }
+                else
+                {
+                    sb_append_char(sb, '~');
+                    gen_expr_opt(sb, node->lhs, true, in_const);
+                }
                 if (parens)
                 {
                     sb_append_char(sb, ')');

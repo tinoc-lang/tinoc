@@ -1140,9 +1140,11 @@ proc Kind.tag(): i32 {
 
             # Slices, strings, arrays, slice ranges, indexing
             runner.run(cat, "str dot shows len & ptr only", lambda: assert_set_eq(dot_labels('proc f(s: str): void { s.<|> }\n'), {"len", "ptr"}))
-            runner.run(cat, "&str dot shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: &str): void { s.<|> }\n'), {"len", "ptr"}))
+            runner.run(cat, "&str dot shows & deref", lambda: assert_set_eq(dot_labels('proc f(s: &str): void { s.<|> }\n'), {"&"}))
+            runner.run(cat, "&str.&. shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: &str): void { s.&.<|> }\n'), {"len", "ptr"}))
             runner.run(cat, "[]i32 slice dot shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: []i32): void { s.<|> }\n'), {"len", "ptr"}))
-            runner.run(cat, "&[]i32 ref-slice dot shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: &[]i32): void { s.<|> }\n'), {"len", "ptr"}))
+            runner.run(cat, "&[]i32 ref-slice dot shows & deref", lambda: assert_set_eq(dot_labels('proc f(s: &[]i32): void { s.<|> }\n'), {"&"}))
+            runner.run(cat, "&[]i32.&. shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: &[]i32): void { s.&.<|> }\n'), {"len", "ptr"}))
             runner.run(cat, "[]mut i32 slice dot shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(s: []mut i32): void { s.<|> }\n'), {"len", "ptr"}))
             runner.run(cat, "[4]i32 array dot shows len & ptr", lambda: assert_set_eq(dot_labels('proc f(a: [4]i32): void { a.<|> }\n'), {"len", "ptr"}))
             runner.run(cat, "[4]Vec2 array dot shows len & ptr, NOT Vec2.x", lambda: assert_set_eq(dot_labels('proc f(a: [4]Vec2): void { a.<|> }\n'), {"len", "ptr"}))
@@ -2036,9 +2038,9 @@ proc use_buf(): void {
     let b = imm.by_ref();
     let p = &raw imm;
     let pm = &raw mut m;
-    let c = p.by_ptr();
+    let c = Buf.by_ptr(p);
     m.by_mut_ref(1);
-    pm.by_mut_ptr(2);
+    Buf.by_mut_ptr(pm, 2);
     let d = Buf.by_ref(&imm);
     Buf.by_mut_ref(&mut m, 3);
     let _sum = a + b + c + d;
@@ -2262,10 +2264,10 @@ proc inspect(c: Compound): void {
                 _, l_cf = sess.complete("comp_dot.tnc", comp_src + f"proc q(c: Compound): void {{ c.{fname}.<|> }}\n")
                 runner.run(cat, f"dot completion on c.{fname}. shows len & ptr", lambda l=l_cf: assert_set_eq(l, {"len", "ptr"}))
 
-            # 16. `c.p_i32.` / `c.r_i32.` on primitive pointer/ref returns empty
-            for fname in ("p_i32", "pm_i32", "r_i32", "rm_i32"):
+            # 16. `c.p_i32.` / `c.r_i32.` on primitive pointer/ref suggests * or &
+            for fname, expected_op in (("p_i32", "*"), ("pm_i32", "*"), ("r_i32", "&"), ("rm_i32", "&")):
                 _, l_pf = sess.complete("comp_dot.tnc", comp_src + f"proc q(c: Compound): void {{ c.{fname}.<|> }}\n")
-                runner.run(cat, f"dot completion on primitive ptr/ref c.{fname}. returns empty", lambda l=l_pf: assert_eq(l, []))
+                runner.run(cat, f"dot completion on primitive ptr/ref c.{fname}. shows {expected_op}", lambda l=l_pf, op=expected_op: assert_set_eq(l, {op}))
 
             # 17. Concept & generic where-clause hover/def/completion
             con_src = """struct Key { v: u64; }
@@ -2299,13 +2301,17 @@ proc (t: &TestRef) peek(): str {
 }
 """
             _, l_ref_dot = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &mut TestRef): void { r.<|> }\n")
-            runner.run(cat, "dot completion on &mut TestRef without .& returns empty", lambda l=l_ref_dot: assert_eq(l, []))
+            runner.run(cat, "dot completion on &mut TestRef without .& shows &", lambda l=l_ref_dot: assert_set_eq(l, {"&"}))
             _, l_ref_deref = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &mut TestRef): void { r.&.<|> }\n")
             runner.run(cat, "dot completion on r.&. (&mut TestRef) includes name, test, peek", lambda l=l_ref_deref: assert_true({"name", "test", "peek"}.issubset(set(l)), f"got {l}"))
             _, l_sref_deref = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &TestRef): void { r.&.<|> }\n")
             runner.run(cat, "dot completion on r.&. (&TestRef) includes name & peek, excludes &mut test", lambda l=l_sref_deref: assert_true("name" in l and "peek" in l and "test" not in l, f"got {l}"))
             _, l_dref_dot = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(rr: &&TestRef): void { rr.<|> }\n")
-            runner.run(cat, "dot completion on &&TestRef returns empty", lambda l=l_dref_dot: assert_eq(l, []))
+            runner.run(cat, "dot completion on &&TestRef shows &", lambda l=l_dref_dot: assert_set_eq(l, {"&"}))
+            _, l_ptr_dot = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(p: *TestRef): void { p.<|> }\n")
+            runner.run(cat, "dot completion on *TestRef shows *", lambda l=l_ptr_dot: assert_set_eq(l, {"*"}))
+            _, l_ptr_deref = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(p: *TestRef): void { p.*.<|> }\n")
+            runner.run(cat, "dot completion on p.*. (*TestRef) shows name & peek", lambda l=l_ptr_deref: assert_set_eq(l, {"name", "peek"}))
 
             # 18. Control flow, loops, labeled break/continue, defer, cast, bitwise ops, hex/bin/oct literals
             cf_src = """proc cf_all(): i32 {

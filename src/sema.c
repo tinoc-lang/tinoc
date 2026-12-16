@@ -11115,30 +11115,40 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
 
                 Type *elem_ty  = elem_expected;
+                Type *first_ty = nullptr;
                 u32   elem_idx = 0;
                 for (Node *el = node->args; el != nullptr; el = el->next)
                 {
                     Type *et = analyze_expr_expected(ctx, scope, el, elem_ty);
-                    if (elem_ty == nullptr)
+                    if (first_ty == nullptr)
+                    {
+                        first_ty = et;
+                    }
+                    if (elem_ty == nullptr && !is_untyped_int_expr(el) &&
+                        !is_untyped_float_expr(el))
                     {
                         elem_ty = et;
-                    }
-                    else
-                    {
-                        check_init_type(
-                            el->span,
-                            node->span,
-                            "array literal here",
-                            elem_ty,
-                            el,
-                            "array element type mismatch"
-                        );
                     }
                     if (g_lsp_index != nullptr && count <= 64)
                     {
                         lsp_record_array_idx(el->span, elem_idx);
                     }
                     elem_idx++;
+                }
+                if (elem_ty == nullptr)
+                {
+                    elem_ty = first_ty;
+                }
+                for (Node *el = node->args; el != nullptr; el = el->next)
+                {
+                    check_init_type(
+                        el->span,
+                        node->span,
+                        "array literal here",
+                        elem_ty,
+                        el,
+                        "array element type mismatch"
+                    );
                 }
 
                 if (elem_ty != nullptr && elem_ty->kind == TY_VOID)
@@ -11186,7 +11196,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     };
                     diag_emit(&d);
                 }
-                Type *idx_ty = analyze_expr(ctx, scope, node->rhs);
+                Type *idx_exp = (is_untyped_int_expr(node->rhs) &&
+                                 untyped_int_expr_fits(node->rhs, &ty_usize))
+                                    ? &ty_usize
+                                    : nullptr;
+                Type *idx_ty =
+                    analyze_expr_expected(ctx, scope, node->rhs, idx_exp);
 
                 if (!ty_is_integer(idx_ty))
                 {
@@ -11300,7 +11315,13 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 i64  lo_val = 0;
                 if (node->init != nullptr)
                 {
-                    Type *lo_ty = analyze_expr(ctx, scope, node->init);
+                    Type *lo_exp =
+                        (is_untyped_int_expr(node->init) &&
+                         untyped_int_expr_fits(node->init, &ty_usize))
+                            ? &ty_usize
+                            : nullptr;
+                    Type *lo_ty =
+                        analyze_expr_expected(ctx, scope, node->init, lo_exp);
                     if (!ty_is_integer(lo_ty))
                     {
                         Diag d = {
@@ -11345,7 +11366,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 i64  hi_val = 0;
                 if (node->rhs != nullptr)
                 {
-                    Type *hi_ty = analyze_expr(ctx, scope, node->rhs);
+                    Type *hi_exp = (is_untyped_int_expr(node->rhs) &&
+                                    untyped_int_expr_fits(node->rhs, &ty_usize))
+                                       ? &ty_usize
+                                       : nullptr;
+                    Type *hi_ty =
+                        analyze_expr_expected(ctx, scope, node->rhs, hi_exp);
                     if (!ty_is_integer(hi_ty))
                     {
                         Diag d = {
@@ -12911,7 +12937,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     if (obj_mode == RECV_PTR ||
                                         obj_mode == RECV_MUT_PTR)
                                     {
-                                        recv_arg = obj_expr;
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '*T' receiver "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "call via UFCS "
+                                                     "'Type.method(ptr, ...)'",
+                                        };
+                                        diag_emit(&d);
                                     }
                                     else
                                     {
@@ -12934,7 +12971,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 case RECV_MUT_PTR:
                                     if (obj_mode == RECV_MUT_PTR)
                                     {
-                                        recv_arg = obj_expr;
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '*mut' receiver "
+                                                "method directly on a raw "
+                                                "pointer",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "call via UFCS "
+                                                     "'Type.method(ptr, ...)'",
+                                        };
+                                        diag_emit(&d);
                                     }
                                     else if (obj_mode == RECV_PTR)
                                     {

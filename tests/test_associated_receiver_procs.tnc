@@ -62,7 +62,7 @@ pub proc (p: *mut Vec2) write_xy(x: f32, y: f32): void {
 }
 
 pub proc (p: *mut Vec2) zero_in_place(): void {
-    p.write_xy(0.0, 0.0);
+    Vec2.write_xy(p, 0.0, 0.0);
 }
 
 // --- Field vs. Method Disambiguation & TY_FN Field Precedence ---
@@ -274,18 +274,18 @@ proc test_vec2_modes(): void {
 
     // Raw pointer receivers (*T and *mut T)
     let p_const: *Vec2 = &raw v;
-    @assert_eq(p_const.read_x(), 7.0);
+    @assert_eq(Vec2.read_x(p_const), 7.0);
 
     let p_null: *Vec2 = nullptr;
-    @assert_eq(p_null.read_x(), -1.0);
+    @assert_eq(Vec2.read_x(p_null), -1.0);
 
     let p_mut: *mut Vec2 = &raw mut v;
-    @assert_eq(p_mut.read_x(), 7.0); // *mut T -> *T downgrade
-    p_mut.write_xy(9.0, 12.0);
+    @assert_eq(Vec2.read_x(p_mut), 7.0); // *mut T -> *T downgrade
+    Vec2.write_xy(p_mut, 9.0, 12.0);
     @assert_eq(v.x, 9.0);
     @assert_eq(v.y, 12.0);
 
-    p_mut.zero_in_place();
+    Vec2.zero_in_place(p_mut);
     @assert(v.is_zero());
 
     // Reference downgrade &mut T -> &T
@@ -358,14 +358,14 @@ proc main(): i32 {
 
     // Raw pointer receivers (*T and *mut T)
     let p_const: *Vec2 = &raw v;
-    @assert_eq(p_const.read_x(), 3.0);
+    @assert_eq(Vec2.read_x(p_const), 3.0);
     let p_mut: *mut Vec2 = &raw mut v;
-    @assert_eq(p_mut.read_x(), 3.0);
-    p_mut.zero_in_place();
+    @assert_eq(Vec2.read_x(p_mut), 3.0);
+    Vec2.zero_in_place(p_mut);
     @assert(v.is_zero());
     let p_null: *mut Vec2 = nullptr;
-    p_null.write_xy(1.0, 2.0);
-    @assert_eq(p_null.read_x(), -1.0);
+    Vec2.write_xy(p_null, 1.0, 2.0);
+    @assert_eq(Vec2.read_x(p_null), -1.0);
 
     // 2. Field vs. Method Disambiguation & TY_FN Field Precedence
     let b = Buf { .len = 7 };

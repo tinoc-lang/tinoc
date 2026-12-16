@@ -5272,18 +5272,13 @@ def test_associated_receiver_completions_and_hover(bin_path: str):
             assert "read_x" not in mv_labels, mv_labels
             assert "new" not in mv_labels, mv_labels
 
-            # Const raw ptr `p.` -> only `*T` receiver (`read_x`), no fields or `*mut`
+            # Const raw ptr `p.` -> `*` deref only (UFCS required for `*T` methods)
             p_labels = complete_after("p.")
-            assert "read_x" in p_labels, p_labels
-            assert "write_xy" not in p_labels, p_labels
-            assert "dot" not in p_labels, p_labels
-            assert "x" not in p_labels, p_labels
+            assert p_labels == {"*"}, p_labels
 
-            # Mut raw ptr `mp.` -> `*T` + `*mut T`
+            # Mut raw ptr `mp.` -> `*` deref only (UFCS required for `*T`/`*mut T` methods)
             mp_labels = complete_after("mp.")
-            assert {"read_x", "write_xy"}.issubset(mp_labels), mp_labels
-            assert "scale" not in mp_labels, mp_labels
-            assert "x" not in mp_labels, mp_labels
+            assert mp_labels == {"*"}, mp_labels
 
             # Type/UFCS `Vec2.` -> associated + all receiver methods, no fields
             t_labels = complete_after("Vec2.")
