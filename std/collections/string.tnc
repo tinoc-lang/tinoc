@@ -164,27 +164,27 @@ pub proc (s: &String) byte_at(idx: usize): Option(u8) {
 
 /// Returns true when the string matches `other`.
 pub proc (s: &String) eq(other: str): bool {
-    return str_util.eq(s.as_str(), other);
+    return str_util.eq(s.&.as_str(), other);
 }
 
 /// Returns true when the string starts with `prefix`.
 pub proc (s: &String) starts_with(prefix: str): bool {
-    return str_util.starts_with(s.as_str(), prefix);
+    return str_util.starts_with(s.&.as_str(), prefix);
 }
 
 /// Returns true when the string ends with `suffix`.
 pub proc (s: &String) ends_with(suffix: str): bool {
-    return str_util.ends_with(s.as_str(), suffix);
+    return str_util.ends_with(s.&.as_str(), suffix);
 }
 
 /// Returns true when `needle` appears inside the string.
 pub proc (s: &String) contains(needle: str): bool {
-    return str_util.contains(s.as_str(), needle);
+    return str_util.contains(s.&.as_str(), needle);
 }
 
 /// Appends a single byte.
 pub proc (s: &mut String) push_byte(b: u8): void {
-    s.reserve(1);
+    s.&.reserve(1);
     s.&.data[s.&.count] = b;
     s.&.count = s.&.count + 1;
     s.&.data[s.&.count] = 0;
@@ -197,7 +197,7 @@ pub proc (s: &mut String) push_char(cp: char): void {
     let n: usize = utf8.encode(@cast(u32, cp), slice) catch 0;
     mut i: usize = 0;
     while i < n {
-        s.push_byte(tmp[i]);
+        s.&.push_byte(tmp[i]);
         i = i + 1;
     }
 }
@@ -219,7 +219,7 @@ pub proc (s: &mut String) push_str(text: str): void {
             alias_offset = src_addr - base;
         }
     }
-    s.reserve(text.len);
+    s.&.reserve(text.len);
     mut i: usize = 0;
     if aliased {
         while i < text.len {
@@ -255,7 +255,7 @@ pub proc (s: &mut String) push_repeat(text: str, n: usize): void {
             alias_offset = src_addr - base;
         }
     }
-    s.reserve(total);
+    s.&.reserve(total);
     mut r: usize = 0;
     if aliased {
         while r < n {
@@ -285,7 +285,7 @@ pub proc (s: &mut String) push_repeat(text: str, n: usize): void {
 /// Appends an unsigned 64-bit integer in base 10.
 pub proc (s: &mut String) push_u64(n: u64): void {
     if n == 0 {
-        s.push_byte(48);
+        s.&.push_byte(48);
         return;
     }
     mut tmp: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -296,32 +296,32 @@ pub proc (s: &mut String) push_u64(n: u64): void {
         len = len + 1;
         v = v / 10;
     }
-    s.reserve(len);
+    s.&.reserve(len);
     while len > 0 {
         len = len - 1;
-        s.push_byte(tmp[len]);
+        s.&.push_byte(tmp[len]);
     }
 }
 
 /// Appends a signed 64-bit integer in base 10.
 pub proc (s: &mut String) push_i64(n: i64): void {
     if n < 0 {
-        s.push_byte(45);
+        s.&.push_byte(45);
         if n == -9223372036854775807 - 1 {
-            s.push_str("9223372036854775808");
+            s.&.push_str("9223372036854775808");
             return;
         }
-        s.push_u64(@cast(u64, -n));
+        s.&.push_u64(@cast(u64, -n));
         return;
     }
-    s.push_u64(@cast(u64, n));
+    s.&.push_u64(@cast(u64, n));
 }
 
 /// Appends an unsigned 64-bit integer in lowercase hexadecimal (without `0x`).
 pub proc (s: &mut String) push_hex(n: u64): void {
     let digits: str = "0123456789abcdef";
     if n == 0 {
-        s.push_byte(48);
+        s.&.push_byte(48);
         return;
     }
     mut tmp: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -332,10 +332,10 @@ pub proc (s: &mut String) push_hex(n: u64): void {
         len = len + 1;
         v = v >> 4;
     }
-    s.reserve(len);
+    s.&.reserve(len);
     while len > 0 {
         len = len - 1;
-        s.push_byte(tmp[len]);
+        s.&.push_byte(tmp[len]);
     }
 }
 
@@ -353,16 +353,16 @@ pub proc (s: &mut String) push_f64(n: f64): void {
         if count >= 64 {
             count = 63;
         }
-        s.push_str(@cast(str, buf[0..count]));
+        s.&.push_str(@cast(str, buf[0..count]));
     }
 }
 
 /// Appends `"true"` or `"false"`.
 pub proc (s: &mut String) push_bool(b: bool): void {
     if b {
-        s.push_str("true");
+        s.&.push_str("true");
     } else {
-        s.push_str("false");
+        s.&.push_str("false");
     }
 }
 
@@ -414,7 +414,7 @@ pub proc (s: &mut String) trim_in_place(): void {
 
 /// Replaces all occurrences of `old_s` with `new_s`.
 pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
-    let cur: str = s.as_str();
+    let cur: str = s.&.as_str();
     if old_s.len == 0 or old_s.len > cur.len {
         return;
     }
@@ -429,7 +429,7 @@ pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
             i = i + 1;
         }
     }
-    s.deinit();
+    s.&.deinit();
     s.&.data = rebuilt.data;
     s.&.count = rebuilt.count;
     s.&.capacity = rebuilt.capacity;
@@ -437,7 +437,7 @@ pub proc (s: &mut String) replace_all(old_s: str, new_s: str): void {
 
 /// Returns an independent copy of this `String` using the same allocator.
 pub proc (s: &String) clone(): String {
-    return String.from_str_in(s.&.alloc, s.as_str());
+    return String.from_str_in(s.&.alloc, s.&.as_str());
 }
 
 // --- Built-in tests ---

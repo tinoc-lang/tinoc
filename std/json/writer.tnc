@@ -32,14 +32,14 @@ extern <stdio.h> {
 
 proc write_hex_byte(dst: &mut String, b: u8): void {
     let hex: str = "0123456789abcdef";
-    dst.push_byte(hex.ptr[@cast(usize, (b >> 4) & 0x0F)]);
-    dst.push_byte(hex.ptr[@cast(usize, b & 0x0F)]);
+    dst.&.push_byte(hex.ptr[@cast(usize, (b >> 4) & 0x0F)]);
+    dst.&.push_byte(hex.ptr[@cast(usize, b & 0x0F)]);
 }
 
 proc write_f64(dst: &mut String, f: f64): void {
     // RFC 8259 does not allow NaN or Infinity, so write null instead.
     if f != f or (f - f) != 0.0 {
-        dst.push_str("null");
+        dst.&.push_str("null");
         return;
     }
     mut val: f64 = f;
@@ -53,38 +53,38 @@ proc write_f64(dst: &mut String, f: f64): void {
         if count >= 64 {
             count = 63;
         }
-        dst.push_str(@cast(str, buf[0..count]));
+        dst.&.push_str(@cast(str, buf[0..count]));
     }
 }
 
 /// Writes `s` as a quoted JSON string into `dst`, escaping quotes, backslashes,
 /// and all ASCII control characters below `0x20`.
 pub proc write_escaped_str(dst: &mut String, s: str): void {
-    dst.push_byte(34); // '"'
+    dst.&.push_byte(34); // '"'
     mut run_start: usize = 0;
     mut i: usize = 0;
     while i < s.len {
         let b: u8 = s.ptr[i];
         if b == 34 or b == 92 or b < 0x20 {
             if i > run_start {
-                dst.push_str(s[run_start..i]);
+                dst.&.push_str(s[run_start..i]);
             }
             if b == 34 {
-                dst.push_str("\\\"");
+                dst.&.push_str("\\\"");
             } else if b == 92 {
-                dst.push_str("\\\\");
+                dst.&.push_str("\\\\");
             } else if b == 8 {
-                dst.push_str("\\b");
+                dst.&.push_str("\\b");
             } else if b == 12 {
-                dst.push_str("\\f");
+                dst.&.push_str("\\f");
             } else if b == 10 {
-                dst.push_str("\\n");
+                dst.&.push_str("\\n");
             } else if b == 13 {
-                dst.push_str("\\r");
+                dst.&.push_str("\\r");
             } else if b == 9 {
-                dst.push_str("\\t");
+                dst.&.push_str("\\t");
             } else {
-                dst.push_str("\\u00");
+                dst.&.push_str("\\u00");
                 write_hex_byte(dst, b);
             }
             i = i + 1;
@@ -94,9 +94,9 @@ pub proc write_escaped_str(dst: &mut String, s: str): void {
         }
     }
     if s.len > run_start {
-        dst.push_str(s[run_start..s.len]);
+        dst.&.push_str(s[run_start..s.len]);
     }
-    dst.push_byte(34); // '"'
+    dst.&.push_byte(34); // '"'
 }
 
 // === JsonValue Serialization ===
@@ -104,15 +104,15 @@ pub proc write_escaped_str(dst: &mut String, s: str): void {
 /// Appends compact JSON for `v` onto `dst`.
 pub proc write_value(dst: &mut String, v: JsonValue): void {
     if v.kind == JsonKind.Null {
-        dst.push_str("null");
+        dst.&.push_str("null");
         return;
     }
     if v.kind == JsonKind.Bool {
-        dst.push_bool(v.bool_val);
+        dst.&.push_bool(v.bool_val);
         return;
     }
     if v.kind == JsonKind.Int {
-        dst.push_i64(v.int_val);
+        dst.&.push_i64(v.int_val);
         return;
     }
     if v.kind == JsonKind.Float {
@@ -124,36 +124,36 @@ pub proc write_value(dst: &mut String, v: JsonValue): void {
         return;
     }
     if v.kind == JsonKind.Array {
-        dst.push_byte(91); // '['
+        dst.&.push_byte(91); // '['
         mut i: usize = 0;
         while i < v.items.len {
             if i > 0 {
-                dst.push_byte(44); // ','
+                dst.&.push_byte(44); // ','
             }
             write_value(dst, v.items[i]);
             i = i + 1;
         }
-        dst.push_byte(93); // ']'
+        dst.&.push_byte(93); // ']'
         return;
     }
-    dst.push_byte(123); // '{'
+    dst.&.push_byte(123); // '{'
     mut i: usize = 0;
     while i < v.entries.len {
         if i > 0 {
-            dst.push_byte(44); // ','
+            dst.&.push_byte(44); // ','
         }
         write_escaped_str(dst, v.entries[i].key);
-        dst.push_byte(58); // ':'
+        dst.&.push_byte(58); // ':'
         write_value(dst, v.entries[i].val);
         i = i + 1;
     }
-    dst.push_byte(125); // '}'
+    dst.&.push_byte(125); // '}'
 }
 
 proc write_indent(dst: &mut String, spaces: usize): void {
     mut i: usize = 0;
     while i < spaces {
-        dst.push_byte(32);
+        dst.&.push_byte(32);
         i = i + 1;
     }
 }
@@ -161,46 +161,46 @@ proc write_indent(dst: &mut String, spaces: usize): void {
 proc write_value_pretty_rec(dst: &mut String, v: JsonValue, indent: usize, depth: usize): void {
     if v.kind == JsonKind.Array {
         if v.items.len == 0 {
-            dst.push_str("[]");
+            dst.&.push_str("[]");
             return;
         }
-        dst.push_str("[\n");
+        dst.&.push_str("[\n");
         let child_pad: usize = (depth + 1) * indent;
         mut i: usize = 0;
         while i < v.items.len {
             if i > 0 {
-                dst.push_str(",\n");
+                dst.&.push_str(",\n");
             }
             write_indent(dst, child_pad);
             write_value_pretty_rec(dst, v.items[i], indent, depth + 1);
             i = i + 1;
         }
-        dst.push_byte(10);
+        dst.&.push_byte(10);
         write_indent(dst, depth * indent);
-        dst.push_byte(93); // ']'
+        dst.&.push_byte(93); // ']'
         return;
     }
     if v.kind == JsonKind.Object {
         if v.entries.len == 0 {
-            dst.push_str("{}");
+            dst.&.push_str("{}");
             return;
         }
-        dst.push_str("{\n");
+        dst.&.push_str("{\n");
         let child_pad: usize = (depth + 1) * indent;
         mut i: usize = 0;
         while i < v.entries.len {
             if i > 0 {
-                dst.push_str(",\n");
+                dst.&.push_str(",\n");
             }
             write_indent(dst, child_pad);
             write_escaped_str(dst, v.entries[i].key);
-            dst.push_str(": ");
+            dst.&.push_str(": ");
             write_value_pretty_rec(dst, v.entries[i].val, indent, depth + 1);
             i = i + 1;
         }
-        dst.push_byte(10);
+        dst.&.push_byte(10);
         write_indent(dst, depth * indent);
-        dst.push_byte(125); // '}'
+        dst.&.push_byte(125); // '}'
         return;
     }
     write_value(dst, v);
@@ -274,7 +274,7 @@ proc (w: &mut JsonWriter) before_value(): void {
 
 /// Starts a JSON object (`{`).
 pub proc (w: &mut JsonWriter) begin_object(): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_byte(123); // '{'
     w.&.needs_comma = false;
 }
@@ -288,7 +288,7 @@ pub proc (w: &mut JsonWriter) end_object(): void {
 
 /// Starts a JSON array (`[`).
 pub proc (w: &mut JsonWriter) begin_array(): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_byte(91); // '['
     w.&.needs_comma = false;
 }
@@ -314,80 +314,80 @@ pub proc (w: &mut JsonWriter) key(k: str): void {
 
 /// Writes a JSON `null` value.
 pub proc (w: &mut JsonWriter) val_null(): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_str("null");
     w.&.needs_comma = true;
 }
 
 /// Writes a JSON boolean value.
 pub proc (w: &mut JsonWriter) val_bool(b: bool): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_bool(b);
     w.&.needs_comma = true;
 }
 
 /// Writes a signed 64-bit integer value.
 pub proc (w: &mut JsonWriter) val_i64(n: i64): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_i64(n);
     w.&.needs_comma = true;
 }
 
 /// Writes an unsigned 64-bit integer value.
 pub proc (w: &mut JsonWriter) val_u64(n: u64): void {
-    w.before_value();
+    w.&.before_value();
     w.&.out.push_u64(n);
     w.&.needs_comma = true;
 }
 
 /// Writes a 64-bit floating-point value (or `null` for NaN/Infinity).
 pub proc (w: &mut JsonWriter) val_f64(f: f64): void {
-    w.before_value();
+    w.&.before_value();
     write_f64(&mut w.&.out, f);
     w.&.needs_comma = true;
 }
 
 /// Writes a quoted and escaped JSON string value.
 pub proc (w: &mut JsonWriter) val_str(s: str): void {
-    w.before_value();
+    w.&.before_value();
     write_escaped_str(&mut w.&.out, s);
     w.&.needs_comma = true;
 }
 
 /// Writes `"k":"s"` inside the current object.
 pub proc (w: &mut JsonWriter) field_str(k: str, s: str): void {
-    w.key(k);
-    w.val_str(s);
+    w.&.key(k);
+    w.&.val_str(s);
 }
 
 /// Writes `"k":n` inside the current object.
 pub proc (w: &mut JsonWriter) field_i64(k: str, n: i64): void {
-    w.key(k);
-    w.val_i64(n);
+    w.&.key(k);
+    w.&.val_i64(n);
 }
 
 /// Writes `"k":n` inside the current object.
 pub proc (w: &mut JsonWriter) field_u64(k: str, n: u64): void {
-    w.key(k);
-    w.val_u64(n);
+    w.&.key(k);
+    w.&.val_u64(n);
 }
 
 /// Writes `"k":f` inside the current object.
 pub proc (w: &mut JsonWriter) field_f64(k: str, f: f64): void {
-    w.key(k);
-    w.val_f64(f);
+    w.&.key(k);
+    w.&.val_f64(f);
 }
 
 /// Writes `"k":b` inside the current object.
 pub proc (w: &mut JsonWriter) field_bool(k: str, b: bool): void {
-    w.key(k);
-    w.val_bool(b);
+    w.&.key(k);
+    w.&.val_bool(b);
 }
 
 /// Writes `"k":null` inside the current object.
 pub proc (w: &mut JsonWriter) field_null(k: str): void {
-    w.key(k);
-    w.val_null();
+    w.&.key(k);
+    w.&.val_null();
 }
 
 // === Reflection-Powered Generic Encoder ===
@@ -413,15 +413,15 @@ pub proc encode_into(dst: &mut String, val: $T): void {
     } else when $T == String {
         write_escaped_str(dst, val.as_str());
     } else when $T == bool {
-        dst.push_bool(val);
+        dst.&.push_bool(val);
     } else when $T == char {
         mut tmp: [4]u8 = [0; 4];
         let n: usize = utf8.encode(@cast(u32, val), tmp[0..4]) catch 0;
         write_escaped_str(dst, @cast(str, tmp[0..n]));
     } else when @is_signed($T) {
-        dst.push_i64(@cast(i64, val));
+        dst.&.push_i64(@cast(i64, val));
     } else when @is_unsigned($T) {
-        dst.push_u64(@cast(u64, val));
+        dst.&.push_u64(@cast(u64, val));
     } else when @is_float($T) {
         write_f64(dst, @cast(f64, val));
     } else when @is_ref($T) {
@@ -429,16 +429,16 @@ pub proc encode_into(dst: &mut String, val: $T): void {
     } else when @is_enum($T) {
         write_escaped_str(dst, @enum_name(val));
     } else when @is_slice($T) or @is_array($T) {
-        dst.push_byte(91); // '['
+        dst.&.push_byte(91); // '['
         mut idx: usize = 0;
         while idx < val.len {
             if idx > 0 {
-                dst.push_byte(44); // ','
+                dst.&.push_byte(44); // ','
             }
             encode_into(dst, val[idx]);
             idx = idx + 1;
         }
-        dst.push_byte(93); // ']'
+        dst.&.push_byte(93); // ']'
     } else when @is_struct($T) {
         when @has_field($T, "has_val") and @has_field($T, "val") {
             let tname: str = @type_name($T);
@@ -446,31 +446,31 @@ pub proc encode_into(dst: &mut String, val: $T): void {
                 if option_has_val(@field(val, "has_val")) {
                     encode_into(dst, @field(val, "val"));
                 } else {
-                    dst.push_str("null");
+                    dst.&.push_str("null");
                 }
             } else {
-                dst.push_byte(123); // '{'
+                dst.&.push_byte(123); // '{'
                 when for @fields_of($T) -> f, idx {
                     when idx > 0 {
-                        dst.push_byte(44); // ','
+                        dst.&.push_byte(44); // ','
                     }
                     write_escaped_str(dst, f.name);
-                    dst.push_byte(58); // ':'
+                    dst.&.push_byte(58); // ':'
                     encode_into(dst, @field(val, f.name));
                 }
-                dst.push_byte(125); // '}'
+                dst.&.push_byte(125); // '}'
             }
         } else {
-            dst.push_byte(123); // '{'
+            dst.&.push_byte(123); // '{'
             when for @fields_of($T) -> f, idx {
                 when idx > 0 {
-                    dst.push_byte(44); // ','
+                    dst.&.push_byte(44); // ','
                 }
                 write_escaped_str(dst, f.name);
-                dst.push_byte(58); // ':'
+                dst.&.push_byte(58); // ':'
                 encode_into(dst, @field(val, f.name));
             }
-            dst.push_byte(125); // '}'
+            dst.&.push_byte(125); // '}'
         }
     } else {
         @compile_error("std.json: unsupported type for encode_into");

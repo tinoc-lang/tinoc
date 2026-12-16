@@ -131,7 +131,7 @@ pub proc (u: &UdpSocket) local_addr(): NetErr!SocketAddrV4 {
 
 /// Returns the local port this socket is bound to, which is useful after binding port `0`.
 pub proc (u: &UdpSocket) local_port(): NetErr!u16 {
-    let addr: SocketAddrV4 = try u.local_addr();
+    let addr: SocketAddrV4 = try u.&.local_addr();
     return addr.port;
 }
 
@@ -176,9 +176,9 @@ pub proc (u: &mut UdpSocket) send_str_to(s: str, dst: SocketAddrV4): NetErr!usiz
     }
     if s.len == 0 {
         let empty: []u8 = [];
-        return u.send_to(empty, dst);
+        return u.&.send_to(empty, dst);
     }
-    return u.send_to(s.ptr[0..s.len], dst);
+    return u.&.send_to(s.ptr[0..s.len], dst);
 }
 
 /// Receives one datagram into `buf` and returns the byte count and sender address.

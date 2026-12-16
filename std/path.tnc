@@ -152,7 +152,7 @@ pub proc join(a: &mut Arena, left: str, right: str): str {
         extra = 1;
     }
     let total: usize = left.len + extra + right.len;
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     mut i: usize = 0;
@@ -207,7 +207,7 @@ pub proc join_many(a: &mut Arena, parts: []str): str {
         }
         i = i + 1;
     }
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     prev_non_empty = false;
@@ -247,7 +247,7 @@ pub proc with_ext(a: &mut Arena, p: str, ext: str): str {
         return string.clone(a, sp.stem);
     }
     let total: usize = sp.stem.len + 1 + clean_ext.len;
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     mut i: usize = 0;
@@ -324,7 +324,7 @@ pub proc normalize(a: &mut Arena, p: str): str {
         k = k + 1;
     }
 
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     if abs {

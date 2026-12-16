@@ -109,7 +109,7 @@ pub proc make_person(first: $T, second: $U): Person($T, $U) {
 
 /// Explicit type parameter (bare `$T`, no `name:`) - no turbofish needed.
 pub proc arena_push(a: &mut mem.Arena, $T): *mut $T {
-    let raw: *mut void = a.alloc_aligned(@size_of($T), @align_of($T));
+    let raw: *mut void = a.&.alloc_aligned(@size_of($T), @align_of($T));
     return @cast(*mut $T, raw);
 }
 

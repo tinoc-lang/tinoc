@@ -71,6 +71,7 @@ typedef struct
     const char    *init_name; // `tinoc init --name <name>`
     const char    *c_std;     // "c23" | "c11" (nullptr = default c11)
     bool           has_config; // true if loaded from `tinoc.tncc`
+    TnccKind       config_kind;
     const char    *project_name;
     const char    *project_entry;
     const char    *project_root;

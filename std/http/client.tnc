@@ -34,7 +34,7 @@ proc build_wire_request(client: &Client, url: &Url, req: &Request): String {
     out.push_str(req.&.method.to_str());
     out.push_byte(32);
     if req.&.target.is_empty() {
-        mut target: String = url.request_target();
+        mut target: String = url.&.request_target();
         out.push_str(target.as_str());
         target.deinit();
     } else {
@@ -141,7 +141,7 @@ pub proc (c: &Client) send(url_str: str, req: &Request): HttpErr!Response {
 pub proc (c: &Client) get(url_str: str): HttpErr!Response {
     mut req: Request = Request.init(Method.Get, "");
     defer req.deinit();
-    return c.send(url_str, &req);
+    return c.&.send(url_str, &req);
 }
 
 /// Sends an HTTP `POST` request with a JSON body and `Content-Type: application/json`.
@@ -150,7 +150,7 @@ pub proc (c: &Client) post_json(url_str: str, json_body: str): HttpErr!Response 
     defer req.deinit();
     req.set_header("Content-Type", "application/json");
     req.set_body_str(json_body);
-    return c.send(url_str, &req);
+    return c.&.send(url_str, &req);
 }
 
 /// Sends an HTTP `POST` request with raw bytes and the given `content_type`.
@@ -159,7 +159,7 @@ pub proc (c: &Client) post_bytes(url_str: str, content_type: str, body: []u8): H
     defer req.deinit();
     req.set_header("Content-Type", content_type);
     req.set_body_bytes(body);
-    return c.send(url_str, &req);
+    return c.&.send(url_str, &req);
 }
 
 // === Top-Level Helpers ===

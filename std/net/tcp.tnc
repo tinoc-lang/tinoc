@@ -166,7 +166,7 @@ pub proc (s: &mut TcpStream) read_exact(buf: []mut u8): NetErr!void {
     }
     mut offset: usize = 0;
     while offset < buf.len {
-        let n: usize = try s.read(buf[offset..buf.len]);
+        let n: usize = try s.&.read(buf[offset..buf.len]);
         if n == 0 {
             return NetErr.Closed;
         }
@@ -185,7 +185,7 @@ pub proc (s: &mut TcpStream) read_all(): NetErr!Vec(u8) {
     mut chunk: [4096]u8 = [0; 4096];
     let slice: []mut u8 = chunk[0..4096];
     while true {
-        let n: usize = try s.read(slice);
+        let n: usize = try s.&.read(slice);
         if n == 0 {
             break;
         }
@@ -225,7 +225,7 @@ pub proc (s: &mut TcpStream) write_all(data: []u8): NetErr!void {
     }
     mut offset: usize = 0;
     while offset < data.len {
-        let n: usize = try s.write(data[offset..data.len]);
+        let n: usize = try s.&.write(data[offset..data.len]);
         if n == 0 {
             return NetErr.WriteFailed;
         }
@@ -242,7 +242,7 @@ pub proc (s: &mut TcpStream) write_str(text: str): NetErr!void {
     if text.len == 0 {
         return;
     }
-    return s.write_all(text.ptr[0..text.len]);
+    return s.&.write_all(text.ptr[0..text.len]);
 }
 
 /// Sets the read timeout in milliseconds. Pass `0` to disable the timeout.
@@ -381,13 +381,13 @@ pub proc (l: &TcpListener) local_addr(): NetErr!SocketAddrV4 {
 
 /// Returns the local port this listener is bound to, which is useful after binding port `0`.
 pub proc (l: &TcpListener) local_port(): NetErr!u16 {
-    let addr: SocketAddrV4 = try l.local_addr();
+    let addr: SocketAddrV4 = try l.&.local_addr();
     return addr.port;
 }
 
 /// Accepts one incoming connection and returns the new `TcpStream`.
 pub proc (l: &TcpListener) accept(): NetErr!TcpStream {
-    let accepted: TcpAccept = try l.accept_with_addr();
+    let accepted: TcpAccept = try l.&.accept_with_addr();
     return accepted.stream;
 }
 

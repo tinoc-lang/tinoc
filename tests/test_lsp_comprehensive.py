@@ -2271,7 +2271,7 @@ proc inspect(c: Compound): void {
             con_src = """struct Key { v: u64; }
 proc (k: &Key) hash(): u64 { return k.&.v; }
 proc do_hash($T, x: &$T): u64 where @is_struct($T) {
-    return x.hash();
+    return x.&.hash();
 }
 proc run_hash(): u64 {
     let k: Key = .{ .v = 99 };
@@ -2286,6 +2286,26 @@ proc run_hash(): u64 {
             ln_key, cl_key = find_pos(con_src, "do_hash(Key,")
             runner.run(cat, "goto-def on generic type arg Key", lambda: assert_eq(extract_target_line(sess.definition(u_con, ln_key, cl_key + 9)), 0))
             runner.run(cat, "hover on generic type arg Key", lambda: assert_true("Key" in (sess.hover_pos(u_con, ln_key, cl_key + 9) or "")))
+
+            # 17b. Strict `.&` reference dot completion parity (no fields/methods on `ref.`, shown on `ref.&.`)
+            ref_strict_src = """struct TestRef {
+    name: str;
+}
+proc (t: &mut TestRef) test(): void {
+    let _ = t.&.name;
+}
+proc (t: &TestRef) peek(): str {
+    return t.&.name;
+}
+"""
+            _, l_ref_dot = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &mut TestRef): void { r.<|> }\n")
+            runner.run(cat, "dot completion on &mut TestRef without .& returns empty", lambda l=l_ref_dot: assert_eq(l, []))
+            _, l_ref_deref = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &mut TestRef): void { r.&.<|> }\n")
+            runner.run(cat, "dot completion on r.&. (&mut TestRef) includes name, test, peek", lambda l=l_ref_deref: assert_true({"name", "test", "peek"}.issubset(set(l)), f"got {l}"))
+            _, l_sref_deref = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(r: &TestRef): void { r.&.<|> }\n")
+            runner.run(cat, "dot completion on r.&. (&TestRef) includes name & peek, excludes &mut test", lambda l=l_sref_deref: assert_true("name" in l and "peek" in l and "test" not in l, f"got {l}"))
+            _, l_dref_dot = sess.complete("ref_strict.tnc", ref_strict_src + "proc f(rr: &&TestRef): void { rr.<|> }\n")
+            runner.run(cat, "dot completion on &&TestRef returns empty", lambda l=l_dref_dot: assert_eq(l, []))
 
             # 18. Control flow, loops, labeled break/continue, defer, cast, bitwise ops, hex/bin/oct literals
             cf_src = """proc cf_all(): i32 {

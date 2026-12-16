@@ -97,16 +97,16 @@ pub proc (it: &mut HashSetIter($T)) next(): Option($T) {
 
 /// Returns true when every element of `s` is also in `other`.
 pub proc (s: &HashSet($T)) is_subset(other: &HashSet($T)): bool {
-    if s.len() > other.len() {
+    if s.&.len() > other.&.len() {
         return false;
     }
-    mut it: HashSetIter($T) = s.iter();
+    mut it: HashSetIter($T) = s.&.iter();
     while true {
         let item: Option($T) = it.next();
         if item.is_none() {
             break;
         }
-        if !other.contains(item.unwrap()) {
+        if !other.&.contains(item.unwrap()) {
             return false;
         }
     }
@@ -115,13 +115,13 @@ pub proc (s: &HashSet($T)) is_subset(other: &HashSet($T)): bool {
 
 /// Returns true when `s` and `other` contain the exact same elements.
 pub proc (s: &HashSet($T)) equals(other: &HashSet($T)): bool {
-    return s.len() == other.len() and s.is_subset(other);
+    return s.&.len() == other.&.len() and s.&.is_subset(other);
 }
 
 /// Returns a new set containing all elements from `s` and `other`.
 pub proc (s: &HashSet($T)) union_with(other: &HashSet($T)): HashSet($T) {
-    mut out: HashSet($T) = HashSet($T).with_capacity(s.len() + other.len());
-    mut it1: HashSetIter($T) = s.iter();
+    mut out: HashSet($T) = HashSet($T).with_capacity(s.&.len() + other.&.len());
+    mut it1: HashSetIter($T) = s.&.iter();
     while true {
         let item: Option($T) = it1.next();
         if item.is_none() {
@@ -129,7 +129,7 @@ pub proc (s: &HashSet($T)) union_with(other: &HashSet($T)): HashSet($T) {
         }
         out.insert(item.unwrap());
     }
-    mut it2: HashSetIter($T) = other.iter();
+    mut it2: HashSetIter($T) = other.&.iter();
     while true {
         let item: Option($T) = it2.next();
         if item.is_none() {
@@ -143,14 +143,14 @@ pub proc (s: &HashSet($T)) union_with(other: &HashSet($T)): HashSet($T) {
 /// Returns a new set containing elements present in both `s` and `other`.
 pub proc (s: &HashSet($T)) intersect(other: &HashSet($T)): HashSet($T) {
     mut out: HashSet($T) = HashSet($T).init();
-    mut it: HashSetIter($T) = s.iter();
+    mut it: HashSetIter($T) = s.&.iter();
     while true {
         let item: Option($T) = it.next();
         if item.is_none() {
             break;
         }
         let v: $T = item.unwrap();
-        if other.contains(v) {
+        if other.&.contains(v) {
             out.insert(v);
         }
     }
@@ -160,14 +160,14 @@ pub proc (s: &HashSet($T)) intersect(other: &HashSet($T)): HashSet($T) {
 /// Returns a new set containing elements in `s` that are not in `other`.
 pub proc (s: &HashSet($T)) difference(other: &HashSet($T)): HashSet($T) {
     mut out: HashSet($T) = HashSet($T).init();
-    mut it: HashSetIter($T) = s.iter();
+    mut it: HashSetIter($T) = s.&.iter();
     while true {
         let item: Option($T) = it.next();
         if item.is_none() {
             break;
         }
         let v: $T = item.unwrap();
-        if !other.contains(v) {
+        if !other.&.contains(v) {
             out.insert(v);
         }
     }

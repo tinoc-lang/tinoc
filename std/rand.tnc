@@ -47,17 +47,17 @@ pub proc (r: &mut Rng) next_u64(): u64 {
 
 /// Returns the next 32-bit unsigned random integer.
 pub proc (r: &mut Rng) next_u32(): u32 {
-    return @cast(u32, r.next_u64() >> 32);
+    return @cast(u32, r.&.next_u64() >> 32);
 }
 
 /// Returns a random `bool` (`true` or `false`).
 pub proc (r: &mut Rng) next_bool(): bool {
-    return (r.next_u64() & 1) == 1;
+    return (r.&.next_u64() & 1) == 1;
 }
 
 /// Returns a random float in `[0.0, 1.0)`.
 pub proc (r: &mut Rng) next_f64(): f64 {
-    let bits: u64 = r.next_u64() >> 11;
+    let bits: u64 = r.&.next_u64() >> 11;
     return @cast(f64, bits) * (1.0 / 9007199254740992.0);
 }
 
@@ -71,7 +71,7 @@ pub proc (r: &mut Rng) range_u64(lo: u64, hi: u64): u64 {
     // threshold = (2^64) % span = (-span) % span in unsigned 64-bit arithmetic
     let threshold: u64 = (0 - span) % span;
     while true {
-        let v: u64 = r.next_u64();
+        let v: u64 = r.&.next_u64();
         if v >= threshold {
             return lo + (v % span);
         }
@@ -86,7 +86,7 @@ pub proc (r: &mut Rng) range_i64(lo: i64, hi: i64): i64 {
         return lo;
     }
     let span: u64 = @cast(u64, hi) - @cast(u64, lo);
-    let offset: u64 = r.range_u64(0, span);
+    let offset: u64 = r.&.range_u64(0, span);
     return @cast(i64, @cast(u64, lo) + offset);
 }
 
@@ -94,7 +94,7 @@ pub proc (r: &mut Rng) range_i64(lo: i64, hi: i64): i64 {
 pub proc (r: &mut Rng) fill_bytes(buf: []mut u8): void {
     mut i: usize = 0;
     while i < buf.len {
-        mut v: u64 = r.next_u64();
+        mut v: u64 = r.&.next_u64();
         mut k: usize = 0;
         while k < 8 and i < buf.len {
             buf[i] = @cast(u8, v & 0xFF);
@@ -112,7 +112,7 @@ pub proc (r: &mut Rng) shuffle($T, items: []mut $T): void {
     }
     mut i: usize = items.len - 1;
     while i > 0 {
-        let j: usize = @cast(usize, r.range_u64(0, @cast(u64, i + 1)));
+        let j: usize = @cast(usize, r.&.range_u64(0, @cast(u64, i + 1)));
         let tmp: $T = items[i];
         items[i] = items[j];
         items[j] = tmp;

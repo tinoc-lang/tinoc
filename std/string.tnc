@@ -546,7 +546,7 @@ pub proc parse_bool(s: str): ParseErr!bool {
 /// Copies `s` into `arena` as a null-terminated `str`.
 pub proc clone(a: &mut Arena, s: str): str {
     @assert(s.len < USIZE_MAX);
-    let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
     while i < s.len {
@@ -579,7 +579,7 @@ pub proc from_cstr(p: [*]u8): str {
 pub proc concat(a: &mut Arena, x: str, y: str): str {
     @assert(x.len < USIZE_MAX and y.len <= USIZE_MAX - 1 - x.len);
     let total: usize = x.len + y.len;
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
     while i < x.len {
@@ -611,7 +611,7 @@ pub proc join(a: &mut Arena, parts: []str, sep: str): str {
         }
         i = i + 1;
     }
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     i = 0;
@@ -644,7 +644,7 @@ pub proc repeat(a: &mut Arena, s: str, n: usize): str {
     }
     @assert(n <= (USIZE_MAX - 1) / s.len);
     let total: usize = s.len * n;
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     mut r: usize = 0;
@@ -664,7 +664,7 @@ pub proc repeat(a: &mut Arena, s: str, n: usize): str {
 /// Returns an ASCII-lowercased copy of `s` in `arena`.
 pub proc to_lower_ascii(a: &mut Arena, s: str): str {
     @assert(s.len < USIZE_MAX);
-    let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
     while i < s.len {
@@ -678,7 +678,7 @@ pub proc to_lower_ascii(a: &mut Arena, s: str): str {
 /// Returns an ASCII-uppercased copy of `s` in `arena`.
 pub proc to_upper_ascii(a: &mut Arena, s: str): str {
     @assert(s.len < USIZE_MAX);
-    let raw: *mut void = a.alloc_uninit(s.len + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(s.len + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
     while i < s.len {
@@ -703,7 +703,7 @@ pub proc replace(a: &mut Arena, s: str, old_s: str, new_s: str): str {
         @assert(hits <= (USIZE_MAX - 1 - base_len) / new_s.len);
     }
     let total: usize = base_len + hits * new_s.len;
-    let raw: *mut void = a.alloc_uninit(total + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(total + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut pos: usize = 0;
     mut i: usize = 0;

@@ -324,14 +324,14 @@ pub proc (a: &mut Arena) try_alloc_uninit(size: usize, align: usize): MemErr!*mu
 
 /// Fallible zero-initialized allocation with explicit alignment.
 pub proc (a: &mut Arena) try_alloc_aligned(size: usize, align: usize): MemErr!*mut void {
-    let p: *mut void = try a.try_alloc_uninit(size, align);
+    let p: *mut void = try a.&.try_alloc_uninit(size, align);
     zero(p, size);
     return p;
 }
 
 /// Fallible zero-initialized allocation with `DEFAULT_ALIGN`.
 pub proc (a: &mut Arena) try_alloc(size: usize): MemErr!*mut void {
-    return a.try_alloc_aligned(size, DEFAULT_ALIGN);
+    return a.&.try_alloc_aligned(size, DEFAULT_ALIGN);
 }
 
 /// Resizes an arena allocation, growing in place if it was the last allocation.
@@ -345,7 +345,7 @@ pub proc (a: &mut Arena) try_realloc_aligned(
         return MemErr.InvalidAlign;
     }
     if old_ptr == nullptr {
-        return a.try_alloc_aligned(new_size, align);
+        return a.&.try_alloc_aligned(new_size, align);
     }
     let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
     let aligned_ok: bool = (@cast(usize, old_ptr) & (align - 1)) == 0;
@@ -363,7 +363,7 @@ pub proc (a: &mut Arena) try_realloc_aligned(
         a.&.offset = new_end;
         return old_ptr;
     }
-    let dst: *mut void = try a.try_alloc_uninit(new_size, align);
+    let dst: *mut void = try a.&.try_alloc_uninit(new_size, align);
     mut copy_len: usize = old_size;
     if new_size < copy_len {
         copy_len = new_size;
@@ -378,14 +378,14 @@ pub proc (a: &mut Arena) try_realloc_aligned(
 
 /// Fallible zeroed byte slice allocation.
 pub proc (a: &mut Arena) try_alloc_bytes(len: usize): MemErr![]mut u8 {
-    let p: *mut void = try a.try_alloc_aligned(len, 1);
+    let p: *mut void = try a.&.try_alloc_aligned(len, 1);
     let raw: [*]mut u8 = @cast([*]mut u8, p);
     return raw[0..len];
 }
 
 /// Allocates `size` zeroed bytes with `DEFAULT_ALIGN`. Aborts on OOM.
 pub proc (a: &mut Arena) alloc(size: usize): *mut void {
-    return a.try_alloc(size) catch {
+    return a.&.try_alloc(size) catch {
         oom_panic("std.mem: Arena.alloc out of memory\n");
         return nullptr;
     };
@@ -393,7 +393,7 @@ pub proc (a: &mut Arena) alloc(size: usize): *mut void {
 
 /// Allocates `size` zeroed bytes with `align`. Aborts on OOM.
 pub proc (a: &mut Arena) alloc_aligned(size: usize, align: usize): *mut void {
-    return a.try_alloc_aligned(size, align) catch {
+    return a.&.try_alloc_aligned(size, align) catch {
         oom_panic("std.mem: Arena.alloc_aligned out of memory\n");
         return nullptr;
     };
@@ -401,7 +401,7 @@ pub proc (a: &mut Arena) alloc_aligned(size: usize, align: usize): *mut void {
 
 /// Allocates `size` uninitialized bytes with `align`. Aborts on OOM.
 pub proc (a: &mut Arena) alloc_uninit(size: usize, align: usize): *mut void {
-    return a.try_alloc_uninit(size, align) catch {
+    return a.&.try_alloc_uninit(size, align) catch {
         oom_panic("std.mem: Arena.alloc_uninit out of memory\n");
         return nullptr;
     };
@@ -414,7 +414,7 @@ pub proc (a: &mut Arena) alloc_one($T): *mut $T {
     if al == 0 {
         al = 1;
     }
-    let p: *mut void = a.alloc_aligned(sz, al);
+    let p: *mut void = a.&.alloc_aligned(sz, al);
     return @cast(*mut $T, p);
 }
 
@@ -426,7 +426,7 @@ pub proc (a: &mut Arena) alloc_slice($T, len: usize): []mut $T {
         elem_al = 1;
     }
     if len == 0 {
-        let p: *mut void = a.alloc_aligned(0, elem_al);
+        let p: *mut void = a.&.alloc_aligned(0, elem_al);
         let raw: [*]mut $T = @cast([*]mut $T, p);
         return raw[0..0];
     }
@@ -434,14 +434,14 @@ pub proc (a: &mut Arena) alloc_slice($T, len: usize): []mut $T {
         oom_panic("std.mem: Arena.alloc_slice overflow\n");
     }
     let total: usize = elem_sz * len;
-    let p: *mut void = a.alloc_aligned(total, elem_al);
+    let p: *mut void = a.&.alloc_aligned(total, elem_al);
     let raw: [*]mut $T = @cast([*]mut $T, p);
     return raw[0..len];
 }
 
 /// Copies a slice `src` into fresh memory owned by the arena.
 pub proc (a: &mut Arena) dupe($T, src: []$T): []mut $T {
-    let dst: []mut $T = a.alloc_slice($T, src.len);
+    let dst: []mut $T = a.&.alloc_slice($T, src.len);
     if src.len > 0 {
         copy(@cast(*mut void, dst.ptr), @cast(*void, src.ptr), src.len * @size_of($T));
     }

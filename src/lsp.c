@@ -7064,19 +7064,28 @@ static bool lsp_recv_mode_compatible(
     }
     if (str_starts_with(obj_ty, STR_LIT("*mut ")))
     {
+        Str inner = lsp_strip_one_ptr_or_ref(obj_ty);
+        if (str_starts_with(inner, STR_LIT("*")) ||
+            str_starts_with(inner, STR_LIT("&")))
+        {
+            return false;
+        }
         return meth_rk == RECV_PTR || meth_rk == RECV_MUT_PTR;
     }
     if (str_starts_with(obj_ty, STR_LIT("*")))
     {
+        Str inner = lsp_strip_one_ptr_or_ref(obj_ty);
+        if (str_starts_with(inner, STR_LIT("*")) ||
+            str_starts_with(inner, STR_LIT("&")))
+        {
+            return false;
+        }
         return meth_rk == RECV_PTR;
     }
-    if (str_starts_with(obj_ty, STR_LIT("&mut ")))
-    {
-        return meth_rk == RECV_REF || meth_rk == RECV_MUT_REF;
-    }
+    // References require explicit `.&` before field or method access.
     if (str_starts_with(obj_ty, STR_LIT("&")))
     {
-        return meth_rk == RECV_REF;
+        return false;
     }
     // Value T
     if (meth_rk == RECV_VAL || meth_rk == RECV_REF)
@@ -9339,8 +9348,9 @@ static void lsp_handle_completion(
                                         break;
                                     }
                                 }
-                                bool is_raw_ptr =
-                                    str_starts_with(ty, STR_LIT("*"));
+                                bool is_indir =
+                                    str_starts_with(ty, STR_LIT("*")) ||
+                                    str_starts_with(ty, STR_LIT("&"));
                                 Str   owners[2] = { lsp_strip_type_wrappers(ty),
                                                     lsp_unwrap_base_type(ty) };
                                 usize n_owners =
@@ -9369,7 +9379,7 @@ static void lsp_handle_completion(
                                         }
                                         bool is_field =
                                             (e->kind == LSP_SYM_FIELD &&
-                                             !is_raw_ptr);
+                                             !is_indir);
                                         bool is_method =
                                             (e->kind == LSP_SYM_PROC &&
                                              e->is_assoc &&

@@ -128,7 +128,7 @@ pub proc (f: &mut File) try_close(): FsErr!void {
 /// Closes the file handle. Calling `close()` more than once is safe.
 /// Prefer `try_close()` for writable files when you need to catch flush errors.
 pub proc (f: &mut File) close(): void {
-    f.try_close() catch {};
+    f.&.try_close() catch {};
 }
 
 /// Flushes buffered writes to the operating system.
@@ -180,7 +180,7 @@ pub proc (f: &mut File) write_str(s: str): FsErr!void {
         }
         return;
     }
-    return f.write(s.ptr[0..s.len]);
+    return f.&.write(s.ptr[0..s.len]);
 }
 
 /// Returns the total size in bytes of this open file without losing the cursor.

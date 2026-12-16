@@ -138,7 +138,7 @@ pub proc encode_arena(a: &mut Arena, src: []u8): str {
     }
     let need: usize = encoded_len(src.len);
     @assert(need < USIZE_MAX);
-    let raw: *mut void = a.alloc_uninit(need + 1, 1);
+    let raw: *mut void = a.&.alloc_uninit(need + 1, 1);
     let buf: [*]mut u8 = @cast([*]mut u8, raw);
     mut i: usize = 0;
     while i < src.len {

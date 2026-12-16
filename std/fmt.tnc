@@ -38,78 +38,78 @@ proc option_has_val(v: $U): bool {
 
 pub proc format_into(out: &mut String, val: $T): void {
     when $T == str {
-        out.push_str(val);
+        out.&.push_str(val);
     } else when $T == String {
-        out.push_str(val.as_str());
+        out.&.push_str(val.as_str());
     } else when $T == bool {
-        out.push_bool(val);
+        out.&.push_bool(val);
     } else when $T == char {
-        out.push_char(val);
+        out.&.push_char(val);
     } else when @is_signed($T) {
-        out.push_i64(@cast(i64, val));
+        out.&.push_i64(@cast(i64, val));
     } else when @is_unsigned($T) {
-        out.push_u64(@cast(u64, val));
+        out.&.push_u64(@cast(u64, val));
     } else when @is_float($T) {
-        out.push_f64(@cast(f64, val));
+        out.&.push_f64(@cast(f64, val));
     } else when @is_pointer($T) {
         let addr: usize = @cast(usize, val);
         if addr == 0 {
-            out.push_str("nullptr");
+            out.&.push_str("nullptr");
         } else {
-            out.push_str("0x");
-            out.push_hex(@cast(u64, addr));
+            out.&.push_str("0x");
+            out.&.push_hex(@cast(u64, addr));
         }
     } else when @is_ref($T) {
         format_into(out, val.&);
     } else when @is_enum($T) {
-        out.push_str(@enum_name(val));
+        out.&.push_str(@enum_name(val));
     } else when @is_slice($T) or @is_array($T) {
-        out.push_byte(91); // '['
+        out.&.push_byte(91); // '['
         mut idx: usize = 0;
         while idx < val.len {
             if idx > 0 {
-                out.push_str(", ");
+                out.&.push_str(", ");
             }
             format_into(out, val[idx]);
             idx += 1;
         }
-        out.push_byte(93); // ']'
+        out.&.push_byte(93); // ']'
     } else when @is_struct($T) {
         when @has_field($T, "has_val") and @has_field($T, "val") {
             let tname: str = @type_name($T);
             if tname.len >= 8 and str_util.starts_with(tname, "Option(") and tname.ptr[tname.len - 1] == 41 {
                 if option_has_val(@field(val, "has_val")) {
-                    out.push_str("Some(");
+                    out.&.push_str("Some(");
                     format_into(out, @field(val, "val"));
-                    out.push_byte(41); // ')'
+                    out.&.push_byte(41); // ')'
                 } else {
-                    out.push_str("None");
+                    out.&.push_str("None");
                 }
             } else {
-                out.push_str(tname);
-                out.push_str(" { ");
+                out.&.push_str(tname);
+                out.&.push_str(" { ");
                 when for @fields_of($T) -> f, idx {
                     when idx > 0 {
-                        out.push_str(", ");
+                        out.&.push_str(", ");
                     }
-                    out.push_str(f.name);
-                    out.push_str(": ");
+                    out.&.push_str(f.name);
+                    out.&.push_str(": ");
                     format_into(out, @field(val, f.name));
                 }
-                out.push_str(" }");
+                out.&.push_str(" }");
             }
         } else {
-            out.push_str(@type_name($T));
-            out.push_str(" { ");
+            out.&.push_str(@type_name($T));
+            out.&.push_str(" { ");
             when for @fields_of($T) -> f, idx {
                 when idx > 0 {
-                    out.push_str(", ");
+                    out.&.push_str(", ");
                 }
-                out.push_str(f.name);
-                out.push_str(": ");
+                out.&.push_str(f.name);
+                out.&.push_str(": ");
                 format_into(out, @field(val, f.name));
             }
-            out.push_str(" }");
+            out.&.push_str(" }");
         }
     } else {
         @compile_error("std.fmt: unsupported type for format_into");
@@ -127,7 +127,7 @@ pub proc format_many_into(out: &mut String, args: ...$Args): void {
 pub proc format_joined_into(out: &mut String, sep: str, args: ...$Args): void {
     when for args -> item, idx {
         when idx > 0 {
-            out.push_str(sep);
+            out.&.push_str(sep);
         }
         format_into(out, item);
     }
@@ -149,15 +149,15 @@ pub proc to_str(a: &mut Arena, val: $T): str {
 
 /// Appends `val` as lowercase hexadecimal with a `0x` prefix.
 pub proc format_hex(out: &mut String, val: u64): void {
-    out.push_str("0x");
-    out.push_hex(val);
+    out.&.push_str("0x");
+    out.&.push_hex(val);
 }
 
 /// Appends `val` as binary digits with a `0b` prefix.
 pub proc format_bin(out: &mut String, val: u64): void {
-    out.push_str("0b");
+    out.&.push_str("0b");
     if val == 0 {
-        out.push_byte(48);
+        out.&.push_byte(48);
         return;
     }
     mut tmp: [64]u8 = [0; 64];
@@ -174,15 +174,15 @@ pub proc format_bin(out: &mut String, val: u64): void {
     }
     while len > 0 {
         len = len - 1;
-        out.push_byte(tmp[len]);
+        out.&.push_byte(tmp[len]);
     }
 }
 
 /// Appends `val` as octal digits with a `0o` prefix.
 pub proc format_oct(out: &mut String, val: u64): void {
-    out.push_str("0o");
+    out.&.push_str("0o");
     if val == 0 {
-        out.push_byte(48);
+        out.&.push_byte(48);
         return;
     }
     mut tmp: [24]u8 = [0; 24];
@@ -195,7 +195,7 @@ pub proc format_oct(out: &mut String, val: u64): void {
     }
     while len > 0 {
         len = len - 1;
-        out.push_byte(tmp[len]);
+        out.&.push_byte(tmp[len]);
     }
 }
 
@@ -212,7 +212,7 @@ pub proc format_f64_prec(out: &mut String, val: f64, decimals: i32): void {
         if count >= 64 {
             count = 63;
         }
-        out.push_str(@cast(str, buf[0..count]));
+        out.&.push_str(@cast(str, buf[0..count]));
     }
 }
 
@@ -221,20 +221,20 @@ pub proc format_pad_left(out: &mut String, text: str, width: usize, pad: u8): vo
     if text.len < width {
         mut rem: usize = width - text.len;
         while rem > 0 {
-            out.push_byte(pad);
+            out.&.push_byte(pad);
             rem = rem - 1;
         }
     }
-    out.push_str(text);
+    out.&.push_str(text);
 }
 
 /// Appends `text` padded on the right with `pad` bytes to reach `width`.
 pub proc format_pad_right(out: &mut String, text: str, width: usize, pad: u8): void {
-    out.push_str(text);
+    out.&.push_str(text);
     if text.len < width {
         mut rem: usize = width - text.len;
         while rem > 0 {
-            out.push_byte(pad);
+            out.&.push_byte(pad);
             rem = rem - 1;
         }
     }
@@ -247,7 +247,7 @@ proc write_until_placeholder(out: &mut String, tmpl: str, start: usize, found: &
         if b == 123 {
             // '{'
             if i + 1 < tmpl.len and tmpl.ptr[i + 1] == 123 {
-                out.push_byte(123);
+                out.&.push_byte(123);
                 i = i + 2;
                 continue;
             }
@@ -258,12 +258,12 @@ proc write_until_placeholder(out: &mut String, tmpl: str, start: usize, found: &
         } else if b == 125 {
             // '}'
             if i + 1 < tmpl.len and tmpl.ptr[i + 1] == 125 {
-                out.push_byte(125);
+                out.&.push_byte(125);
                 i = i + 2;
                 continue;
             }
         }
-        out.push_byte(b);
+        out.&.push_byte(b);
         i = i + 1;
     }
     found.& = false;
@@ -275,11 +275,11 @@ proc write_template_tail(out: &mut String, tmpl: str, start: usize): void {
     while i < tmpl.len {
         let b: u8 = tmpl.ptr[i];
         if (b == 123 or b == 125) and i + 1 < tmpl.len and tmpl.ptr[i + 1] == b {
-            out.push_byte(b);
+            out.&.push_byte(b);
             i = i + 2;
             continue;
         }
-        out.push_byte(b);
+        out.&.push_byte(b);
         i = i + 1;
     }
 }

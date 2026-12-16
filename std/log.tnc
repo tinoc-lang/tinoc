@@ -186,98 +186,98 @@ pub proc (l: &Logger) enabled(lvl: Level): bool {
 /// Formats one complete log line (including trailing newline) onto `dst`.
 pub proc (l: &Logger) format_entry(dst: &mut String, lvl: Level, msg: str): void {
     if l.&.show_time {
-        dst.push_byte(91); // '['
-        dst.push_i64(time.unix_secs());
-        dst.push_str("] ");
+        dst.&.push_byte(91); // '['
+        dst.&.push_i64(time.unix_secs());
+        dst.&.push_str("] ");
     }
     if l.&.use_color {
-        dst.push_str(level_color(lvl));
+        dst.&.push_str(level_color(lvl));
     }
-    dst.push_byte(91); // '['
-    dst.push_str(lvl.to_str());
-    dst.push_byte(93); // ']'
+    dst.&.push_byte(91); // '['
+    dst.&.push_str(lvl.to_str());
+    dst.&.push_byte(93); // ']'
     if l.&.use_color {
-        dst.push_str(term.RESET);
+        dst.&.push_str(term.RESET);
     }
     if l.&.prefix.len > 0 {
-        dst.push_byte(32); // ' '
-        dst.push_str(l.&.prefix);
-        dst.push_byte(58); // ':'
+        dst.&.push_byte(32); // ' '
+        dst.&.push_str(l.&.prefix);
+        dst.&.push_byte(58); // ':'
     }
-    dst.push_byte(32); // ' '
-    dst.push_str(msg);
-    dst.push_byte(10); // '\n'
+    dst.&.push_byte(32); // ' '
+    dst.&.push_str(msg);
+    dst.&.push_byte(10); // '\n'
 }
 
 /// Writes `msg` at level `lvl` if `lvl` is enabled on this logger.
 pub proc (l: &Logger) log_msg(lvl: Level, msg: str): void {
-    if !l.enabled(lvl) {
+    if !l.&.enabled(lvl) {
         return;
     }
     mut line: String = String.with_capacity(msg.len + 32);
     defer line.deinit();
-    l.format_entry(&mut line, lvl, msg);
+    l.&.format_entry(&mut line, lvl, msg);
     io.write_str(l.&.fd, line.as_str()) catch {};
 }
 
 /// Formats `tmpl` with `args` and writes the entry at `lvl` if enabled.
 pub proc (l: &Logger) logf(lvl: Level, tmpl: str, args: ...$Args): void {
-    if !l.enabled(lvl) {
+    if !l.&.enabled(lvl) {
         return;
     }
     mut body: String = fmt.format(tmpl, ...args);
     defer body.deinit();
-    l.log_msg(lvl, body.as_str());
+    l.&.log_msg(lvl, body.as_str());
 }
 
 /// Writes a plain message at `Level.Trace`.
 pub proc (l: &Logger) trace(msg: str): void {
-    l.log_msg(Level.Trace, msg);
+    l.&.log_msg(Level.Trace, msg);
 }
 
 /// Writes a plain message at `Level.Debug`.
 pub proc (l: &Logger) debug(msg: str): void {
-    l.log_msg(Level.Debug, msg);
+    l.&.log_msg(Level.Debug, msg);
 }
 
 /// Writes a plain message at `Level.Info`.
 pub proc (l: &Logger) info(msg: str): void {
-    l.log_msg(Level.Info, msg);
+    l.&.log_msg(Level.Info, msg);
 }
 
 /// Writes a plain message at `Level.Warn`.
 pub proc (l: &Logger) warn(msg: str): void {
-    l.log_msg(Level.Warn, msg);
+    l.&.log_msg(Level.Warn, msg);
 }
 
 /// Writes a plain message at `Level.Error`.
 pub proc (l: &Logger) err(msg: str): void {
-    l.log_msg(Level.Error, msg);
+    l.&.log_msg(Level.Error, msg);
 }
 
 /// Writes a formatted `{}` message at `Level.Trace`.
 pub proc (l: &Logger) tracef(tmpl: str, args: ...$Args): void {
-    l.logf(Level.Trace, tmpl, ...args);
+    l.&.logf(Level.Trace, tmpl, ...args);
 }
 
 /// Writes a formatted `{}` message at `Level.Debug`.
 pub proc (l: &Logger) debugf(tmpl: str, args: ...$Args): void {
-    l.logf(Level.Debug, tmpl, ...args);
+    l.&.logf(Level.Debug, tmpl, ...args);
 }
 
 /// Writes a formatted `{}` message at `Level.Info`.
 pub proc (l: &Logger) infof(tmpl: str, args: ...$Args): void {
-    l.logf(Level.Info, tmpl, ...args);
+    l.&.logf(Level.Info, tmpl, ...args);
 }
 
 /// Writes a formatted `{}` message at `Level.Warn`.
 pub proc (l: &Logger) warnf(tmpl: str, args: ...$Args): void {
-    l.logf(Level.Warn, tmpl, ...args);
+    l.&.logf(Level.Warn, tmpl, ...args);
 }
 
 /// Writes a formatted `{}` message at `Level.Error`.
 pub proc (l: &Logger) errf(tmpl: str, args: ...$Args): void {
-    l.logf(Level.Error, tmpl, ...args);
+    l.&.logf(Level.Error, tmpl, ...args);
 }
 
 // === Global Logger ===

@@ -297,7 +297,7 @@ pub proc (wg: &mut WaitGroup) add(delta: i64): void {
 
 /// Subtracts one from the counter and wakes waiters when it hits zero.
 pub proc (wg: &mut WaitGroup) done(): void {
-    wg.add(-1);
+    wg.&.add(-1);
 }
 
 /// Blocks until the counter reaches zero.

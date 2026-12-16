@@ -224,7 +224,7 @@ pub proc (r: &mut BufReader) read_line(): IoErr!Option(String) {
     mut saw_any: bool = false;
     while true {
         if r.&.pos >= r.&.end {
-            let filled: usize = try r.fill();
+            let filled: usize = try r.&.fill();
             if filled == 0 {
                 break;
             }

@@ -3169,27 +3169,378 @@ static bool as_int_literal(const Node *node, u64 *out_mag, bool *out_neg)
     return false;
 }
 
-// Returns true if `node` is `ND_FLOAT`, `ND_POS(ND_FLOAT)`, or
-// `ND_NEG(ND_FLOAT)`.
-static bool is_float_literal(const Node *node)
+// Sets the resolved type on a literal (and its inner node if wrapped in
+// ND_POS/ND_NEG) so codegen emits matching C suffixes (e.g. `-2.5f`, `-42LL`).
+static bool is_untyped_int_expr(const Node *node)
 {
     if (node == nullptr)
     {
         return false;
     }
-    return node->kind == ND_FLOAT ||
-           ((node->kind == ND_NEG || node->kind == ND_POS) &&
-            node->lhs != nullptr && node->lhs->kind == ND_FLOAT);
+    switch (node->kind)
+    {
+        case ND_NUM:
+            return true;
+        case ND_POS:
+        case ND_NEG:
+        case ND_BITNOT:
+            return is_untyped_int_expr(node->lhs);
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_BITAND:
+        case ND_BITXOR:
+        case ND_BITOR:
+        case ND_SHL:
+        case ND_SHR:
+            return is_untyped_int_expr(node->lhs) &&
+                   is_untyped_int_expr(node->rhs);
+        default:
+            return false;
+    }
 }
 
-// Sets the resolved type on a literal (and its inner node if wrapped in
-// ND_POS/ND_NEG) so codegen emits matching C suffixes (e.g. `-2.5f`, `-42LL`).
+static bool is_untyped_float_expr(const Node *node)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    switch (node->kind)
+    {
+        case ND_FLOAT:
+            return true;
+        case ND_POS:
+        case ND_NEG:
+            return is_untyped_float_expr(node->lhs);
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+            return is_untyped_float_expr(node->lhs) &&
+                   is_untyped_float_expr(node->rhs);
+        default:
+            return false;
+    }
+}
+
+static bool mag_neg_to_i64(u64 mag, bool neg, i64 *out)
+{
+    if (!neg)
+    {
+        if (mag > (u64)INT64_MAX)
+        {
+            return false;
+        }
+        *out = (i64)mag;
+        return true;
+    }
+    if (mag == (u64)INT64_MAX + 1ULL)
+    {
+        *out = INT64_MIN;
+        return true;
+    }
+    if (mag > (u64)INT64_MAX)
+    {
+        return false;
+    }
+    *out = -(i64)mag;
+    return true;
+}
+
+static void i64_to_mag_neg(i64 v, u64 *out_mag, bool *out_neg)
+{
+    if (v >= 0)
+    {
+        *out_mag = (u64)v;
+        *out_neg = false;
+    }
+    else if (v == INT64_MIN)
+    {
+        *out_mag = (u64)INT64_MAX + 1ULL;
+        *out_neg = true;
+    }
+    else
+    {
+        *out_mag = (u64)(-v);
+        *out_neg = true;
+    }
+}
+
+static bool eval_untyped_int_mag(const Node *node, u64 *out_mag, bool *out_neg)
+{
+    if (node == nullptr)
+    {
+        return false;
+    }
+    switch (node->kind)
+    {
+        case ND_NUM:
+            *out_mag = (u64)node->val;
+            *out_neg = false;
+            return true;
+        case ND_POS:
+            return eval_untyped_int_mag(node->lhs, out_mag, out_neg);
+        case ND_NEG:
+            if (!eval_untyped_int_mag(node->lhs, out_mag, out_neg))
+            {
+                return false;
+            }
+            if (*out_mag == 0)
+            {
+                *out_neg = false;
+            }
+            else
+            {
+                *out_neg = !*out_neg;
+            }
+            return true;
+        case ND_BITNOT:
+            {
+                u64  mag = 0;
+                bool neg = false;
+                if (!eval_untyped_int_mag(node->lhs, &mag, &neg))
+                {
+                    return false;
+                }
+                i64 sv = 0;
+                if (!mag_neg_to_i64(mag, neg, &sv))
+                {
+                    return false;
+                }
+                i64_to_mag_neg(~sv, out_mag, out_neg);
+                return true;
+            }
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_BITAND:
+        case ND_BITXOR:
+        case ND_BITOR:
+        case ND_SHL:
+        case ND_SHR:
+            {
+                u64  lmag = 0, rmag = 0;
+                bool lneg = false, rneg = false;
+                if (!eval_untyped_int_mag(node->lhs, &lmag, &lneg) ||
+                    !eval_untyped_int_mag(node->rhs, &rmag, &rneg))
+                {
+                    return false;
+                }
+                // Non-negative fast path supports full 64-bit unsigned range.
+                if (!lneg && !rneg)
+                {
+                    switch (node->kind)
+                    {
+                        case ND_ADD:
+                            if (lmag > UINT64_MAX - rmag)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag + rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_SUB:
+                            if (lmag >= rmag)
+                            {
+                                *out_mag = lmag - rmag;
+                                *out_neg = false;
+                            }
+                            else
+                            {
+                                *out_mag = rmag - lmag;
+                                *out_neg = true;
+                            }
+                            return true;
+                        case ND_MUL:
+                            if (lmag != 0 && rmag > UINT64_MAX / lmag)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag * rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_DIV:
+                            if (rmag == 0)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag / rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_MOD:
+                            if (rmag == 0)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag % rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_BITAND:
+                            *out_mag = lmag & rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_BITXOR:
+                            *out_mag = lmag ^ rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_BITOR:
+                            *out_mag = lmag | rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_SHL:
+                            if (rmag >= 64)
+                            {
+                                return false;
+                            }
+                            if (rmag > 0 && (lmag >> (64 - rmag)) != 0)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag << rmag;
+                            *out_neg = false;
+                            return true;
+                        case ND_SHR:
+                            if (rmag >= 64)
+                            {
+                                return false;
+                            }
+                            *out_mag = lmag >> rmag;
+                            *out_neg = false;
+                            return true;
+                        default:
+                            return false;
+                    }
+                }
+                i64 lv = 0, rv = 0;
+                if (!mag_neg_to_i64(lmag, lneg, &lv) ||
+                    !mag_neg_to_i64(rmag, rneg, &rv))
+                {
+                    return false;
+                }
+                i64 res = 0;
+                switch (node->kind)
+                {
+                    case ND_ADD:
+                        if (__builtin_add_overflow(lv, rv, &res))
+                        {
+                            return false;
+                        }
+                        break;
+                    case ND_SUB:
+                        if (__builtin_sub_overflow(lv, rv, &res))
+                        {
+                            return false;
+                        }
+                        break;
+                    case ND_MUL:
+                        if (__builtin_mul_overflow(lv, rv, &res))
+                        {
+                            return false;
+                        }
+                        break;
+                    case ND_DIV:
+                        if (rv == 0 || (lv == INT64_MIN && rv == -1))
+                        {
+                            return false;
+                        }
+                        res = lv / rv;
+                        break;
+                    case ND_MOD:
+                        if (rv == 0 || (lv == INT64_MIN && rv == -1))
+                        {
+                            return false;
+                        }
+                        res = lv % rv;
+                        break;
+                    case ND_BITAND:
+                        res = lv & rv;
+                        break;
+                    case ND_BITXOR:
+                        res = lv ^ rv;
+                        break;
+                    case ND_BITOR:
+                        res = lv | rv;
+                        break;
+                    case ND_SHL:
+                        if (rv < 0 || rv >= 64)
+                        {
+                            return false;
+                        }
+                        res = (i64)((u64)lv << (u64)rv);
+                        break;
+                    case ND_SHR:
+                        if (rv < 0 || rv >= 64)
+                        {
+                            return false;
+                        }
+                        res = lv >> rv;
+                        break;
+                    default:
+                        return false;
+                }
+                i64_to_mag_neg(res, out_mag, out_neg);
+                return true;
+            }
+        default:
+            return false;
+    }
+}
+
+static bool untyped_int_expr_fits(const Node *node, const Type *target)
+{
+    if (node == nullptr || target == nullptr || !ty_is_integer(target))
+    {
+        return false;
+    }
+    if (node->kind == ND_BITNOT)
+    {
+        return untyped_int_expr_fits(node->lhs, target);
+    }
+    u64  mag = 0;
+    bool neg = false;
+    if (!eval_untyped_int_mag(node, &mag, &neg))
+    {
+        return false;
+    }
+    return int_lit_fits_in_type(mag, neg, target);
+}
+
 static void set_literal_type(Node *node, Type *ty)
 {
-    node->ty = ty;
-    if ((node->kind == ND_NEG || node->kind == ND_POS) && node->lhs != nullptr)
+    if (node == nullptr)
     {
-        node->lhs->ty = ty;
+        return;
+    }
+    node->ty = ty;
+    switch (node->kind)
+    {
+        case ND_POS:
+        case ND_NEG:
+        case ND_BITNOT:
+            set_literal_type(node->lhs, ty);
+            break;
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_BITAND:
+        case ND_BITXOR:
+        case ND_BITOR:
+            set_literal_type(node->lhs, ty);
+            set_literal_type(node->rhs, ty);
+            break;
+        case ND_SHL:
+        case ND_SHR:
+            set_literal_type(node->lhs, ty);
+            break;
+        default:
+            break;
     }
 }
 
@@ -3236,21 +3587,16 @@ static void adopt_numeric_literal_type(
     Type **rhs
 )
 {
-    u64  lmag = 0;
-    bool lneg = false;
-    u64  rmag = 0;
-    bool rneg = false;
-
-    bool lhs_is_int   = as_int_literal(lhs_node, &lmag, &lneg);
-    bool rhs_is_int   = as_int_literal(rhs_node, &rmag, &rneg);
-    bool lhs_is_float = is_float_literal(lhs_node);
-    bool rhs_is_float = is_float_literal(rhs_node);
+    bool lhs_is_int   = is_untyped_int_expr(lhs_node);
+    bool rhs_is_int   = is_untyped_int_expr(rhs_node);
+    bool lhs_is_float = is_untyped_float_expr(lhs_node);
+    bool rhs_is_float = is_untyped_float_expr(rhs_node);
 
     bool lhs_adopts =
-        (lhs_is_int && !rhs_is_int && int_lit_fits_in_type(lmag, lneg, *rhs)) ||
+        (lhs_is_int && !rhs_is_int && untyped_int_expr_fits(lhs_node, *rhs)) ||
         (lhs_is_float && !rhs_is_float && ty_is_float(*rhs));
     bool rhs_adopts =
-        (rhs_is_int && !lhs_is_int && int_lit_fits_in_type(rmag, rneg, *lhs)) ||
+        (rhs_is_int && !lhs_is_int && untyped_int_expr_fits(rhs_node, *lhs)) ||
         (rhs_is_float && !lhs_is_float && ty_is_float(*lhs));
 
     if (lhs_adopts)
@@ -5702,16 +6048,14 @@ static void check_init_type(
         diag_emit(&d);
     }
 
-    u64  mag    = 0;
-    bool is_neg = false;
-    if (as_int_literal(init, &mag, &is_neg) && ty_is_integer(expected) &&
-        int_lit_fits_in_type(mag, is_neg, expected))
+    if (is_untyped_int_expr(init) && ty_is_integer(expected) &&
+        untyped_int_expr_fits(init, expected))
     {
         set_literal_type(init, expected);
         return;
     }
 
-    if (is_float_literal(init) && ty_is_float(expected))
+    if (is_untyped_float_expr(init) && ty_is_float(expected))
     {
         set_literal_type(init, expected);
         return;
@@ -10195,7 +10539,26 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
     switch (node->kind)
     {
         case ND_NUM:
+            {
+                if (expected != nullptr && ty_is_integer(expected) &&
+                    int_lit_fits_in_type((u64)node->val, false, expected))
+                {
+                    node->ty = expected;
+                    return node->ty;
+                }
+                node->ty = infer_literal_type(node);
+                return node->ty;
+            }
         case ND_FLOAT:
+            {
+                if (expected != nullptr && ty_is_float(expected))
+                {
+                    node->ty = expected;
+                    return node->ty;
+                }
+                node->ty = infer_literal_type(node);
+                return node->ty;
+            }
         case ND_CHAR:
         case ND_STR:
         case ND_BOOL:
@@ -11940,6 +12303,32 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     return node->ty;
                 }
 
+                if (obj_ty->kind == TY_REF)
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "cannot access field directly on a reference",
+                        .found = ty_name(obj_ty),
+                        .help  = "dereference explicitly with '.&' before "
+                                 "accessing fields",
+                    };
+                    diag_emit(&d);
+                }
+                if (ty_is_any_ptr(obj_ty))
+                {
+                    Diag d = {
+                        .stage   = DIAG_TYPE,
+                        .primary = node->span,
+                        .primary_msg =
+                            "cannot access field directly on a raw pointer",
+                        .found = ty_name(obj_ty),
+                        .help  = "dereference explicitly with '.*' after "
+                                 "checking for nullptr",
+                    };
+                    diag_emit(&d);
+                }
                 Diag d = {
                     .stage       = DIAG_TYPE,
                     .primary     = node->span,
@@ -12348,7 +12737,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                     if (obj_mode == RECV_REF ||
                                         obj_mode == RECV_MUT_REF)
                                     {
-                                        recv_arg = obj_expr;
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&T' receiver "
+                                                "method directly on a "
+                                                "reference",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.&' before calling",
+                                        };
+                                        diag_emit(&d);
                                     }
                                     else if (obj_mode == RECV_VAL)
                                     {
@@ -12401,7 +12801,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                                 case RECV_MUT_REF:
                                     if (obj_mode == RECV_MUT_REF)
                                     {
-                                        recv_arg = obj_expr;
+                                        Diag d = {
+                                            .stage   = DIAG_TYPE,
+                                            .primary = obj_expr->span,
+                                            .primary_msg =
+                                                "cannot call '&mut' receiver "
+                                                "method directly on a "
+                                                "reference",
+                                            .found = ty_name(obj_ty),
+                                            .help  = "dereference explicitly "
+                                                     "with '.&' before calling",
+                                        };
+                                        diag_emit(&d);
                                     }
                                     else if (obj_mode == RECV_REF)
                                     {
@@ -13038,7 +13449,16 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
 
         case ND_POS:
             {
-                Type *inner = analyze_expr(ctx, scope, node->lhs);
+                Type *pos_exp = (expected != nullptr &&
+                                 ((ty_is_integer(expected) &&
+                                   is_untyped_int_expr(node->lhs) &&
+                                   untyped_int_expr_fits(node, expected)) ||
+                                  (ty_is_float(expected) &&
+                                   is_untyped_float_expr(node->lhs))))
+                                    ? expected
+                                    : nullptr;
+                Type *inner =
+                    analyze_expr_expected(ctx, scope, node->lhs, pos_exp);
                 if (!ty_is_numeric(inner))
                 {
                     Diag d = {
@@ -13224,7 +13644,28 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_NOT:
         case ND_BITNOT:
             {
-                Type *inner = analyze_expr(ctx, scope, node->lhs);
+                Type *un_exp = nullptr;
+                if (expected != nullptr)
+                {
+                    if (node->kind == ND_NEG &&
+                        ((ty_is_signed(expected) &&
+                          is_untyped_int_expr(node->lhs) &&
+                          untyped_int_expr_fits(node, expected)) ||
+                         (ty_is_float(expected) &&
+                          is_untyped_float_expr(node->lhs))))
+                    {
+                        un_exp = expected;
+                    }
+                    else if (node->kind == ND_BITNOT &&
+                             ty_is_integer(expected) &&
+                             is_untyped_int_expr(node->lhs) &&
+                             untyped_int_expr_fits(node, expected))
+                    {
+                        un_exp = expected;
+                    }
+                }
+                Type *inner =
+                    analyze_expr_expected(ctx, scope, node->lhs, un_exp);
                 if (node->kind == ND_NOT)
                 {
                     if (!ty_eq(inner, &ty_bool) && !ty_is_integer(inner))
@@ -13245,6 +13686,12 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     if (node->lhs->kind == ND_NUM)
                     {
                         u64 mag = (u64)node->lhs->val;
+                        if (expected != nullptr && ty_is_signed(expected) &&
+                            int_lit_fits_in_type(mag, true, expected))
+                        {
+                            set_literal_type(node, expected);
+                            return node->ty;
+                        }
                         if (mag <= 2147483648ULL)
                         {
                             set_literal_type(node, &ty_i32);
@@ -13343,8 +13790,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_MUL:
         case ND_DIV:
             {
-                Type *lhs = analyze_expr(ctx, scope, node->lhs);
-                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+                Type *bin_exp = nullptr;
+                if (expected != nullptr &&
+                    ((ty_is_integer(expected) && is_untyped_int_expr(node) &&
+                      untyped_int_expr_fits(node, expected)) ||
+                     (ty_is_float(expected) && is_untyped_float_expr(node))))
+                {
+                    bin_exp = expected;
+                }
+                Type *lhs =
+                    analyze_expr_expected(ctx, scope, node->lhs, bin_exp);
+                Type *rhs =
+                    analyze_expr_expected(ctx, scope, node->rhs, bin_exp);
 
                 bool both_int   = ty_is_integer(lhs) && ty_is_integer(rhs);
                 bool both_float = ty_is_float(lhs) && ty_is_float(rhs);
@@ -13395,7 +13852,14 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_SHL:
         case ND_SHR:
             {
-                Type *lhs = analyze_expr(ctx, scope, node->lhs);
+                Type *sh_exp =
+                    (expected != nullptr && ty_is_integer(expected) &&
+                     is_untyped_int_expr(node) &&
+                     untyped_int_expr_fits(node, expected))
+                        ? expected
+                        : nullptr;
+                Type *lhs =
+                    analyze_expr_expected(ctx, scope, node->lhs, sh_exp);
                 Type *rhs = analyze_expr(ctx, scope, node->rhs);
 
                 if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
@@ -13421,8 +13885,16 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
         case ND_BITXOR:
         case ND_BITOR:
             {
-                Type *lhs = analyze_expr(ctx, scope, node->lhs);
-                Type *rhs = analyze_expr(ctx, scope, node->rhs);
+                Type *bit_exp =
+                    (expected != nullptr && ty_is_integer(expected) &&
+                     is_untyped_int_expr(node) &&
+                     untyped_int_expr_fits(node, expected))
+                        ? expected
+                        : nullptr;
+                Type *lhs =
+                    analyze_expr_expected(ctx, scope, node->lhs, bit_exp);
+                Type *rhs =
+                    analyze_expr_expected(ctx, scope, node->rhs, bit_exp);
 
                 if (!ty_is_integer(lhs) || !ty_is_integer(rhs))
                 {

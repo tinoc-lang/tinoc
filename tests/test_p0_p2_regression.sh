@@ -81,6 +81,140 @@ run_expect_trap() {
 
 echo ""
 echo "tinoc ▸ P0-P2 audit regression suite"
+# 25. Strict .& required on reference method calls and field access
+cat > "$WORK/ref_strict_ok.tnc" << 'EOF'
+struct TestRef {
+    name: str;
+}
+proc (t: &mut TestRef) test(): i32 {
+    return @cast(i32, t.&.name.len);
+}
+proc (t: &TestRef) peek(): i32 {
+    return @cast(i32, t.&.name.len);
+}
+proc main(): c_int {
+    mut t1 = TestRef { .name = "heri" };
+    let r: &mut TestRef .= t1;
+    let a = r.&.test();
+    let b = r.&.peek();
+    @assert_eq(a, 4);
+    @assert_eq(b, 4);
+    return 0;
+}
+EOF
+if "$BIN" build "$WORK/ref_strict_ok.tnc" -o "$WORK/ref_strict_ok_bin" > "$WORK/ref_strict_ok.log" 2>&1 && "$WORK/ref_strict_ok_bin" >> "$WORK/ref_strict_ok.log" 2>&1; then
+    ok "sema_ref_explicit_deref_ok"
+else
+    bad "sema_ref_explicit_deref_ok" "$WORK/ref_strict_ok.log"
+fi
+
+cat > "$WORK/ref_strict_bad_meth.tnc" << 'EOF'
+struct TestRef { name: str; }
+proc (t: &mut TestRef) test(): void { let _ = t.&.name; }
+proc main(): c_int {
+    mut t1 = TestRef { .name = "heri" };
+    let r: &mut TestRef .= t1;
+    r.test();
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/ref_strict_bad_meth.tnc" > "$WORK/ref_strict_bad_meth.log" 2>&1; then
+    bad "sema_ref_method_without_deref_rejected (expected error)" "$WORK/ref_strict_bad_meth.log"
+elif grep -q "dereference explicitly with '.&'" "$WORK/ref_strict_bad_meth.log"; then
+    ok "sema_ref_method_without_deref_rejected"
+else
+    bad "sema_ref_method_without_deref_rejected (missing .& help)" "$WORK/ref_strict_bad_meth.log"
+fi
+
+cat > "$WORK/ref_strict_bad_field.tnc" << 'EOF'
+struct TestRef { name: str; }
+proc main(): c_int {
+    mut t1 = TestRef { .name = "heri" };
+    let r: &TestRef = &t1;
+    let _ = r.name;
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/ref_strict_bad_field.tnc" > "$WORK/ref_strict_bad_field.log" 2>&1; then
+    bad "sema_ref_field_without_deref_rejected (expected error)" "$WORK/ref_strict_bad_field.log"
+elif grep -q "dereference explicitly with '.&'" "$WORK/ref_strict_bad_field.log"; then
+    ok "sema_ref_field_without_deref_rejected"
+else
+    bad "sema_ref_field_without_deref_rejected (missing .& help)" "$WORK/ref_strict_bad_field.log"
+fi
+
+# 26. Untyped numeric literal expressions propagate expected/sibling types
+cat > "$WORK/untyped_lit_expr_ok.tnc" << 'EOF'
+proc take_usize(n: usize): usize {
+    return n + (10 + 5);
+}
+proc main(): c_int {
+    let num: usize = 12 + 25;
+    let mask64: u64 = 1 << 40;
+    let hi64: u64 = 1 << 63;
+    let inv8: u8 = ~0;
+    let bits: u8 = 0xFF & 0x0F;
+    let flt: f32 = 1.0 + 2.0;
+    let a: usize = 10;
+    let b: usize = (1 + 2) + a;
+    @assert_eq(num, 37);
+    @assert_eq(mask64, 1099511627776);
+    @assert(hi64 > mask64);
+    @assert_eq(inv8, 255);
+    @assert_eq(bits, 15);
+    @assert(flt > 2.5);
+    @assert_eq(b, 13);
+    @assert(num == 12 + 25);
+    @assert_eq(take_usize(1 + 2), 18);
+    return 0;
+}
+EOF
+if "$BIN" build "$WORK/untyped_lit_expr_ok.tnc" -o "$WORK/untyped_lit_expr_ok_bin" > "$WORK/untyped_lit_expr_ok.log" 2>&1 && "$WORK/untyped_lit_expr_ok_bin" >> "$WORK/untyped_lit_expr_ok.log" 2>&1; then
+    ok "sema_untyped_numeric_literal_exprs_ok"
+else
+    bad "sema_untyped_numeric_literal_exprs_ok" "$WORK/untyped_lit_expr_ok.log"
+fi
+
+cat > "$WORK/untyped_lit_overflow.tnc" << 'EOF'
+proc main(): c_int {
+    let x: u8 = 200 + 100;
+    let _ = x;
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/untyped_lit_overflow.tnc" > "$WORK/untyped_lit_overflow.log" 2>&1; then
+    bad "sema_untyped_lit_overflow_rejected (expected error)" "$WORK/untyped_lit_overflow.log"
+else
+    ok "sema_untyped_lit_overflow_rejected"
+fi
+
+cat > "$WORK/untyped_lit_neg_unsigned.tnc" << 'EOF'
+proc main(): c_int {
+    let x: usize = 5 - 10;
+    let _ = x;
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/untyped_lit_neg_unsigned.tnc" > "$WORK/untyped_lit_neg_unsigned.log" 2>&1; then
+    bad "sema_untyped_lit_neg_unsigned_rejected (expected error)" "$WORK/untyped_lit_neg_unsigned.log"
+else
+    ok "sema_untyped_lit_neg_unsigned_rejected"
+fi
+
+cat > "$WORK/typed_var_no_implicit_cast.tnc" << 'EOF'
+proc main(): c_int {
+    let a: i32 = 12;
+    let b: usize = a + 25;
+    let _ = b;
+    return 0;
+}
+EOF
+if "$BIN" check "$WORK/typed_var_no_implicit_cast.tnc" > "$WORK/typed_var_no_implicit_cast.log" 2>&1; then
+    bad "sema_typed_var_still_strict (expected error)" "$WORK/typed_var_no_implicit_cast.log"
+else
+    ok "sema_typed_var_still_strict"
+fi
+
 echo "────────────────────────────────────────"
 
 # 1. Forward-referenced struct layout (@size_of / [N]B before B is declared)

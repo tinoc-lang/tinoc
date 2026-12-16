@@ -142,7 +142,7 @@ proc (d: &mut Deque($T)) grow(): void {
 /// Appends `val` to the back of the deque.
 pub proc (d: &mut Deque($T)) push_back(val: $T): void {
     if d.&.count == d.&.capacity {
-        d.grow();
+        d.&.grow();
     }
     let tail: usize = (d.&.head + d.&.count) % d.&.capacity;
     d.&.data[tail] = val;
@@ -152,7 +152,7 @@ pub proc (d: &mut Deque($T)) push_back(val: $T): void {
 /// Prepends `val` to the front of the deque.
 pub proc (d: &mut Deque($T)) push_front(val: $T): void {
     if d.&.count == d.&.capacity {
-        d.grow();
+        d.&.grow();
     }
     if d.&.head == 0 {
         d.&.head = d.&.capacity - 1;

@@ -3388,6 +3388,39 @@ static Str run_frontend_ext(
         );
     }
 
+    if (do_codegen && !cg_opts.test_mode && plan != nullptr &&
+        (plan->cmd == CMD_RUN || plan->cmd == CMD_BUILD))
+    {
+        bool has_main = false;
+        for (const Proc *fn = prg.procs; fn != nullptr; fn = fn->next)
+        {
+            if (fn->is_entry_mod && !fn->is_assoc && !fn->is_extern &&
+                str_eq_cstr(fn->name, "main"))
+            {
+                has_main = true;
+                break;
+            }
+        }
+        if (!has_main)
+        {
+            char note_buf[PATH_MAX + 64] = {};
+            (void)snprintf(
+                note_buf,
+                sizeof(note_buf),
+                "entry file '%s' does not define 'proc main'",
+                diag_file
+            );
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "missing 'main' procedure",
+                .note  = note_buf,
+                .help  = "add 'proc main(): i32 { return 0; }' or use "
+                         "'tinoc check' / 'tinoc test' for libraries",
+            };
+            diag_emit(&d);
+        }
+    }
+
     mark_live_program(arena, &prg, cg_opts);
 
     if (link_libs != nullptr)
@@ -5509,6 +5542,7 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
     }
 
     plan->has_config          = true;
+    plan->config_kind         = cfg.kind;
     plan->project_root        = arena_push_cstr(cfg_arena, cfg.root_dir);
     plan->project_config_path = arena_push_cstr(cfg_arena, cfg.config_path);
     plan->project_name        = arena_push_cstr(cfg_arena, cfg.name);
@@ -7810,6 +7844,23 @@ int tinoc_cli_main(int argc, char **argv)
     }
     else
     {
+        if ((plan.cmd == CMD_RUN || plan.cmd == CMD_BUILD) &&
+            plan.input_path == nullptr && plan.has_config &&
+            plan.config_kind == TNCC_KIND_LIB)
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = plan.cmd == CMD_RUN
+                             ? "cannot run a library package ('kind: \"lib\"')"
+                             : "cannot build an executable from a library "
+                               "package ('kind: \"lib\"')",
+                .note  = "library packages do not produce a standalone "
+                         "executable",
+                .help  = "use 'tinoc check', 'tinoc test', or 'tinoc emit' "
+                         "for libraries, or pass a file with 'proc main'",
+            };
+            diag_emit(&d);
+        }
         input_path = resolve_input_path(&plan);
         source     = read_file_text(&arena, input_path);
         diag_file  = input_path;

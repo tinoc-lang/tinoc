@@ -40,9 +40,9 @@ proc hex_nibble(ch: u8): u8 {
 }
 
 proc push_pct(dst: &mut String, b: u8): void {
-    dst.push_byte(37);
-    dst.push_byte(HEX_UPPER.ptr[@cast(usize, b >> 4)]);
-    dst.push_byte(HEX_UPPER.ptr[@cast(usize, b & 0x0F)]);
+    dst.&.push_byte(37);
+    dst.&.push_byte(HEX_UPPER.ptr[@cast(usize, b >> 4)]);
+    dst.&.push_byte(HEX_UPPER.ptr[@cast(usize, b & 0x0F)]);
 }
 
 proc decode_core(s: str, plus_as_space: bool): UrlEncErr!String {
@@ -98,12 +98,12 @@ pub proc is_unreserved(b: u8): bool {
 /// Appends the percent-encoded form of `s` onto `dst`.
 /// Unreserved bytes stay as they are, and all other bytes become `%XX`.
 pub proc encode_component_into(dst: &mut String, s: str): void {
-    dst.reserve(s.len);
+    dst.&.reserve(s.len);
     mut i: usize = 0;
     while i < s.len {
         let b: u8 = s.ptr[i];
         if is_unreserved(b) {
-            dst.push_byte(b);
+            dst.&.push_byte(b);
         } else {
             push_pct(dst, b);
         }

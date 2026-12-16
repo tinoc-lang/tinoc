@@ -179,7 +179,7 @@ proc push_str_bytes(dst: &mut Vec(u8), s: str): void {
     if s.len == 0 {
         return;
     }
-    dst.append_slice(s.ptr[0..s.len]);
+    dst.&.append_slice(s.ptr[0..s.len]);
 }
 
 proc find_crlf(data: []u8, start: usize): Option(usize) {
@@ -238,7 +238,7 @@ proc contains_ignore_ascii_case(haystack: str, needle: str): bool {
 }
 
 proc is_chunked_headers(headers: &Headers): bool {
-    let te_opt: Option(str) = headers.get("Transfer-Encoding");
+    let te_opt: Option(str) = headers.&.get("Transfer-Encoding");
     if te_opt.is_none() {
         return false;
     }

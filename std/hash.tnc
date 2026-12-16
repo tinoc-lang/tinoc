@@ -43,7 +43,7 @@ pub proc (h: &mut Hasher) write_u8(b: u8): void {
 pub proc (h: &mut Hasher) write_u64(v: u64): void {
     mut x: u64 = v;
     for 0..8 -> _ {
-        h.write_u8(@cast(u8, x & 0xFF));
+        h.&.write_u8(@cast(u8, x & 0xFF));
         x >>= 8;
     }
 }

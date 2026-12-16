@@ -120,7 +120,7 @@ pub proc (h: &Headers) get(name: str): Option(str) {
 
 /// Returns true when at least one header matches `name` (ignoring ASCII case).
 pub proc (h: &Headers) has(name: str): bool {
-    return h.get(name).is_some();
+    return h.&.get(name).is_some();
 }
 
 /// Appends a new header entry without replacing existing headers of the same name.
@@ -156,7 +156,7 @@ pub proc (h: &mut Headers) set(name: str, value: str): void {
         }
     }
     if !replaced {
-        h.add(name, value);
+        h.&.add(name, value);
     }
 }
 
@@ -183,10 +183,10 @@ pub proc (h: &Headers) write_to(dst: &mut String): void {
     let slice: []Header = h.&.items.as_slice();
     mut i: usize = 0;
     while i < slice.len {
-        dst.push_str(slice[i].name.as_str());
-        dst.push_str(": ");
-        dst.push_str(slice[i].value.as_str());
-        dst.push_str("\r\n");
+        dst.&.push_str(slice[i].name.as_str());
+        dst.&.push_str(": ");
+        dst.&.push_str(slice[i].value.as_str());
+        dst.&.push_str("\r\n");
         i = i + 1;
     }
 }
@@ -207,7 +207,7 @@ pub proc (h: &mut Headers) parse_header_line(line: str): HttpErr!void {
         return HttpErr.InvalidHeader;
     }
     let val: str = str_util.trim(line[(colon + 1)..line.len]);
-    h.add(name, val);
+    h.&.add(name, val);
     return;
 }
 

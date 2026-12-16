@@ -23,7 +23,7 @@ proc (v: &Vec2) secret(): f32 {
 }
 
 pub proc (v: &Vec2) sum_via_secret(): f32 {
-    return v.secret();
+    return v.&.secret();
 }
 
 pub struct Boxed($T) {

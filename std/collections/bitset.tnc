@@ -99,7 +99,7 @@ pub proc (b: &BitSet) bit_cap(): usize {
 pub proc (b: &mut BitSet) set(idx: usize): void {
     let w: usize = idx / 64;
     let bit: u64 = @cast(u64, idx % 64);
-    b.ensure_words(w + 1);
+    b.&.ensure_words(w + 1);
     b.&.words[w] = b.&.words[w] | (@cast(u64, 1) << bit);
 }
 
@@ -117,7 +117,7 @@ pub proc (b: &mut BitSet) clear(idx: usize): void {
 pub proc (b: &mut BitSet) toggle(idx: usize): void {
     let w: usize = idx / 64;
     let bit: u64 = @cast(u64, idx % 64);
-    b.ensure_words(w + 1);
+    b.&.ensure_words(w + 1);
     b.&.words[w] = b.&.words[w] ^ (@cast(u64, 1) << bit);
 }
 
@@ -147,7 +147,7 @@ pub proc (b: &mut BitSet) set_range(n: usize): void {
     }
     let full_words: usize = n / 64;
     let rem: usize = n % 64;
-    b.ensure_words(words_for_bits(n));
+    b.&.ensure_words(words_for_bits(n));
     mut i: usize = 0;
     while i < full_words {
         b.&.words[i] = 18446744073709551615;
@@ -205,13 +205,13 @@ pub proc (b: &BitSet) next_set(from: usize): Option(usize) {
 
 /// Returns the lowest set bit index, or `Option.none()`.
 pub proc (b: &BitSet) first_set(): Option(usize) {
-    return b.next_set(0);
+    return b.&.next_set(0);
 }
 
 /// Computes `b = b | other` in place.
 pub proc (b: &mut BitSet) union_in_place(other: &BitSet): void {
     if other.&.word_count > b.&.word_count {
-        b.ensure_words(other.&.word_count);
+        b.&.ensure_words(other.&.word_count);
     }
     mut i: usize = 0;
     while i < other.&.word_count {

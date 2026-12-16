@@ -149,7 +149,7 @@ pub proc (v: &mut Vec($T)) shrink_to_fit(): void {
         return;
     }
     if v.&.count == 0 {
-        v.deinit();
+        v.&.deinit();
         return;
     }
     let elem_sz: usize = @size_of($T);
@@ -173,7 +173,7 @@ pub proc (v: &mut Vec($T)) clear(): void {
 /// Appends `val` to the end of the vector.
 pub proc (v: &mut Vec($T)) push(val: $T): void {
     if v.&.count == v.&.capacity {
-        v.reserve(1);
+        v.&.reserve(1);
     }
     v.&.data[v.&.count] = val;
     v.&.count = v.&.count + 1;
@@ -210,7 +210,7 @@ pub proc (v: &mut Vec($T)) set(idx: usize, val: $T): void {
 
 /// Returns the first element, or `Option.none()` when empty.
 pub proc (v: &Vec($T)) first(): Option($T) {
-    return v.get(0);
+    return v.&.get(0);
 }
 
 /// Returns the last element, or `Option.none()` when empty.
@@ -255,7 +255,7 @@ pub proc (v: &mut Vec($T)) append_slice(items: []$T): void {
             alias_offset = (src_addr - base) / elem_sz;
         }
     }
-    v.reserve(items.len);
+    v.&.reserve(items.len);
     mut i: usize = 0;
     if aliased {
         while i < items.len {
@@ -274,7 +274,7 @@ pub proc (v: &mut Vec($T)) append_slice(items: []$T): void {
 /// Inserts `val` at `idx`, shifting later elements right.
 pub proc (v: &mut Vec($T)) insert(idx: usize, val: $T): void {
     @assert(idx <= v.&.count);
-    v.reserve(1);
+    v.&.reserve(1);
     mut i: usize = v.&.count;
     while i > idx {
         v.&.data[i] = v.&.data[i - 1];
@@ -327,7 +327,7 @@ pub proc (v: &mut Vec($T)) resize(new_len: usize, fill_val: $T): void {
         return;
     }
     let extra: usize = new_len - v.&.count;
-    v.reserve(extra);
+    v.&.reserve(extra);
     mut i: usize = v.&.count;
     while i < new_len {
         v.&.data[i] = fill_val;
@@ -366,7 +366,7 @@ pub proc (v: &Vec($T)) index_of(needle: $T): Option(usize) {
 
 /// Returns true when `needle` is present in the vector.
 pub proc (v: &Vec($T)) contains(needle: $T): bool {
-    return v.index_of(needle).is_some();
+    return v.&.index_of(needle).is_some();
 }
 
 /// Returns an independent copy of the vector using the same allocator.

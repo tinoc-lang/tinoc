@@ -272,7 +272,7 @@ proc (p: &mut Parser) parse_string(): JsonErr!str {
             return s;
         }
         if b == 92 {
-            return p.parse_string_escaped(start, p.&.pos);
+            return p.&.parse_string_escaped(start, p.&.pos);
         }
         if b < 0x20 {
             return JsonErr.UnexpectedToken;
@@ -361,7 +361,7 @@ proc (p: &mut Parser) parse_array(): JsonErr!JsonValue {
     }
     p.&.depth = p.&.depth + 1;
     p.&.pos = p.&.pos + 1; // skip '['
-    p.skip_ws();
+    p.&.skip_ws();
     if p.&.pos >= p.&.src.len {
         p.&.depth = p.&.depth - 1;
         return JsonErr.UnexpectedEof;
@@ -375,10 +375,10 @@ proc (p: &mut Parser) parse_array(): JsonErr!JsonValue {
     mut items: Vec(JsonValue) = Vec(JsonValue).init();
     defer items.deinit();
     while true {
-        p.skip_ws();
-        let val: JsonValue = try p.parse_value();
+        p.&.skip_ws();
+        let val: JsonValue = try p.&.parse_value();
         items.push(val);
-        p.skip_ws();
+        p.&.skip_ws();
         if p.&.pos >= p.&.src.len {
             p.&.depth = p.&.depth - 1;
             return JsonErr.UnexpectedEof;
@@ -408,7 +408,7 @@ proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
     }
     p.&.depth = p.&.depth + 1;
     p.&.pos = p.&.pos + 1; // skip '{'
-    p.skip_ws();
+    p.&.skip_ws();
     if p.&.pos >= p.&.src.len {
         p.&.depth = p.&.depth - 1;
         return JsonErr.UnexpectedEof;
@@ -422,7 +422,7 @@ proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
     mut entries: Vec(JsonEntry) = Vec(JsonEntry).init();
     defer entries.deinit();
     while true {
-        p.skip_ws();
+        p.&.skip_ws();
         if p.&.pos >= p.&.src.len {
             p.&.depth = p.&.depth - 1;
             return JsonErr.UnexpectedEof;
@@ -431,8 +431,8 @@ proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
             p.&.depth = p.&.depth - 1;
             return JsonErr.UnexpectedToken;
         }
-        let key: str = try p.parse_string();
-        p.skip_ws();
+        let key: str = try p.&.parse_string();
+        p.&.skip_ws();
         if p.&.pos >= p.&.src.len {
             p.&.depth = p.&.depth - 1;
             return JsonErr.UnexpectedEof;
@@ -443,10 +443,10 @@ proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
             return JsonErr.UnexpectedToken;
         }
         p.&.pos = p.&.pos + 1;
-        p.skip_ws();
-        let val: JsonValue = try p.parse_value();
+        p.&.skip_ws();
+        let val: JsonValue = try p.&.parse_value();
         entries.push(.{ .key = key, .val = val });
-        p.skip_ws();
+        p.&.skip_ws();
         if p.&.pos >= p.&.src.len {
             p.&.depth = p.&.depth - 1;
             return JsonErr.UnexpectedEof;
@@ -471,41 +471,41 @@ proc (p: &mut Parser) parse_object(): JsonErr!JsonValue {
 }
 
 proc (p: &mut Parser) parse_value(): JsonErr!JsonValue {
-    p.skip_ws();
+    p.&.skip_ws();
     if p.&.pos >= p.&.src.len {
         return JsonErr.UnexpectedEof;
     }
     let b: u8 = p.&.src.ptr[p.&.pos];
     if b == 110 {
         // 'n'
-        try p.parse_literal("null");
+        try p.&.parse_literal("null");
         return JsonValue.null();
     }
     if b == 116 {
         // 't'
-        try p.parse_literal("true");
+        try p.&.parse_literal("true");
         return JsonValue.from_bool(true);
     }
     if b == 102 {
         // 'f'
-        try p.parse_literal("false");
+        try p.&.parse_literal("false");
         return JsonValue.from_bool(false);
     }
     if b == 34 {
         // '"'
-        let s: str = try p.parse_string();
+        let s: str = try p.&.parse_string();
         return JsonValue.from_str(s);
     }
     if b == 91 {
         // '['
-        return p.parse_array();
+        return p.&.parse_array();
     }
     if b == 123 {
         // '{'
-        return p.parse_object();
+        return p.&.parse_object();
     }
     if b == 45 or utf8.is_digit(b) {
-        return p.parse_number();
+        return p.&.parse_number();
     }
     return JsonErr.UnexpectedToken;
 }

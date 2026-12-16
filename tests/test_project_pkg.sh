@@ -868,6 +868,23 @@ else
     assert_contains "$WORK_DIR/test_only_fail_err.log" "✗" "tinoc test --only-fail prints failing cases"
 fi
 
+# --lib packages reject tinoc run and tinoc build cleanly before C compiler/linker
+if (cd "$WORK_DIR/test_std_filter" && "$BIN" run -std="$REPO_ROOT/std") > "$WORK_DIR/lib_run_err.log" 2>&1; then
+    fail "tinoc run on kind=lib package should fail"
+else
+    assert_contains "$WORK_DIR/lib_run_err.log" "cannot run a library package" "tinoc run on kind=lib emits clean BUILD error"
+fi
+if (cd "$WORK_DIR/test_std_filter" && "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/lib_build_err.log" 2>&1; then
+    fail "tinoc build on kind=lib package should fail"
+else
+    assert_contains "$WORK_DIR/lib_build_err.log" "cannot build an executable from a library package" "tinoc build on kind=lib emits clean BUILD error"
+fi
+if "$BIN" run "$WORK_DIR/test_std_filter/src/helper.tnc" > "$WORK_DIR/no_main_run_err.log" 2>&1; then
+    fail "tinoc run on file without proc main should fail"
+else
+    assert_contains "$WORK_DIR/no_main_run_err.log" "missing 'main' procedure" "tinoc run without main emits clean BUILD error"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

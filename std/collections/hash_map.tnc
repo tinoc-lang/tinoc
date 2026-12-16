@@ -174,7 +174,7 @@ pub proc (m: &mut HashMap($K, $V)) reserve(additional: usize): void {
     if target < m.&.capacity {
         target = m.&.capacity;
     }
-    m.rehash(target);
+    m.&.rehash(target);
 }
 
 /// Inserts or updates `key -> val`. Returns the previous value if `key`
@@ -201,14 +201,14 @@ pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
     }
 
     if m.&.capacity == 0 {
-        m.rehash(16);
+        m.&.rehash(16);
     } else if (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
         mut next_cap: usize = m.&.capacity;
         if (m.&.count + 1) * 10 > m.&.capacity * 7 {
             @assert(m.&.capacity <= MAX_POW2_CAP / 2);
             next_cap = m.&.capacity * 2;
         }
-        m.rehash(next_cap);
+        m.&.rehash(next_cap);
     }
 
     let mask: usize = m.&.capacity - 1;
@@ -246,10 +246,10 @@ pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
 /// Inserts `key -> val` only if `key` is not already present.
 /// Returns true if inserted, false if `key` already existed.
 pub proc (m: &mut HashMap($K, $V)) put_if_absent(key: $K, val: $V): bool {
-    if m.contains(key) {
+    if m.&.contains(key) {
         return false;
     }
-    m.put(key, val);
+    m.&.put(key, val);
     return true;
 }
 
@@ -277,7 +277,7 @@ pub proc (m: &HashMap($K, $V)) get(key: $K): Option($V) {
 
 /// Looks up `key`, returning `fallback` when missing.
 pub proc (m: &HashMap($K, $V)) get_or(key: $K, fallback: $V): $V {
-    return m.get(key).unwrap_or(fallback);
+    return m.&.get(key).unwrap_or(fallback);
 }
 
 /// Returns a mutable pointer to the value stored for `key`, or `nullptr`.
@@ -304,7 +304,7 @@ pub proc (m: &mut HashMap($K, $V)) get_ptr(key: $K): *mut $V {
 
 /// Returns true when `key` exists in the map.
 pub proc (m: &HashMap($K, $V)) contains(key: $K): bool {
-    return m.get(key).is_some();
+    return m.&.get(key).is_some();
 }
 
 /// Removes `key` and returns its value, or `Option.none()` if not found.

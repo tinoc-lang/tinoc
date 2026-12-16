@@ -167,8 +167,8 @@ pub proc (s: &mut FixedStack($T, $N)) push(val: $T): StackErr!void where $N > 0 
 }
 
 pub proc (s: &mut FixedStack($T, $N)) push_twice(val: $T): StackErr!void where $N > 0 {
-    try s.push(val);
-    try s.push(val);
+    try s.&.push(val);
+    try s.&.push(val);
 }
 
 pub proc (s: &mut FixedStack($T, $N)) pop(): StackErr!$T {
@@ -185,7 +185,7 @@ pub proc (s: &FixedStack($T, $N)) peek(): &$T {
 
 // Valid UMMM borrow return from parameter receiver
 proc ok_peek(s: &FixedStack(i32, 4)): &i32 {
-    return s.peek();
+    return s.&.peek();
 }
 
 // --- Default Generic Arguments ---
@@ -290,7 +290,7 @@ proc test_vec2_modes(): void {
 
     // Reference downgrade &mut T -> &T
     let r_mut: &mut Vec2 = &mut v;
-    @assert(r_mut.is_zero());
+    @assert(r_mut.&.is_zero());
 }
 
 #test "generic option, fixed stack, and method-level $U"
@@ -329,7 +329,7 @@ proc main(): i32 {
     // Explicit .& deref for by-value receiver through reference
     let rv: &Vec2 = &v;
     @assert_eq(rv.&.dot(v), 25.0);
-    @assert(!rv.is_zero());
+    @assert(!rv.&.is_zero());
 
     // &mut T mutation
     v.scale(2.0);
