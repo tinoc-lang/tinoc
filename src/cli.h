@@ -63,6 +63,8 @@ typedef struct
     bool        keep_c;    // Keep generated `.c` next to output binary
     bool        no_cache;  // Bypass `.tinoc/` incremental cache
     bool        verbose;   // Print exact backend command & stage timings
+    bool        timings;   // Print detailed per-stage & cache hit telemetry
+    u32         jobs;      // Max parallel C compiler workers (0 = auto)
     bool        quiet;     // Suppress non-error status output
     FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
     bool        fmt_style_set; // true if style was explicitly passed on CLI

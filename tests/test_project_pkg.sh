@@ -1034,6 +1034,202 @@ assert_file_exists "$WORK_DIR/p1_lib/tinoc-out/debug/tool_a" "tinoc build --bin 
 assert_contains "$WORK_DIR/p1_ex_demo.log" "EXAMPLE_DEMO_OK" "tinoc run --example demo executes declared example"
 assert_contains "$WORK_DIR/p1_ex_quick.log" "EXAMPLE_QUICK_OK" "tinoc run --example quick auto-discovers examples/quick.tnc"
 
+# ---------------------------------------------------------------------------
+# Phase 2: Modular per-module C emission, parallel -j/--jobs, v2 cache, --timings
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK_DIR/p2_mod/src"
+cat > "$WORK_DIR/p2_mod/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p2mod",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p2_mod/src/math.tnc" << 'TNC_EOF'
+pub proc add_mul(a: i32, b: i32): i32 {
+    return a * 10 + b;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p2_mod/src/util.tnc" << 'TNC_EOF'
+pub proc offset(x: i32): i32 {
+    return x + 7;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p2_mod/src/extra.tnc" << 'TNC_EOF'
+pub proc scale(x: i32): i32 {
+    return x * 2;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p2_mod/src/main.tnc" << 'TNC_EOF'
+import std.io;
+import math;
+import util;
+import extra;
+
+proc compute(): i32 {
+    let v: i32 = math.add_mul(3, 4);
+    let u: i32 = util.offset(v);
+    return extra.scale(u);
+}
+
+proc main(): i32 {
+    let res: i32 = compute();
+    io.println("P2_V1:", res);
+    return 0;
+}
+TNC_EOF
+
+# 1. Cold parallel modular build with --cc clang --release -j 4 --timings
+if (cd "$WORK_DIR/p2_mod" && "$BIN" build --cc "$CC_BIN" --release -j 4 --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p2_cold.log" 2>&1; then
+    pass "Phase 2 cold modular parallel build succeeds"
+else
+    fail "Phase 2 cold modular build failed: $(cat "$WORK_DIR/p2_cold.log")"
+fi
+assert_contains "$WORK_DIR/p2_cold.log" "compiled, 0 cached" "cold modular build compiles all units with 0 cached"
+assert_contains "$WORK_DIR/p2_cold.log" "link" "modular build prints link stage timing"
+assert_contains "$WORK_DIR/p2_cold.log" "jobs)" "modular build prints parallel job count"
+assert_contains "$WORK_DIR/p2_cold.log" "lex " "--timings prints detailed frontend breakdown"
+if "$WORK_DIR/p2_mod/tinoc-out/release/p2mod" > "$WORK_DIR/p2_run1.log" 2>&1; then
+    assert_contains "$WORK_DIR/p2_run1.log" "P2_V1:82" "modular binary runs with correct output (82)"
+else
+    fail "modular binary failed to run"
+fi
+
+OBJ_COUNT=$(ls -1 "$WORK_DIR/p2_mod/.tinoc/cache/v2/obj/"*.o 2>/dev/null | wc -l | tr -d ' ')
+if [ "$OBJ_COUNT" -ge 4 ]; then
+    pass "cache/v2/obj stores per-module .o files ($OBJ_COUNT objects)"
+else
+    fail "expected >= 4 cached .o files in .tinoc/cache/v2/obj, got $OBJ_COUNT"
+fi
+
+# 2. Body-only edit in src/main.tnc -> incremental rebuild compiles ONLY 1 unit and reuses cached .o for unchanged modules!
+cat > "$WORK_DIR/p2_mod/src/main.tnc" << 'TNC_EOF'
+import std.io;
+import math;
+import util;
+import extra;
+
+proc compute(): i32 {
+    let v: i32 = math.add_mul(4, 5);
+    let u: i32 = util.offset(v);
+    return extra.scale(u);
+}
+
+proc main(): i32 {
+    let res: i32 = compute();
+    io.println("P2_V2:", res);
+    return 0;
+}
+TNC_EOF
+
+if (cd "$WORK_DIR/p2_mod" && "$BIN" build --cc "$CC_BIN" --release --jobs=4 --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p2_incr.log" 2>&1; then
+    pass "Phase 2 incremental body-only edit rebuild succeeds"
+else
+    fail "Phase 2 incremental rebuild failed: $(cat "$WORK_DIR/p2_incr.log")"
+fi
+assert_contains "$WORK_DIR/p2_incr.log" "(1/" "incremental body-only edit recompiles exactly 1 unit"
+if grep -qE "[3-9] cached" "$WORK_DIR/p2_incr.log"; then
+    pass "incremental rebuild reuses cached .o files for unchanged modules"
+else
+    fail "expected >= 3 cached units in incremental rebuild: $(cat "$WORK_DIR/p2_incr.log")"
+fi
+if "$WORK_DIR/p2_mod/tinoc-out/release/p2mod" > "$WORK_DIR/p2_run2.log" 2>&1; then
+    assert_contains "$WORK_DIR/p2_run2.log" "P2_V2:104" "rebuilt incremental binary produces updated output (104)"
+else
+    fail "rebuilt incremental binary failed to run"
+fi
+
+# 3. Zero-edit rebuild -> full cache hit
+if (cd "$WORK_DIR/p2_mod" && "$BIN" build --cc "$CC_BIN" --release -j2 --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p2_hit.log" 2>&1; then
+    pass "Phase 2 zero-edit rebuild succeeds"
+else
+    fail "Phase 2 zero-edit rebuild failed: $(cat "$WORK_DIR/p2_hit.log")"
+fi
+assert_contains "$WORK_DIR/p2_hit.log" "up to date" "zero-edit rebuild hits link cache (up to date)"
+assert_contains "$WORK_DIR/p2_hit.log" "cached)" "zero-edit --timings reports cached unit count"
+
+# 4. Multi-module static & shared library builds with modular parallel compilation
+mkdir -p "$WORK_DIR/p2_lib/src"
+cat > "$WORK_DIR/p2_lib/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p2lib",
+        version: "0.1.0",
+        kind: "lib",
+    },
+    lib: {
+        entry: "src/mod.tnc",
+        kind: "static",
+        emit_header: true,
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p2_lib/src/helper.tnc" << 'TNC_EOF'
+pub proc triple(x: i32): i32 {
+    return x * 3;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p2_lib/src/mod.tnc" << 'TNC_EOF'
+import helper;
+
+#export
+pub proc p2_calc(x: i32): i32 {
+    return helper.triple(x) + 1;
+}
+TNC_EOF
+
+if (cd "$WORK_DIR/p2_lib" && "$BIN" build --cc "$CC_BIN" -j 2 --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p2_lib_static.log" 2>&1; then
+    pass "Phase 2 modular multi-module static library build succeeds"
+else
+    fail "Phase 2 modular static library build failed: $(cat "$WORK_DIR/p2_lib_static.log")"
+fi
+assert_contains "$WORK_DIR/p2_lib_static.log" "compiled" "modular static lib uses parallel unit compilation"
+assert_file_exists "$WORK_DIR/p2_lib/tinoc-out/debug/libp2lib.a" "modular static archive libp2lib.a created"
+
+if (cd "$WORK_DIR/p2_lib" && "$BIN" build --cc "$CC_BIN" --shared -j 2 --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p2_lib_shared.log" 2>&1; then
+    pass "Phase 2 modular multi-module shared library build succeeds"
+else
+    fail "Phase 2 modular shared library build failed: $(cat "$WORK_DIR/p2_lib_shared.log")"
+fi
+P2_SHARED="$WORK_DIR/p2_lib/tinoc-out/debug/libp2lib.so"
+if [ "$(uname -s)" = "Darwin" ]; then
+    P2_SHARED="$WORK_DIR/p2_lib/tinoc-out/debug/libp2lib.dylib"
+fi
+assert_file_exists "$P2_SHARED" "modular shared library artifact created"
+
+cat > "$WORK_DIR/p2_c_consumer.c" << 'C_EOF'
+#include "p2lib.h"
+#include <stdio.h>
+int main(void) {
+    printf("P2_LIB_OK:%d\n", p2_calc(10));
+    return 0;
+}
+C_EOF
+if "$CC_BIN" -std=c11 -I"$WORK_DIR/p2_lib/tinoc-out/debug" \
+    "$WORK_DIR/p2_c_consumer.c" "$WORK_DIR/p2_lib/tinoc-out/debug/libp2lib.a" \
+    -o "$WORK_DIR/p2_c_bin" > "$WORK_DIR/p2_c_link.log" 2>&1 && \
+    "$WORK_DIR/p2_c_bin" > "$WORK_DIR/p2_c_out.log" 2>&1; then
+    assert_contains "$WORK_DIR/p2_c_out.log" "P2_LIB_OK:31" "C11 consumer links modular multi-module libp2lib.a"
+else
+    fail "C11 consumer failed to link modular libp2lib.a: $(cat "$WORK_DIR/p2_c_link.log")"
+fi
+
+# 5. Invalid -j 0 rejected cleanly
+if (cd "$WORK_DIR/p2_mod" && "$BIN" build -j 0) > "$WORK_DIR/p2_badj.log" 2>&1; then
+    fail "expected -j 0 to fail"
+else
+    assert_contains "$WORK_DIR/p2_badj.log" "invalid job count" "-j 0 fails with clear diagnostic"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

@@ -1053,6 +1053,20 @@ static void print_help(void)
         t,
         false,
         t.yellow,
+        "-j, --jobs <N>",
+        "parallel C compile jobs (default: CPU count)"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--timings",
+        "show detailed per-stage & cache timings"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
         "-v, --verbose",
         "print backend command & stage timings"
     );
@@ -1514,6 +1528,48 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.header_out_path = arg + 14;
             continue;
         }
+        if (strcmp(arg, "--timings") == 0)
+        {
+            plan.timings = true;
+            continue;
+        }
+        if (strcmp(arg, "-j") == 0 || strcmp(arg, "--jobs") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected job count after '%s'", arg);
+            }
+            const char *val = argv[++i];
+            char       *end = nullptr;
+            long        n   = strtol(val, &end, 10);
+            if (end == val || *end != '\0' || n < 1 || n > 256)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "invalid job count '%s' (expected integer 1..256)",
+                    val
+                );
+            }
+            plan.jobs = (u32)n;
+            continue;
+        }
+        if (strncmp(arg, "--jobs=", 7) == 0 ||
+            (arg[0] == '-' && arg[1] == 'j' && arg[2] != '\0'))
+        {
+            const char *val = (arg[1] == 'j') ? (arg + 2) : (arg + 7);
+            char       *end = nullptr;
+            long        n   = strtol(val, &end, 10);
+            if (end == val || *end != '\0' || n < 1 || n > 256)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "invalid job count '%s' (expected integer 1..256)",
+                    val
+                );
+            }
+            plan.jobs = (u32)n;
+            continue;
+        }
         if (strcmp(arg, "--force") == 0)
         {
             plan.init_force = true;
@@ -1723,6 +1779,12 @@ typedef struct
     double sema_ms;
     double codegen_ms;
     double cc_ms;
+    double link_ms;
+    u32    units_total;
+    u32    units_compiled;
+    u32    units_cached;
+    u32    jobs_used;
+    bool   modular;
     bool   cache_hit;
 } StageTimes;
 
@@ -3377,16 +3439,17 @@ count_program_tests(const Program *prg, bool all_mods, bool include_std)
 }
 
 static Str run_frontend_ext(
-    Arena           *arena,
-    const BuildPlan *plan,
-    const char      *diag_file,
-    const char      *source,
-    bool             do_codegen,
-    CodegenOpts      cg_opts,
-    usize           *out_test_count,
-    StrVec          *link_libs,
-    Str             *out_header,
-    StageTimes      *times
+    Arena                *arena,
+    const BuildPlan      *plan,
+    const char           *diag_file,
+    const char           *source,
+    bool                  do_codegen,
+    CodegenOpts           cg_opts,
+    usize                *out_test_count,
+    StrVec               *link_libs,
+    Str                  *out_header,
+    CodegenModularResult *out_modular,
+    StageTimes           *times
 )
 {
     times->lex_ms   = 0.0;
@@ -3522,7 +3585,20 @@ static Str run_frontend_ext(
         return STR_EMPTY;
     }
 
-    Str c_src = codegen_with_opts(arena, &prg, cg_opts);
+    Str c_src = STR_EMPTY;
+    if (out_modular != nullptr)
+    {
+        *out_modular = codegen_modular(arena, &prg, cg_opts);
+        if (out_modular->unit_count < 2)
+        {
+            out_modular->unit_count = 0;
+            c_src                   = codegen_with_opts(arena, &prg, cg_opts);
+        }
+    }
+    else
+    {
+        c_src = codegen_with_opts(arena, &prg, cg_opts);
+    }
     if (out_header != nullptr && plan != nullptr && plan->emit_header)
     {
         Str guard   = plan->selected_target_name != nullptr
@@ -3537,14 +3613,15 @@ static Str run_frontend_ext(
 }
 
 static Str run_frontend(
-    Arena           *arena,
-    const BuildPlan *plan,
-    const char      *diag_file,
-    const char      *source,
-    bool             do_codegen,
-    StrVec          *link_libs,
-    Str             *out_header,
-    StageTimes      *times
+    Arena                *arena,
+    const BuildPlan      *plan,
+    const char           *diag_file,
+    const char           *source,
+    bool                  do_codegen,
+    StrVec               *link_libs,
+    Str                  *out_header,
+    CodegenModularResult *out_modular,
+    StageTimes           *times
 )
 {
     CodegenOpts cg_opts = {
@@ -3560,6 +3637,7 @@ static Str run_frontend(
         nullptr,
         link_libs,
         out_header,
+        out_modular,
         times
     );
 }
@@ -4544,6 +4622,148 @@ hash_linked_archives(u64 h, const BuildPlan *plan, const StrVec *link_libs)
     return h;
 }
 
+static u32 resolve_job_count(const BuildPlan *plan)
+{
+    if (plan != nullptr && plan->jobs > 0)
+    {
+        return plan->jobs > 256U ? 256U : plan->jobs;
+    }
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1)
+    {
+        return 4U;
+    }
+    if (n > 64)
+    {
+        n = 64;
+    }
+    return (u32)n;
+}
+
+static const char *resolve_artifact_out_path(
+    Arena           *arena,
+    const BuildPlan *plan,
+    const char      *input_path,
+    const char      *tinoc_dir
+)
+{
+    if (plan->out_path != nullptr)
+    {
+        return plan->out_path;
+    }
+    Str        stem = path_stem(input_path);
+    StrBuilder ob   = sb_init(arena);
+    Str        target_name =
+        plan->selected_target_name != nullptr
+                   ? str_from_cstr(plan->selected_target_name)
+                   : (plan->project_name != nullptr ? str_from_cstr(plan->project_name)
+                                                    : stem);
+    const char *lib_ext =
+#ifdef __APPLE__
+        ".dylib";
+#elif defined(_WIN32)
+        ".dll";
+#else
+        ".so";
+#endif
+    if (plan->artifact_kind == ARTIFACT_STATIC_LIB ||
+        plan->artifact_kind == ARTIFACT_SHARED_LIB)
+    {
+        const char *ext =
+            plan->artifact_kind == ARTIFACT_STATIC_LIB ? ".a" : lib_ext;
+        if (plan->has_config && plan->project_out_dir != nullptr)
+        {
+            sb_append_fmt(
+                &ob,
+                "%s/%s/lib" STR_FMT "%s",
+                plan->project_out_dir,
+                profile_name(plan->profile),
+                STR_ARG(target_name),
+                ext
+            );
+        }
+        else
+        {
+            sb_append_fmt(&ob, "./lib" STR_FMT "%s", STR_ARG(target_name), ext);
+        }
+    }
+    else if (plan->cmd == CMD_RUN)
+    {
+        sb_append_fmt(&ob, "%s/bin/", tinoc_dir);
+        sb_append_str(&ob, target_name);
+    }
+    else if (plan->has_config && plan->project_out_dir != nullptr &&
+             plan->target_example != nullptr)
+    {
+        sb_append_fmt(
+            &ob,
+            "%s/%s/examples/%s",
+            plan->project_out_dir,
+            profile_name(plan->profile),
+            plan->target_example
+        );
+    }
+    else if (plan->has_config && plan->project_out_dir != nullptr &&
+             (plan->input_path == nullptr || plan->target_bin != nullptr))
+    {
+        sb_append_fmt(
+            &ob,
+            "%s/%s/" STR_FMT,
+            plan->project_out_dir,
+            profile_name(plan->profile),
+            STR_ARG(target_name)
+        );
+    }
+    else
+    {
+        sb_append_cstr(&ob, "./");
+        sb_append_str(&ob, stem);
+    }
+    return sb_to_cstr(&ob, arena);
+}
+
+static bool is_linker_only_flag(Str flag)
+{
+    if (flag.len >= 2 && flag.ptr[0] == '-' &&
+        (flag.ptr[1] == 'l' || flag.ptr[1] == 'L'))
+    {
+        return true;
+    }
+    if (flag.len >= 4 && memcmp(flag.ptr, "-Wl,", 4) == 0)
+    {
+        return true;
+    }
+    return false;
+}
+
+static bool is_link_step_flag(Str flag)
+{
+    if (flag.len == 0)
+    {
+        return false;
+    }
+    if (flag.ptr[0] != '-')
+    {
+        return true;
+    }
+    if (is_linker_only_flag(flag))
+    {
+        return true;
+    }
+    if (str_eq_cstr(flag, "-pthread") || str_eq_cstr(flag, "-static") ||
+        str_eq_cstr(flag, "-rdynamic") || str_eq_cstr(flag, "-s"))
+    {
+        return true;
+    }
+    if ((flag.len >= 10 && memcmp(flag.ptr, "-fsanitize", 10) == 0) ||
+        (flag.len >= 5 && memcmp(flag.ptr, "-flto", 5) == 0) ||
+        (flag.len >= 8 && memcmp(flag.ptr, "-fuse-ld", 8) == 0))
+    {
+        return true;
+    }
+    return false;
+}
+
 static const char *build_native_binary(
     Arena           *arena,
     const BuildPlan *plan,
@@ -4556,84 +4776,8 @@ static const char *build_native_binary(
     Str         stem      = path_stem(input_path);
     const char *cc        = resolve_cc(plan);
     const char *tinoc_dir = resolve_tinoc_dir(arena, plan);
-
-    const char *out_path = plan->out_path;
-    if (out_path == nullptr)
-    {
-        StrBuilder  ob          = sb_init(arena);
-        Str         target_name = plan->selected_target_name != nullptr
-                                      ? str_from_cstr(plan->selected_target_name)
-                                      : (plan->project_name != nullptr
-                                             ? str_from_cstr(plan->project_name)
-                                             : stem);
-        const char *lib_ext =
-#ifdef __APPLE__
-            ".dylib";
-#elif defined(_WIN32)
-            ".dll";
-#else
-            ".so";
-#endif
-        if (plan->artifact_kind == ARTIFACT_STATIC_LIB ||
-            plan->artifact_kind == ARTIFACT_SHARED_LIB)
-        {
-            const char *ext =
-                plan->artifact_kind == ARTIFACT_STATIC_LIB ? ".a" : lib_ext;
-            if (plan->has_config && plan->project_out_dir != nullptr)
-            {
-                sb_append_fmt(
-                    &ob,
-                    "%s/%s/lib" STR_FMT "%s",
-                    plan->project_out_dir,
-                    profile_name(plan->profile),
-                    STR_ARG(target_name),
-                    ext
-                );
-            }
-            else
-            {
-                sb_append_fmt(
-                    &ob,
-                    "./lib" STR_FMT "%s",
-                    STR_ARG(target_name),
-                    ext
-                );
-            }
-        }
-        else if (plan->cmd == CMD_RUN)
-        {
-            sb_append_fmt(&ob, "%s/bin/", tinoc_dir);
-            sb_append_str(&ob, target_name);
-        }
-        else if (plan->has_config && plan->project_out_dir != nullptr &&
-                 plan->target_example != nullptr)
-        {
-            sb_append_fmt(
-                &ob,
-                "%s/%s/examples/%s",
-                plan->project_out_dir,
-                profile_name(plan->profile),
-                plan->target_example
-            );
-        }
-        else if (plan->has_config && plan->project_out_dir != nullptr &&
-                 (plan->input_path == nullptr || plan->target_bin != nullptr))
-        {
-            sb_append_fmt(
-                &ob,
-                "%s/%s/" STR_FMT,
-                plan->project_out_dir,
-                profile_name(plan->profile),
-                STR_ARG(target_name)
-            );
-        }
-        else
-        {
-            sb_append_cstr(&ob, "./");
-            sb_append_str(&ob, stem);
-        }
-        out_path = sb_to_cstr(&ob, arena);
-    }
+    const char *out_path =
+        resolve_artifact_out_path(arena, plan, input_path, tinoc_dir);
 
     // Content hash: compiler identity + generated C + CC + c_std + profile +
     // c_flags + out + links + transitive headers + linked archives
@@ -4985,6 +5129,643 @@ static const char *build_native_binary(
     return out_path;
 }
 
+static const char *build_native_modular(
+    Arena                      *arena,
+    const BuildPlan            *plan,
+    const char                 *input_path,
+    const CodegenModularResult *mod_res,
+    const StrVec               *link_libs,
+    StageTimes                 *times
+)
+{
+    const char *cc        = resolve_cc(plan);
+    const char *tinoc_dir = resolve_tinoc_dir(arena, plan);
+    const char *out_path =
+        resolve_artifact_out_path(arena, plan, input_path, tinoc_dir);
+
+    char input_dir[PATH_MAX] = {};
+    dir_of_path(input_path, input_dir, sizeof(input_dir));
+
+    // Base hash shared across all compilation units
+    u64 base_h = fnv1a_init();
+    base_h     = fnv1a_cstr(
+        base_h,
+        "tinoc:v2:" TINOC_VERSION ":" __DATE__ ":" __TIME__ ";"
+    );
+    base_h = fnv1a_cstr(base_h, cc);
+    if (strchr(cc, '/') != nullptr)
+    {
+        base_h = hash_file_stream(base_h, cc, false);
+    }
+    base_h = fnv1a_cstr(base_h, ";");
+    base_h = fnv1a_cstr(base_h, plan->c_std != nullptr ? plan->c_std : "c11");
+    base_h = fnv1a_cstr(base_h, ";");
+    base_h = fnv1a_cstr(base_h, profile_name(plan->profile));
+    base_h = fnv1a_cstr(base_h, ";");
+    base_h = fnv1a_cstr(
+        base_h,
+        plan->artifact_kind == ARTIFACT_STATIC_LIB
+            ? "static_lib"
+            : (plan->artifact_kind == ARTIFACT_SHARED_LIB ? "shared_lib"
+                                                          : "bin")
+    );
+    base_h = fnv1a_cstr(base_h, ";");
+    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    {
+        if (!is_linker_only_flag(plan->config_c_flags.items[i]))
+        {
+            base_h = fnv1a_update(
+                base_h,
+                plan->config_c_flags.items[i].ptr,
+                plan->config_c_flags.items[i].len
+            );
+            base_h = fnv1a_cstr(base_h, ";");
+        }
+    }
+    base_h = hash_local_includes(base_h, mod_res->common_h, input_dir, plan);
+    base_h = fnv1a_update(base_h, mod_res->common_h.ptr, mod_res->common_h.len);
+
+    char common_hex[17] = {};
+    (void)snprintf(
+        common_hex,
+        sizeof(common_hex),
+        "%016llx",
+        (unsigned long long)base_h
+    );
+
+    usize        n         = mod_res->unit_count;
+    const char **obj_paths = arena_push_array(arena, const char *, n);
+    bool        *is_cached = arena_push_array(arena, bool, n);
+    u64          link_h    = fnv1a_init();
+    link_h                 = fnv1a_cstr(link_h, "link:v2:");
+    link_h                 = fnv1a_cstr(link_h, out_path);
+    link_h                 = fnv1a_cstr(link_h, ";");
+    link_h                 = fnv1a_cstr(link_h, cc);
+    link_h                 = fnv1a_cstr(link_h, ";");
+    link_h                 = fnv1a_cstr(
+        link_h,
+        plan->artifact_kind == ARTIFACT_STATIC_LIB
+                            ? "static_lib"
+                            : (plan->artifact_kind == ARTIFACT_SHARED_LIB ? "shared_lib"
+                                                                          : "bin")
+    );
+    link_h = fnv1a_cstr(link_h, ";");
+
+    u32 cached_count = 0;
+    for (usize i = 0; i < n; i++)
+    {
+        const CodegenUnit *u  = &mod_res->units[i];
+        u64                uh = base_h;
+        uh                    = fnv1a_update(uh, u->name.ptr, u->name.len);
+        uh                    = fnv1a_cstr(uh, ";");
+        uh = hash_local_includes(uh, u->c_src, input_dir, plan);
+        uh = fnv1a_update(uh, u->c_src.ptr, u->c_src.len);
+
+        char uhex[17] = {};
+        (void)snprintf(uhex, sizeof(uhex), "%016llx", (unsigned long long)uh);
+        link_h = fnv1a_cstr(link_h, uhex);
+        link_h = fnv1a_cstr(link_h, ";");
+
+        StrBuilder opb = sb_init(arena);
+        sb_append_fmt(
+            &opb,
+            "%s/cache/v2/obj/" STR_FMT "_%s.o",
+            tinoc_dir,
+            STR_ARG(u->name),
+            uhex
+        );
+        obj_paths[i] = sb_to_cstr(&opb, arena);
+
+        struct stat st = {};
+        if (!plan->no_cache && stat(obj_paths[i], &st) == 0 && st.st_size > 0)
+        {
+            is_cached[i] = true;
+            cached_count++;
+        }
+        else
+        {
+            is_cached[i] = false;
+        }
+    }
+
+    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    {
+        if (is_link_step_flag(plan->config_c_flags.items[i]))
+        {
+            link_h = fnv1a_update(
+                link_h,
+                plan->config_c_flags.items[i].ptr,
+                plan->config_c_flags.items[i].len
+            );
+            link_h = fnv1a_cstr(link_h, ";");
+        }
+    }
+    if (link_libs != nullptr)
+    {
+        for (usize i = 0; i < link_libs->len; i++)
+        {
+            link_h = fnv1a_update(
+                link_h,
+                link_libs->items[i].ptr,
+                link_libs->items[i].len
+            );
+            link_h = fnv1a_cstr(link_h, ";");
+        }
+    }
+    link_h = hash_linked_archives(link_h, plan, link_libs);
+
+    char link_hex[17] = {};
+    (void)snprintf(
+        link_hex,
+        sizeof(link_hex),
+        "%016llx",
+        (unsigned long long)link_h
+    );
+
+    u64        path_h = fnv1a_cstr(fnv1a_init(), out_path);
+    StrBuilder lhb    = sb_init(arena);
+    sb_append_fmt(
+        &lhb,
+        "%s/cache/v2/link_%08x.hash",
+        tinoc_dir,
+        (unsigned int)(path_h & 0xFFFFFFFFU)
+    );
+    const char *link_hash_path = sb_to_cstr(&lhb, arena);
+
+    times->modular     = true;
+    times->units_total = (u32)n;
+
+    if (!plan->no_cache && check_cache_hit(link_hash_path, out_path, link_hex))
+    {
+        times->cache_hit      = true;
+        times->units_cached   = (u32)n;
+        times->units_compiled = 0;
+        times->jobs_used      = 0;
+        times->cc_ms          = 0.0;
+        times->link_ms        = 0.0;
+        return out_path;
+    }
+
+    u32 need_compile = (u32)n - cached_count;
+    u32 max_jobs     = resolve_job_count(plan);
+    if (need_compile > 0 && max_jobs > need_compile)
+    {
+        max_jobs = need_compile;
+    }
+    times->units_cached   = cached_count;
+    times->units_compiled = need_compile;
+    times->jobs_used      = need_compile > 0 ? max_jobs : 0;
+
+    if (need_compile > 0)
+    {
+        StrBuilder sdb = sb_init(arena);
+        sb_append_fmt(&sdb, "%s/cache/v2/src/%s", tinoc_dir, common_hex);
+        const char *src_dir = sb_to_cstr(&sdb, arena);
+
+        StrBuilder chb = sb_init(arena);
+        sb_append_fmt(&chb, "%s/_tnc_common.h", src_dir);
+        const char *common_h_path = sb_to_cstr(&chb, arena);
+        ensure_parent_dir(common_h_path);
+        write_file_bytes(
+            common_h_path,
+            mod_res->common_h.ptr,
+            mod_res->common_h.len
+        );
+
+        ensure_parent_dir(obj_paths[0]);
+
+        typedef struct
+        {
+            pid_t       pid;
+            const char *tmp_obj;
+            const char *final_obj;
+            const char *src_path;
+        } ActiveJob;
+
+        ActiveJob  *active       = arena_push_array(arena, ActiveJob, max_jobs);
+        u32         active_count = 0;
+        bool        any_failed   = false;
+        bool        any_spawnerr = false;
+        const char *failed_src   = nullptr;
+
+        double t_cc0 = now_ms();
+
+        for (usize i = 0; i < n; i++)
+        {
+            if (is_cached[i])
+            {
+                continue;
+            }
+
+            // Wait for a slot if pool is full
+            while (active_count >= max_jobs)
+            {
+                int   st   = 0;
+                pid_t done = waitpid(-1, &st, 0);
+                if (done < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                for (u32 j = 0; j < active_count; j++)
+                {
+                    if (active[j].pid == done)
+                    {
+                        int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+                        if (code == 0)
+                        {
+                            if (rename(
+                                    active[j].tmp_obj,
+                                    active[j].final_obj
+                                ) != 0)
+                            {
+                                (void)unlink(active[j].tmp_obj);
+                                any_failed = true;
+                                failed_src = active[j].src_path;
+                            }
+                        }
+                        else
+                        {
+                            (void)unlink(active[j].tmp_obj);
+                            any_failed = true;
+                            if (code == 127)
+                            {
+                                any_spawnerr = true;
+                            }
+                            if (failed_src == nullptr)
+                            {
+                                failed_src = active[j].src_path;
+                            }
+                        }
+                        active[j] = active[--active_count];
+                        break;
+                    }
+                }
+            }
+
+            if (any_failed)
+            {
+                break;
+            }
+
+            const CodegenUnit *u   = &mod_res->units[i];
+            StrBuilder         ucb = sb_init(arena);
+            sb_append_fmt(&ucb, "%s/" STR_FMT ".c", src_dir, STR_ARG(u->name));
+            const char *unit_c_path = sb_to_cstr(&ucb, arena);
+            write_file_bytes(unit_c_path, u->c_src.ptr, u->c_src.len);
+
+            StrBuilder tob = sb_init(arena);
+            sb_append_fmt(
+                &tob,
+                "%s.tmp.%ld.%zu",
+                obj_paths[i],
+                (long)getpid(),
+                i
+            );
+            const char *tmp_obj_path = sb_to_cstr(&tob, arena);
+
+            usize  extra_flags = plan->config_c_flags.len;
+            char **cc_argv = arena_push_array(arena, char *, 24 + extra_flags);
+            usize  ac      = 0;
+            cc_argv[ac++]  = arena_strdup_mut(arena, cc);
+            if (is_tcc_compiler(cc))
+            {
+                cc_argv[ac++] = arena_strdup_mut(arena, "-w");
+                if (plan->profile == PROF_DEBUG)
+                {
+                    cc_argv[ac++] = arena_strdup_mut(arena, "-g");
+                }
+                else
+                {
+                    cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
+                    cc_argv[ac++] = arena_strdup_mut(arena, "-DTINOC_RELEASE");
+                }
+            }
+            else
+            {
+                const char *std_flag =
+                    (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
+                        ? "-std=c23"
+                        : "-std=c11";
+                cc_argv[ac++] = arena_strdup_mut(arena, std_flag);
+                cc_argv[ac++] = arena_strdup_mut(arena, "-Wall");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-Wextra");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-unused-variable");
+                cc_argv[ac++] =
+                    arena_strdup_mut(arena, "-Wno-unused-const-variable");
+                cc_argv[ac++] =
+                    arena_strdup_mut(arena, "-Wno-unused-but-set-variable");
+                cc_argv[ac++] = arena_strdup_mut(arena, "-Wno-pointer-sign");
+                switch (plan->profile)
+                {
+                    case PROF_DEBUG:
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-O0");
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-g");
+                        break;
+                    case PROF_RELEASE:
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-O2");
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
+                        cc_argv[ac++] =
+                            arena_strdup_mut(arena, "-DTINOC_RELEASE");
+                        break;
+                    case PROF_FAST:
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-O3");
+                        cc_argv[ac++] = arena_strdup_mut(arena, "-DNDEBUG");
+                        cc_argv[ac++] =
+                            arena_strdup_mut(arena, "-DTINOC_RELEASE");
+                        break;
+                }
+            }
+
+            StrBuilder ib1 = sb_init(arena);
+            sb_append_fmt(&ib1, "-I%s", src_dir);
+            cc_argv[ac++] = sb_to_cstr(&ib1, arena);
+
+            StrBuilder ib2 = sb_init(arena);
+            sb_append_fmt(&ib2, "-I%s", input_dir);
+            cc_argv[ac++] = sb_to_cstr(&ib2, arena);
+
+            if ((plan->artifact_kind == ARTIFACT_STATIC_LIB ||
+                 plan->artifact_kind == ARTIFACT_SHARED_LIB) &&
+                !is_tcc_compiler(cc))
+            {
+                cc_argv[ac++] = arena_strdup_mut(arena, "-fPIC");
+            }
+
+            for (usize fi = 0; fi < plan->config_c_flags.len; fi++)
+            {
+                if (!is_linker_only_flag(plan->config_c_flags.items[fi]))
+                {
+                    cc_argv[ac++] = arena_strdup_mut(
+                        arena,
+                        arena_push_cstr(arena, plan->config_c_flags.items[fi])
+                    );
+                }
+            }
+
+            cc_argv[ac++] = arena_strdup_mut(arena, "-c");
+            cc_argv[ac++] = arena_strdup_mut(arena, unit_c_path);
+            cc_argv[ac++] = arena_strdup_mut(arena, "-o");
+            cc_argv[ac++] = arena_strdup_mut(arena, tmp_obj_path);
+            cc_argv[ac]   = nullptr;
+
+            if (plan->verbose && !plan->quiet)
+            {
+                UiTheme t = ui_theme();
+                (void)fprintf(
+                    stderr,
+                    "  %s├─%s %scc[%zu/%zu]:%s",
+                    t.dim,
+                    t.reset,
+                    t.dim,
+                    i + 1,
+                    n,
+                    t.reset
+                );
+                for (usize ai = 0; ai < ac; ai++)
+                {
+                    (void)fprintf(stderr, " %s", cc_argv[ai]);
+                }
+                (void)fputc('\n', stderr);
+            }
+
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+            pid_t pid = fork();
+            if (pid < 0)
+            {
+                any_failed   = true;
+                any_spawnerr = true;
+                failed_src   = unit_c_path;
+                break;
+            }
+            if (pid == 0)
+            {
+                execvp(cc_argv[0], cc_argv);
+                _exit(127);
+            }
+            active[active_count++] = (ActiveJob){
+                .pid       = pid,
+                .tmp_obj   = tmp_obj_path,
+                .final_obj = obj_paths[i],
+                .src_path  = unit_c_path,
+            };
+        }
+
+        // Drain all remaining worker processes
+        while (active_count > 0)
+        {
+            int   st   = 0;
+            pid_t done = waitpid(-1, &st, 0);
+            if (done < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                break;
+            }
+            for (u32 j = 0; j < active_count; j++)
+            {
+                if (active[j].pid == done)
+                {
+                    int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+                    if (code == 0)
+                    {
+                        if (rename(active[j].tmp_obj, active[j].final_obj) != 0)
+                        {
+                            (void)unlink(active[j].tmp_obj);
+                            any_failed = true;
+                            failed_src = active[j].src_path;
+                        }
+                    }
+                    else
+                    {
+                        (void)unlink(active[j].tmp_obj);
+                        any_failed = true;
+                        if (code == 127)
+                        {
+                            any_spawnerr = true;
+                        }
+                        if (failed_src == nullptr)
+                        {
+                            failed_src = active[j].src_path;
+                        }
+                    }
+                    active[j] = active[--active_count];
+                    break;
+                }
+            }
+        }
+
+        times->cc_ms = now_ms() - t_cc0;
+
+        if (any_spawnerr)
+        {
+            char title_buf[128] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "failed to invoke C compiler '%s'",
+                cc
+            );
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = title_buf,
+                .help  = "set --cc <compiler> or $CC to a valid C11 compiler "
+                         "(e.g. clang, gcc, tcc)",
+            };
+            diag_emit(&d);
+        }
+        if (any_failed)
+        {
+            char note_buf[256] = {};
+            (void)snprintf(
+                note_buf,
+                sizeof(note_buf),
+                "generated C11 unit saved at '%s'",
+                failed_src != nullptr ? failed_src : src_dir
+            );
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "C11 backend modular compilation failed",
+                .note  = note_buf,
+                .help =
+                    "re-run with '--verbose' to inspect the compiler command",
+            };
+            diag_emit(&d);
+        }
+    }
+    else
+    {
+        times->cc_ms = 0.0;
+    }
+
+    // Link / archive step
+    ensure_parent_dir(out_path);
+    double t_link0 = now_ms();
+
+    if (plan->artifact_kind == ARTIFACT_STATIC_LIB)
+    {
+        (void)unlink(out_path);
+        const char *ar_bin = getenv("AR");
+        if (ar_bin == nullptr || ar_bin[0] == '\0')
+        {
+            ar_bin = "ar";
+        }
+        char **ar_argv = arena_push_array(arena, char *, n + 4);
+        usize  ac      = 0;
+        ar_argv[ac++]  = arena_strdup_mut(arena, ar_bin);
+        ar_argv[ac++]  = arena_strdup_mut(arena, "rcs");
+        ar_argv[ac++]  = arena_strdup_mut(arena, out_path);
+        for (usize i = 0; i < n; i++)
+        {
+            ar_argv[ac++] = arena_strdup_mut(arena, obj_paths[i]);
+        }
+        ar_argv[ac] = nullptr;
+
+        int  ar_code   = 0;
+        bool ar_ok     = run_process(ar_argv, &ar_code);
+        times->link_ms = now_ms() - t_link0;
+        if (!ar_ok || ar_code != 0)
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "failed to create static library archive with 'ar'",
+                .help =
+                    "ensure 'ar' (binutils/llvm-ar) is installed or set $AR",
+            };
+            diag_emit(&d);
+        }
+    }
+    else
+    {
+        usize  extra_libs  = link_libs != nullptr ? link_libs->len : 0;
+        usize  extra_flags = plan->config_c_flags.len;
+        char **ld_argv =
+            arena_push_array(arena, char *, 12 + n + extra_libs + extra_flags);
+        usize ac      = 0;
+        ld_argv[ac++] = arena_strdup_mut(arena, cc);
+        if (plan->artifact_kind == ARTIFACT_SHARED_LIB)
+        {
+            if (!is_tcc_compiler(cc))
+            {
+                ld_argv[ac++] = arena_strdup_mut(arena, "-fPIC");
+            }
+#ifdef __APPLE__
+            ld_argv[ac++] = arena_strdup_mut(arena, "-dynamiclib");
+#else
+            ld_argv[ac++] = arena_strdup_mut(arena, "-shared");
+#endif
+        }
+        for (usize i = 0; i < n; i++)
+        {
+            ld_argv[ac++] = arena_strdup_mut(arena, obj_paths[i]);
+        }
+        for (usize fi = 0; fi < plan->config_c_flags.len; fi++)
+        {
+            if (is_link_step_flag(plan->config_c_flags.items[fi]))
+            {
+                ld_argv[ac++] = arena_strdup_mut(
+                    arena,
+                    arena_push_cstr(arena, plan->config_c_flags.items[fi])
+                );
+            }
+        }
+        if (link_libs != nullptr)
+        {
+            for (usize i = 0; i < link_libs->len; i++)
+            {
+                StrBuilder lb = sb_init(arena);
+                sb_append_cstr(&lb, "-l");
+                sb_append_str(&lb, link_libs->items[i]);
+                ld_argv[ac++] = sb_to_cstr(&lb, arena);
+            }
+        }
+        ld_argv[ac++] = arena_strdup_mut(arena, "-o");
+        ld_argv[ac++] = arena_strdup_mut(arena, out_path);
+        ld_argv[ac]   = nullptr;
+
+        if (plan->verbose && !plan->quiet)
+        {
+            UiTheme t = ui_theme();
+            (void)fprintf(
+                stderr,
+                "  %s├─%s %slink:%s",
+                t.dim,
+                t.reset,
+                t.dim,
+                t.reset
+            );
+            for (usize ai = 0; ai < ac; ai++)
+            {
+                (void)fprintf(stderr, " %s", ld_argv[ai]);
+            }
+            (void)fputc('\n', stderr);
+        }
+
+        int  ld_code   = 0;
+        bool ld_ok     = run_process(ld_argv, &ld_code);
+        times->link_ms = now_ms() - t_link0;
+        if (!ld_ok || ld_code != 0)
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "C11 backend linking failed",
+                .help  = "re-run with '--verbose' to inspect the link command",
+            };
+            diag_emit(&d);
+        }
+    }
+
+    ensure_parent_dir(link_hash_path);
+    write_file_bytes(link_hash_path, link_hex, 16);
+    return out_path;
+}
+
 static void print_build_report(
     const char       *stage_tag,
     const char       *input_path,
@@ -5001,7 +5782,7 @@ static void print_build_report(
     UiTheme t = ui_theme();
     double  front =
         times->lex_ms + times->parse_ms + times->sema_ms + times->codegen_ms;
-    double total = front + times->cc_ms;
+    double total = front + times->cc_ms + times->link_ms;
 
     (void)fprintf(
         stderr,
@@ -5057,7 +5838,7 @@ static void print_build_report(
         t.reset
     );
 
-    if (plan->verbose)
+    if (plan->verbose || plan->timings)
     {
         (void)fprintf(
             stderr,
@@ -5089,18 +5870,77 @@ static void print_build_report(
 
     if (times->cache_hit)
     {
+        if (times->modular && (plan->timings || plan->verbose))
+        {
+            (void)fprintf(
+                stderr,
+                "  %s╰─%s %s%sok%s     %6.2f ms  %s%s (up to date, %u/%u "
+                "cached)%s\n",
+                t.dim,
+                t.reset,
+                t.bold,
+                t.green,
+                t.reset,
+                total,
+                t.dim,
+                out_path,
+                (unsigned int)times->units_cached,
+                (unsigned int)times->units_total,
+                t.reset
+            );
+        }
+        else
+        {
+            (void)fprintf(
+                stderr,
+                "  %s╰─%s %s%sok%s     %6.2f ms  %s%s (up to date)%s\n",
+                t.dim,
+                t.reset,
+                t.bold,
+                t.green,
+                t.reset,
+                total,
+                t.dim,
+                out_path,
+                t.reset
+            );
+        }
+    }
+    else if (times->modular)
+    {
         (void)fprintf(
             stderr,
-            "  %s╰─%s %s%sok%s     %6.2f ms  %s%s (up to date)%s\n",
+            "  %s├─%s cc     %6.2f ms  %s(%u/%u compiled, %u cached, %u "
+            "jobs)%s\n",
+            t.dim,
+            t.reset,
+            times->cc_ms,
+            t.dim,
+            (unsigned int)times->units_compiled,
+            (unsigned int)times->units_total,
+            (unsigned int)times->units_cached,
+            (unsigned int)times->jobs_used,
+            t.reset
+        );
+        (void)fprintf(
+            stderr,
+            "  %s├─%s link   %6.2f ms  %s%s%s\n",
+            t.dim,
+            t.reset,
+            times->link_ms,
+            t.dim,
+            out_path,
+            t.reset
+        );
+        (void)fprintf(
+            stderr,
+            "  %s╰─%s %s%sok%s     %6.2f ms\n",
             t.dim,
             t.reset,
             t.bold,
             t.green,
             t.reset,
-            total,
-            t.dim,
-            out_path,
-            t.reset
+            total
         );
     }
     else
@@ -5446,9 +6286,17 @@ void tinoc_check_buffer(
 )
 {
     StageTimes times = {};
-    (
-        void
-    )run_frontend(arena, plan, path, source, false, nullptr, nullptr, &times);
+    (void)run_frontend(
+        arena,
+        plan,
+        path,
+        source,
+        false,
+        nullptr,
+        nullptr,
+        nullptr,
+        &times
+    );
 }
 
 static void
@@ -5493,6 +6341,7 @@ static int run_single_test_file(
         cg_opts,
         &test_count,
         &link_libs,
+        nullptr,
         nullptr,
         &times
     );
@@ -8307,6 +9156,7 @@ int tinoc_cli_main(int argc, char **argv)
             false,
             nullptr,
             nullptr,
+            nullptr,
             &times
         );
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
@@ -8315,7 +9165,10 @@ int tinoc_cli_main(int argc, char **argv)
         return 0;
     }
 
-    Str c_src = run_frontend(
+    bool want_modular = (plan.cmd == CMD_BUILD || plan.cmd == CMD_RUN) &&
+                        !plan.keep_c && !is_builtin_cc(resolve_cc(&plan));
+    CodegenModularResult mod_res = {};
+    Str                  c_src   = run_frontend(
         &arena,
         &plan,
         diag_file,
@@ -8323,6 +9176,7 @@ int tinoc_cli_main(int argc, char **argv)
         true,
         &link_libs,
         &c_header,
+        want_modular ? &mod_res : nullptr,
         &times
     );
     merge_config_links(&arena, &plan, &link_libs);
@@ -8374,14 +9228,23 @@ int tinoc_cli_main(int argc, char **argv)
     }
 #endif
 
-    const char *bin_path = build_native_binary(
-        &arena,
-        &plan,
-        input_path,
-        c_src,
-        &link_libs,
-        &times
-    );
+    const char *bin_path = (want_modular && mod_res.unit_count >= 2)
+                               ? build_native_modular(
+                                     &arena,
+                                     &plan,
+                                     input_path,
+                                     &mod_res,
+                                     &link_libs,
+                                     &times
+                                 )
+                               : build_native_binary(
+                                     &arena,
+                                     &plan,
+                                     input_path,
+                                     c_src,
+                                     &link_libs,
+                                     &times
+                                 );
 
     if (plan.cmd == CMD_BUILD)
     {
@@ -8414,7 +9277,7 @@ int tinoc_cli_main(int argc, char **argv)
     }
 
     // CMD_RUN: print compact status (unless quiet or cache hit), then execute
-    if (!plan.quiet && (!times.cache_hit || plan.verbose))
+    if (!plan.quiet && (!times.cache_hit || plan.verbose || plan.timings))
     {
         print_build_report("RUN", input_path, bin_path, &plan, &times);
     }

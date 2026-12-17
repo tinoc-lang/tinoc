@@ -2880,8 +2880,9 @@ typedef struct
     Vec(LocalBinding) locals;
 } DeferCtx;
 
-static DeferCtx g_defer     = {};
-static bool     g_test_mode = false;
+static DeferCtx g_defer        = {};
+static bool     g_test_mode    = false;
+static bool     g_modular_mode = false;
 
 static const Proc *codegen_cur_proc(void)
 {
@@ -4603,7 +4604,10 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     }
     else if (fn->is_assoc || !str_eq_cstr(fn->name, "main"))
     {
-        sb_append_cstr(sb, "TNC_UNUSED static ");
+        sb_append_cstr(
+            sb,
+            g_modular_mode ? "TNC_INTERNAL " : "TNC_UNUSED static "
+        );
     }
 
     if (!fn->is_assoc && str_eq_cstr(fn->name, "main"))
@@ -4631,7 +4635,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
             {
                 sb_append_cstr(sb, ", ");
             }
-            gen_var_decl_head(sb, p->ty, p->name, true, false, false);
+            gen_var_decl_head(sb, p->ty, p->name, false, true, false);
         }
         if (fn->is_variadic)
         {
@@ -6112,25 +6116,21 @@ Str codegen(Arena *arena, const Program *prog)
     return codegen_with_opts(arena, prog, (CodegenOpts){});
 }
 
-Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
+static void emit_program_preamble(
+    Arena         *arena,
+    StrBuilder    *sb_out,
+    const Program *prog,
+    CodegenOpts    opts,
+    bool           has_live_info
+)
 {
-    const_map_reset();
-
     RuntimeNeeds needs = { .anon_count = prog->anon_count };
     if (prog->anon_count > 0)
     {
         needs.arr_needs_fill =
             arena_push_array(arena, bool, (usize)prog->anon_count + 1);
     }
-    bool has_live_info = false;
-    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
-    {
-        if (fn->is_live)
-        {
-            has_live_info = true;
-            break;
-        }
-    }
+
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
         if (has_live_info && !fn->is_live)
@@ -6185,8 +6185,7 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
-    g_test_mode   = opts.test_mode;
-    StrBuilder sb = sb_init(arena);
+    StrBuilder sb = *sb_out;
     if (prog->extern_headers != nullptr || opts.test_mode)
     {
         sb_append_cstr(
@@ -6278,6 +6277,11 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "#define TNC_EXPORT __attribute__((visibility(\"default\")))\n"
         "#else\n"
         "#define TNC_EXPORT\n"
+        "#endif\n"
+        "#if defined(__GNUC__) || defined(__clang__)\n"
+        "#define TNC_INTERNAL __attribute__((visibility(\"hidden\")))\n"
+        "#else\n"
+        "#define TNC_INTERNAL\n"
         "#endif\n\n"
     );
     sb_append_cstr(&sb, "typedef struct {\n");
@@ -6996,6 +7000,44 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
+    *sb_out = sb;
+}
+
+static bool prog_has_live_info(const Program *prog)
+{
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (fn->is_live)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool is_runtime_global(const Node *g)
+{
+    if (g->is_header_extern || g->is_extern)
+    {
+        return false;
+    }
+    if (g->is_const && type_supports_c23_constexpr(g->ty))
+    {
+        return false;
+    }
+    return true;
+}
+
+Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
+{
+    const_map_reset();
+    g_test_mode        = opts.test_mode;
+    g_modular_mode     = false;
+    bool has_live_info = prog_has_live_info(prog);
+
+    StrBuilder sb = sb_init(arena);
+    emit_program_preamble(arena, &sb, prog, opts, has_live_info);
+
     // Top-level globals (already topologically sorted by sema)
     if (prog->globals != nullptr)
     {
@@ -7469,7 +7511,7 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
                  sf                    = sf->next)
             {
                 sb_append_cstr(&sb, "    ");
-                gen_var_decl_head(&sb, sf->ty, sf->name, true, false, false);
+                gen_var_decl_head(&sb, sf->ty, sf->name, false, true, false);
                 sb_append_cstr(&sb, ";\n");
             }
             sb_append_cstr(&sb, "};\n");
@@ -7534,4 +7576,231 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
     sb_append_str(&sb, guard);
     sb_append_cstr(&sb, " */\n");
     return sb_as_str(&sb);
+}
+
+// === Modular Per-Module C11/C23 Codegen (Phase 2) ===
+
+CodegenModularResult
+codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
+{
+    const_map_reset();
+    g_test_mode        = opts.test_mode;
+    g_modular_mode     = true;
+    bool has_live_info = prog_has_live_info(prog);
+
+    // 1. Emit shared internal header `_tnc_common.h`
+    StrBuilder hsb = sb_init(arena);
+    sb_append_cstr(&hsb, "#ifndef TNC_COMMON_H\n#define TNC_COMMON_H\n\n");
+    emit_program_preamble(arena, &hsb, prog, opts, has_live_info);
+
+    // Top-level globals in header:
+    //   - extern globals: `extern ...;`
+    //   - compile-time constexpr consts: `static const ... = ...;` (pushes
+    //   const_map)
+    //   - runtime globals: `extern TNC_INTERNAL/TNC_EXPORT ...;` (defined in
+    //   mod_globals.c)
+    bool has_runtime_globals = false;
+    if (prog->globals != nullptr)
+    {
+        for (const Node *g = prog->globals; g != nullptr; g = g->next)
+        {
+            if (g->is_header_extern)
+            {
+                continue;
+            }
+            if (g->is_extern)
+            {
+                gen_var_decl(&hsb, g, 0);
+            }
+            else if (g->is_const && type_supports_c23_constexpr(g->ty))
+            {
+                sb_append_cstr(&hsb, "static ");
+                gen_var_decl_inline(&hsb, g, true);
+                sb_append_cstr(&hsb, ";\n");
+            }
+            else
+            {
+                has_runtime_globals = true;
+                bool is_exp = find_tag(g->tags, TAG_EXPORT) != nullptr ||
+                              find_tag(g->tags, TAG_CNAME) != nullptr;
+                sb_append_cstr(
+                    &hsb,
+                    is_exp ? "extern TNC_EXPORT " : "extern TNC_INTERNAL "
+                );
+                bool has_cname = g->c_name.len > 0;
+                gen_var_decl_head(
+                    &hsb,
+                    g->ty,
+                    has_cname ? g->c_name : g->name,
+                    false,
+                    g->is_mut,
+                    has_cname
+                );
+                sb_append_cstr(&hsb, ";\n");
+            }
+        }
+        sb_append_char(&hsb, '\n');
+    }
+
+    // Forward declarations for all live non-main procedures
+    bool has_protos = false;
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (has_live_info && !fn->is_live)
+        {
+            continue;
+        }
+        if (!opts.test_mode && fn->is_test)
+        {
+            continue;
+        }
+        if ((fn->is_assoc || !str_eq_cstr(fn->name, "main")) &&
+            !fn->is_header_extern)
+        {
+            gen_proc_sig(&hsb, fn);
+            sb_append_cstr(&hsb, ";\n");
+            has_protos = true;
+        }
+    }
+    if (has_protos)
+    {
+        sb_append_char(&hsb, '\n');
+    }
+    sb_append_cstr(&hsb, "#endif /* TNC_COMMON_H */\n");
+    Str common_h = sb_as_str(&hsb);
+
+    // 2. Collect distinct owner_mod_id values among live non-extern procs
+    usize mod_cap   = 16;
+    u32  *mod_ids   = arena_push_array(arena, u32, mod_cap);
+    usize mod_count = 0;
+
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (has_live_info && !fn->is_live)
+        {
+            continue;
+        }
+        if (fn->is_extern)
+        {
+            continue;
+        }
+        if (!opts.test_mode && fn->is_test)
+        {
+            continue;
+        }
+        if ((opts.test_mode || opts.lib_mode) && !fn->is_assoc &&
+            str_eq_cstr(fn->name, "main"))
+        {
+            continue;
+        }
+        bool seen = false;
+        for (usize i = 0; i < mod_count; i++)
+        {
+            if (mod_ids[i] == fn->owner_mod_id)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen)
+        {
+            if (mod_count >= mod_cap)
+            {
+                usize new_cap = mod_cap * 2;
+                u32  *next    = arena_push_array(arena, u32, new_cap);
+                memcpy(next, mod_ids, mod_count * sizeof(u32));
+                mod_ids = next;
+                mod_cap = new_cap;
+            }
+            mod_ids[mod_count++] = fn->owner_mod_id;
+        }
+    }
+
+    usize        total_units = mod_count + (has_runtime_globals ? 1 : 0);
+    CodegenUnit *units       = total_units > 0
+                                   ? arena_push_array(arena, CodegenUnit, total_units)
+                                   : nullptr;
+    usize        ui          = 0;
+
+    // 3. Emit optional globals unit (`mod_globals.c`)
+    if (has_runtime_globals)
+    {
+        StrBuilder gsb = sb_init(arena);
+        sb_append_cstr(&gsb, "#include \"_tnc_common.h\"\n\n");
+        for (const Node *g = prog->globals; g != nullptr; g = g->next)
+        {
+            if (!is_runtime_global(g))
+            {
+                continue;
+            }
+            bool is_exp = find_tag(g->tags, TAG_EXPORT) != nullptr ||
+                          find_tag(g->tags, TAG_CNAME) != nullptr;
+            sb_append_cstr(&gsb, is_exp ? "TNC_EXPORT " : "TNC_INTERNAL ");
+            gen_var_decl_inline(&gsb, g, true);
+            sb_append_cstr(&gsb, ";\n");
+        }
+        units[ui++] = (CodegenUnit){
+            .mod_id = UINT32_MAX,
+            .name   = STR_LIT("mod_globals"),
+            .c_src  = sb_as_str(&gsb),
+        };
+    }
+
+    // 4. Emit one .c unit per live module
+    for (usize i = 0; i < mod_count; i++)
+    {
+        u32        mid = mod_ids[i];
+        StrBuilder msb = sb_init(arena);
+        sb_append_cstr(&msb, "#include \"_tnc_common.h\"\n\n");
+        bool first_body = true;
+        for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+        {
+            if (has_live_info && !fn->is_live)
+            {
+                continue;
+            }
+            if (fn->is_extern)
+            {
+                continue;
+            }
+            if (!opts.test_mode && fn->is_test)
+            {
+                continue;
+            }
+            if ((opts.test_mode || opts.lib_mode) && !fn->is_assoc &&
+                str_eq_cstr(fn->name, "main"))
+            {
+                continue;
+            }
+            if (fn->owner_mod_id != mid)
+            {
+                continue;
+            }
+            if (!first_body)
+            {
+                sb_append_char(&msb, '\n');
+            }
+            first_body = false;
+            gen_proc(&msb, fn);
+        }
+
+        StrBuilder nb = sb_init(arena);
+        sb_append_fmt(&nb, "mod_%u", (unsigned int)mid);
+        units[ui++] = (CodegenUnit){
+            .mod_id = mid,
+            .name   = sb_as_str(&nb),
+            .c_src  = sb_as_str(&msb),
+        };
+    }
+
+    g_modular_mode = false;
+    g_test_mode    = false;
+    defer_free_hoists();
+    const_map_reset();
+
+    return (CodegenModularResult){
+        .common_h   = common_h,
+        .units      = units,
+        .unit_count = ui,
+    };
 }

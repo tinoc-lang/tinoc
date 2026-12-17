@@ -34,3 +34,22 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts);
 // Emits a C11 header (.h) declaring all `#export` procedures and their
 // referenced ABI types (`struct`, `union`, `enum`, `str_t`, slices).
 Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name);
+
+typedef struct
+{
+    u32 mod_id; // owner_mod_id (or UINT32_MAX for globals unit)
+    Str name;   // unit stem, e.g. "mod_0", "mod_3", "mod_globals"
+    Str c_src;  // C translation unit content (#include "_tnc_common.h" + defs)
+} CodegenUnit;
+
+typedef struct
+{
+    Str          common_h;   // Shared internal header (_tnc_common.h)
+    CodegenUnit *units;      // Array of per-module .c units
+    usize        unit_count; // Number of .c units
+} CodegenModularResult;
+
+// Emits modular C11/C23 translation units (1 shared header + 1 .c per live
+// module + optional globals unit) for parallel .o compilation and caching.
+CodegenModularResult
+codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts);
