@@ -35,6 +35,13 @@ typedef enum
 
 typedef enum
 {
+    ARTIFACT_BIN = 0,    // standalone executable
+    ARTIFACT_STATIC_LIB, // static archive (lib<name>.a)
+    ARTIFACT_SHARED_LIB, // shared library (lib<name>.so / .dylib)
+} BuildArtifactKind;
+
+typedef enum
+{
     PKG_CMD_NONE = 0,
     PKG_CMD_LIST,
     PKG_CMD_ADD,
@@ -64,37 +71,53 @@ typedef struct
     const char *test_filter; // Optional substring filter for `tinoc test`
     bool test_all; // Include `#test` procs from imported non-std modules /
                    // clean --all
-    bool test_include_std;    // Include `#test` procs from imported std modules
-    bool test_only_fail;      // Only print failing `#test` cases
-    bool init_lib;            // `tinoc init/new --lib`
-    bool init_force;          // `tinoc init --force`
-    const char    *init_name; // `tinoc init --name <name>`
-    const char    *c_std;     // "c23" | "c11" (nullptr = default c11)
-    bool           has_config; // true if loaded from `tinoc.tncc`
-    TnccKind       config_kind;
-    const char    *project_name;
-    const char    *project_entry;
-    const char    *project_root;
-    const char    *project_config_path;
-    const char    *project_out_dir;
-    const char    *project_test_dir;
-    const TnccDep *config_deps;
-    StrVec         config_links;
-    StrVec         config_c_flags;
-    StrVec         config_fmt_ignore;
-    PkgSubcmd      pkg_subcmd;
-    const char    *pkg_name;
-    const char    *pkg_path;
-    const char    *pkg_git;
-    const char    *pkg_tag;
-    const char    *pkg_branch;
-    const char    *pkg_rev;
-    bool           pkg_workspace;
-    bool           offline;
-    const char    *fmt_paths[256];
-    usize          fmt_path_count;
-    int            run_argc; // Arguments after `--` for `tinoc run`
-    char         **run_argv;
+    bool test_include_std; // Include `#test` procs from imported std modules
+    bool test_only_fail;   // Only print failing `#test` cases
+    bool init_lib;         // `tinoc init/new --lib`
+    bool init_force;       // `tinoc init --force`
+    const char       *init_name; // `tinoc init --name <name>`
+    const char       *c_std;     // "c23" | "c11" (nullptr = default c11)
+    BuildArtifactKind artifact_kind;
+    bool              target_lib;           // --lib on build/check/emit
+    bool              force_static;         // --static
+    bool              force_shared;         // --shared
+    bool              emit_header;          // --emit-header or lib.emit_header
+    const char       *header_out_path;      // optional --emit-header=<path>
+    const char       *target_bin;           // --bin <name>
+    const char       *target_example;       // --example <name>
+    const char       *selected_target_name; // resolved target name
+    bool              has_config;           // true if loaded from `tinoc.tncc`
+    TnccKind          config_kind;
+    bool              config_has_lib;
+    const char       *config_lib_name;
+    const char       *config_lib_entry;
+    TnccLibKind       config_lib_kind;
+    bool              config_lib_emit_header;
+    const TnccTarget *config_bins;
+    const TnccTarget *config_examples;
+    const char       *project_name;
+    const char       *project_entry;
+    const char       *project_root;
+    const char       *project_config_path;
+    const char       *project_out_dir;
+    const char       *project_test_dir;
+    const TnccDep    *config_deps;
+    StrVec            config_links;
+    StrVec            config_c_flags;
+    StrVec            config_fmt_ignore;
+    PkgSubcmd         pkg_subcmd;
+    const char       *pkg_name;
+    const char       *pkg_path;
+    const char       *pkg_git;
+    const char       *pkg_tag;
+    const char       *pkg_branch;
+    const char       *pkg_rev;
+    bool              pkg_workspace;
+    bool              offline;
+    const char       *fmt_paths[256];
+    usize             fmt_path_count;
+    int               run_argc; // Arguments after `--` for `tinoc run`
+    char            **run_argv;
 } BuildPlan;
 
 typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);

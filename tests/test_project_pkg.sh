@@ -868,22 +868,171 @@ else
     assert_contains "$WORK_DIR/test_only_fail_err.log" "✗" "tinoc test --only-fail prints failing cases"
 fi
 
-# --lib packages reject tinoc run and tinoc build cleanly before C compiler/linker
+# --lib packages reject tinoc run cleanly, while tinoc build produces .a / .so + .h
 if (cd "$WORK_DIR/test_std_filter" && "$BIN" run -std="$REPO_ROOT/std") > "$WORK_DIR/lib_run_err.log" 2>&1; then
     fail "tinoc run on kind=lib package should fail"
 else
     assert_contains "$WORK_DIR/lib_run_err.log" "cannot run a library package" "tinoc run on kind=lib emits clean BUILD error"
-fi
-if (cd "$WORK_DIR/test_std_filter" && "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/lib_build_err.log" 2>&1; then
-    fail "tinoc build on kind=lib package should fail"
-else
-    assert_contains "$WORK_DIR/lib_build_err.log" "cannot build an executable from a library package" "tinoc build on kind=lib emits clean BUILD error"
 fi
 if "$BIN" run "$WORK_DIR/test_std_filter/src/helper.tnc" > "$WORK_DIR/no_main_run_err.log" 2>&1; then
     fail "tinoc run on file without proc main should fail"
 else
     assert_contains "$WORK_DIR/no_main_run_err.log" "missing 'main' procedure" "tinoc run without main emits clean BUILD error"
 fi
+
+# ---------------------------------------------------------------------------
+# Phase 1: Static (.a), Shared (.so/.dylib), C11 Header Export, & Multi-Target
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK_DIR/p1_lib/src" "$WORK_DIR/p1_lib/examples"
+cat > "$WORK_DIR/p1_lib/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p1math",
+        version: "0.1.0",
+        kind: "lib",
+        entry: "src/mod.tnc",
+    },
+    lib: {
+        name: "p1math",
+        entry: "src/mod.tnc",
+        kind: "static",
+        emit_header: true,
+    },
+    bins: [
+        { name: "tool_a", entry: "src/tool_a.tnc" },
+        { name: "tool_b", entry: "src/tool_b.tnc" },
+    ],
+    examples: [
+        { name: "demo", entry: "examples/demo.tnc" },
+    ],
+}
+TNCC_EOF
+cat > "$WORK_DIR/p1_lib/src/mod.tnc" << 'TNC_EOF'
+pub struct Pair {
+    pub a: i32;
+    pub b: i32;
+}
+
+pub enum Op : i32 {
+    Add = 1,
+    Mul = 2,
+}
+
+#export
+pub proc p1math_eval(p: Pair, op: Op): i32 {
+    if op == Op.Mul {
+        return p.a * p.b;
+    }
+    return p.a + p.b;
+}
+
+#export "p1math_double"
+pub proc double_val(x: i32): i32 {
+    return x * 2;
+}
+TNC_EOF
+cat > "$WORK_DIR/p1_lib/src/tool_a.tnc" << 'TNC_EOF'
+import std;
+proc main(): c_int {
+    std.io.println("TOOL_A_OK");
+    return 0;
+}
+TNC_EOF
+cat > "$WORK_DIR/p1_lib/src/tool_b.tnc" << 'TNC_EOF'
+import std;
+proc main(): c_int {
+    std.io.println("TOOL_B_OK");
+    return 0;
+}
+TNC_EOF
+cat > "$WORK_DIR/p1_lib/examples/demo.tnc" << 'TNC_EOF'
+import std;
+proc main(): c_int {
+    std.io.println("EXAMPLE_DEMO_OK");
+    return 0;
+}
+TNC_EOF
+cat > "$WORK_DIR/p1_lib/examples/quick.tnc" << 'TNC_EOF'
+import std;
+proc main(): c_int {
+    std.io.println("EXAMPLE_QUICK_OK");
+    return 0;
+}
+TNC_EOF
+
+# 1. Static library (.a) + auto-emitted C11 header (.h)
+if (cd "$WORK_DIR/p1_lib" && "$BIN" build --release -std="$REPO_ROOT/std") > "$WORK_DIR/p1_static.log" 2>&1; then
+    pass "tinoc build on kind=lib produces static archive"
+else
+    fail "tinoc build on kind=lib failed: $(cat "$WORK_DIR/p1_static.log")"
+fi
+assert_file_exists "$WORK_DIR/p1_lib/tinoc-out/release/libp1math.a" "static archive libp1math.a created"
+assert_file_exists "$WORK_DIR/p1_lib/tinoc-out/release/p1math.h" "C11 header p1math.h emitted"
+assert_contains "$WORK_DIR/p1_lib/tinoc-out/release/p1math.h" "p1math_eval" "header declares p1math_eval"
+assert_contains "$WORK_DIR/p1_lib/tinoc-out/release/p1math.h" "p1math_double" "header declares custom #export name p1math_double"
+
+# Compile and run a real C11 consumer linked against libp1math.a + p1math.h
+cat > "$WORK_DIR/p1_c_consumer.c" << 'C_EOF'
+#include "p1math.h"
+#include <stdio.h>
+int main(void) {
+    Pair p = { .a = 6, .b = 7 };
+    int32_t s = p1math_eval(p, Op_Add);
+    int32_t m = p1math_eval(p, Op_Mul);
+    int32_t d = p1math_double(21);
+    if (s != 13 || m != 42 || d != 42) {
+        fprintf(stderr, "unexpected: %d %d %d\n", s, m, d);
+        return 1;
+    }
+    printf("C_LINK_OK:%d:%d:%d\n", s, m, d);
+    return 0;
+}
+C_EOF
+CC_BIN="${CC:-clang}"
+if "$CC_BIN" -std=c11 -Wall -Wextra -I"$WORK_DIR/p1_lib/tinoc-out/release" \
+    "$WORK_DIR/p1_c_consumer.c" "$WORK_DIR/p1_lib/tinoc-out/release/libp1math.a" \
+    -o "$WORK_DIR/p1_c_static_bin" > "$WORK_DIR/p1_c_static.log" 2>&1 && \
+    "$WORK_DIR/p1_c_static_bin" > "$WORK_DIR/p1_c_static_out.log" 2>&1; then
+    assert_contains "$WORK_DIR/p1_c_static_out.log" "C_LINK_OK:13:42:42" "C11 consumer links and runs against static libp1math.a"
+else
+    fail "C11 consumer failed to link/run against libp1math.a: $(cat "$WORK_DIR/p1_c_static.log")"
+fi
+
+# 2. Shared library (.so / .dylib) + explicit --emit-header=<path>
+if (cd "$WORK_DIR/p1_lib" && "$BIN" build --shared --emit-header="$WORK_DIR/p1_custom.h" -std="$REPO_ROOT/std") > "$WORK_DIR/p1_shared.log" 2>&1; then
+    pass "tinoc build --shared produces shared library"
+else
+    fail "tinoc build --shared failed: $(cat "$WORK_DIR/p1_shared.log")"
+fi
+assert_file_exists "$WORK_DIR/p1_custom.h" "--emit-header=<path> writes custom header"
+SHARED_LIB="$WORK_DIR/p1_lib/tinoc-out/debug/libp1math.so"
+if [ "$(uname -s)" = "Darwin" ]; then
+    SHARED_LIB="$WORK_DIR/p1_lib/tinoc-out/debug/libp1math.dylib"
+fi
+assert_file_exists "$SHARED_LIB" "shared library artifact created"
+if "$CC_BIN" -std=c11 -I"$WORK_DIR/p1_lib/tinoc-out/release" \
+    "$WORK_DIR/p1_c_consumer.c" "$SHARED_LIB" -Wl,-rpath,"$WORK_DIR/p1_lib/tinoc-out/debug" \
+    -o "$WORK_DIR/p1_c_shared_bin" > "$WORK_DIR/p1_c_shared.log" 2>&1 && \
+    "$WORK_DIR/p1_c_shared_bin" > "$WORK_DIR/p1_c_shared_out.log" 2>&1; then
+    assert_contains "$WORK_DIR/p1_c_shared_out.log" "C_LINK_OK:13:42:42" "C11 consumer dynamically links and runs against shared library"
+else
+    fail "C11 consumer failed to link/run against shared library: $(cat "$WORK_DIR/p1_c_shared.log")"
+fi
+
+# 3. Multi-target --bin <name> and --example <name> (manifest + auto-discovered)
+(
+    cd "$WORK_DIR/p1_lib"
+    "$BIN" run --bin tool_a -std="$REPO_ROOT/std" > "$WORK_DIR/p1_tool_a.log" 2>&1
+    "$BIN" run --bin tool_b -std="$REPO_ROOT/std" > "$WORK_DIR/p1_tool_b.log" 2>&1
+    "$BIN" build --bin tool_a -std="$REPO_ROOT/std" > "$WORK_DIR/p1_build_a.log" 2>&1
+    "$BIN" run --example demo -std="$REPO_ROOT/std" > "$WORK_DIR/p1_ex_demo.log" 2>&1
+    "$BIN" run --example quick -std="$REPO_ROOT/std" > "$WORK_DIR/p1_ex_quick.log" 2>&1
+)
+assert_contains "$WORK_DIR/p1_tool_a.log" "TOOL_A_OK" "tinoc run --bin tool_a executes tool_a"
+assert_contains "$WORK_DIR/p1_tool_b.log" "TOOL_B_OK" "tinoc run --bin tool_b executes tool_b"
+assert_file_exists "$WORK_DIR/p1_lib/tinoc-out/debug/tool_a" "tinoc build --bin tool_a writes tinoc-out/debug/tool_a"
+assert_contains "$WORK_DIR/p1_ex_demo.log" "EXAMPLE_DEMO_OK" "tinoc run --example demo executes declared example"
+assert_contains "$WORK_DIR/p1_ex_quick.log" "EXAMPLE_QUICK_OK" "tinoc run --example quick auto-discovers examples/quick.tnc"
 
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then

@@ -4597,8 +4597,11 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
     {
         sb_append_cstr(sb, "extern ");
     }
-    else if (!fn->is_exported &&
-             (fn->is_assoc || !str_eq_cstr(fn->name, "main")))
+    else if (fn->is_exported)
+    {
+        sb_append_cstr(sb, "TNC_EXPORT ");
+    }
+    else if (fn->is_assoc || !str_eq_cstr(fn->name, "main"))
     {
         sb_append_cstr(sb, "TNC_UNUSED static ");
     }
@@ -4628,7 +4631,7 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
             {
                 sb_append_cstr(sb, ", ");
             }
-            gen_var_decl_head(sb, p->ty, p->name, false, false, false);
+            gen_var_decl_head(sb, p->ty, p->name, true, false, false);
         }
         if (fn->is_variadic)
         {
@@ -6052,6 +6055,13 @@ void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts)
                 live_mark_proc(&lc, fn);
             }
         }
+        else if (opts.lib_mode)
+        {
+            if (!fn->is_extern && fn->is_exported)
+            {
+                live_mark_proc(&lc, fn);
+            }
+        }
         else
         {
             if ((!fn->is_assoc && str_eq_cstr(fn->name, "main")) ||
@@ -6261,6 +6271,13 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         "#define TNC_UNUSED __attribute__((unused))\n"
         "#else\n"
         "#define TNC_UNUSED\n"
+        "#endif\n"
+        "#if defined(_WIN32)\n"
+        "#define TNC_EXPORT __declspec(dllexport)\n"
+        "#elif defined(__GNUC__) || defined(__clang__)\n"
+        "#define TNC_EXPORT __attribute__((visibility(\"default\")))\n"
+        "#else\n"
+        "#define TNC_EXPORT\n"
         "#endif\n\n"
     );
     sb_append_cstr(&sb, "typedef struct {\n");
@@ -7029,7 +7046,8 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
         {
             continue;
         }
-        if (opts.test_mode && !fn->is_assoc && str_eq_cstr(fn->name, "main"))
+        if ((opts.test_mode || opts.lib_mode) && !fn->is_assoc &&
+            str_eq_cstr(fn->name, "main"))
         {
             continue;
         }
@@ -7049,5 +7067,471 @@ Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts)
     g_test_mode = false;
     defer_free_hoists();
     const_map_reset();
+    return sb_as_str(&sb);
+}
+
+// === C11 Header Export (`--emit-header`) ===
+
+typedef struct
+{
+    bool           need_stdarg;
+    bool           need_str;
+    u8            *anon_used; // indexed by Type.type_id (1..anon_count)
+    usize          anon_cap;
+    const Program *prog;
+    u8            *struct_used;
+    usize          struct_count;
+    u8            *enum_used;
+    usize          enum_count;
+} HeaderDeps;
+
+static void header_mark_type(HeaderDeps *hd, const Type *ty);
+
+static void header_mark_type(HeaderDeps *hd, const Type *ty)
+{
+    if (ty == nullptr)
+    {
+        return;
+    }
+    switch (ty->kind)
+    {
+        case TY_STR:
+            hd->need_str = true;
+            return;
+        case TY_VA_LIST:
+            hd->need_stdarg = true;
+            return;
+        case TY_PTR:
+        case TY_REF:
+        case TY_MPTR:
+            header_mark_type(hd, ty->base);
+            return;
+        case TY_SLICE:
+        case TY_ARRAY:
+            if (ty->type_id > 0 && ty->type_id <= hd->anon_cap)
+            {
+                if (hd->anon_used[ty->type_id])
+                {
+                    return;
+                }
+                hd->anon_used[ty->type_id] = 1;
+            }
+            header_mark_type(hd, ty->base);
+            return;
+        case TY_FN:
+            if (ty->is_variadic)
+            {
+                hd->need_stdarg = true;
+            }
+            header_mark_type(hd, ty->base);
+            for (const TypeList *tp = ty->params; tp != nullptr; tp = tp->next)
+            {
+                header_mark_type(hd, tp->ty);
+            }
+            return;
+        case TY_STRUCT:
+        case TY_UNION:
+            {
+                usize idx = 0;
+                for (const StructDecl *sd = hd->prog->structs; sd != nullptr;
+                     sd                   = sd->next, idx++)
+                {
+                    if (sd->ty == ty)
+                    {
+                        if (idx < hd->struct_count && !hd->struct_used[idx])
+                        {
+                            hd->struct_used[idx] = 1;
+                            for (const StructField *sf = ty->fields;
+                                 sf != nullptr;
+                                 sf = sf->next)
+                            {
+                                header_mark_type(hd, sf->ty);
+                            }
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+        case TY_ENUM:
+            {
+                usize idx = 0;
+                for (const EnumDecl *ed = hd->prog->enums; ed != nullptr;
+                     ed                 = ed->next, idx++)
+                {
+                    if (ed->ty == ty)
+                    {
+                        if (idx < hd->enum_count)
+                        {
+                            hd->enum_used[idx] = 1;
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
+        default:
+            return;
+    }
+}
+
+static void header_emit_proc_proto(StrBuilder *sb, const Proc *fn)
+{
+    gen_c_type(sb, fn->ret_ty);
+    sb_append_char(sb, ' ');
+    gen_export_name(sb, fn);
+    sb_append_char(sb, '(');
+    if (fn->params == nullptr && !fn->is_variadic)
+    {
+        sb_append_cstr(sb, "void");
+    }
+    else
+    {
+        for (const Param *p = fn->params; p != nullptr; p = p->next)
+        {
+            if (p != fn->params)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            gen_var_decl_head(sb, p->ty, p->name, false, false, false);
+        }
+        if (fn->is_variadic)
+        {
+            if (fn->params != nullptr)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            sb_append_cstr(sb, "...");
+        }
+    }
+    sb_append_cstr(sb, ");\n");
+}
+
+Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
+{
+    usize struct_count = 0;
+    for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+    {
+        struct_count++;
+    }
+    usize enum_count = 0;
+    for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
+    {
+        enum_count++;
+    }
+
+    HeaderDeps hd = {
+        .anon_cap     = prog->anon_count,
+        .anon_used    = prog->anon_count > 0
+                            ? arena_push_array(arena, u8, prog->anon_count + 1)
+                            : nullptr,
+        .prog         = prog,
+        .struct_count = struct_count,
+        .struct_used  = struct_count > 0
+                            ? arena_push_array(arena, u8, struct_count)
+                            : nullptr,
+        .enum_count   = enum_count,
+        .enum_used =
+            enum_count > 0 ? arena_push_array(arena, u8, enum_count) : nullptr,
+    };
+
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (fn->is_extern || !fn->is_exported)
+        {
+            continue;
+        }
+        if (fn->is_variadic)
+        {
+            hd.need_stdarg = true;
+        }
+        header_mark_type(&hd, fn->ret_ty);
+        for (const Param *p = fn->params; p != nullptr; p = p->next)
+        {
+            header_mark_type(&hd, p->ty);
+        }
+    }
+
+    // Build sanitized uppercase include guard: TINOC_<GUARD>_H
+    StrBuilder gb = sb_init(arena);
+    sb_append_cstr(&gb, "TINOC_");
+    if (guard_name.len == 0)
+    {
+        sb_append_cstr(&gb, "LIB");
+    }
+    else
+    {
+        for (usize i = 0; i < guard_name.len; i++)
+        {
+            char c = guard_name.ptr[i];
+            if (c >= 'a' && c <= 'z')
+            {
+                sb_append_char(&gb, (char)(c - 'a' + 'A'));
+            }
+            else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            {
+                sb_append_char(&gb, c);
+            }
+            else
+            {
+                sb_append_char(&gb, '_');
+            }
+        }
+    }
+    sb_append_cstr(&gb, "_H");
+    Str guard = sb_as_str(&gb);
+
+    StrBuilder sb = sb_init(arena);
+    sb_append_cstr(
+        &sb,
+        "/* Auto-generated by tinoc --emit-header. Do not edit. */\n"
+    );
+    sb_append_cstr(&sb, "#ifndef ");
+    sb_append_str(&sb, guard);
+    sb_append_cstr(&sb, "\n#define ");
+    sb_append_str(&sb, guard);
+    sb_append_cstr(&sb, "\n\n");
+    if (hd.need_stdarg)
+    {
+        sb_append_cstr(&sb, "#include <stdarg.h>\n");
+    }
+    sb_append_cstr(&sb, "#include <stdbool.h>\n");
+    sb_append_cstr(&sb, "#include <stddef.h>\n");
+    sb_append_cstr(&sb, "#include <stdint.h>\n\n");
+    sb_append_cstr(&sb, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+
+    if (hd.need_str)
+    {
+        sb_append_cstr(
+            &sb,
+            "#ifndef TNC_STR_T_DEFINED\n"
+            "#define TNC_STR_T_DEFINED\n"
+            "typedef struct {\n"
+            "    const uint8_t *ptr;\n"
+            "    size_t len;\n"
+            "} str_t;\n"
+            "#endif\n\n"
+        );
+    }
+
+    // Emit referenced enums
+    {
+        usize idx = 0;
+        for (const EnumDecl *ed = prog->enums; ed != nullptr;
+             ed                 = ed->next, idx++)
+        {
+            if (ed->ty == nullptr || !hd.enum_used[idx])
+            {
+                continue;
+            }
+            const char *ecname = ed->ty->c_name;
+            sb_append_cstr(&sb, "typedef ");
+            gen_c_type(&sb, ed->ty->base);
+            sb_append_char(&sb, ' ');
+            if (ecname != nullptr)
+            {
+                sb_append_cstr(&sb, ecname);
+            }
+            else
+            {
+                gen_ident(&sb, ed->name);
+            }
+            sb_append_cstr(&sb, ";\n");
+            for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                 v                    = v->next)
+            {
+                sb_append_cstr(&sb, "#define ");
+                if (ecname != nullptr)
+                {
+                    sb_append_cstr(&sb, ecname);
+                }
+                else
+                {
+                    gen_ident(&sb, ed->name);
+                }
+                sb_append_char(&sb, '_');
+                sb_append_str(&sb, v->name);
+                sb_append_cstr(&sb, " ((");
+                if (ecname != nullptr)
+                {
+                    sb_append_cstr(&sb, ecname);
+                }
+                else
+                {
+                    gen_ident(&sb, ed->name);
+                }
+                sb_append_char(&sb, ')');
+                if (ty_is_unsigned(ed->ty->base))
+                {
+                    sb_append_fmt(
+                        &sb,
+                        "%lluULL)\n",
+                        (unsigned long long)(u64)v->val
+                    );
+                }
+                else
+                {
+                    sb_append_fmt(&sb, "%lldLL)\n", (long long)v->val);
+                }
+            }
+            if (ecname != nullptr && !str_eq_cstr(ed->name, ecname))
+            {
+                sb_append_cstr(&sb, "typedef ");
+                sb_append_cstr(&sb, ecname);
+                sb_append_char(&sb, ' ');
+                gen_ident(&sb, ed->name);
+                sb_append_cstr(&sb, ";\n");
+                for (const EnumVariant *v = ed->ty->variants; v != nullptr;
+                     v                    = v->next)
+                {
+                    sb_append_cstr(&sb, "#define ");
+                    gen_ident(&sb, ed->name);
+                    sb_append_char(&sb, '_');
+                    sb_append_str(&sb, v->name);
+                    sb_append_char(&sb, ' ');
+                    sb_append_cstr(&sb, ecname);
+                    sb_append_char(&sb, '_');
+                    sb_append_str(&sb, v->name);
+                    sb_append_char(&sb, '\n');
+                }
+            }
+            sb_append_char(&sb, '\n');
+        }
+    }
+
+    // Forward declarations + definitions for referenced structs/unions
+    {
+        usize idx = 0;
+        for (const StructDecl *sd = prog->structs; sd != nullptr;
+             sd                   = sd->next, idx++)
+        {
+            if (sd->is_header_extern || sd->ty == nullptr ||
+                !hd.struct_used[idx])
+            {
+                continue;
+            }
+            const char *kw     = sd->is_union ? "union " : "struct ";
+            const char *scname = sd->ty->c_name;
+            if (sd->ty->is_c_struct)
+            {
+                sb_append_cstr(&sb, kw);
+                if (scname != nullptr)
+                {
+                    sb_append_cstr(&sb, scname);
+                }
+                else
+                {
+                    gen_ident(&sb, sd->name);
+                }
+                sb_append_cstr(&sb, ";\n");
+            }
+            else
+            {
+                sb_append_cstr(&sb, "typedef ");
+                sb_append_cstr(&sb, kw);
+                if (scname != nullptr)
+                {
+                    sb_append_cstr(&sb, scname);
+                    sb_append_char(&sb, ' ');
+                    sb_append_cstr(&sb, scname);
+                }
+                else
+                {
+                    gen_ident(&sb, sd->name);
+                    sb_append_char(&sb, ' ');
+                    gen_ident(&sb, sd->name);
+                }
+                sb_append_cstr(&sb, ";\n");
+            }
+        }
+        idx = 0;
+        for (const StructDecl *sd = prog->structs; sd != nullptr;
+             sd                   = sd->next, idx++)
+        {
+            if (sd->is_header_extern || sd->ty == nullptr ||
+                !hd.struct_used[idx] || sd->ty->is_opaque)
+            {
+                continue;
+            }
+            const char *kw     = sd->is_union ? "union " : "struct ";
+            const char *scname = sd->ty->c_name;
+            sb_append_cstr(&sb, kw);
+            if (scname != nullptr)
+            {
+                sb_append_cstr(&sb, scname);
+            }
+            else
+            {
+                gen_ident(&sb, sd->name);
+            }
+            sb_append_cstr(&sb, " {\n");
+            for (const StructField *sf = sd->ty->fields; sf != nullptr;
+                 sf                    = sf->next)
+            {
+                sb_append_cstr(&sb, "    ");
+                gen_var_decl_head(&sb, sf->ty, sf->name, true, false, false);
+                sb_append_cstr(&sb, ";\n");
+            }
+            sb_append_cstr(&sb, "};\n");
+            if (scname != nullptr && !sd->ty->is_c_struct &&
+                !str_eq_cstr(sd->name, scname))
+            {
+                sb_append_cstr(&sb, "typedef ");
+                sb_append_cstr(&sb, scname);
+                sb_append_char(&sb, ' ');
+                gen_ident(&sb, sd->name);
+                sb_append_cstr(&sb, ";\n");
+            }
+            sb_append_char(&sb, '\n');
+        }
+    }
+
+    // Emit referenced slice / array typedefs
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t == nullptr || t->type_id == 0 || t->type_id > hd.anon_cap ||
+            !hd.anon_used[t->type_id])
+        {
+            continue;
+        }
+        if (t->kind == TY_SLICE)
+        {
+            sb_append_cstr(&sb, "typedef struct {\n    ");
+            if (!t->is_mut)
+            {
+                sb_append_cstr(&sb, "const ");
+            }
+            gen_c_type(&sb, t->base);
+            sb_append_cstr(&sb, " *ptr;\n    size_t len;\n} ");
+            sb_append_cstr(&sb, t->c_name);
+            sb_append_cstr(&sb, ";\n\n");
+        }
+        else if (t->kind == TY_ARRAY)
+        {
+            sb_append_cstr(&sb, "typedef struct {\n    ");
+            gen_c_type(&sb, t->base);
+            sb_append_fmt(
+                &sb,
+                " data[%zu];\n} %s;\n\n",
+                (size_t)t->array_len,
+                t->c_name
+            );
+        }
+    }
+
+    // Emit all `#export` procedure prototypes
+    for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
+    {
+        if (fn->is_extern || !fn->is_exported)
+        {
+            continue;
+        }
+        header_emit_proc_proto(&sb, fn);
+    }
+
+    sb_append_cstr(&sb, "\n#ifdef __cplusplus\n}\n#endif\n\n#endif /* ");
+    sb_append_str(&sb, guard);
+    sb_append_cstr(&sb, " */\n");
     return sb_as_str(&sb);
 }

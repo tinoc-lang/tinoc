@@ -16,6 +16,21 @@ typedef enum
     TNCC_KIND_WORKSPACE,
 } TnccKind;
 
+typedef enum
+{
+    TNCC_LIB_STATIC = 0, // .a archive (default)
+    TNCC_LIB_SHARED,     // .so / .dylib shared library
+} TnccLibKind;
+
+typedef struct TnccTarget TnccTarget;
+
+struct TnccTarget
+{
+    TnccTarget *next;
+    Str         name;
+    Str         entry;
+};
+
 typedef struct TnccDep TnccDep;
 
 struct TnccDep
@@ -59,6 +74,14 @@ typedef struct
     Str      test_dir;          // test.dir (default "tests")
     TnccDep *deps;              // deps.*
     StrVec   workspace_members; // workspace.members
+
+    bool        has_lib;   // true if `lib: { ... }` section present
+    Str         lib_name;  // lib.name (default package.name)
+    Str         lib_entry; // lib.entry (default package.entry or src/mod.tnc)
+    TnccLibKind lib_kind;  // lib.kind ("static" | "shared", default static)
+    bool        lib_emit_header; // lib.emit_header (default false)
+    TnccTarget *bins;            // bins: [ { name, entry }, ... ]
+    TnccTarget *examples;        // examples: [ { name, entry }, ... ]
 } TinocConfig;
 
 // Walks upward from `start_dir` looking for `tinoc.tncc`.

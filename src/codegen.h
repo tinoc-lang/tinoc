@@ -10,6 +10,8 @@
 typedef struct
 {
     bool test_mode; // true for `tinoc test`: skip user `main`, emit test runner
+    bool lib_mode;  // true for library builds (.a/.so): omit `main`, export
+                    // `#export`
     bool test_all_mods; // include `#test` procs from imported non-std modules
     bool test_include_std; // include `#test` procs from imported std modules
     bool test_only_fail;   // only print failing `#test` cases
@@ -28,3 +30,7 @@ Str codegen(Arena *arena, const Program *prog);
 
 // Emits C source code for `prog` using explicit `opts` (e.g. test mode).
 Str codegen_with_opts(Arena *arena, const Program *prog, CodegenOpts opts);
+
+// Emits a C11 header (.h) declaring all `#export` procedures and their
+// referenced ABI types (`struct`, `union`, `enum`, `str_t`, slices).
+Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name);

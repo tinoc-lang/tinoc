@@ -1714,6 +1714,153 @@ static void tncc_parse_deps(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
     cfg->deps = head.next;
 }
 
+static void tncc_parse_lib(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "lib");
+    static const char *const ALLOWED[] = {
+        "name",
+        "entry",
+        "kind",
+        "emit_header",
+    };
+
+    cfg->has_lib = true;
+    for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
+    {
+        if (str_eq_cstr(f->key, "name"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "lib.name");
+            cfg->lib_name = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "entry"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "lib.entry");
+            cfg->lib_entry = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "kind"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "lib.kind");
+            if (str_eq_cstr(f->val->sval, "static"))
+            {
+                cfg->lib_kind = TNCC_LIB_STATIC;
+            }
+            else if (str_eq_cstr(f->val->sval, "shared"))
+            {
+                cfg->lib_kind = TNCC_LIB_SHARED;
+            }
+            else
+            {
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = "invalid 'lib.kind' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected \"static\" or \"shared\"",
+                };
+                diag_emit(&d);
+            }
+        }
+        else if (str_eq_cstr(f->key, "emit_header"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_BOOL, "lib.emit_header");
+            cfg->lib_emit_header = f->val->bval;
+        }
+        else
+        {
+            tncc_unknown_key(
+                f,
+                "lib",
+                ALLOWED,
+                sizeof(ALLOWED) / sizeof(ALLOWED[0])
+            );
+        }
+    }
+}
+
+static TnccTarget *
+tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
+{
+    tncc_expect_kind(arr, TNCC_V_ARR, section_name);
+    static const char *const ALLOWED[] = { "name", "entry" };
+
+    TnccTarget  head = {};
+    TnccTarget *cur  = &head;
+
+    for (const TnccItem *it = arr->items; it != nullptr; it = it->next)
+    {
+        tncc_expect_kind(it->val, TNCC_V_OBJ, section_name);
+        TnccTarget *tgt = arena_push(arena, TnccTarget);
+        *tgt            = (TnccTarget){};
+
+        for (const TnccField *f = it->val->fields; f != nullptr; f = f->next)
+        {
+            if (str_eq_cstr(f->key, "name"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_STR, section_name);
+                tgt->name = arena_push_str(arena, f->val->sval);
+            }
+            else if (str_eq_cstr(f->key, "entry"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_STR, section_name);
+                tgt->entry = arena_push_str(arena, f->val->sval);
+            }
+            else
+            {
+                tncc_unknown_key(
+                    f,
+                    section_name,
+                    ALLOWED,
+                    sizeof(ALLOWED) / sizeof(ALLOWED[0])
+                );
+            }
+        }
+
+        if (tgt->name.len == 0 || tgt->entry.len == 0)
+        {
+            char title_buf[128] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "target in '%s' requires both 'name' and 'entry'",
+                section_name
+            );
+            Diag d = {
+                .stage       = DIAG_BUILD,
+                .title       = title_buf,
+                .primary     = it->val->span,
+                .primary_msg = "expected `{ name: \"...\", entry: \"...\" }`",
+            };
+            diag_emit(&d);
+        }
+
+        for (const TnccTarget *prev = head.next; prev != nullptr;
+             prev                   = prev->next)
+        {
+            if (str_eq(prev->name, tgt->name))
+            {
+                char title_buf[128] = {};
+                (void)snprintf(
+                    title_buf,
+                    sizeof(title_buf),
+                    "duplicate target name '" STR_FMT "' in '%s'",
+                    STR_ARG(tgt->name),
+                    section_name
+                );
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = title_buf,
+                    .primary     = it->val->span,
+                    .primary_msg = "duplicate target name",
+                };
+                diag_emit(&d);
+            }
+        }
+
+        cur = cur->next = tgt;
+    }
+
+    return head.next;
+}
+
 static void
 tncc_parse_workspace(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
@@ -1871,7 +2018,8 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
     tncc_expect_kind(root, TNCC_V_OBJ, "root");
 
     static const char *const TOP_ALLOWED[] = {
-        "package", "build", "fmt", "test", "deps", "workspace",
+        "package", "lib",  "bins", "examples",  "build",
+        "fmt",     "test", "deps", "workspace",
     };
 
     for (const TnccField *f = root->fields; f != nullptr; f = f->next)
@@ -1879,6 +2027,18 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
         if (str_eq_cstr(f->key, "package"))
         {
             tncc_parse_package(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "lib"))
+        {
+            tncc_parse_lib(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "bins"))
+        {
+            out->bins = tncc_parse_targets(arena, f->val, "bins");
+        }
+        else if (str_eq_cstr(f->key, "examples"))
+        {
+            out->examples = tncc_parse_targets(arena, f->val, "examples");
         }
         else if (str_eq_cstr(f->key, "build"))
         {

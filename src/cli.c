@@ -960,8 +960,36 @@ static void print_help(void)
         t,
         false,
         t.yellow,
-        "--bin / --lib",
-        "project kind for 'init' / 'new'"
+        "--bin [<name>]",
+        "select named bin target (or bin kind for 'init'/'new')"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--example <name>",
+        "select named example target from tinoc.tncc or examples/"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--lib",
+        "build library target (or lib kind for 'init'/'new')"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--static / --shared",
+        "force static (.a) or shared (.so/.dylib) library output"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--emit-header[=<path>]",
+        "emit C11 header (.h) for #export procs"
     );
     help_row(
         t,
@@ -1101,7 +1129,7 @@ static const char *resolve_cc(const BuildPlan *plan)
         return tinoc_cc;
     }
 #ifdef TINOC_HAS_LIBTCC
-    if (plan->profile == PROF_DEBUG)
+    if (plan->profile == PROF_DEBUG && plan->artifact_kind == ARTIFACT_BIN)
     {
         return "builtin";
     }
@@ -1418,14 +1446,72 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.fmt_stdin = true;
             continue;
         }
+        if (strncmp(arg, "--bin=", 6) == 0)
+        {
+            plan.target_bin = arg + 6;
+            continue;
+        }
         if (strcmp(arg, "--bin") == 0)
         {
-            plan.init_lib = false;
+            if (plan.cmd == CMD_INIT || plan.cmd == CMD_NEW)
+            {
+                plan.init_lib = false;
+            }
+            else
+            {
+                if (i + 1 >= argc)
+                {
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "expected target name after '--bin'"
+                    );
+                }
+                plan.target_bin = argv[++i];
+            }
+            continue;
+        }
+        if (strncmp(arg, "--example=", 10) == 0)
+        {
+            plan.target_example = arg + 10;
+            continue;
+        }
+        if (strcmp(arg, "--example") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected example name after '--example'"
+                );
+            }
+            plan.target_example = argv[++i];
             continue;
         }
         if (strcmp(arg, "--lib") == 0)
         {
-            plan.init_lib = true;
+            plan.init_lib   = true;
+            plan.target_lib = true;
+            continue;
+        }
+        if (strcmp(arg, "--static") == 0)
+        {
+            plan.force_static = true;
+            continue;
+        }
+        if (strcmp(arg, "--shared") == 0)
+        {
+            plan.force_shared = true;
+            continue;
+        }
+        if (strcmp(arg, "--emit-header") == 0)
+        {
+            plan.emit_header = true;
+            continue;
+        }
+        if (strncmp(arg, "--emit-header=", 14) == 0)
+        {
+            plan.emit_header     = true;
+            plan.header_out_path = arg + 14;
             continue;
         }
         if (strcmp(arg, "--force") == 0)
@@ -3299,6 +3385,7 @@ static Str run_frontend_ext(
     CodegenOpts      cg_opts,
     usize           *out_test_count,
     StrVec          *link_libs,
+    Str             *out_header,
     StageTimes      *times
 )
 {
@@ -3388,8 +3475,8 @@ static Str run_frontend_ext(
         );
     }
 
-    if (do_codegen && !cg_opts.test_mode && plan != nullptr &&
-        (plan->cmd == CMD_RUN || plan->cmd == CMD_BUILD))
+    if (do_codegen && !cg_opts.test_mode && !cg_opts.lib_mode &&
+        plan != nullptr && (plan->cmd == CMD_RUN || plan->cmd == CMD_BUILD))
     {
         bool has_main = false;
         for (const Proc *fn = prg.procs; fn != nullptr; fn = fn->next)
@@ -3435,7 +3522,14 @@ static Str run_frontend_ext(
         return STR_EMPTY;
     }
 
-    Str    c_src          = codegen_with_opts(arena, &prg, cg_opts);
+    Str c_src = codegen_with_opts(arena, &prg, cg_opts);
+    if (out_header != nullptr && plan != nullptr && plan->emit_header)
+    {
+        Str guard   = plan->selected_target_name != nullptr
+                          ? str_from_cstr(plan->selected_target_name)
+                          : path_stem(diag_file);
+        *out_header = codegen_emit_header(arena, &prg, guard);
+    }
     double t4             = now_ms();
     times->codegen_ms     = t4 - t3;
     g_mod_cache.pin_epoch = prev_pin_epoch;
@@ -3449,18 +3543,23 @@ static Str run_frontend(
     const char      *source,
     bool             do_codegen,
     StrVec          *link_libs,
+    Str             *out_header,
     StageTimes      *times
 )
 {
+    CodegenOpts cg_opts = {
+        .lib_mode = (plan != nullptr && plan->artifact_kind != ARTIFACT_BIN),
+    };
     return run_frontend_ext(
         arena,
         plan,
         diag_file,
         source,
         do_codegen,
-        (CodegenOpts){},
+        cg_opts,
         nullptr,
         link_libs,
+        out_header,
         times
     );
 }
@@ -4461,22 +4560,71 @@ static const char *build_native_binary(
     const char *out_path = plan->out_path;
     if (out_path == nullptr)
     {
-        StrBuilder ob = sb_init(arena);
-        if (plan->cmd == CMD_RUN)
+        StrBuilder  ob          = sb_init(arena);
+        Str         target_name = plan->selected_target_name != nullptr
+                                      ? str_from_cstr(plan->selected_target_name)
+                                      : (plan->project_name != nullptr
+                                             ? str_from_cstr(plan->project_name)
+                                             : stem);
+        const char *lib_ext =
+#ifdef __APPLE__
+            ".dylib";
+#elif defined(_WIN32)
+            ".dll";
+#else
+            ".so";
+#endif
+        if (plan->artifact_kind == ARTIFACT_STATIC_LIB ||
+            plan->artifact_kind == ARTIFACT_SHARED_LIB)
+        {
+            const char *ext =
+                plan->artifact_kind == ARTIFACT_STATIC_LIB ? ".a" : lib_ext;
+            if (plan->has_config && plan->project_out_dir != nullptr)
+            {
+                sb_append_fmt(
+                    &ob,
+                    "%s/%s/lib" STR_FMT "%s",
+                    plan->project_out_dir,
+                    profile_name(plan->profile),
+                    STR_ARG(target_name),
+                    ext
+                );
+            }
+            else
+            {
+                sb_append_fmt(
+                    &ob,
+                    "./lib" STR_FMT "%s",
+                    STR_ARG(target_name),
+                    ext
+                );
+            }
+        }
+        else if (plan->cmd == CMD_RUN)
         {
             sb_append_fmt(&ob, "%s/bin/", tinoc_dir);
-            sb_append_str(&ob, stem);
+            sb_append_str(&ob, target_name);
         }
-        else if (plan->has_config && plan->input_path == nullptr &&
-                 plan->project_out_dir != nullptr &&
-                 plan->project_name != nullptr)
+        else if (plan->has_config && plan->project_out_dir != nullptr &&
+                 plan->target_example != nullptr)
         {
             sb_append_fmt(
                 &ob,
-                "%s/%s/%s",
+                "%s/%s/examples/%s",
                 plan->project_out_dir,
                 profile_name(plan->profile),
-                plan->project_name
+                plan->target_example
+            );
+        }
+        else if (plan->has_config && plan->project_out_dir != nullptr &&
+                 (plan->input_path == nullptr || plan->target_bin != nullptr))
+        {
+            sb_append_fmt(
+                &ob,
+                "%s/%s/" STR_FMT,
+                plan->project_out_dir,
+                profile_name(plan->profile),
+                STR_ARG(target_name)
             );
         }
         else
@@ -4506,6 +4654,14 @@ static const char *build_native_binary(
     h = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
     h = fnv1a_cstr(h, ";");
     h = fnv1a_cstr(h, profile_name(plan->profile));
+    h = fnv1a_cstr(h, ";");
+    h = fnv1a_cstr(
+        h,
+        plan->artifact_kind == ARTIFACT_STATIC_LIB
+            ? "static_lib"
+            : (plan->artifact_kind == ARTIFACT_SHARED_LIB ? "shared_lib"
+                                                          : "bin")
+    );
     h = fnv1a_cstr(h, ";");
     h = fnv1a_cstr(h, out_path);
     h = fnv1a_cstr(h, ";");
@@ -4671,21 +4827,72 @@ static const char *build_native_binary(
         );
     }
 
-    cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
-
-    if (link_libs != nullptr)
+    const char *obj_path = nullptr;
+    if (plan->artifact_kind == ARTIFACT_STATIC_LIB)
     {
-        for (usize i = 0; i < link_libs->len; i++)
+        StrBuilder ob_path = sb_init(arena);
+        sb_append_fmt(
+            &ob_path,
+            "%s/obj/" STR_FMT "_%08x.o",
+            tinoc_dir,
+            STR_ARG(stem),
+            (unsigned int)(path_h & 0xFFFFFFFFU)
+        );
+        obj_path = sb_to_cstr(&ob_path, arena);
+        ensure_parent_dir(obj_path);
+        if (!is_tcc_compiler(cc))
         {
-            StrBuilder lb = sb_init(arena);
-            sb_append_cstr(&lb, "-l");
-            sb_append_str(&lb, link_libs->items[i]);
-            cc_argv[ac++] = sb_to_cstr(&lb, arena);
+            cc_argv[ac++] = arena_strdup_mut(arena, "-fPIC");
         }
+        cc_argv[ac++] = arena_strdup_mut(arena, "-c");
+        cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
+        cc_argv[ac++] = arena_strdup_mut(arena, "-o");
+        cc_argv[ac++] = arena_strdup_mut(arena, obj_path);
+        cc_argv[ac]   = nullptr;
     }
-    cc_argv[ac++] = arena_strdup_mut(arena, "-o");
-    cc_argv[ac++] = arena_strdup_mut(arena, out_path);
-    cc_argv[ac]   = nullptr;
+    else if (plan->artifact_kind == ARTIFACT_SHARED_LIB)
+    {
+        if (!is_tcc_compiler(cc))
+        {
+            cc_argv[ac++] = arena_strdup_mut(arena, "-fPIC");
+        }
+#ifdef __APPLE__
+        cc_argv[ac++] = arena_strdup_mut(arena, "-dynamiclib");
+#else
+        cc_argv[ac++] = arena_strdup_mut(arena, "-shared");
+#endif
+        cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
+        if (link_libs != nullptr)
+        {
+            for (usize i = 0; i < link_libs->len; i++)
+            {
+                StrBuilder lb = sb_init(arena);
+                sb_append_cstr(&lb, "-l");
+                sb_append_str(&lb, link_libs->items[i]);
+                cc_argv[ac++] = sb_to_cstr(&lb, arena);
+            }
+        }
+        cc_argv[ac++] = arena_strdup_mut(arena, "-o");
+        cc_argv[ac++] = arena_strdup_mut(arena, out_path);
+        cc_argv[ac]   = nullptr;
+    }
+    else
+    {
+        cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
+        if (link_libs != nullptr)
+        {
+            for (usize i = 0; i < link_libs->len; i++)
+            {
+                StrBuilder lb = sb_init(arena);
+                sb_append_cstr(&lb, "-l");
+                sb_append_str(&lb, link_libs->items[i]);
+                cc_argv[ac++] = sb_to_cstr(&lb, arena);
+            }
+        }
+        cc_argv[ac++] = arena_strdup_mut(arena, "-o");
+        cc_argv[ac++] = arena_strdup_mut(arena, out_path);
+        cc_argv[ac]   = nullptr;
+    }
 
     if (plan->verbose && !plan->quiet)
     {
@@ -4740,6 +4947,38 @@ static const char *build_native_binary(
             .help  = "re-run with '--verbose' to inspect the compiler command",
         };
         diag_emit(&d);
+    }
+
+    if (plan->artifact_kind == ARTIFACT_STATIC_LIB)
+    {
+        (void)unlink(out_path);
+        const char *ar_bin = getenv("AR");
+        if (ar_bin == nullptr || ar_bin[0] == '\0')
+        {
+            ar_bin = "ar";
+        }
+        char *ar_argv[5] = {
+            arena_strdup_mut(arena, ar_bin),
+            arena_strdup_mut(arena, "rcs"),
+            arena_strdup_mut(arena, out_path),
+            arena_strdup_mut(arena, obj_path),
+            nullptr,
+        };
+        double ta0     = now_ms();
+        int    ar_code = 0;
+        bool   ar_ok   = run_process(ar_argv, &ar_code);
+        double ta1     = now_ms();
+        times->cc_ms += (ta1 - ta0);
+        if (!ar_ok || ar_code != 0)
+        {
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "failed to create static library archive with 'ar'",
+                .help =
+                    "ensure 'ar' (binutils/llvm-ar) is installed or set $AR",
+            };
+            diag_emit(&d);
+        }
     }
 
     write_file_bytes(hash_path, hex, 16);
@@ -5207,7 +5446,9 @@ void tinoc_check_buffer(
 )
 {
     StageTimes times = {};
-    (void)run_frontend(arena, plan, path, source, false, nullptr, &times);
+    (
+        void
+    )run_frontend(arena, plan, path, source, false, nullptr, nullptr, &times);
 }
 
 static void
@@ -5252,6 +5493,7 @@ static int run_single_test_file(
         cg_opts,
         &test_count,
         &link_libs,
+        nullptr,
         &times
     );
     merge_config_links(&arena, plan, &link_libs);
@@ -5541,12 +5783,22 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
         return;
     }
 
-    plan->has_config          = true;
-    plan->config_kind         = cfg.kind;
-    plan->project_root        = arena_push_cstr(cfg_arena, cfg.root_dir);
-    plan->project_config_path = arena_push_cstr(cfg_arena, cfg.config_path);
-    plan->project_name        = arena_push_cstr(cfg_arena, cfg.name);
-    plan->config_deps         = cfg.deps;
+    plan->has_config      = true;
+    plan->config_kind     = cfg.kind;
+    plan->config_has_lib  = cfg.has_lib;
+    plan->config_lib_name = cfg.lib_name.len > 0
+                                ? arena_push_cstr(cfg_arena, cfg.lib_name)
+                                : nullptr;
+    plan->config_lib_entry =
+        join_root_rel(cfg_arena, cfg.root_dir, cfg.lib_entry);
+    plan->config_lib_kind        = cfg.lib_kind;
+    plan->config_lib_emit_header = cfg.lib_emit_header;
+    plan->config_bins            = cfg.bins;
+    plan->config_examples        = cfg.examples;
+    plan->project_root           = arena_push_cstr(cfg_arena, cfg.root_dir);
+    plan->project_config_path    = arena_push_cstr(cfg_arena, cfg.config_path);
+    plan->project_name           = arena_push_cstr(cfg_arena, cfg.name);
+    plan->config_deps            = cfg.deps;
     plan->project_entry = join_root_rel(cfg_arena, cfg.root_dir, cfg.entry);
     if (cfg.out_dir.len > 0 && !is_safe_relative_subpath(cfg.out_dir))
     {
@@ -7844,23 +8096,198 @@ int tinoc_cli_main(int argc, char **argv)
     }
     else
     {
-        if ((plan.cmd == CMD_RUN || plan.cmd == CMD_BUILD) &&
-            plan.input_path == nullptr && plan.has_config &&
-            plan.config_kind == TNCC_KIND_LIB)
+        int target_flags = (plan.target_bin != nullptr ? 1 : 0) +
+                           (plan.target_example != nullptr ? 1 : 0) +
+                           (plan.target_lib ? 1 : 0);
+        if (target_flags > 1)
+        {
+            diag_fatal(
+                DIAG_BUILD,
+                "cannot combine '--bin', '--example', and '--lib' in the same "
+                "command"
+            );
+        }
+        if (plan.force_static && plan.force_shared)
+        {
+            diag_fatal(DIAG_BUILD, "cannot combine '--static' and '--shared'");
+        }
+
+        if (plan.target_bin != nullptr)
+        {
+            const TnccTarget *found = nullptr;
+            for (const TnccTarget *t = plan.config_bins; t != nullptr;
+                 t                   = t->next)
+            {
+                if (str_eq_cstr(t->name, plan.target_bin))
+                {
+                    found = t;
+                    break;
+                }
+            }
+            if (found == nullptr)
+            {
+                char msg[256] = {};
+                (void)snprintf(
+                    msg,
+                    sizeof(msg),
+                    "binary target '%s' not found in tinoc.tncc 'bins'",
+                    plan.target_bin
+                );
+                Diag d = {
+                    .stage = DIAG_BUILD,
+                    .title = msg,
+                    .help  = "declare it under `bins: [ { name: \"...\", "
+                             "entry: \"...\" } ]` in tinoc.tncc",
+                };
+                diag_emit(&d);
+            }
+            plan.artifact_kind        = ARTIFACT_BIN;
+            plan.selected_target_name = plan.target_bin;
+            plan.input_path           = join_root_rel(
+                &arena,
+                str_from_cstr(plan.project_root),
+                found->entry
+            );
+        }
+        else if (plan.target_example != nullptr)
+        {
+            const TnccTarget *found = nullptr;
+            for (const TnccTarget *t = plan.config_examples; t != nullptr;
+                 t                   = t->next)
+            {
+                if (str_eq_cstr(t->name, plan.target_example))
+                {
+                    found = t;
+                    break;
+                }
+            }
+            plan.artifact_kind        = ARTIFACT_BIN;
+            plan.selected_target_name = plan.target_example;
+            if (found != nullptr)
+            {
+                plan.input_path = join_root_rel(
+                    &arena,
+                    str_from_cstr(plan.project_root),
+                    found->entry
+                );
+            }
+            else
+            {
+                const char *base =
+                    plan.project_root != nullptr ? plan.project_root : ".";
+                StrBuilder p1 = sb_init(&arena);
+                sb_append_fmt(
+                    &p1,
+                    "%s/examples/%s.tnc",
+                    base,
+                    plan.target_example
+                );
+                const char *c1 = sb_to_cstr(&p1, &arena);
+                StrBuilder  p2 = sb_init(&arena);
+                sb_append_fmt(
+                    &p2,
+                    "%s/examples/%s/main.tnc",
+                    base,
+                    plan.target_example
+                );
+                const char *c2 = sb_to_cstr(&p2, &arena);
+                if (file_exists(c1))
+                {
+                    plan.input_path = c1;
+                }
+                else if (file_exists(c2))
+                {
+                    plan.input_path = c2;
+                }
+                else
+                {
+                    char msg[256] = {};
+                    (void)snprintf(
+                        msg,
+                        sizeof(msg),
+                        "example '%s' not found",
+                        plan.target_example
+                    );
+                    Diag d = {
+                        .stage = DIAG_BUILD,
+                        .title = msg,
+                        .help  = "create 'examples/<name>.tnc' or declare it "
+                                 "under 'examples' in tinoc.tncc",
+                    };
+                    diag_emit(&d);
+                }
+            }
+        }
+        else if (plan.target_lib || plan.force_static || plan.force_shared ||
+                 (plan.cmd == CMD_BUILD && plan.input_path == nullptr &&
+                  plan.has_config && plan.config_kind == TNCC_KIND_LIB))
+        {
+            if (plan.force_shared)
+            {
+                plan.artifact_kind = ARTIFACT_SHARED_LIB;
+            }
+            else if (plan.force_static)
+            {
+                plan.artifact_kind = ARTIFACT_STATIC_LIB;
+            }
+            else if (plan.config_lib_kind == TNCC_LIB_SHARED)
+            {
+                plan.artifact_kind = ARTIFACT_SHARED_LIB;
+            }
+            else
+            {
+                plan.artifact_kind = ARTIFACT_STATIC_LIB;
+            }
+            if (plan.config_lib_emit_header)
+            {
+                plan.emit_header = true;
+            }
+            plan.selected_target_name = plan.config_lib_name != nullptr
+                                            ? plan.config_lib_name
+                                            : plan.project_name;
+            if (plan.input_path == nullptr)
+            {
+                if (plan.config_lib_entry != nullptr)
+                {
+                    plan.input_path = plan.config_lib_entry;
+                }
+                else if (plan.has_config && plan.config_kind == TNCC_KIND_LIB &&
+                         plan.project_entry != nullptr)
+                {
+                    plan.input_path = plan.project_entry;
+                }
+                else if (plan.project_root != nullptr)
+                {
+                    const char *mod_p = join_root_rel(
+                        &arena,
+                        str_from_cstr(plan.project_root),
+                        STR_LIT("src/mod.tnc")
+                    );
+                    if (file_exists(mod_p))
+                    {
+                        plan.input_path = mod_p;
+                    }
+                }
+            }
+        }
+
+        if (plan.cmd == CMD_RUN &&
+            (plan.artifact_kind != ARTIFACT_BIN ||
+             (plan.input_path == nullptr && plan.has_config &&
+              plan.config_kind == TNCC_KIND_LIB)))
         {
             Diag d = {
                 .stage = DIAG_BUILD,
-                .title = plan.cmd == CMD_RUN
-                             ? "cannot run a library package ('kind: \"lib\"')"
-                             : "cannot build an executable from a library "
-                               "package ('kind: \"lib\"')",
+                .title = "cannot run a library package (\'kind: \"lib\"\')",
                 .note  = "library packages do not produce a standalone "
                          "executable",
-                .help  = "use 'tinoc check', 'tinoc test', or 'tinoc emit' "
-                         "for libraries, or pass a file with 'proc main'",
+                .help  = "use 'tinoc build' for a library (.a/.so), "
+                         "'tinoc test', or pass '--bin <name>' / "
+                         "'--example <name>'",
             };
             diag_emit(&d);
         }
+
         input_path = resolve_input_path(&plan);
         source     = read_file_text(&arena, input_path);
         diag_file  = input_path;
@@ -7868,12 +8295,20 @@ int tinoc_cli_main(int argc, char **argv)
 
     StageTimes times     = {};
     StrVec     link_libs = {};
+    Str        c_header  = STR_EMPTY;
 
     if (plan.cmd == CMD_CHECK)
     {
-        (
-            void
-        )run_frontend(&arena, &plan, diag_file, source, false, nullptr, &times);
+        (void)run_frontend(
+            &arena,
+            &plan,
+            diag_file,
+            source,
+            false,
+            nullptr,
+            nullptr,
+            &times
+        );
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);
         arena_destroy(&cfg_arena);
@@ -7887,6 +8322,7 @@ int tinoc_cli_main(int argc, char **argv)
         source,
         true,
         &link_libs,
+        &c_header,
         &times
     );
     merge_config_links(&arena, &plan, &link_libs);
@@ -7949,6 +8385,28 @@ int tinoc_cli_main(int argc, char **argv)
 
     if (plan.cmd == CMD_BUILD)
     {
+        if (plan.emit_header && c_header.len > 0)
+        {
+            const char *hdr_path = plan.header_out_path;
+            if (hdr_path == nullptr)
+            {
+                char out_dir_buf[PATH_MAX] = {};
+                dir_of_path(bin_path, out_dir_buf, sizeof(out_dir_buf));
+                Str        hname = plan.selected_target_name != nullptr
+                                       ? str_from_cstr(plan.selected_target_name)
+                                       : path_stem(input_path);
+                StrBuilder hb    = sb_init(&arena);
+                sb_append_fmt(
+                    &hb,
+                    "%s/" STR_FMT ".h",
+                    out_dir_buf,
+                    STR_ARG(hname)
+                );
+                hdr_path = sb_to_cstr(&hb, &arena);
+            }
+            ensure_parent_dir(hdr_path);
+            write_file_bytes(hdr_path, c_header.ptr, c_header.len);
+        }
         print_build_report("BUILD", input_path, bin_path, &plan, &times);
         arena_destroy(&arena);
         arena_destroy(&cfg_arena);
