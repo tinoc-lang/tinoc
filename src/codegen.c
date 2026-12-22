@@ -6265,9 +6265,23 @@ static void emit_program_preamble(
                 );
             }
         }
-        sb_append_cstr(&sb, eh->is_system ? "#include <" : "#include \"");
-        sb_append_str(&sb, eh->path);
-        sb_append_cstr(&sb, eh->is_system ? ">\n" : "\"\n");
+        if (eh->is_system)
+        {
+            sb_append_cstr(
+                &sb,
+                "#if !defined(__has_include) || __has_include(<"
+            );
+            sb_append_str(&sb, eh->path);
+            sb_append_cstr(&sb, ">)\n#include <");
+            sb_append_str(&sb, eh->path);
+            sb_append_cstr(&sb, ">\n#endif\n");
+        }
+        else
+        {
+            sb_append_cstr(&sb, "#include \"");
+            sb_append_str(&sb, eh->path);
+            sb_append_cstr(&sb, "\"\n");
+        }
     }
     sb_append_char(&sb, '\n');
     sb_append_cstr(
