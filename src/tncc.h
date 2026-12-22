@@ -70,6 +70,7 @@ struct TnccTargetCfg
 {
     TnccTargetCfg *next;
     Str            key;
+    Str            sysroot;
     StrVec         links;
     StrVec         c_flags;
     StrVec         c_sources;

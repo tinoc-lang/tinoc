@@ -725,6 +725,73 @@ static bool run_process(char *const argv[], int *out_code)
     return true;
 }
 
+static bool run_process_quiet_stderr(char *const argv[], int *out_code)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        return false;
+    }
+
+    if (pid == 0)
+    {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0)
+        {
+            (void)dup2(devnull, STDERR_FILENO);
+            (void)close(devnull);
+        }
+        (void)execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+        {
+            return false;
+        }
+    }
+
+    if (WIFEXITED(status))
+    {
+        *out_code = WEXITSTATUS(status);
+        return true;
+    }
+    if (WIFSIGNALED(status))
+    {
+        *out_code = 128 + WTERMSIG(status);
+        return true;
+    }
+
+    *out_code = 1;
+    return true;
+}
+
+static void dump_and_unlink_err_log(const char *path, bool print_output)
+{
+    if (path == nullptr || path[0] == '\0')
+    {
+        return;
+    }
+    if (print_output)
+    {
+        FILE *fp = fopen(path, "rb");
+        if (fp != nullptr)
+        {
+            char  buf[4096];
+            usize nread = 0;
+            while ((nread = fread(buf, 1, sizeof(buf), fp)) > 0)
+            {
+                (void)fwrite(buf, 1, nread, stderr);
+            }
+            (void)fclose(fp);
+        }
+    }
+    (void)unlink(path);
+}
+
 // === theme & UI (synced with diag.c + term.h) ===
 
 typedef struct
@@ -937,6 +1004,13 @@ static void print_help(void)
         t,
         false,
         t.bold,
+        "target <cmd>",
+        "manage cross-compilation sysroots (list|add|remove|dir)"
+    );
+    help_row(
+        t,
+        false,
+        t.bold,
         "clean [--all]",
         "remove tinoc-out/ (and .tinoc/ with --all)"
     );
@@ -1013,6 +1087,13 @@ static void print_help(void)
         t.yellow,
         "-std=<path>",
         "standard library path ($TINOC_STD)"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--sysroot <dir>",
+        "override target sysroot ($TINOC_SYSROOT_DIR)"
     );
     help_row(
         t,
@@ -1389,6 +1470,49 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.pkg_subcmd = PKG_CMD_LIST;
         }
     }
+    else if (strcmp(argv[1], "target") == 0)
+    {
+        plan.cmd = CMD_TARGET;
+        idx      = 2;
+        if (argc >= 3 && argv[2][0] != '-')
+        {
+            if (strcmp(argv[2], "list") == 0 || strcmp(argv[2], "ls") == 0)
+            {
+                plan.target_subcmd = TARGET_CMD_LIST;
+                idx                = 3;
+            }
+            else if (strcmp(argv[2], "add") == 0 ||
+                     strcmp(argv[2], "install") == 0)
+            {
+                plan.target_subcmd = TARGET_CMD_ADD;
+                idx                = 3;
+            }
+            else if (strcmp(argv[2], "remove") == 0 ||
+                     strcmp(argv[2], "rm") == 0)
+            {
+                plan.target_subcmd = TARGET_CMD_REMOVE;
+                idx                = 3;
+            }
+            else if (strcmp(argv[2], "dir") == 0)
+            {
+                plan.target_subcmd = TARGET_CMD_DIR;
+                idx                = 3;
+            }
+            else
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "unknown target subcommand '%s' (expected 'list', 'add', "
+                    "'remove', or 'dir')",
+                    argv[2]
+                );
+            }
+        }
+        else
+        {
+            plan.target_subcmd = TARGET_CMD_LIST;
+        }
+    }
     else if (strcmp(argv[1], "clean") == 0)
     {
         plan.cmd = CMD_CLEAN;
@@ -1629,6 +1753,23 @@ static BuildPlan parse_cli(int argc, char **argv)
                 );
             }
             plan.target_triple = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--sysroot=", 10) == 0)
+        {
+            plan.target_sysroot = arg + 10;
+            continue;
+        }
+        if (strcmp(arg, "--sysroot") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected directory path after '--sysroot'"
+                );
+            }
+            plan.target_sysroot = argv[++i];
             continue;
         }
         if (strcmp(arg, "--no-build-script") == 0)
@@ -1918,6 +2059,19 @@ static BuildPlan parse_cli(int argc, char **argv)
             diag_fatal(
                 DIAG_BUILD,
                 "unexpected extra argument '%s' for 'tinoc pkg'",
+                arg
+            );
+        }
+        if (plan.cmd == CMD_TARGET)
+        {
+            if (plan.target_arg == nullptr)
+            {
+                plan.target_arg = arg;
+                continue;
+            }
+            diag_fatal(
+                DIAG_BUILD,
+                "unexpected extra argument '%s' for 'tinoc target'",
                 arg
             );
         }
@@ -4930,8 +5084,10 @@ static const char *resolve_artifact_out_path(
                              false
 #endif
                          );
+    bool tgt_wasi =
+        (plan->target_os != nullptr && strcmp(plan->target_os, "wasi") == 0);
     const char *lib_ext = tgt_macos ? ".dylib" : (tgt_win ? ".dll" : ".so");
-    const char *bin_ext = tgt_win ? ".exe" : "";
+    const char *bin_ext = tgt_win ? ".exe" : (tgt_wasi ? ".wasm" : "");
 
     StrBuilder prof_dir_sb = sb_init(arena);
     if (plan->target_triple != nullptr && plan->target_triple[0] != '\0')
@@ -5051,6 +5207,312 @@ static bool is_link_step_flag(Str flag)
     return false;
 }
 
+typedef enum
+{
+    SYSROOT_NONE = 0,
+    SYSROOT_MUSL,
+    SYSROOT_WASI,
+    SYSROOT_GENERIC,
+} SysrootKind;
+
+static SysrootKind detect_sysroot_kind(
+    const char *sysroot,
+    const char *target_os,
+    char       *wasi_subdir_out,
+    usize       wasi_subdir_cap
+)
+{
+    if (wasi_subdir_out != nullptr && wasi_subdir_cap > 0)
+    {
+        wasi_subdir_out[0] = '\0';
+    }
+    if (sysroot == nullptr || sysroot[0] == '\0')
+    {
+        return SYSROOT_NONE;
+    }
+
+    char probe[PATH_MAX] = {};
+    if (target_os != nullptr && strcmp(target_os, "wasi") == 0)
+    {
+        if (path_fmt_checked(
+                probe,
+                sizeof(probe),
+                "%s/lib/wasm32-wasip1/libc.a",
+                sysroot
+            ) &&
+            file_exists(probe))
+        {
+            if (wasi_subdir_out != nullptr && wasi_subdir_cap > 0)
+            {
+                (
+                    void
+                )snprintf(wasi_subdir_out, wasi_subdir_cap, "wasm32-wasip1");
+            }
+            return SYSROOT_WASI;
+        }
+        if (path_fmt_checked(
+                probe,
+                sizeof(probe),
+                "%s/lib/wasm32-wasi/libc.a",
+                sysroot
+            ) &&
+            file_exists(probe))
+        {
+            if (wasi_subdir_out != nullptr && wasi_subdir_cap > 0)
+            {
+                (void)snprintf(wasi_subdir_out, wasi_subdir_cap, "wasm32-wasi");
+            }
+            return SYSROOT_WASI;
+        }
+        return SYSROOT_GENERIC;
+    }
+
+    char probe_crt[PATH_MAX] = {};
+    if (path_fmt_checked(probe, sizeof(probe), "%s/usr/lib/libc.a", sysroot) &&
+        file_exists(probe) &&
+        path_fmt_checked(
+            probe_crt,
+            sizeof(probe_crt),
+            "%s/usr/lib/crt1.o",
+            sysroot
+        ) &&
+        file_exists(probe_crt))
+    {
+        return SYSROOT_MUSL;
+    }
+
+    return SYSROOT_GENERIC;
+}
+
+static const char *effective_cc_target_triple(
+    const BuildPlan *plan,
+    SysrootKind      sr_kind,
+    const char      *wasi_subdir
+)
+{
+    if (sr_kind == SYSROOT_WASI && wasi_subdir != nullptr &&
+        wasi_subdir[0] != '\0')
+    {
+        return wasi_subdir;
+    }
+    return plan->target_cc_triple;
+}
+
+static void append_sysroot_compile_flags(
+    Arena           *arena,
+    const BuildPlan *plan,
+    SysrootKind      sr_kind,
+    const char      *wasi_subdir,
+    char           **argv,
+    usize           *ac
+)
+{
+    if (plan->target_sysroot == nullptr || plan->target_sysroot[0] == '\0')
+    {
+        return;
+    }
+    StrBuilder sb = sb_init(arena);
+    sb_append_fmt(&sb, "--sysroot=%s", plan->target_sysroot);
+    argv[(*ac)++] = sb_to_cstr(&sb, arena);
+
+    if (sr_kind == SYSROOT_WASI)
+    {
+        if (wasi_subdir != nullptr && wasi_subdir[0] != '\0')
+        {
+            char inc_sub[PATH_MAX] = {};
+            if (path_fmt_checked(
+                    inc_sub,
+                    sizeof(inc_sub),
+                    "%s/include/%s",
+                    plan->target_sysroot,
+                    wasi_subdir
+                ) &&
+                dir_exists(inc_sub))
+            {
+                argv[(*ac)++] = arena_strdup_mut(arena, "-isystem");
+                argv[(*ac)++] = arena_strdup_mut(arena, inc_sub);
+            }
+        }
+        char inc_root[PATH_MAX] = {};
+        if (path_fmt_checked(
+                inc_root,
+                sizeof(inc_root),
+                "%s/include",
+                plan->target_sysroot
+            ) &&
+            dir_exists(inc_root))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, "-isystem");
+            argv[(*ac)++] = arena_strdup_mut(arena, inc_root);
+        }
+    }
+    else if (sr_kind == SYSROOT_MUSL)
+    {
+        char inc_usr[PATH_MAX] = {};
+        if (path_fmt_checked(
+                inc_usr,
+                sizeof(inc_usr),
+                "%s/usr/include",
+                plan->target_sysroot
+            ) &&
+            dir_exists(inc_usr))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, "-isystem");
+            argv[(*ac)++] = arena_strdup_mut(arena, inc_usr);
+        }
+    }
+}
+
+static bool should_skip_sysroot_link_lib(SysrootKind sr_kind, Str lib)
+{
+    if (sr_kind == SYSROOT_WASI)
+    {
+        return str_eq_cstr(lib, "pthread") || str_eq_cstr(lib, "dl") ||
+               str_eq_cstr(lib, "rt");
+    }
+    return false;
+}
+
+static void append_sysroot_link_prefix(
+    Arena           *arena,
+    const BuildPlan *plan,
+    SysrootKind      sr_kind,
+    const char      *wasi_subdir,
+    char           **argv,
+    usize           *ac
+)
+{
+    if (plan->target_sysroot == nullptr || plan->target_sysroot[0] == '\0')
+    {
+        return;
+    }
+    argv[(*ac)++] = arena_strdup_mut(arena, "-fuse-ld=lld");
+
+    if (sr_kind == SYSROOT_MUSL && plan->artifact_kind == ARTIFACT_BIN)
+    {
+        argv[(*ac)++] = arena_strdup_mut(arena, "-static");
+        argv[(*ac)++] = arena_strdup_mut(arena, "-nostdlib");
+
+        StrBuilder lb = sb_init(arena);
+        sb_append_fmt(&lb, "-L%s/usr/lib", plan->target_sysroot);
+        argv[(*ac)++] = sb_to_cstr(&lb, arena);
+
+        StrBuilder c1 = sb_init(arena);
+        sb_append_fmt(&c1, "%s/usr/lib/crt1.o", plan->target_sysroot);
+        argv[(*ac)++] = sb_to_cstr(&c1, arena);
+
+        char crti[PATH_MAX] = {};
+        if (path_fmt_checked(
+                crti,
+                sizeof(crti),
+                "%s/usr/lib/crti.o",
+                plan->target_sysroot
+            ) &&
+            file_exists(crti))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, crti);
+        }
+    }
+    else if (sr_kind == SYSROOT_WASI && plan->artifact_kind == ARTIFACT_BIN)
+    {
+        argv[(*ac)++] = arena_strdup_mut(arena, "-nostdlib");
+
+        StrBuilder lb = sb_init(arena);
+        sb_append_fmt(&lb, "-L%s/lib/%s", plan->target_sysroot, wasi_subdir);
+        argv[(*ac)++] = sb_to_cstr(&lb, arena);
+
+        StrBuilder c1 = sb_init(arena);
+        sb_append_fmt(
+            &c1,
+            "%s/lib/%s/crt1.o",
+            plan->target_sysroot,
+            wasi_subdir
+        );
+        argv[(*ac)++] = sb_to_cstr(&c1, arena);
+    }
+}
+
+static void append_sysroot_link_suffix(
+    Arena           *arena,
+    const BuildPlan *plan,
+    SysrootKind      sr_kind,
+    const char      *wasi_subdir,
+    char           **argv,
+    usize           *ac
+)
+{
+    if (plan->target_sysroot == nullptr || plan->target_sysroot[0] == '\0' ||
+        plan->artifact_kind != ARTIFACT_BIN)
+    {
+        return;
+    }
+
+    if (sr_kind == SYSROOT_MUSL)
+    {
+        StrBuilder libc = sb_init(arena);
+        sb_append_fmt(&libc, "%s/usr/lib/libc.a", plan->target_sysroot);
+        argv[(*ac)++] = sb_to_cstr(&libc, arena);
+
+        char rt[PATH_MAX] = {};
+        if (path_fmt_checked(
+                rt,
+                sizeof(rt),
+                "%s/usr/lib/libclang_rt.builtins.a",
+                plan->target_sysroot
+            ) &&
+            file_exists(rt))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, rt);
+        }
+
+        char crtn[PATH_MAX] = {};
+        if (path_fmt_checked(
+                crtn,
+                sizeof(crtn),
+                "%s/usr/lib/crtn.o",
+                plan->target_sysroot
+            ) &&
+            file_exists(crtn))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, crtn);
+        }
+    }
+    else if (sr_kind == SYSROOT_WASI)
+    {
+        StrBuilder libc = sb_init(arena);
+        sb_append_fmt(
+            &libc,
+            "%s/lib/%s/libc.a",
+            plan->target_sysroot,
+            wasi_subdir
+        );
+        argv[(*ac)++] = sb_to_cstr(&libc, arena);
+
+        char rt[PATH_MAX] = {};
+        if (path_fmt_checked(
+                rt,
+                sizeof(rt),
+                "%s/lib/%s/libclang_rt.builtins-wasm32.a",
+                plan->target_sysroot,
+                wasi_subdir
+            ) &&
+            file_exists(rt))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, rt);
+        }
+        else if (path_fmt_checked(
+                     rt,
+                     sizeof(rt),
+                     "%s/lib/libclang_rt.builtins-wasm32.a",
+                     plan->target_sysroot
+                 ) &&
+                 file_exists(rt))
+        {
+            argv[(*ac)++] = arena_strdup_mut(arena, rt);
+        }
+    }
+}
+
 static const char *build_native_binary(
     Arena           *arena,
     const BuildPlan *plan,
@@ -5088,6 +5550,12 @@ static const char *build_native_binary(
     {
         h = fnv1a_cstr(h, "tgt:");
         h = fnv1a_cstr(h, plan->target_cc_triple);
+        h = fnv1a_cstr(h, ";");
+    }
+    if (plan->target_sysroot != nullptr)
+    {
+        h = fnv1a_cstr(h, "sysroot:");
+        h = fnv1a_cstr(h, plan->target_sysroot);
         h = fnv1a_cstr(h, ";");
     }
     h = fnv1a_cstr(h, effective_profile_name(plan));
@@ -5258,11 +5726,20 @@ static const char *build_native_binary(
     usize extra_libs = link_libs != nullptr ? link_libs->len : 0;
     usize extra_flags =
         plan->config_c_flags.len + plan->eff_profile_c_flags.len;
+    char        wasi_subdir[64] = {};
+    SysrootKind sr_kind         = detect_sysroot_kind(
+        plan->target_sysroot,
+        plan->target_os,
+        wasi_subdir,
+        sizeof(wasi_subdir)
+    );
+    const char *cc_tgt = effective_cc_target_triple(plan, sr_kind, wasi_subdir);
+
     usize  extra_csrcs = plan->config_c_sources.len * 2;
     char **cc_argv     = arena_push_array(
         arena,
         char *,
-        32 + extra_libs + extra_flags + extra_csrcs
+        56 + extra_libs + extra_flags + extra_csrcs
     );
     usize ac = 0;
 
@@ -5282,13 +5759,20 @@ static const char *build_native_binary(
     }
     else
     {
-        if (plan->target_cc_triple != nullptr &&
-            plan->target_cc_triple[0] != '\0')
+        if (cc_tgt != nullptr && cc_tgt[0] != '\0')
         {
             StrBuilder tb = sb_init(arena);
-            sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
+            sb_append_fmt(&tb, "--target=%s", cc_tgt);
             cc_argv[ac++] = sb_to_cstr(&tb, arena);
         }
+        append_sysroot_compile_flags(
+            arena,
+            plan,
+            sr_kind,
+            wasi_subdir,
+            cc_argv,
+            &ac
+        );
         const char *std_flag =
             (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
                 ? "-std=c23"
@@ -5426,6 +5910,17 @@ static const char *build_native_binary(
             sb_append_fmt(&cib, "-I%s", cs_dir);
             cc_argv[ac++] = sb_to_cstr(&cib, arena);
         }
+        if (!is_tcc_compiler(cc))
+        {
+            append_sysroot_link_prefix(
+                arena,
+                plan,
+                sr_kind,
+                wasi_subdir,
+                cc_argv,
+                &ac
+            );
+        }
         cc_argv[ac++] = arena_strdup_mut(arena, gen_c_path);
         for (usize i = 0; i < plan->config_c_sources.len; i++)
         {
@@ -5438,11 +5933,26 @@ static const char *build_native_binary(
         {
             for (usize i = 0; i < link_libs->len; i++)
             {
+                if (should_skip_sysroot_link_lib(sr_kind, link_libs->items[i]))
+                {
+                    continue;
+                }
                 StrBuilder lb = sb_init(arena);
                 sb_append_cstr(&lb, "-l");
                 sb_append_str(&lb, link_libs->items[i]);
                 cc_argv[ac++] = sb_to_cstr(&lb, arena);
             }
+        }
+        if (!is_tcc_compiler(cc))
+        {
+            append_sysroot_link_suffix(
+                arena,
+                plan,
+                sr_kind,
+                wasi_subdir,
+                cc_argv,
+                &ac
+            );
         }
         cc_argv[ac++] = arena_strdup_mut(arena, "-o");
         cc_argv[ac++] = arena_strdup_mut(arena, out_path);
@@ -5681,6 +6191,12 @@ static const char *build_native_modular(
         base_h = fnv1a_cstr(base_h, plan->target_cc_triple);
         base_h = fnv1a_cstr(base_h, ";");
     }
+    if (plan->target_sysroot != nullptr)
+    {
+        base_h = fnv1a_cstr(base_h, "sysroot:");
+        base_h = fnv1a_cstr(base_h, plan->target_sysroot);
+        base_h = fnv1a_cstr(base_h, ";");
+    }
     base_h = fnv1a_cstr(base_h, effective_profile_name(plan));
     base_h = fnv1a_cstr(base_h, ";");
     base_h = fnv1a_cstr(base_h, opt_level_flag(plan->eff_opt));
@@ -5764,6 +6280,13 @@ static const char *build_native_modular(
         link_h = fnv1a_cstr(link_h, plan->target_cc_triple);
         link_h = fnv1a_cstr(link_h, ";");
     }
+    if (plan->target_sysroot != nullptr)
+    {
+        link_h = fnv1a_cstr(link_h, "sysroot:");
+        link_h = fnv1a_cstr(link_h, plan->target_sysroot);
+        link_h = fnv1a_cstr(link_h, ";");
+    }
+
     link_h = fnv1a_cstr(
         link_h,
         plan->artifact_kind == ARTIFACT_STATIC_LIB
@@ -5954,6 +6477,15 @@ static const char *build_native_modular(
     times->units_compiled = need_compile;
     times->jobs_used      = need_compile > 0 ? max_jobs : 0;
 
+    char        wasi_subdir[64] = {};
+    SysrootKind sr_kind         = detect_sysroot_kind(
+        plan->target_sysroot,
+        plan->target_os,
+        wasi_subdir,
+        sizeof(wasi_subdir)
+    );
+    const char *cc_tgt = effective_cc_target_triple(plan, sr_kind, wasi_subdir);
+
     if (need_compile > 0)
     {
         StrBuilder sdb = sb_init(arena);
@@ -5978,6 +6510,7 @@ static const char *build_native_modular(
             const char *tmp_obj;
             const char *final_obj;
             const char *src_path;
+            const char *err_log;
         } ActiveJob;
 
         ActiveJob  *active       = arena_push_array(arena, ActiveJob, max_jobs);
@@ -6013,6 +6546,10 @@ static const char *build_native_modular(
                     if (active[j].pid == done)
                     {
                         int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+                        dump_and_unlink_err_log(
+                            active[j].err_log,
+                            code != 0 || plan->verbose
+                        );
                         if (code == 0)
                         {
                             if (rename(
@@ -6083,9 +6620,13 @@ static const char *build_native_modular(
             );
             const char *tmp_obj_path = sb_to_cstr(&tob, arena);
 
+            StrBuilder elb = sb_init(arena);
+            sb_append_fmt(&elb, "%s.err.log", tmp_obj_path);
+            const char *err_log_path = sb_to_cstr(&elb, arena);
+
             usize extra_flags =
                 plan->config_c_flags.len + plan->eff_profile_c_flags.len;
-            char **cc_argv = arena_push_array(arena, char *, 30 + extra_flags);
+            char **cc_argv = arena_push_array(arena, char *, 48 + extra_flags);
             usize  ac      = 0;
             cc_argv[ac++]  = arena_strdup_mut(arena, cc);
             if (is_tcc_compiler(cc))
@@ -6103,13 +6644,20 @@ static const char *build_native_modular(
             }
             else
             {
-                if (plan->target_cc_triple != nullptr &&
-                    plan->target_cc_triple[0] != '\0')
+                if (cc_tgt != nullptr && cc_tgt[0] != '\0')
                 {
                     StrBuilder tb = sb_init(arena);
-                    sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
+                    sb_append_fmt(&tb, "--target=%s", cc_tgt);
                     cc_argv[ac++] = sb_to_cstr(&tb, arena);
                 }
+                append_sysroot_compile_flags(
+                    arena,
+                    plan,
+                    sr_kind,
+                    wasi_subdir,
+                    cc_argv,
+                    &ac
+                );
                 const char *std_flag =
                     (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
                         ? "-std=c23"
@@ -6232,6 +6780,13 @@ static const char *build_native_modular(
             }
             if (pid == 0)
             {
+                int efd =
+                    open(err_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (efd >= 0)
+                {
+                    (void)dup2(efd, STDERR_FILENO);
+                    (void)close(efd);
+                }
                 execvp(cc_argv[0], cc_argv);
                 _exit(127);
             }
@@ -6240,6 +6795,7 @@ static const char *build_native_modular(
                 .tmp_obj   = tmp_obj_path,
                 .final_obj = obj_paths[i],
                 .src_path  = unit_c_path,
+                .err_log   = err_log_path,
             };
         }
 
@@ -6261,6 +6817,10 @@ static const char *build_native_modular(
                 if (active[j].pid == done)
                 {
                     int code = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+                    dump_and_unlink_err_log(
+                        active[j].err_log,
+                        code != 0 || plan->verbose
+                    );
                     if (code == 0)
                     {
                         if (rename(active[j].tmp_obj, active[j].final_obj) != 0)
@@ -6375,15 +6935,32 @@ static const char *build_native_modular(
         usize extra_flags =
             plan->config_c_flags.len + plan->eff_profile_c_flags.len;
         char **ld_argv =
-            arena_push_array(arena, char *, 16 + n + extra_libs + extra_flags);
+            arena_push_array(arena, char *, 40 + n + extra_libs + extra_flags);
         usize ac      = 0;
         ld_argv[ac++] = arena_strdup_mut(arena, cc);
-        if (!is_tcc_compiler(cc) && plan->target_cc_triple != nullptr &&
-            plan->target_cc_triple[0] != '\0')
+        if (!is_tcc_compiler(cc))
         {
-            StrBuilder tb = sb_init(arena);
-            sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
-            ld_argv[ac++] = sb_to_cstr(&tb, arena);
+            if (cc_tgt != nullptr && cc_tgt[0] != '\0')
+            {
+                StrBuilder tb = sb_init(arena);
+                sb_append_fmt(&tb, "--target=%s", cc_tgt);
+                ld_argv[ac++] = sb_to_cstr(&tb, arena);
+            }
+            if (plan->target_sysroot != nullptr &&
+                plan->target_sysroot[0] != '\0')
+            {
+                StrBuilder srb = sb_init(arena);
+                sb_append_fmt(&srb, "--sysroot=%s", plan->target_sysroot);
+                ld_argv[ac++] = sb_to_cstr(&srb, arena);
+                append_sysroot_link_prefix(
+                    arena,
+                    plan,
+                    sr_kind,
+                    wasi_subdir,
+                    ld_argv,
+                    &ac
+                );
+            }
         }
         if (plan->artifact_kind == ARTIFACT_SHARED_LIB)
         {
@@ -6441,11 +7018,26 @@ static const char *build_native_modular(
         {
             for (usize i = 0; i < link_libs->len; i++)
             {
+                if (should_skip_sysroot_link_lib(sr_kind, link_libs->items[i]))
+                {
+                    continue;
+                }
                 StrBuilder lb = sb_init(arena);
                 sb_append_cstr(&lb, "-l");
                 sb_append_str(&lb, link_libs->items[i]);
                 ld_argv[ac++] = sb_to_cstr(&lb, arena);
             }
+        }
+        if (!is_tcc_compiler(cc))
+        {
+            append_sysroot_link_suffix(
+                arena,
+                plan,
+                sr_kind,
+                wasi_subdir,
+                ld_argv,
+                &ac
+            );
         }
         ld_argv[ac++] = arena_strdup_mut(arena, "-o");
         ld_argv[ac++] = arena_strdup_mut(arena, out_path);
@@ -7469,7 +8061,8 @@ static void resolve_target_triple(Arena *arena, BuildPlan *plan)
                 endian    = "big";
             }
         }
-        if (str_eq_cstr(tok, "android") || str_eq_cstr(tok, "androideabi"))
+        if (str_eq_cstr(tok, "android") || str_eq_cstr(tok, "androideabi") ||
+            (tok.len > 7 && strncmp(tok.ptr, "android", 7) == 0))
         {
             os = "android";
         }
@@ -8037,6 +8630,30 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
         if (!plan_matches_target_key(plan, tc->key))
         {
             continue;
+        }
+        if (tc->sysroot.len > 0 && plan->target_sysroot == nullptr)
+        {
+            if (tc->sysroot.len >= 2 && tc->sysroot.ptr[0] == '~' &&
+                tc->sysroot.ptr[1] == '/')
+            {
+                const char *home = getenv("HOME");
+                if (home != nullptr && home[0] != '\0')
+                {
+                    StrBuilder sb = sb_init(cfg_arena);
+                    sb_append_cstr(&sb, home);
+                    sb_append_bytes(
+                        &sb,
+                        tc->sysroot.ptr + 1,
+                        tc->sysroot.len - 1
+                    );
+                    plan->target_sysroot = sb_to_cstr(&sb, cfg_arena);
+                }
+            }
+            else
+            {
+                plan->target_sysroot =
+                    join_root_rel(cfg_arena, cfg.root_dir, tc->sysroot);
+            }
         }
         for (usize i = 0; i < tc->links.len; i++)
         {
@@ -12120,6 +12737,1143 @@ static void run_build_script(Arena *cfg_arena, BuildPlan *plan)
     arena_destroy(&bs_arena);
 }
 
+// === global sysroots & `tinoc target` (100% Zig-free, official Alpine/WASI)
+// ===
+
+typedef struct
+{
+    const char *triple;
+    const char *alpine_arch;
+    const char *desc;
+    bool        is_wasi;
+    const char *rt_prefix;
+} BuiltinTargetSpec;
+
+static const BuiltinTargetSpec BUILTIN_TARGETS[] = {
+    {
+        .triple      = "wasm32-wasi",
+        .alpine_arch = "x86_64",
+        .desc        = "WebAssembly WASI Preview 1 (wasi-libc + compiler-rt)",
+        .is_wasi     = true,
+        .rt_prefix   = "libclang_rt.builtins-wasm32",
+    },
+    {
+        .triple      = "aarch64-linux-musl",
+        .alpine_arch = "aarch64",
+        .desc      = "Static Linux ARM64 (musl + linux-headers + compiler-rt)",
+        .is_wasi   = false,
+        .rt_prefix = "libclang_rt.builtins-aarch64",
+    },
+    {
+        .triple      = "x86_64-linux-musl",
+        .alpine_arch = "x86_64",
+        .desc      = "Static Linux x86_64 (musl + linux-headers + compiler-rt)",
+        .is_wasi   = false,
+        .rt_prefix = "libclang_rt.builtins-x86_64",
+    },
+    {
+        .triple      = "riscv64-linux-musl",
+        .alpine_arch = "riscv64",
+        .desc = "Static Linux RISC-V 64 (musl + linux-headers + compiler-rt)",
+        .is_wasi   = false,
+        .rt_prefix = "libclang_rt.builtins-riscv64",
+    },
+    {
+        .triple      = "arm-linux-musleabihf",
+        .alpine_arch = "armv7",
+        .desc        = "Static Linux ARMv7 hard-float (musl + linux-headers + "
+                       "compiler-rt)",
+        .is_wasi     = false,
+        .rt_prefix   = "libclang_rt.builtins-arm",
+    },
+};
+
+static const BuiltinTargetSpec *find_builtin_target(const char *triple)
+{
+    if (triple == nullptr || triple[0] == '\0')
+    {
+        return nullptr;
+    }
+    const char *norm = triple;
+    if (strcmp(triple, "wasm32-wasip1") == 0)
+    {
+        norm = "wasm32-wasi";
+    }
+    else if (strcmp(triple, "arm64-linux-musl") == 0)
+    {
+        norm = "aarch64-linux-musl";
+    }
+    else if (strcmp(triple, "amd64-linux-musl") == 0)
+    {
+        norm = "x86_64-linux-musl";
+    }
+    else if (strcmp(triple, "armv7-linux-musleabihf") == 0 ||
+             strcmp(triple, "armv7a-linux-musleabihf") == 0)
+    {
+        norm = "arm-linux-musleabihf";
+    }
+
+    usize count = sizeof(BUILTIN_TARGETS) / sizeof(BUILTIN_TARGETS[0]);
+    for (usize i = 0; i < count; i++)
+    {
+        if (strcmp(BUILTIN_TARGETS[i].triple, norm) == 0)
+        {
+            return &BUILTIN_TARGETS[i];
+        }
+    }
+    return nullptr;
+}
+
+static const char *resolve_global_sysroots_dir(Arena *arena)
+{
+    const char *env_dir = getenv("TINOC_SYSROOT_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+    {
+        return arena_strdup_mut(arena, env_dir);
+    }
+
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0')
+    {
+        home = getenv("USERPROFILE");
+    }
+    if (home != nullptr && home[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/.tinoc/sysroots", home);
+        return sb_to_cstr(&sb, arena);
+    }
+    return ".tinoc/sysroots";
+}
+
+static const char *probe_sysroot_by_name(Arena *arena, const char *name)
+{
+    if (name == nullptr || name[0] == '\0')
+    {
+        return nullptr;
+    }
+
+    const char *env_dir = getenv("TINOC_SYSROOT_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/%s", env_dir, name);
+        const char *cand = sb_to_cstr(&sb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home == nullptr || home[0] == '\0')
+    {
+        home = getenv("USERPROFILE");
+    }
+    if (home != nullptr && home[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/.tinoc/sysroots/%s", home, name);
+        const char *cand = sb_to_cstr(&sb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    const char *xdg = getenv("XDG_DATA_HOME");
+    if (xdg != nullptr && xdg[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/tinoc/sysroots/%s", xdg, name);
+        const char *cand = sb_to_cstr(&sb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+    else if (home != nullptr && home[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/.local/share/tinoc/sysroots/%s", home, name);
+        const char *cand = sb_to_cstr(&sb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    char    exe_buf[PATH_MAX] = {};
+    ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len > 0)
+    {
+        exe_buf[exe_len]       = '\0';
+        char exe_dir[PATH_MAX] = {};
+        dir_of_path(exe_buf, exe_dir, sizeof(exe_dir));
+
+        StrBuilder sb1 = sb_init(arena);
+        sb_append_fmt(&sb1, "%s/../sysroots/%s", exe_dir, name);
+        const char *c1 = sb_to_cstr(&sb1, arena);
+        if (dir_exists(c1))
+        {
+            return c1;
+        }
+
+        StrBuilder sb2 = sb_init(arena);
+        sb_append_fmt(&sb2, "%s/sysroots/%s", exe_dir, name);
+        const char *c2 = sb_to_cstr(&sb2, arena);
+        if (dir_exists(c2))
+        {
+            return c2;
+        }
+    }
+
+    return nullptr;
+}
+
+static bool is_foreign_target(const BuildPlan *plan)
+{
+    if (plan->target_triple == nullptr || plan->target_triple[0] == '\0')
+    {
+        return false;
+    }
+    if (plan->target_os != nullptr &&
+        strcmp(plan->target_os, host_os_name()) != 0)
+    {
+        return true;
+    }
+    if (plan->target_arch != nullptr &&
+        strcmp(plan->target_arch, host_arch_name()) != 0)
+    {
+        return true;
+    }
+    return false;
+}
+
+static void resolve_target_sysroot(Arena *arena, BuildPlan *plan)
+{
+    if (plan->target_sysroot != nullptr && plan->target_sysroot[0] != '\0')
+    {
+        if (!dir_exists(plan->target_sysroot))
+        {
+            char title_buf[256] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "sysroot directory not found: '%s'",
+                plan->target_sysroot
+            );
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = title_buf,
+                .help  = "check '--sysroot <dir>' or 'target.*.sysroot' in "
+                         "tinoc.tncc",
+            };
+            diag_emit(&d);
+        }
+        return;
+    }
+
+    if (plan->target_triple == nullptr || plan->target_triple[0] == '\0')
+    {
+        return;
+    }
+
+    const char *found = probe_sysroot_by_name(arena, plan->target_triple);
+    if (found == nullptr && plan->target_cc_triple != nullptr &&
+        strcmp(plan->target_cc_triple, plan->target_triple) != 0)
+    {
+        found = probe_sysroot_by_name(arena, plan->target_cc_triple);
+    }
+    if (found == nullptr)
+    {
+        const BuiltinTargetSpec *spec =
+            find_builtin_target(plan->target_triple);
+        if (spec != nullptr)
+        {
+            found = probe_sysroot_by_name(arena, spec->triple);
+        }
+    }
+
+    if (found != nullptr)
+    {
+        plan->target_sysroot = found;
+        return;
+    }
+
+    bool needs_cc =
+        (plan->cmd == CMD_BUILD || plan->cmd == CMD_RUN ||
+         plan->cmd == CMD_TEST);
+    if (!needs_cc)
+    {
+        return;
+    }
+
+    bool wants_musl = (strstr(plan->target_triple, "musl") != nullptr);
+    if (!is_foreign_target(plan) && !wants_musl)
+    {
+        return;
+    }
+
+    const char              *sr_root = resolve_global_sysroots_dir(arena);
+    const BuiltinTargetSpec *spec    = find_builtin_target(plan->target_triple);
+
+    char title_buf[256] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "missing sysroot for target '%s'",
+        plan->target_triple
+    );
+    char note_buf[PATH_MAX + 64] = {};
+    (void)snprintf(
+        note_buf,
+        sizeof(note_buf),
+        "looked in '%s/%s'",
+        sr_root,
+        spec != nullptr ? spec->triple : plan->target_triple
+    );
+    char help_buf[320] = {};
+    if (spec != nullptr)
+    {
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "install it with 'tinoc target add %s', or pass '--sysroot <dir>'",
+            spec->triple
+        );
+    }
+    else if (strstr(plan->target_triple, "linux-gnu") != nullptr &&
+             plan->target_arch != nullptr)
+    {
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "for self-contained static Linux binaries, use '%s-linux-musl' "
+            "(install via 'tinoc target add %s-linux-musl'), or pass "
+            "'--sysroot <dir>'",
+            plan->target_arch,
+            plan->target_arch
+        );
+    }
+    else
+    {
+        (void)snprintf(
+            help_buf,
+            sizeof(help_buf),
+            "pass '--sysroot <dir>' or set 'target.%s.sysroot' in tinoc.tncc",
+            plan->target_triple
+        );
+    }
+
+    Diag d = {
+        .stage = DIAG_BUILD,
+        .title = title_buf,
+        .note  = note_buf,
+        .help  = help_buf,
+    };
+    diag_emit(&d);
+}
+
+static bool apkindex_find_version(
+    const char *index_text,
+    const char *pkg_name,
+    char       *ver_out,
+    usize       ver_cap
+)
+{
+    if (index_text == nullptr || pkg_name == nullptr)
+    {
+        return false;
+    }
+    usize pkg_len = strlen(pkg_name);
+    bool  matched = false;
+
+    const char *p = index_text;
+    while (*p != '\0')
+    {
+        const char *line = p;
+        const char *nl   = strchr(p, '\n');
+        usize       len  = nl != nullptr ? (usize)(nl - line) : strlen(line);
+        if (len > 0 && line[len - 1] == '\r')
+        {
+            len--;
+        }
+
+        if (len == 0)
+        {
+            matched = false;
+        }
+        else if (len > 2 && line[0] == 'P' && line[1] == ':')
+        {
+            matched =
+                ((len - 2) == pkg_len &&
+                 memcmp(line + 2, pkg_name, pkg_len) == 0);
+        }
+        else if (matched && len > 2 && line[0] == 'V' && line[1] == ':')
+        {
+            usize vlen = len - 2;
+            if (vlen >= ver_cap)
+            {
+                vlen = ver_cap - 1;
+            }
+            memcpy(ver_out, line + 2, vlen);
+            ver_out[vlen] = '\0';
+            return true;
+        }
+
+        p = nl != nullptr ? nl + 1 : line + strlen(line);
+    }
+    return false;
+}
+
+static bool find_file_recursive(
+    const char *dir_path,
+    const char *prefix,
+    const char *suffix,
+    char       *out_path,
+    usize       out_cap,
+    int         depth
+)
+{
+    if (depth > 16)
+    {
+        return false;
+    }
+    DIR *dp = opendir(dir_path);
+    if (dp == nullptr)
+    {
+        return false;
+    }
+    usize plen = strlen(prefix);
+    usize slen = strlen(suffix);
+
+    struct dirent *de = nullptr;
+    while ((de = readdir(dp)) != nullptr)
+    {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+        {
+            continue;
+        }
+        char child[PATH_MAX] = {};
+        if (!path_fmt_checked(
+                child,
+                sizeof(child),
+                "%s/%s",
+                dir_path,
+                de->d_name
+            ))
+        {
+            continue;
+        }
+        struct stat st = {};
+        if (lstat(child, &st) != 0)
+        {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode))
+        {
+            if (find_file_recursive(
+                    child,
+                    prefix,
+                    suffix,
+                    out_path,
+                    out_cap,
+                    depth + 1
+                ))
+            {
+                (void)closedir(dp);
+                return true;
+            }
+        }
+        else if (S_ISREG(st.st_mode))
+        {
+            usize nlen = strlen(de->d_name);
+            if (nlen >= plen + slen && strncmp(de->d_name, prefix, plen) == 0 &&
+                strcmp(de->d_name + nlen - slen, suffix) == 0)
+            {
+                (void)snprintf(out_path, out_cap, "%s", child);
+                (void)closedir(dp);
+                return true;
+            }
+        }
+    }
+    (void)closedir(dp);
+    return false;
+}
+
+static bool copy_single_file(const char *src_path, const char *dst_path)
+{
+    FILE *in = fopen(src_path, "rb");
+    if (in == nullptr)
+    {
+        return false;
+    }
+    ensure_parent_dir(dst_path);
+    FILE *out = fopen(dst_path, "wb");
+    if (out == nullptr)
+    {
+        (void)fclose(in);
+        return false;
+    }
+    char  buf[8192];
+    usize nread = 0;
+    bool  ok    = true;
+    while ((nread = fread(buf, 1, sizeof(buf), in)) > 0)
+    {
+        if (fwrite(buf, 1, nread, out) != nread)
+        {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in))
+    {
+        ok = false;
+    }
+    (void)fclose(in);
+    if (fclose(out) != 0)
+    {
+        ok = false;
+    }
+    return ok;
+}
+
+static bool download_url_to_file(const char *url, const char *out_path)
+{
+    char *argv[] = {
+        (char *)"curl", (char *)"-fsSL",  (char *)"--retry", (char *)"2",
+        (char *)"-o",   (char *)out_path, (char *)url,       nullptr,
+    };
+    int code = 0;
+    return run_process(argv, &code) && code == 0;
+}
+
+static bool extract_apk_to_dir(const char *apk_path, const char *dst_dir)
+{
+    char *argv[] = {
+        (char *)"tar", (char *)"-xzf",  (char *)apk_path,
+        (char *)"-C",  (char *)dst_dir, nullptr,
+    };
+    int code = 0;
+    return run_process_quiet_stderr(argv, &code) && code == 0;
+}
+
+static int run_target_command(const BuildPlan *plan)
+{
+    Arena       arena   = arena_create(kb(256));
+    const char *sr_root = resolve_global_sysroots_dir(&arena);
+    UiTheme     t       = ui_theme();
+
+    if (plan->target_subcmd == TARGET_CMD_DIR)
+    {
+        (void)printf("%s\n", sr_root);
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    if (plan->target_subcmd == TARGET_CMD_LIST)
+    {
+        (void)printf(
+            "%s%sTinoc cross-compilation targets%s  (%s)\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            sr_root
+        );
+        usize count = sizeof(BUILTIN_TARGETS) / sizeof(BUILTIN_TARGETS[0]);
+        for (usize i = 0; i < count; i++)
+        {
+            const BuiltinTargetSpec *sp                = &BUILTIN_TARGETS[i];
+            char                     dir_buf[PATH_MAX] = {};
+            bool                     installed         = path_fmt_checked(
+                                 dir_buf,
+                                 sizeof(dir_buf),
+                                 "%s/%s",
+                                 sr_root,
+                                 sp->triple
+                             ) &&
+                             dir_exists(dir_buf);
+            (void)printf(
+                "  %-22s %s%s%s  %s%s%s\n",
+                sp->triple,
+                installed ? t.green : t.dim,
+                installed ? "[installed]    " : "[not installed]",
+                t.reset,
+                t.dim,
+                sp->desc,
+                t.reset
+            );
+        }
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    if (plan->target_subcmd == TARGET_CMD_REMOVE)
+    {
+        if (plan->target_arg == nullptr || plan->target_arg[0] == '\0')
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "expected target triple (e.g. 'tinoc target remove "
+                "wasm32-wasi')"
+            );
+        }
+        if (strchr(plan->target_arg, '/') != nullptr ||
+            strchr(plan->target_arg, '\\') != nullptr ||
+            strstr(plan->target_arg, "..") != nullptr)
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "invalid target name '%s'",
+                plan->target_arg
+            );
+        }
+        const BuiltinTargetSpec *spec = find_builtin_target(plan->target_arg);
+        const char *name = spec != nullptr ? spec->triple : plan->target_arg;
+
+        char dst_dir[PATH_MAX] = {};
+        if (!path_fmt_checked(dst_dir, sizeof(dst_dir), "%s/%s", sr_root, name))
+        {
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "sysroot path too long");
+        }
+        if (!dir_exists(dst_dir))
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "target '%s' is not installed in '%s'",
+                name,
+                sr_root
+            );
+        }
+        if (!remove_tree(dst_dir))
+        {
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "failed to remove sysroot '%s'", dst_dir);
+        }
+        if (!plan->quiet)
+        {
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[TARGET]%s: removed %s (%s)\n",
+                t.bold,
+                t.cyan,
+                t.reset,
+                name,
+                dst_dir
+            );
+        }
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    if (plan->target_subcmd == TARGET_CMD_ADD)
+    {
+        if (plan->target_arg == nullptr || plan->target_arg[0] == '\0')
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "expected target triple (e.g. 'tinoc target add wasm32-wasi')"
+            );
+        }
+        if (plan->offline)
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "cannot download target '%s' while '--offline' is set",
+                plan->target_arg
+            );
+        }
+        const BuiltinTargetSpec *spec = find_builtin_target(plan->target_arg);
+        if (spec == nullptr)
+        {
+            char title_buf[192] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "unsupported built-in target '%s'",
+                plan->target_arg
+            );
+            arena_destroy(&arena);
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = title_buf,
+                .help  = "supported targets: wasm32-wasi, aarch64-linux-musl, "
+                         "x86_64-linux-musl, riscv64-linux-musl, "
+                         "arm-linux-musleabihf (or pass '--sysroot <dir>')",
+            };
+            diag_emit(&d);
+        }
+
+        double t0 = now_ms();
+        (void)mkdir_p(sr_root);
+
+        char final_dir[PATH_MAX] = {};
+        char work_dir[PATH_MAX]  = {};
+        char stage_dir[PATH_MAX] = {};
+        char rt_stage[PATH_MAX]  = {};
+        char idx_tgz[PATH_MAX]   = {};
+        char idx_txt[PATH_MAX]   = {};
+        long pid_num             = (long)getpid();
+        if (!path_fmt_checked(
+                final_dir,
+                sizeof(final_dir),
+                "%s/%s",
+                sr_root,
+                spec->triple
+            ) ||
+            !path_fmt_checked(
+                work_dir,
+                sizeof(work_dir),
+                "%s/.tmp_%s_%ld",
+                sr_root,
+                spec->triple,
+                pid_num
+            ) ||
+            !path_fmt_checked(
+                stage_dir,
+                sizeof(stage_dir),
+                "%s/sysroot",
+                work_dir
+            ) ||
+            !path_fmt_checked(rt_stage, sizeof(rt_stage), "%s/rt", work_dir) ||
+            !path_fmt_checked(
+                idx_tgz,
+                sizeof(idx_tgz),
+                "%s/APKINDEX.tar.gz",
+                work_dir
+            ) ||
+            !path_fmt_checked(
+                idx_txt,
+                sizeof(idx_txt),
+                "%s/APKINDEX",
+                work_dir
+            ))
+        {
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "sysroot path too long");
+        }
+
+        (void)remove_tree(work_dir);
+        if (!mkdir_p(stage_dir) || !mkdir_p(rt_stage))
+        {
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "failed to create staging directory '%s'",
+                work_dir
+            );
+        }
+
+        char repo_url[256] = {};
+        (void)snprintf(
+            repo_url,
+            sizeof(repo_url),
+            "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/%s",
+            spec->alpine_arch
+        );
+
+        char idx_url[320] = {};
+        (
+            void
+        )snprintf(idx_url, sizeof(idx_url), "%s/APKINDEX.tar.gz", repo_url);
+
+        if (!plan->quiet)
+        {
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[TARGET]%s: fetching latest stable %s sysroot...\n",
+                t.bold,
+                t.cyan,
+                t.reset,
+                spec->triple
+            );
+        }
+
+        if (!download_url_to_file(idx_url, idx_tgz))
+        {
+            (void)remove_tree(work_dir);
+            arena_destroy(&arena);
+            diag_fatal(
+                DIAG_BUILD,
+                "failed to download Alpine package index from '%s' (check "
+                "network and 'curl')",
+                idx_url
+            );
+        }
+
+        char *tar_idx_argv[] = {
+            (char *)"tar", (char *)"-xzf",     idx_tgz, (char *)"-C",
+            work_dir,      (char *)"APKINDEX", nullptr,
+        };
+        int tar_rc = 0;
+        if (!run_process_quiet_stderr(tar_idx_argv, &tar_rc) || tar_rc != 0 ||
+            !file_exists(idx_txt))
+        {
+            (void)remove_tree(work_dir);
+            arena_destroy(&arena);
+            diag_fatal(DIAG_BUILD, "failed to extract APKINDEX with 'tar'");
+        }
+
+        const char *idx_data = read_file_text(&arena, idx_txt);
+
+        if (spec->is_wasi)
+        {
+            char ver_libc[96] = {};
+            char ver_rt[96]   = {};
+            if (!apkindex_find_version(
+                    idx_data,
+                    "wasi-libc",
+                    ver_libc,
+                    sizeof(ver_libc)
+                ) ||
+                !apkindex_find_version(
+                    idx_data,
+                    "wasi-compiler-rt",
+                    ver_rt,
+                    sizeof(ver_rt)
+                ))
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "could not locate 'wasi-libc' / 'wasi-compiler-rt' in "
+                    "Alpine APKINDEX"
+                );
+            }
+
+            char url_libc[512]      = {};
+            char url_rt[512]        = {};
+            char apk_libc[PATH_MAX] = {};
+            char apk_rt[PATH_MAX]   = {};
+            (void)snprintf(
+                url_libc,
+                sizeof(url_libc),
+                "%s/wasi-libc-%s.apk",
+                repo_url,
+                ver_libc
+            );
+            (void)snprintf(
+                url_rt,
+                sizeof(url_rt),
+                "%s/wasi-compiler-rt-%s.apk",
+                repo_url,
+                ver_rt
+            );
+            (void)path_fmt_checked(
+                apk_libc,
+                sizeof(apk_libc),
+                "%s/wasi-libc.apk",
+                work_dir
+            );
+            (void)path_fmt_checked(
+                apk_rt,
+                sizeof(apk_rt),
+                "%s/wasi-rt.apk",
+                work_dir
+            );
+
+            if (!download_url_to_file(url_libc, apk_libc) ||
+                !download_url_to_file(url_rt, apk_rt) ||
+                !extract_apk_to_dir(apk_libc, stage_dir) ||
+                !extract_apk_to_dir(apk_rt, rt_stage))
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "failed to download or extract WASI sysroot packages"
+                );
+            }
+
+            char extracted_root[PATH_MAX] = {};
+            (void)path_fmt_checked(
+                extracted_root,
+                sizeof(extracted_root),
+                "%s/usr/share/wasi-sysroot",
+                stage_dir
+            );
+            if (!dir_exists(extracted_root))
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "unexpected WASI package layout (missing "
+                    "usr/share/wasi-sysroot)"
+                );
+            }
+
+            char rt_found[PATH_MAX] = {};
+            if (find_file_recursive(
+                    rt_stage,
+                    spec->rt_prefix,
+                    ".a",
+                    rt_found,
+                    sizeof(rt_found),
+                    0
+                ))
+            {
+                char dst_rt1[PATH_MAX] = {};
+                char dst_rt2[PATH_MAX] = {};
+                (void)path_fmt_checked(
+                    dst_rt1,
+                    sizeof(dst_rt1),
+                    "%s/lib/wasm32-wasip1/libclang_rt.builtins-wasm32.a",
+                    extracted_root
+                );
+                (void)path_fmt_checked(
+                    dst_rt2,
+                    sizeof(dst_rt2),
+                    "%s/lib/libclang_rt.builtins-wasm32.a",
+                    extracted_root
+                );
+                (void)copy_single_file(rt_found, dst_rt1);
+                (void)copy_single_file(rt_found, dst_rt2);
+            }
+
+            StrBuilder meta = sb_init(&arena);
+            sb_append_fmt(
+                &meta,
+                "target=%s\nsource=alpine-latest-stable\nwasi-libc=%s\n"
+                "wasi-compiler-rt=%s\n",
+                spec->triple,
+                ver_libc,
+                ver_rt
+            );
+            char meta_path[PATH_MAX] = {};
+            (void)path_fmt_checked(
+                meta_path,
+                sizeof(meta_path),
+                "%s/.tinoc-sysroot.txt",
+                extracted_root
+            );
+            Str meta_s = sb_as_str(&meta);
+            write_file_bytes(meta_path, meta_s.ptr, meta_s.len);
+
+            (void)remove_tree(final_dir);
+            if (rename(extracted_root, final_dir) != 0)
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "failed to install WASI sysroot into '%s'",
+                    final_dir
+                );
+            }
+            (void)remove_tree(work_dir);
+
+            if (!plan->quiet)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s╰─%s %s%sok%s  %s (wasi-libc %s, compiler-rt %s)  "
+                    "%6.2f ms\n",
+                    t.dim,
+                    t.reset,
+                    t.bold,
+                    t.green,
+                    t.reset,
+                    final_dir,
+                    ver_libc,
+                    ver_rt,
+                    now_ms() - t0
+                );
+            }
+        }
+        else
+        {
+            char ver_musl[96] = {};
+            char ver_hdr[96]  = {};
+            char ver_rt[96]   = {};
+            if (!apkindex_find_version(
+                    idx_data,
+                    "musl-dev",
+                    ver_musl,
+                    sizeof(ver_musl)
+                ) ||
+                !apkindex_find_version(
+                    idx_data,
+                    "linux-headers",
+                    ver_hdr,
+                    sizeof(ver_hdr)
+                ) ||
+                !apkindex_find_version(
+                    idx_data,
+                    "compiler-rt",
+                    ver_rt,
+                    sizeof(ver_rt)
+                ))
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "could not locate 'musl-dev' / 'linux-headers' / "
+                    "'compiler-rt' in Alpine APKINDEX"
+                );
+            }
+
+            char url_musl[512]      = {};
+            char url_hdr[512]       = {};
+            char url_rt[512]        = {};
+            char apk_musl[PATH_MAX] = {};
+            char apk_hdr[PATH_MAX]  = {};
+            char apk_rt[PATH_MAX]   = {};
+            (void)snprintf(
+                url_musl,
+                sizeof(url_musl),
+                "%s/musl-dev-%s.apk",
+                repo_url,
+                ver_musl
+            );
+            (void)snprintf(
+                url_hdr,
+                sizeof(url_hdr),
+                "%s/linux-headers-%s.apk",
+                repo_url,
+                ver_hdr
+            );
+            (void)snprintf(
+                url_rt,
+                sizeof(url_rt),
+                "%s/compiler-rt-%s.apk",
+                repo_url,
+                ver_rt
+            );
+            (void)path_fmt_checked(
+                apk_musl,
+                sizeof(apk_musl),
+                "%s/musl-dev.apk",
+                work_dir
+            );
+            (void)path_fmt_checked(
+                apk_hdr,
+                sizeof(apk_hdr),
+                "%s/linux-headers.apk",
+                work_dir
+            );
+            (void)path_fmt_checked(
+                apk_rt,
+                sizeof(apk_rt),
+                "%s/compiler-rt.apk",
+                work_dir
+            );
+
+            if (!download_url_to_file(url_musl, apk_musl) ||
+                !download_url_to_file(url_hdr, apk_hdr) ||
+                !download_url_to_file(url_rt, apk_rt) ||
+                !extract_apk_to_dir(apk_musl, stage_dir) ||
+                !extract_apk_to_dir(apk_hdr, stage_dir) ||
+                !extract_apk_to_dir(apk_rt, rt_stage))
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "failed to download or extract musl sysroot packages"
+                );
+            }
+
+            // Strip Alpine control files (.PKGINFO, .SIGN.*) from stage_dir
+            char pkginfo[PATH_MAX] = {};
+            (void)path_fmt_checked(
+                pkginfo,
+                sizeof(pkginfo),
+                "%s/.PKGINFO",
+                stage_dir
+            );
+            (void)unlink(pkginfo);
+
+            char rt_found[PATH_MAX] = {};
+            if (find_file_recursive(
+                    rt_stage,
+                    spec->rt_prefix,
+                    ".a",
+                    rt_found,
+                    sizeof(rt_found),
+                    0
+                ))
+            {
+                char dst_rt[PATH_MAX] = {};
+                (void)path_fmt_checked(
+                    dst_rt,
+                    sizeof(dst_rt),
+                    "%s/usr/lib/libclang_rt.builtins.a",
+                    stage_dir
+                );
+                (void)copy_single_file(rt_found, dst_rt);
+            }
+
+            StrBuilder meta = sb_init(&arena);
+            sb_append_fmt(
+                &meta,
+                "target=%s\nsource=alpine-latest-stable\nmusl-dev=%s\n"
+                "linux-headers=%s\ncompiler-rt=%s\n",
+                spec->triple,
+                ver_musl,
+                ver_hdr,
+                ver_rt
+            );
+            char meta_path[PATH_MAX] = {};
+            (void)path_fmt_checked(
+                meta_path,
+                sizeof(meta_path),
+                "%s/.tinoc-sysroot.txt",
+                stage_dir
+            );
+            Str meta_s = sb_as_str(&meta);
+            write_file_bytes(meta_path, meta_s.ptr, meta_s.len);
+
+            (void)remove_tree(final_dir);
+            if (rename(stage_dir, final_dir) != 0)
+            {
+                (void)remove_tree(work_dir);
+                arena_destroy(&arena);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "failed to install musl sysroot into '%s'",
+                    final_dir
+                );
+            }
+            (void)remove_tree(work_dir);
+
+            if (!plan->quiet)
+            {
+                (void)fprintf(
+                    stderr,
+                    "  %s╰─%s %s%sok%s  %s (musl %s, linux-headers %s, "
+                    "compiler-rt %s)  %6.2f ms\n",
+                    t.dim,
+                    t.reset,
+                    t.bold,
+                    t.green,
+                    t.reset,
+                    final_dir,
+                    ver_musl,
+                    ver_hdr,
+                    ver_rt,
+                    now_ms() - t0
+                );
+            }
+        }
+
+        arena_destroy(&arena);
+        return 0;
+    }
+
+    arena_destroy(&arena);
+    return 0;
+}
+
 int tinoc_cli_main(int argc, char **argv)
 {
     BuildPlan plan = parse_cli(argc, argv);
@@ -12139,6 +13893,11 @@ int tinoc_cli_main(int argc, char **argv)
     if (plan.cmd == CMD_INIT || plan.cmd == CMD_NEW)
     {
         return run_init_or_new_command(&plan);
+    }
+
+    if (plan.cmd == CMD_TARGET)
+    {
+        return run_target_command(&plan);
     }
 
     Arena cfg_arena = arena_create(kb(128));
@@ -12206,6 +13965,7 @@ int tinoc_cli_main(int argc, char **argv)
     }
 
     resolve_target_triple(&cfg_arena, &plan);
+    resolve_target_sysroot(&cfg_arena, &plan);
     resolve_profile_and_features(&cfg_arena, &plan);
     run_build_script(&cfg_arena, &plan);
     resolve_pkg_config(&cfg_arena, &plan);

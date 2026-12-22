@@ -21,6 +21,7 @@ typedef enum
     CMD_INIT,     // tinoc init [--bin|--lib] [--name <name>] [--force]
     CMD_NEW,      // tinoc new <name> [--bin|--lib]
     CMD_PKG,      // tinoc pkg <add|remove|list> ...
+    CMD_TARGET,   // tinoc target <list|add|remove|dir> [triple]
     CMD_CLEAN,    // tinoc clean [--all]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
@@ -51,6 +52,15 @@ typedef enum
     PKG_CMD_TREE,
     PKG_CMD_VENDOR,
 } PkgSubcmd;
+
+typedef enum
+{
+    TARGET_CMD_NONE = 0,
+    TARGET_CMD_LIST,
+    TARGET_CMD_ADD,
+    TARGET_CMD_REMOVE,
+    TARGET_CMD_DIR,
+} TargetSubcmd;
 
 typedef struct
 {
@@ -99,22 +109,25 @@ typedef struct
     const char       *init_name; // `tinoc init --name <name>`
     const char       *c_std;     // "c23" | "c11" (nullptr = default c11)
     BuildArtifactKind artifact_kind;
-    bool              target_lib;           // --lib on build/check/emit
-    bool              force_static;         // --static
-    bool              force_shared;         // --shared
-    bool              emit_header;          // --emit-header or lib.emit_header
-    const char       *header_out_path;      // optional --emit-header=<path>
-    const char       *target_triple;        // --target <triple>
-    const char       *target_cc_triple;     // normalized clang --target=
-    const char       *target_os;            // resolved target OS
-    const char       *target_arch;          // resolved target arch
-    u32               target_ptr_width;     // 32 or 64 (0 = host)
-    const char       *target_endian;        // "little" or "big"
-    const char       *config_build_script;  // resolved build.tnc path
-    bool              no_build_script;      // --no-build-script
-    const char       *target_package;       // -p / --package <member>
-    const char       *target_bin;           // --bin <name>
-    const char       *target_example;       // --example <name>
+    bool              target_lib;          // --lib on build/check/emit
+    bool              force_static;        // --static
+    bool              force_shared;        // --shared
+    bool              emit_header;         // --emit-header or lib.emit_header
+    const char       *header_out_path;     // optional --emit-header=<path>
+    const char       *target_triple;       // --target <triple>
+    const char       *target_cc_triple;    // normalized clang --target=
+    const char       *target_sysroot;      // --sysroot / ~/.tinoc/sysroots/<t>
+    TargetSubcmd      target_subcmd;       // `tinoc target <subcmd>`
+    const char       *target_arg;          // `tinoc target add/remove <triple>`
+    const char       *target_os;           // resolved target OS
+    const char       *target_arch;         // resolved target arch
+    u32               target_ptr_width;    // 32 or 64 (0 = host)
+    const char       *target_endian;       // "little" or "big"
+    const char       *config_build_script; // resolved build.tnc path
+    bool              no_build_script;     // --no-build-script
+    const char       *target_package;      // -p / --package <member>
+    const char       *target_bin;          // --bin <name>
+    const char       *target_example;      // --example <name>
     const char       *selected_target_name; // resolved target name
     bool              has_config;           // true if loaded from `tinoc.tncc`
     TnccKind          config_kind;

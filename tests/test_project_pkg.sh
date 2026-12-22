@@ -2103,6 +2103,114 @@ else
     assert_contains "$WORK_DIR/p6_bserr.log" "should not have executed" "build.tnc tinoc:error directive failed build cleanly"
 fi
 
+
+# ==============================================================================
+# Global Sysroots & `tinoc target` (Zig-free cross-compilation)
+# ==============================================================================
+SR_DIR="$WORK_DIR/test_sysroots"
+mkdir -p "$SR_DIR"
+
+# 1. tinoc target dir & list
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target dir > "$WORK_DIR/sr_dir.log" 2>&1; then
+    assert_contains "$WORK_DIR/sr_dir.log" "$SR_DIR" "tinoc target dir respects TINOC_SYSROOT_DIR"
+else
+    fail "tinoc target dir failed"
+fi
+
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target list > "$WORK_DIR/sr_list.log" 2>&1; then
+    assert_contains "$WORK_DIR/sr_list.log" "wasm32-wasi" "tinoc target list includes wasm32-wasi"
+    assert_contains "$WORK_DIR/sr_list.log" "aarch64-linux-musl" "tinoc target list includes aarch64-linux-musl"
+    assert_contains "$WORK_DIR/sr_list.log" "x86_64-linux-musl" "tinoc target list includes x86_64-linux-musl"
+    assert_contains "$WORK_DIR/sr_list.log" "riscv64-linux-musl" "tinoc target list includes riscv64-linux-musl"
+    assert_contains "$WORK_DIR/sr_list.log" "arm-linux-musleabihf" "tinoc target list includes arm-linux-musleabihf"
+else
+    fail "tinoc target list failed"
+fi
+
+# 2. Pre-flight missing sysroot checks on build vs check
+mkdir -p "$WORK_DIR/sr_proj/src"
+cat > "$WORK_DIR/sr_proj/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: { name: "sr_proj", kind: "bin", entry: "src/main.tnc" },
+    target: {
+        "wasm32-wasi": {
+            sysroot: "",
+        },
+    },
+}
+TNCC_EOF
+cat > "$WORK_DIR/sr_proj/src/main.tnc" << 'TNC_EOF'
+proc main(): i32 {
+    when @target_os() == "android" {
+        return 24;
+    } else {
+        return 0;
+    }
+}
+TNC_EOF
+
+if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" build --target wasm32-wasi -std="$REPO_ROOT/std") > "$WORK_DIR/sr_miss_wasi.log" 2>&1; then
+    fail "expected missing wasm32-wasi sysroot to fail build"
+else
+    assert_contains "$WORK_DIR/sr_miss_wasi.log" "missing sysroot for target 'wasm32-wasi'" "missing wasm32-wasi sysroot emits pre-flight diagnostic"
+    assert_contains "$WORK_DIR/sr_miss_wasi.log" "tinoc target add wasm32-wasi" "missing wasm32-wasi diagnostic suggests tinoc target add"
+fi
+
+if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" build --target aarch64-linux-gnu -std="$REPO_ROOT/std") > "$WORK_DIR/sr_miss_gnu.log" 2>&1; then
+    fail "expected missing aarch64-linux-gnu sysroot to fail build"
+else
+    assert_contains "$WORK_DIR/sr_miss_gnu.log" "aarch64-linux-musl" "missing linux-gnu sysroot suggests static musl target"
+fi
+
+if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" check --target wasm32-wasi -std="$REPO_ROOT/std") > "$WORK_DIR/sr_chk_wasi.log" 2>&1; then
+    pass "tinoc check --target wasm32-wasi succeeds without installed sysroot"
+else
+    fail "tinoc check --target wasm32-wasi failed: $(cat "$WORK_DIR/sr_chk_wasi.log")"
+fi
+
+if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" check --target aarch64-linux-android24 -std="$REPO_ROOT/std") > "$WORK_DIR/sr_chk_and24.log" 2>&1; then
+    pass "tinoc check --target aarch64-linux-android24 recognizes versioned android triple"
+else
+    fail "tinoc check --target aarch64-linux-android24 failed: $(cat "$WORK_DIR/sr_chk_and24.log")"
+fi
+
+# 3. --offline and --sysroot validation
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target add wasm32-wasi --offline > "$WORK_DIR/sr_off.log" 2>&1; then
+    fail "expected tinoc target add --offline to fail"
+else
+    assert_contains "$WORK_DIR/sr_off.log" "--offline" "tinoc target add --offline fails cleanly"
+fi
+
+if (cd "$WORK_DIR/sr_proj" && "$BIN" build --target wasm32-wasi --sysroot "$WORK_DIR/no_such_sysroot" -std="$REPO_ROOT/std") > "$WORK_DIR/sr_bad.log" 2>&1; then
+    fail "expected nonexistent --sysroot to fail"
+else
+    assert_contains "$WORK_DIR/sr_bad.log" "sysroot directory not found" "nonexistent --sysroot reports clear error"
+fi
+
+# 4. tinoc target list [installed] + remove + path traversal rejection
+mkdir -p "$SR_DIR/wasm32-wasi"
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target list > "$WORK_DIR/sr_list2.log" 2>&1; then
+    assert_contains "$WORK_DIR/sr_list2.log" "[installed]" "tinoc target list detects installed sysroot"
+else
+    fail "tinoc target list (installed) failed"
+fi
+
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target remove ../escape > "$WORK_DIR/sr_trav.log" 2>&1; then
+    fail "expected path traversal in target remove to fail"
+else
+    assert_contains "$WORK_DIR/sr_trav.log" "invalid target name" "tinoc target remove rejects path traversal"
+fi
+
+if TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" target remove wasm32-wasi > "$WORK_DIR/sr_rm.log" 2>&1; then
+    if [ ! -d "$SR_DIR/wasm32-wasi" ]; then
+        pass "tinoc target remove deletes installed sysroot cleanly"
+    else
+        fail "tinoc target remove did not delete directory"
+    fi
+else
+    fail "tinoc target remove failed: $(cat "$WORK_DIR/sr_rm.log")"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

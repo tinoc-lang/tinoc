@@ -2114,7 +2114,7 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "target");
     static const char *const ALLOWED[] = {
-        "links", "c_flags", "c_sources", "c_includes", "pkg_config",
+        "sysroot", "links", "c_flags", "c_sources", "c_includes", "pkg_config",
     };
 
     TnccTargetCfg  head = {};
@@ -2130,7 +2130,12 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 
         for (const TnccField *f = tf->val->fields; f != nullptr; f = f->next)
         {
-            if (str_eq_cstr(f->key, "links"))
+            if (str_eq_cstr(f->key, "sysroot"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_STR, "target.*.sysroot");
+                tc->sysroot = arena_push_str(arena, f->val->sval);
+            }
+            else if (str_eq_cstr(f->key, "links"))
             {
                 tncc_read_str_array(
                     arena,
