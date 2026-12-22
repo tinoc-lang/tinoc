@@ -3222,6 +3222,26 @@ static const char *lsp_lookup_builtin_or_prim_hover(Str word, bool is_at)
             { "compile_error",
               "```tinoc\n@compile_error(msg): void\n```\n\nEmits a "
               "compile-time error with message `msg`." },
+            { "has_feature",
+              "```tinoc\n@has_feature(name): bool\n```\n\nCompile-time "
+              "predicate returning `true` if feature `name` is enabled." },
+            { "target_os",
+              "```tinoc\n@target_os(): str\n```\n\nCompile-time target "
+              "operating system name (e.g. `\"linux\"`, `\"macos\"`, "
+              "`\"windows\"`, `\"android\"`)." },
+            { "target_arch",
+              "```tinoc\n@target_arch(): str\n```\n\nCompile-time target "
+              "CPU architecture (e.g. `\"x86_64\"`, `\"aarch64\"`)." },
+            { "target_pointer_width",
+              "```tinoc\n@target_pointer_width(): usize\n```\n\n"
+              "Compile-time pointer width in bits (`64` or `32`)." },
+            { "target_endian",
+              "```tinoc\n@target_endian(): str\n```\n\nCompile-time "
+              "target byte order (`\"little\"` or `\"big\"`)." },
+            { "build_profile",
+              "```tinoc\n@build_profile(): str\n```\n\nCompile-time "
+              "active build profile name (e.g. `\"debug\"`, "
+              "`\"release\"`)." },
         };
 
         for (usize i = 0; i < sizeof(AT) / sizeof(AT[0]); i++)
@@ -8768,6 +8788,12 @@ static void lsp_handle_completion(
                 { "fields_of", "@fields_of(T)" },
                 { "field", "@field(expr, name)" },
                 { "type_name", "@type_name(T): str" },
+                { "has_feature", "@has_feature(name): bool" },
+                { "target_os", "@target_os(): str" },
+                { "target_arch", "@target_arch(): str" },
+                { "target_pointer_width", "@target_pointer_width(): usize" },
+                { "target_endian", "@target_endian(): str" },
+                { "build_profile", "@build_profile(): str" },
             };
 
             for (usize bi = 0; bi < sizeof(BUILTINS) / sizeof(BUILTINS[0]);
@@ -12039,6 +12065,12 @@ static void lsp_handle_signature_help(
             { "fields_of", "@fields_of(T)" },
             { "field", "@field(expr, name)" },
             { "type_name", "@type_name(T): str" },
+            { "has_feature", "@has_feature(name): bool" },
+            { "target_os", "@target_os(): str" },
+            { "target_arch", "@target_arch(): str" },
+            { "target_pointer_width", "@target_pointer_width(): usize" },
+            { "target_endian", "@target_endian(): str" },
+            { "build_profile", "@build_profile(): str" },
         };
 
         for (usize i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)

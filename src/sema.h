@@ -177,4 +177,12 @@ void sema_analyze(Arena *arena, Program *prog);
 
 // Resolves imports and type-checks a multi-module program starting at
 // `entry_mod`.
+typedef struct
+{
+    const StrVec *features;     // Active feature names (may be nullptr)
+    const char   *profile_name; // Active profile name (nullptr -> "debug")
+} SemaBuildCfg;
+
+void sema_set_build_cfg(const SemaBuildCfg *cfg);
+
 Program sema_analyze_modules(Arena *arena, Module *entry_mod);

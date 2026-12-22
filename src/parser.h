@@ -165,39 +165,45 @@ struct TypeExpr
 
 typedef enum
 {
-    BLT_CAST = 0,      // @cast(T, expr)
-    BLT_BIT_CAST,      // @bit_cast(T, expr)
-    BLT_SIZE_OF,       // @size_of(T)
-    BLT_ALIGN_OF,      // @align_of(T)
-    BLT_MIN,           // @min(a, b)
-    BLT_MAX,           // @max(a, b)
-    BLT_CLAMP,         // @clamp(x, lo, hi)
-    BLT_ABS,           // @abs(x)
-    BLT_ASSERT,        // @assert(cond)
-    BLT_ASSERT_EQ,     // @assert_eq(a, b)
-    BLT_ERROR_NAME,    // @error_name(err_val) -> str
-    BLT_VA_START,      // @va_start(&mut ap)
-    BLT_VA_ARG,        // @va_arg(T, &mut ap) -> T
-    BLT_VA_END,        // @va_end(&mut ap)
-    BLT_VA_COPY,       // @va_copy(&mut dst, &mut src)
-    BLT_COMPILE_ERROR, // @compile_error("msg")
-    BLT_IS_INT,        // @is_int(T) -> bool
-    BLT_IS_FLOAT,      // @is_float(T) -> bool
-    BLT_IS_SIGNED,     // @is_signed(T) -> bool
-    BLT_IS_UNSIGNED,   // @is_unsigned(T) -> bool
-    BLT_IS_BOOL,       // @is_bool(T) -> bool
-    BLT_IS_POINTER,    // @is_pointer(T) -> bool
-    BLT_IS_REF,        // @is_ref(T) -> bool
-    BLT_IS_SLICE,      // @is_slice(T) -> bool
-    BLT_IS_ARRAY,      // @is_array(T) -> bool
-    BLT_IS_STRUCT,     // @is_struct(T) -> bool
-    BLT_IS_UNION,      // @is_union(T) -> bool
-    BLT_IS_ENUM,       // @is_enum(T) -> bool
-    BLT_HAS_FIELD,     // @has_field(T, "field") -> bool
-    BLT_TYPE_NAME,     // @type_name(T) -> str
-    BLT_FIELDS_OF,     // @fields_of(T) (compile-time struct field list)
-    BLT_FIELD,         // @field(expr, name) (compile-time field access)
-    BLT_ENUM_NAME,     // @enum_name(val) -> str
+    BLT_CAST = 0,         // @cast(T, expr)
+    BLT_BIT_CAST,         // @bit_cast(T, expr)
+    BLT_SIZE_OF,          // @size_of(T)
+    BLT_ALIGN_OF,         // @align_of(T)
+    BLT_MIN,              // @min(a, b)
+    BLT_MAX,              // @max(a, b)
+    BLT_CLAMP,            // @clamp(x, lo, hi)
+    BLT_ABS,              // @abs(x)
+    BLT_ASSERT,           // @assert(cond)
+    BLT_ASSERT_EQ,        // @assert_eq(a, b)
+    BLT_ERROR_NAME,       // @error_name(err_val) -> str
+    BLT_VA_START,         // @va_start(&mut ap)
+    BLT_VA_ARG,           // @va_arg(T, &mut ap) -> T
+    BLT_VA_END,           // @va_end(&mut ap)
+    BLT_VA_COPY,          // @va_copy(&mut dst, &mut src)
+    BLT_COMPILE_ERROR,    // @compile_error("msg")
+    BLT_IS_INT,           // @is_int(T) -> bool
+    BLT_IS_FLOAT,         // @is_float(T) -> bool
+    BLT_IS_SIGNED,        // @is_signed(T) -> bool
+    BLT_IS_UNSIGNED,      // @is_unsigned(T) -> bool
+    BLT_IS_BOOL,          // @is_bool(T) -> bool
+    BLT_IS_POINTER,       // @is_pointer(T) -> bool
+    BLT_IS_REF,           // @is_ref(T) -> bool
+    BLT_IS_SLICE,         // @is_slice(T) -> bool
+    BLT_IS_ARRAY,         // @is_array(T) -> bool
+    BLT_IS_STRUCT,        // @is_struct(T) -> bool
+    BLT_IS_UNION,         // @is_union(T) -> bool
+    BLT_IS_ENUM,          // @is_enum(T) -> bool
+    BLT_HAS_FIELD,        // @has_field(T, "field") -> bool
+    BLT_TYPE_NAME,        // @type_name(T) -> str
+    BLT_FIELDS_OF,        // @fields_of(T) (compile-time struct field list)
+    BLT_FIELD,            // @field(expr, name) (compile-time field access)
+    BLT_ENUM_NAME,        // @enum_name(val) -> str
+    BLT_HAS_FEATURE,      // @has_feature("name") -> bool
+    BLT_TARGET_OS,        // @target_os() -> str
+    BLT_TARGET_ARCH,      // @target_arch() -> str
+    BLT_TARGET_PTR_WIDTH, // @target_pointer_width() -> usize
+    BLT_TARGET_ENDIAN,    // @target_endian() -> str
+    BLT_BUILD_PROFILE,    // @build_profile() -> str
 } BuiltinKind;
 
 // === Tags / Attributes ===

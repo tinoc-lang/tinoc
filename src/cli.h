@@ -52,11 +52,28 @@ typedef enum
 
 typedef struct
 {
-    CliCmd       cmd;
-    BuildProfile profile;
-    const char  *input_path; // Source file path (auto-detected if omitted)
-    const char  *eval_code;  // Inline code from `-e <code>`
-    const char  *out_path;   // Explicit `-o <path>` (nullptr = default)
+    CliCmd             cmd;
+    BuildProfile       profile;
+    const char        *custom_profile_name; // --profile <name>
+    const char        *cli_feature_specs[64];
+    usize              cli_feature_spec_count;
+    bool               no_default_features; // --no-default-features
+    bool               all_features;        // --all-features
+    const TnccProfile *config_profiles;
+    const TnccFeature *config_features;
+    bool               config_has_features;
+    const char        *eff_profile_name;
+    TnccOptLevel       eff_opt;
+    bool               eff_debug_info;
+    TnccLtoMode        eff_lto;
+    bool               eff_strip;
+    bool               eff_is_release;
+    bool               eff_profile_resolved;
+    StrVec             eff_profile_c_flags;
+    StrVec             active_features;
+    const char *input_path; // Source file path (auto-detected if omitted)
+    const char *eval_code;  // Inline code from `-e <code>`
+    const char *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
     const char *workspace_root; // Optional LSP workspace root for imports
     const char *cc;        // C23 compiler override (`--cc`, $CC, or "clang")
@@ -106,6 +123,9 @@ typedef struct
     const TnccDep    *config_deps;
     StrVec            config_links;
     StrVec            config_c_flags;
+    StrVec            config_c_sources;
+    StrVec            config_c_includes;
+    StrVec            config_pkg_config;
     StrVec            config_fmt_ignore;
     PkgSubcmd         pkg_subcmd;
     const char       *pkg_name;

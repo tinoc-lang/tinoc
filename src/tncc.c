@@ -1523,7 +1523,8 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "build");
     static const char *const ALLOWED[] = {
-        "c_std", "out_dir", "cc", "links", "c_flags", "std_path",
+        "c_std",     "out_dir",    "cc",         "links",    "c_flags",
+        "c_sources", "c_includes", "pkg_config", "std_path",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -1561,6 +1562,33 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         else if (str_eq_cstr(f->key, "c_flags"))
         {
             tncc_read_str_array(arena, f->val, "build.c_flags", &cfg->c_flags);
+        }
+        else if (str_eq_cstr(f->key, "c_sources"))
+        {
+            tncc_read_str_array(
+                arena,
+                f->val,
+                "build.c_sources",
+                &cfg->c_sources
+            );
+        }
+        else if (str_eq_cstr(f->key, "c_includes"))
+        {
+            tncc_read_str_array(
+                arena,
+                f->val,
+                "build.c_includes",
+                &cfg->c_includes
+            );
+        }
+        else if (str_eq_cstr(f->key, "pkg_config"))
+        {
+            tncc_read_str_array(
+                arena,
+                f->val,
+                "build.pkg_config",
+                &cfg->pkg_config
+            );
         }
         else if (str_eq_cstr(f->key, "std_path"))
         {
@@ -1862,6 +1890,303 @@ tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
 }
 
 static void
+tncc_parse_profiles(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "profiles");
+    static const char *const ALLOWED[] = {
+        "inherits", "opt", "debug_info", "lto", "strip", "c_flags",
+    };
+
+    TnccProfile  head = {};
+    TnccProfile *cur  = &head;
+
+    for (const TnccField *pf = obj->fields; pf != nullptr; pf = pf->next)
+    {
+        tncc_expect_kind(pf->val, TNCC_V_OBJ, "profiles.*");
+        TnccProfile *prof = arena_push(arena, TnccProfile);
+        *prof             = (TnccProfile){
+                        .name       = arena_push_str(arena, pf->key),
+                        .opt        = TNCC_OPT_UNSET,
+                        .debug_info = -1,
+                        .lto        = TNCC_LTO_UNSET,
+                        .strip      = -1,
+        };
+
+        for (const TnccField *f = pf->val->fields; f != nullptr; f = f->next)
+        {
+            if (str_eq_cstr(f->key, "inherits"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_STR, "profiles.*.inherits");
+                prof->inherits = arena_push_str(arena, f->val->sval);
+            }
+            else if (str_eq_cstr(f->key, "opt"))
+            {
+                if (f->val->kind == TNCC_V_INT)
+                {
+                    if (f->val->ival == 0)
+                    {
+                        prof->opt = TNCC_OPT_0;
+                    }
+                    else if (f->val->ival == 1)
+                    {
+                        prof->opt = TNCC_OPT_1;
+                    }
+                    else if (f->val->ival == 2)
+                    {
+                        prof->opt = TNCC_OPT_2;
+                    }
+                    else if (f->val->ival == 3)
+                    {
+                        prof->opt = TNCC_OPT_3;
+                    }
+                    else
+                    {
+                        Diag d = {
+                            .stage       = DIAG_BUILD,
+                            .title       = "invalid 'opt' level in tinoc.tncc",
+                            .primary     = f->val->span,
+                            .primary_msg = "expected 0, 1, 2, 3, 's', or 'z'",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else if (f->val->kind == TNCC_V_STR)
+                {
+                    if (str_eq_cstr(f->val->sval, "0"))
+                    {
+                        prof->opt = TNCC_OPT_0;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "1"))
+                    {
+                        prof->opt = TNCC_OPT_1;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "2"))
+                    {
+                        prof->opt = TNCC_OPT_2;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "3"))
+                    {
+                        prof->opt = TNCC_OPT_3;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "s") ||
+                             str_eq_cstr(f->val->sval, "S"))
+                    {
+                        prof->opt = TNCC_OPT_S;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "z") ||
+                             str_eq_cstr(f->val->sval, "Z"))
+                    {
+                        prof->opt = TNCC_OPT_Z;
+                    }
+                    else
+                    {
+                        Diag d = {
+                            .stage       = DIAG_BUILD,
+                            .title       = "invalid 'opt' level in tinoc.tncc",
+                            .primary     = f->val->span,
+                            .primary_msg = "expected 0, 1, 2, 3, 's', or 'z'",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid type for 'profiles.*.opt'",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected integer (0..3) or string "
+                                       "('0'..'3', 's', 'z')",
+                    };
+                    diag_emit(&d);
+                }
+            }
+            else if (str_eq_cstr(f->key, "debug_info"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_BOOL, "profiles.*.debug_info");
+                prof->debug_info = f->val->bval ? 1 : 0;
+            }
+            else if (str_eq_cstr(f->key, "lto"))
+            {
+                if (f->val->kind == TNCC_V_BOOL)
+                {
+                    prof->lto = f->val->bval ? TNCC_LTO_FULL : TNCC_LTO_NONE;
+                }
+                else if (f->val->kind == TNCC_V_STR)
+                {
+                    if (str_eq_cstr(f->val->sval, "none") ||
+                        str_eq_cstr(f->val->sval, "off") ||
+                        str_eq_cstr(f->val->sval, "false"))
+                    {
+                        prof->lto = TNCC_LTO_NONE;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "thin"))
+                    {
+                        prof->lto = TNCC_LTO_THIN;
+                    }
+                    else if (str_eq_cstr(f->val->sval, "full") ||
+                             str_eq_cstr(f->val->sval, "fat") ||
+                             str_eq_cstr(f->val->sval, "true"))
+                    {
+                        prof->lto = TNCC_LTO_FULL;
+                    }
+                    else
+                    {
+                        Diag d = {
+                            .stage   = DIAG_BUILD,
+                            .title   = "invalid 'lto' mode in tinoc.tncc",
+                            .primary = f->val->span,
+                            .primary_msg =
+                                "expected false, true, 'thin', or 'full'",
+                        };
+                        diag_emit(&d);
+                    }
+                }
+                else
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid type for 'profiles.*.lto'",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected bool or string ('thin' | "
+                                       "'full' | 'none')",
+                    };
+                    diag_emit(&d);
+                }
+            }
+            else if (str_eq_cstr(f->key, "strip"))
+            {
+                tncc_expect_kind(f->val, TNCC_V_BOOL, "profiles.*.strip");
+                prof->strip = f->val->bval ? 1 : 0;
+            }
+            else if (str_eq_cstr(f->key, "c_flags"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "profiles.*.c_flags",
+                    &prof->c_flags
+                );
+            }
+            else
+            {
+                tncc_unknown_key(
+                    f,
+                    "profiles",
+                    ALLOWED,
+                    sizeof(ALLOWED) / sizeof(ALLOWED[0])
+                );
+            }
+        }
+        cur = cur->next = prof;
+    }
+
+    cfg->profiles = head.next;
+}
+
+static void
+tncc_parse_features(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "features");
+    cfg->has_features = true;
+
+    TnccFeature  head = {};
+    TnccFeature *cur  = &head;
+
+    for (const TnccField *ff = obj->fields; ff != nullptr; ff = ff->next)
+    {
+        TnccFeature *feat = arena_push(arena, TnccFeature);
+        *feat = (TnccFeature){ .name = arena_push_str(arena, ff->key) };
+        tncc_read_str_array(arena, ff->val, "features.*", &feat->implies);
+        cur = cur->next = feat;
+    }
+
+    cfg->features = head.next;
+}
+
+static void
+tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+{
+    tncc_expect_kind(obj, TNCC_V_OBJ, "target");
+    static const char *const ALLOWED[] = {
+        "links", "c_flags", "c_sources", "c_includes", "pkg_config",
+    };
+
+    TnccTargetCfg  head = {};
+    TnccTargetCfg *cur  = &head;
+
+    for (const TnccField *tf = obj->fields; tf != nullptr; tf = tf->next)
+    {
+        tncc_expect_kind(tf->val, TNCC_V_OBJ, "target.*");
+        TnccTargetCfg *tc = arena_push(arena, TnccTargetCfg);
+        *tc               = (TnccTargetCfg){
+                          .key = arena_push_str(arena, tf->key),
+        };
+
+        for (const TnccField *f = tf->val->fields; f != nullptr; f = f->next)
+        {
+            if (str_eq_cstr(f->key, "links"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "target.*.links",
+                    &tc->links
+                );
+            }
+            else if (str_eq_cstr(f->key, "c_flags"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "target.*.c_flags",
+                    &tc->c_flags
+                );
+            }
+            else if (str_eq_cstr(f->key, "c_sources"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "target.*.c_sources",
+                    &tc->c_sources
+                );
+            }
+            else if (str_eq_cstr(f->key, "c_includes"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "target.*.c_includes",
+                    &tc->c_includes
+                );
+            }
+            else if (str_eq_cstr(f->key, "pkg_config"))
+            {
+                tncc_read_str_array(
+                    arena,
+                    f->val,
+                    "target.*.pkg_config",
+                    &tc->pkg_config
+                );
+            }
+            else
+            {
+                tncc_unknown_key(
+                    f,
+                    "target",
+                    ALLOWED,
+                    sizeof(ALLOWED) / sizeof(ALLOWED[0])
+                );
+            }
+        }
+        cur = cur->next = tc;
+    }
+
+    cfg->target_cfgs = head.next;
+}
+
+static void
 tncc_parse_workspace(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "workspace");
@@ -2018,8 +2343,8 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
     tncc_expect_kind(root, TNCC_V_OBJ, "root");
 
     static const char *const TOP_ALLOWED[] = {
-        "package", "lib",  "bins", "examples",  "build",
-        "fmt",     "test", "deps", "workspace",
+        "package",  "lib",    "bins", "examples", "build", "profiles",
+        "features", "target", "fmt",  "test",     "deps",  "workspace",
     };
 
     for (const TnccField *f = root->fields; f != nullptr; f = f->next)
@@ -2043,6 +2368,18 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
         else if (str_eq_cstr(f->key, "build"))
         {
             tncc_parse_build(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "profiles"))
+        {
+            tncc_parse_profiles(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "features"))
+        {
+            tncc_parse_features(arena, f->val, out);
+        }
+        else if (str_eq_cstr(f->key, "target"))
+        {
+            tncc_parse_target_cfgs(arena, f->val, out);
         }
         else if (str_eq_cstr(f->key, "fmt"))
         {

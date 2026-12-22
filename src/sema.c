@@ -16,6 +16,80 @@
 #include <stdlib.h>
 #include <string.h>
 
+static SemaBuildCfg g_sema_build_cfg = {};
+
+void sema_set_build_cfg(const SemaBuildCfg *cfg)
+{
+    if (cfg == nullptr)
+    {
+        g_sema_build_cfg = (SemaBuildCfg){};
+    }
+    else
+    {
+        g_sema_build_cfg = *cfg;
+    }
+}
+
+static bool sema_has_feature(Str name)
+{
+    if (g_sema_build_cfg.features == nullptr)
+    {
+        return false;
+    }
+    for (usize i = 0; i < g_sema_build_cfg.features->len; i++)
+    {
+        if (str_eq(g_sema_build_cfg.features->items[i], name))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *sema_target_os(void)
+{
+#if defined(__ANDROID__)
+    return "android";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(_WIN32)
+    return "windows";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#elif defined(__linux__)
+    return "linux";
+#else
+    return "unknown";
+#endif
+}
+
+static const char *sema_target_arch(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#elif defined(__arm__) || defined(_M_ARM)
+    return "arm";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return "riscv64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#else
+    return "unknown";
+#endif
+}
+
+static const char *sema_target_endian(void)
+{
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
+    (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+    return "big";
+#else
+    return "little";
+#endif
+}
+
 // === symbol table & analysis context ===
 
 typedef enum
@@ -3813,6 +3887,12 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 case BLT_IS_ENUM:
                 case BLT_HAS_FIELD:
                 case BLT_TYPE_NAME:
+                case BLT_HAS_FEATURE:
+                case BLT_TARGET_OS:
+                case BLT_TARGET_ARCH:
+                case BLT_TARGET_PTR_WIDTH:
+                case BLT_TARGET_ENDIAN:
+                case BLT_BUILD_PROFILE:
                     return true;
                 case BLT_BIT_CAST:
                 case BLT_ASSERT:
@@ -6423,6 +6503,26 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
         case ND_BITOR:
         case ND_EQ:
         case ND_NE:
+            {
+                if (node->lhs != nullptr && node->rhs != nullptr &&
+                    node->lhs->ty != nullptr && node->rhs->ty != nullptr &&
+                    node->lhs->ty->kind == TY_STR &&
+                    node->rhs->ty->kind == TY_STR)
+                {
+                    Str ls = STR_EMPTY;
+                    Str rs = STR_EMPTY;
+                    if (eval_const_str(nullptr, scope, node->lhs, &ls) &&
+                        eval_const_str(nullptr, scope, node->rhs, &rs))
+                    {
+                        bool eq = str_eq(ls, rs);
+                        *out =
+                            (node->kind == ND_EQ) ? (eq ? 1 : 0) : (eq ? 0 : 1);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            // fallthrough
         case ND_LT:
         case ND_LE:
         case ND_GT:
@@ -7771,6 +7871,78 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 node->kind     = ND_STR;
                 node->str      = arena_push_str(ctx->arena, str_from_cstr(nm));
                 node->ty       = &ty_str;
+                return node->ty;
+            }
+
+        case BLT_HAS_FEATURE:
+            {
+                Type *fty   = analyze_expr(ctx, scope, node->args);
+                Str   fname = STR_EMPTY;
+                if (fty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &fname))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@has_feature expects a compile-time "
+                                       "string literal",
+                    };
+                    diag_emit(&d);
+                }
+                node->kind     = ND_BOOL;
+                node->bool_val = sema_has_feature(fname);
+                node->ty       = &ty_bool;
+                return node->ty;
+            }
+
+        case BLT_TARGET_OS:
+            {
+                node->kind = ND_STR;
+                node->str =
+                    arena_push_str(ctx->arena, str_from_cstr(sema_target_os()));
+                node->ty = &ty_str;
+                return node->ty;
+            }
+
+        case BLT_TARGET_ARCH:
+            {
+                node->kind = ND_STR;
+                node->str  = arena_push_str(
+                    ctx->arena,
+                    str_from_cstr(sema_target_arch())
+                );
+                node->ty = &ty_str;
+                return node->ty;
+            }
+
+        case BLT_TARGET_PTR_WIDTH:
+            {
+                node->kind = ND_NUM;
+                node->val  = (i64)(sizeof(void *) * 8U);
+                node->ty   = &ty_usize;
+                return node->ty;
+            }
+
+        case BLT_TARGET_ENDIAN:
+            {
+                node->kind = ND_STR;
+                node->str  = arena_push_str(
+                    ctx->arena,
+                    str_from_cstr(sema_target_endian())
+                );
+                node->ty = &ty_str;
+                return node->ty;
+            }
+
+        case BLT_BUILD_PROFILE:
+            {
+                const char *pname = (g_sema_build_cfg.profile_name != nullptr &&
+                                     g_sema_build_cfg.profile_name[0] != '\0')
+                                        ? g_sema_build_cfg.profile_name
+                                        : "debug";
+                node->kind        = ND_STR;
+                node->str = arena_push_str(ctx->arena, str_from_cstr(pname));
+                node->ty  = &ty_str;
                 return node->ty;
             }
     }
@@ -14094,6 +14266,22 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         .expected = ty_name(rhs),
                     };
                     diag_emit(&d);
+                }
+
+                if (lhs->kind == TY_STR && rhs->kind == TY_STR)
+                {
+                    Str ls = STR_EMPTY;
+                    Str rs = STR_EMPTY;
+                    if (eval_const_str(ctx->arena, scope, node->lhs, &ls) &&
+                        eval_const_str(ctx->arena, scope, node->rhs, &rs))
+                    {
+                        bool eq        = str_eq(ls, rs);
+                        bool is_eq     = (node->kind == ND_EQ);
+                        node->kind     = ND_BOOL;
+                        node->bool_val = is_eq ? eq : !eq;
+                        node->lhs      = nullptr;
+                        node->rhs      = nullptr;
+                    }
                 }
 
                 node->ty = &ty_bool;

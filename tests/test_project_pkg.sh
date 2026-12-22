@@ -1230,6 +1230,418 @@ else
     assert_contains "$WORK_DIR/p2_badj.log" "invalid job count" "-j 0 fails with clear diagnostic"
 fi
 
+# ---------------------------------------------------------------------------
+# Phase 3: Custom profiles, features, and @has_feature / @target_* / @build_profile
+# ---------------------------------------------------------------------------
+mkdir -p "$WORK_DIR/p3_proj/src"
+cat > "$WORK_DIR/p3_proj/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p3app",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    profiles: {
+        release: {
+            opt: "s",
+            strip: true,
+        },
+        bench: {
+            inherits: "release",
+            opt: 3,
+            debug_info: true,
+            strip: false,
+            c_flags: ["-DTINOC_BENCH_MARK=1"],
+        },
+    },
+    features: {
+        default: ["simd"],
+        simd: [],
+        logging: [],
+        full: ["simd", "logging"],
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p3_proj/src/info.tnc" << 'TNC_EOF'
+pub const HAS_SIMD: bool = @has_feature("simd");
+pub const HAS_LOG: bool = @has_feature("logging");
+pub const HAS_FULL: bool = @has_feature("full");
+pub const PTR_BITS: usize = @target_pointer_width();
+pub const OS_NAME: str = @target_os();
+pub const ARCH_NAME: str = @target_arch();
+pub const ENDIAN_NAME: str = @target_endian();
+pub const PROF_NAME: str = @build_profile();
+
+pub proc feature_mask(): i32 {
+    mut mask: i32 = 0;
+    when @has_feature("simd") {
+        mask += 1;
+    }
+    when @has_feature("logging") {
+        mask += 2;
+    }
+    when @has_feature("full") {
+        mask += 4;
+    }
+    return mask;
+}
+
+pub proc profile_code(): i32 {
+    when @build_profile() == "bench" {
+        return 99;
+    } else when @build_profile() == "release" {
+        return 2;
+    } else {
+        return 1;
+    }
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p3_proj/src/main.tnc" << 'TNC_EOF'
+import std.io;
+import info;
+
+proc main(): i32 {
+    let mask: i32 = info.feature_mask();
+    let pcode: i32 = info.profile_code();
+    when @target_pointer_width() == 64 {
+        io.println("BITS:64");
+    } else {
+        io.println("BITS:32");
+    }
+    when @target_endian() == "little" {
+        io.println("END:little");
+    } else {
+        io.println("END:big");
+    }
+    io.println("OS:", info.OS_NAME);
+    io.println("ARCH:", info.ARCH_NAME);
+    io.println("PROF:", info.PROF_NAME);
+    io.println("PCODE:", pcode);
+    io.println("MASK:", mask);
+    return 0;
+}
+TNC_EOF
+
+# 1. Default features (simd=1 -> mask=1) + debug profile (pcode=1)
+if (cd "$WORK_DIR/p3_proj" && "$BIN" run -std="$REPO_ROOT/std") > "$WORK_DIR/p3_def.log" 2>&1; then
+    pass "Phase 3 default profile + default features run succeeds"
+else
+    fail "Phase 3 default run failed: $(cat "$WORK_DIR/p3_def.log")"
+fi
+assert_contains "$WORK_DIR/p3_def.log" "PROF:debug" "@build_profile() returns 'debug' by default"
+assert_contains "$WORK_DIR/p3_def.log" "PCODE:1" "when @build_profile() selects debug branch"
+assert_contains "$WORK_DIR/p3_def.log" "MASK:1" "default feature 'simd' is enabled (mask=1)"
+assert_contains "$WORK_DIR/p3_def.log" "BITS:64" "@target_pointer_width() evaluates to 64 in when"
+assert_contains "$WORK_DIR/p3_def.log" "END:little" "@target_endian() evaluates to 'little' in when"
+
+# 2. --no-default-features -> mask=0 (must NOT hit stale cache from mask=1!)
+if (cd "$WORK_DIR/p3_proj" && "$BIN" run --no-default-features -std="$REPO_ROOT/std") > "$WORK_DIR/p3_nodef.log" 2>&1; then
+    pass "Phase 3 --no-default-features run succeeds"
+else
+    fail "Phase 3 --no-default-features failed: $(cat "$WORK_DIR/p3_nodef.log")"
+fi
+assert_contains "$WORK_DIR/p3_nodef.log" "MASK:0" "--no-default-features disables default 'simd' (mask=0)"
+
+# 3. --no-default-features --features full -> transitive expansion enables simd+logging+full (mask=7)
+if (cd "$WORK_DIR/p3_proj" && "$BIN" run --no-default-features --features full -std="$REPO_ROOT/std") > "$WORK_DIR/p3_full.log" 2>&1; then
+    pass "Phase 3 transitive --features full run succeeds"
+else
+    fail "Phase 3 --features full failed: $(cat "$WORK_DIR/p3_full.log")"
+fi
+assert_contains "$WORK_DIR/p3_full.log" "MASK:7" "transitive feature 'full' implies simd + logging (mask=7)"
+
+# 4. --all-features -> mask=7
+if (cd "$WORK_DIR/p3_proj" && "$BIN" run --all-features -std="$REPO_ROOT/std") > "$WORK_DIR/p3_all.log" 2>&1; then
+    pass "Phase 3 --all-features run succeeds"
+else
+    fail "Phase 3 --all-features failed: $(cat "$WORK_DIR/p3_all.log")"
+fi
+assert_contains "$WORK_DIR/p3_all.log" "MASK:7" "--all-features enables all declared features (mask=7)"
+
+# 5. Custom --profile bench (inherits release, opt=3, debug_info=true, c_flags)
+if (cd "$WORK_DIR/p3_proj" && "$BIN" build --profile bench --features logging -v -std="$REPO_ROOT/std") > "$WORK_DIR/p3_bench.log" 2>&1; then
+    pass "Phase 3 custom --profile bench build succeeds"
+else
+    fail "Phase 3 --profile bench build failed: $(cat "$WORK_DIR/p3_bench.log")"
+fi
+assert_file_exists "$WORK_DIR/p3_proj/tinoc-out/bench/p3app" "custom profile writes to tinoc-out/bench/p3app"
+assert_contains "$WORK_DIR/p3_bench.log" "-O3" "custom profile bench passes -O3"
+assert_contains "$WORK_DIR/p3_bench.log" "-DTINOC_BENCH_MARK=1" "custom profile bench passes profile c_flags"
+if "$WORK_DIR/p3_proj/tinoc-out/bench/p3app" > "$WORK_DIR/p3_bench_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p3_bench_run.log" "PROF:bench" "@build_profile() returns 'bench'"
+    assert_contains "$WORK_DIR/p3_bench_run.log" "PCODE:99" "when @build_profile() == 'bench' selects bench branch"
+    assert_contains "$WORK_DIR/p3_bench_run.log" "MASK:3" "default simd + --features logging gives mask=3"
+else
+    fail "custom profile bench binary failed to run"
+fi
+
+# 6. Overridden --release profile (opt="s", strip=true)
+if (cd "$WORK_DIR/p3_proj" && "$BIN" build --release -v -std="$REPO_ROOT/std") > "$WORK_DIR/p3_rel.log" 2>&1; then
+    pass "Phase 3 overridden --release profile (opt='s', strip=true) succeeds"
+else
+    fail "Phase 3 overridden --release build failed: $(cat "$WORK_DIR/p3_rel.log")"
+fi
+assert_contains "$WORK_DIR/p3_rel.log" "-Os" "overridden release profile uses -Os"
+if "$WORK_DIR/p3_proj/tinoc-out/release/p3app" > "$WORK_DIR/p3_rel_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p3_rel_run.log" "PCODE:2" "overridden release binary runs with PCODE:2"
+else
+    fail "overridden release binary failed to run"
+fi
+
+# 7. Error checks: unknown --profile and unknown --features
+if (cd "$WORK_DIR/p3_proj" && "$BIN" build --profile nope -std="$REPO_ROOT/std") > "$WORK_DIR/p3_badprof.log" 2>&1; then
+    fail "expected unknown --profile nope to fail"
+else
+    assert_contains "$WORK_DIR/p3_badprof.log" "unknown build profile" "unknown --profile rejected cleanly"
+fi
+if (cd "$WORK_DIR/p3_proj" && "$BIN" build --features bogus -std="$REPO_ROOT/std") > "$WORK_DIR/p3_badfeat.log" 2>&1; then
+    fail "expected unknown --features bogus to fail"
+else
+    assert_contains "$WORK_DIR/p3_badfeat.log" "unknown feature" "unknown --features rejected cleanly"
+fi
+
+
+# ==============================================================================
+# Phase 4: Native c_sources, c_includes, pkg_config, and per-OS target sections
+# ==============================================================================
+echo "  [Phase 4] c_sources, c_includes, pkg_config, and target overrides..."
+mkdir -p "$WORK_DIR/p4_proj/src" "$WORK_DIR/p4_proj/csrc/include" "$WORK_DIR/p4_proj/csrc/unix_inc"
+
+cat > "$WORK_DIR/p4_proj/csrc/include/math_ext.h" << 'H_EOF'
+#ifndef MATH_EXT_H
+#define MATH_EXT_H
+#define MATH_BIAS 10
+int c_add_mul(int a, int b);
+#endif
+H_EOF
+
+cat > "$WORK_DIR/p4_proj/csrc/math_ext.c" << 'C_EOF'
+#include "math_ext.h"
+int c_add_mul(int a, int b) {
+    return (a + b) * 2 + MATH_BIAS;
+}
+C_EOF
+
+cat > "$WORK_DIR/p4_proj/csrc/unix_inc/plat_defs.h" << 'H_EOF'
+#ifndef PLAT_DEFS_H
+#define PLAT_DEFS_H
+#ifndef TARGET_BONUS
+#define TARGET_BONUS 0
+#endif
+int c_plat_bonus(void);
+#endif
+H_EOF
+
+cat > "$WORK_DIR/p4_proj/csrc/plat_unix.c" << 'C_EOF'
+#include "plat_defs.h"
+int c_plat_bonus(void) {
+    return TARGET_BONUS + 5;
+}
+C_EOF
+
+# Create a real static library + header to test pkg_config end-to-end
+mkdir -p "$WORK_DIR/p4_pkglib/inc" "$WORK_DIR/p4_pkglib/lib"
+cat > "$WORK_DIR/p4_pkglib/inc/fakepkg.h" << 'H_EOF'
+int fakepkg_val(void);
+H_EOF
+cat > "$WORK_DIR/p4_pkglib/fakepkg.c" << 'C_EOF'
+#include "fakepkg.h"
+int fakepkg_val(void) { return 42; }
+C_EOF
+clang -std=c11 -fPIC -I"$WORK_DIR/p4_pkglib/inc" -c "$WORK_DIR/p4_pkglib/fakepkg.c" -o "$WORK_DIR/p4_pkglib/fakepkg.o"
+ar rcs "$WORK_DIR/p4_pkglib/lib/libfakepkg.a" "$WORK_DIR/p4_pkglib/fakepkg.o"
+
+cat > "$WORK_DIR/p4_mock_pkg_config.sh" << PKG_EOF
+#!/bin/sh
+for arg in "\$@"; do
+    pkg="\$arg"
+done
+if [ "\$pkg" = "fakepkg" ]; then
+    echo "-I$WORK_DIR/p4_pkglib/inc -DPKG_CFG_ACTIVE=1 -L$WORK_DIR/p4_pkglib/lib -lfakepkg"
+    exit 0
+fi
+echo "Package \$pkg was not found in the pkg-config search path." >&2
+exit 1
+PKG_EOF
+chmod +x "$WORK_DIR/p4_mock_pkg_config.sh"
+
+cat > "$WORK_DIR/p4_proj/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p4app",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    lib: {
+        name: "p4lib",
+        entry: "src/lib.tnc",
+        kind: "static",
+    },
+    build: {
+        c_sources: ["csrc/math_ext.c"],
+        c_includes: ["csrc/include"],
+        pkg_config: ["fakepkg"],
+    },
+    target: {
+        unix: {
+            c_sources: ["csrc/plat_unix.c"],
+            c_includes: ["csrc/unix_inc"],
+            c_flags: ["-DTARGET_BONUS=70"],
+        },
+        windows: {
+            c_sources: ["csrc/does_not_exist_windows.c"],
+            c_flags: ["-DTARGET_BONUS=999"],
+        },
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p4_proj/src/lib.tnc" << 'TNC_EOF'
+extern "math_ext.h" {
+    proc c_add_mul(a: c_int, b: c_int): c_int;
+}
+
+#export
+proc tinoc_wrap_add_mul(a: c_int, b: c_int): c_int {
+    return c_add_mul(a, b) + 1;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p4_proj/src/main.tnc" << 'TNC_EOF'
+import std.io;
+
+extern "math_ext.h" {
+    proc c_add_mul(a: c_int, b: c_int): c_int;
+}
+extern "plat_defs.h" {
+    proc c_plat_bonus(): c_int;
+}
+extern "fakepkg.h" {
+    proc fakepkg_val(): c_int;
+}
+
+#test
+proc test_native_c_interop() {
+    @assert(c_add_mul(3, 4) == 24);
+    @assert(c_plat_bonus() == 75);
+    @assert(fakepkg_val() == 42);
+}
+
+proc main(): i32 {
+    io.println("ADDMUL:", c_add_mul(3, 4));
+    io.println("BONUS:", c_plat_bonus());
+    io.println("PKG:", fakepkg_val());
+    return 0;
+}
+TNC_EOF
+
+# 1. Build & run with c_sources + c_includes + target.unix + pkg_config
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p4_build1.log" 2>&1; then
+    pass "Phase 4 build with c_sources + c_includes + target + pkg_config succeeds"
+else
+    fail "Phase 4 build failed: $(cat "$WORK_DIR/p4_build1.log")"
+fi
+if "$WORK_DIR/p4_proj/tinoc-out/debug/p4app" > "$WORK_DIR/p4_run1.log" 2>&1; then
+    assert_contains "$WORK_DIR/p4_run1.log" "ADDMUL:24" "c_sources + c_includes computed (3+4)*2+10 = 24"
+    assert_contains "$WORK_DIR/p4_run1.log" "BONUS:75" "target.unix merged c_sources + c_includes + c_flags (70+5 = 75)"
+    assert_contains "$WORK_DIR/p4_run1.log" "PKG:42" "pkg_config resolved and linked libfakepkg.a (42)"
+else
+    fail "Phase 4 binary failed to run"
+fi
+
+# 2. Edit ONLY src/main.tnc -> native c_sources (.o) stay cached in v2!
+sed -i 's/c_add_mul(3, 4)/c_add_mul(5, 6)/g' "$WORK_DIR/p4_proj/src/main.tnc"
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p4_build2.log" 2>&1; then
+    pass "Phase 4 incremental rebuild after .tnc edit succeeds"
+else
+    fail "Phase 4 incremental rebuild failed: $(cat "$WORK_DIR/p4_build2.log")"
+fi
+assert_contains "$WORK_DIR/p4_build2.log" "1/7 compiled, 6 cached" "only edited .tnc unit recompiled; both native c_sources stayed cached"
+if "$WORK_DIR/p4_proj/tinoc-out/debug/p4app" > "$WORK_DIR/p4_run2.log" 2>&1; then
+    assert_contains "$WORK_DIR/p4_run2.log" "ADDMUL:32" "updated .tnc call computes (5+6)*2+10 = 32"
+else
+    fail "Phase 4 rebuilt binary failed to run"
+fi
+
+# 3. Edit ONLY csrc/include/math_ext.h -> header change invalidates c_sources cache!
+sed -i 's/MATH_BIAS 10/MATH_BIAS 100/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" run -std="$REPO_ROOT/std") > "$WORK_DIR/p4_run3.log" 2>&1; then
+    pass "Phase 4 rebuild after c_includes header edit succeeds"
+else
+    fail "Phase 4 header edit rebuild failed: $(cat "$WORK_DIR/p4_run3.log")"
+fi
+assert_contains "$WORK_DIR/p4_run3.log" "ADDMUL:122" "c_includes header change invalidated cache ((5+6)*2+100 = 122)"
+
+# 4. Restore header + main.tnc for tinoc test (exercises v1 build_native_binary path!)
+sed -i 's/MATH_BIAS 100/MATH_BIAS 10/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
+sed -i 's/c_add_mul(5, 6)/c_add_mul(3, 4)/g' "$WORK_DIR/p4_proj/src/main.tnc"
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" test src/main.tnc -std="$REPO_ROOT/std") > "$WORK_DIR/p4_test.log" 2>&1; then
+    pass "Phase 4 tinoc test with c_sources + target + pkg_config passes"
+else
+    fail "Phase 4 tinoc test failed: $(cat "$WORK_DIR/p4_test.log")"
+fi
+
+# 5. Static library (.a) bundles native c_sources .o files cleanly
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build --lib --static -std="$REPO_ROOT/std") > "$WORK_DIR/p4_static.log" 2>&1; then
+    pass "Phase 4 static library build with c_sources succeeds"
+else
+    fail "Phase 4 static library build failed: $(cat "$WORK_DIR/p4_static.log")"
+fi
+assert_file_exists "$WORK_DIR/p4_proj/tinoc-out/debug/libp4lib.a" "static archive libp4lib.a created"
+cat > "$WORK_DIR/p4_driver.c" << 'C_EOF'
+#include <stdio.h>
+int tinoc_wrap_add_mul(int a, int b);
+int main(void) {
+    printf("WRAP:%d\n", tinoc_wrap_add_mul(3, 4));
+    return 0;
+}
+C_EOF
+if clang -std=c11 "$WORK_DIR/p4_driver.c" "$WORK_DIR/p4_proj/tinoc-out/debug/libp4lib.a" -o "$WORK_DIR/p4_driver" > "$WORK_DIR/p4_drv_cc.log" 2>&1 && "$WORK_DIR/p4_driver" > "$WORK_DIR/p4_drv_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p4_drv_run.log" "WRAP:25" "static archive bundles both Tinoc and native C symbols (24+1=25)"
+else
+    fail "linking C driver against libp4lib.a failed: $(cat "$WORK_DIR/p4_drv_cc.log")"
+fi
+
+# 6. Shared library (.so) with native c_sources
+if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build --lib --shared -std="$REPO_ROOT/std") > "$WORK_DIR/p4_shared.log" 2>&1; then
+    pass "Phase 4 shared library build with c_sources succeeds"
+else
+    fail "Phase 4 shared library build failed: $(cat "$WORK_DIR/p4_shared.log")"
+fi
+
+# 7. Error checks: missing c_sources file & unknown pkg_config package
+mkdir -p "$WORK_DIR/p4_err/src"
+cat > "$WORK_DIR/p4_err/src/main.tnc" << 'TNC_EOF'
+proc main(): i32 { return 0; }
+TNC_EOF
+cat > "$WORK_DIR/p4_err/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: { name: "p4err", kind: "bin" },
+    build: { c_sources: ["csrc/missing.c"] },
+}
+TNCC_EOF
+if (cd "$WORK_DIR/p4_err" && "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/p4_err_csrc.log" 2>&1; then
+    fail "expected missing c_sources file to fail"
+else
+    assert_contains "$WORK_DIR/p4_err_csrc.log" "C source file not found" "missing c_sources file rejected cleanly"
+fi
+
+cat > "$WORK_DIR/p4_err/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: { name: "p4err", kind: "bin" },
+    build: { pkg_config: ["missingpkg"] },
+}
+TNCC_EOF
+if (cd "$WORK_DIR/p4_err" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/p4_err_pkg.log" 2>&1; then
+    fail "expected unknown pkg_config package to fail"
+else
+    assert_contains "$WORK_DIR/p4_err_pkg.log" "pkg-config failed to resolve package" "unknown pkg_config package rejected cleanly"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

@@ -22,6 +22,61 @@ typedef enum
     TNCC_LIB_SHARED,     // .so / .dylib shared library
 } TnccLibKind;
 
+typedef enum
+{
+    TNCC_OPT_UNSET = -1,
+    TNCC_OPT_0     = 0,
+    TNCC_OPT_1     = 1,
+    TNCC_OPT_2     = 2,
+    TNCC_OPT_3     = 3,
+    TNCC_OPT_S     = 4,
+    TNCC_OPT_Z     = 5,
+} TnccOptLevel;
+
+typedef enum
+{
+    TNCC_LTO_UNSET = -1,
+    TNCC_LTO_NONE  = 0,
+    TNCC_LTO_THIN  = 1,
+    TNCC_LTO_FULL  = 2,
+} TnccLtoMode;
+
+typedef struct TnccProfile TnccProfile;
+
+struct TnccProfile
+{
+    TnccProfile *next;
+    Str          name;
+    Str          inherits;
+    TnccOptLevel opt;
+    int          debug_info; // -1 unset, 0 false, 1 true
+    TnccLtoMode  lto;
+    int          strip; // -1 unset, 0 false, 1 true
+    StrVec       c_flags;
+};
+
+typedef struct TnccFeature TnccFeature;
+
+struct TnccFeature
+{
+    TnccFeature *next;
+    Str          name;
+    StrVec       implies;
+};
+
+typedef struct TnccTargetCfg TnccTargetCfg;
+
+struct TnccTargetCfg
+{
+    TnccTargetCfg *next;
+    Str            key;
+    StrVec         links;
+    StrVec         c_flags;
+    StrVec         c_sources;
+    StrVec         c_includes;
+    StrVec         pkg_config;
+};
+
 typedef struct TnccTarget TnccTarget;
 
 struct TnccTarget
@@ -60,12 +115,16 @@ typedef struct
     Str      description; // package.description
     Str      license;     // package.license
 
-    Str    c_std;    // build.c_std ("c23" or "c11", default "c11")
-    Str    out_dir;  // build.out_dir (default "tinoc-out")
-    Str    cc;       // build.cc (optional)
-    StrVec links;    // build.links
-    StrVec c_flags;  // build.c_flags
-    Str    std_path; // build.std_path (optional)
+    Str            c_std;       // build.c_std ("c23" or "c11", default "c11")
+    Str            out_dir;     // build.out_dir (default "tinoc-out")
+    Str            cc;          // build.cc (optional)
+    StrVec         links;       // build.links
+    StrVec         c_flags;     // build.c_flags
+    StrVec         c_sources;   // build.c_sources
+    StrVec         c_includes;  // build.c_includes
+    StrVec         pkg_config;  // build.pkg_config
+    Str            std_path;    // build.std_path (optional)
+    TnccTargetCfg *target_cfgs; // target: { <os/arch>: { ... } }
 
     FmtStyle fmt_style;     // fmt.style (default modern)
     bool     has_fmt_style; // true if fmt.style was explicitly specified
@@ -75,13 +134,16 @@ typedef struct
     TnccDep *deps;              // deps.*
     StrVec   workspace_members; // workspace.members
 
-    bool        has_lib;   // true if `lib: { ... }` section present
-    Str         lib_name;  // lib.name (default package.name)
-    Str         lib_entry; // lib.entry (default package.entry or src/mod.tnc)
-    TnccLibKind lib_kind;  // lib.kind ("static" | "shared", default static)
-    bool        lib_emit_header; // lib.emit_header (default false)
-    TnccTarget *bins;            // bins: [ { name, entry }, ... ]
-    TnccTarget *examples;        // examples: [ { name, entry }, ... ]
+    bool         has_lib;   // true if `lib: { ... }` section present
+    Str          lib_name;  // lib.name (default package.name)
+    Str          lib_entry; // lib.entry (default package.entry or src/mod.tnc)
+    TnccLibKind  lib_kind;  // lib.kind ("static" | "shared", default static)
+    bool         lib_emit_header; // lib.emit_header (default false)
+    TnccTarget  *bins;            // bins: [ { name, entry }, ... ]
+    TnccTarget  *examples;        // examples: [ { name, entry }, ... ]
+    TnccProfile *profiles;        // profiles: { ... }
+    TnccFeature *features;        // features: { ... }
+    bool         has_features;    // true if `features: { ... }` section present
 } TinocConfig;
 
 // Walks upward from `start_dir` looking for `tinoc.tncc`.

@@ -1062,6 +1062,12 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_IS_ENUM:
         case BLT_HAS_FIELD:
         case BLT_TYPE_NAME:
+        case BLT_HAS_FEATURE:
+        case BLT_TARGET_OS:
+        case BLT_TARGET_ARCH:
+        case BLT_TARGET_PTR_WIDTH:
+        case BLT_TARGET_ENDIAN:
+        case BLT_BUILD_PROFILE:
             return;
     }
 }
