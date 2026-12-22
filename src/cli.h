@@ -104,6 +104,14 @@ typedef struct
     bool              force_shared;         // --shared
     bool              emit_header;          // --emit-header or lib.emit_header
     const char       *header_out_path;      // optional --emit-header=<path>
+    const char       *target_triple;        // --target <triple>
+    const char       *target_cc_triple;     // normalized clang --target=
+    const char       *target_os;            // resolved target OS
+    const char       *target_arch;          // resolved target arch
+    u32               target_ptr_width;     // 32 or 64 (0 = host)
+    const char       *target_endian;        // "little" or "big"
+    const char       *config_build_script;  // resolved build.tnc path
+    bool              no_build_script;      // --no-build-script
     const char       *target_package;       // -p / --package <member>
     const char       *target_bin;           // --bin <name>
     const char       *target_example;       // --example <name>

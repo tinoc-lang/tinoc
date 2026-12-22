@@ -1524,7 +1524,7 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
     tncc_expect_kind(obj, TNCC_V_OBJ, "build");
     static const char *const ALLOWED[] = {
         "c_std",     "out_dir",    "cc",         "links",    "c_flags",
-        "c_sources", "c_includes", "pkg_config", "std_path",
+        "c_sources", "c_includes", "pkg_config", "std_path", "script",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -1594,6 +1594,11 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "build.std_path");
             cfg->std_path = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "script"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "build.script");
+            cfg->build_script = arena_push_str(arena, f->val->sval);
         }
         else
         {

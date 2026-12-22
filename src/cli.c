@@ -1225,7 +1225,7 @@ static const char *resolve_cc(const BuildPlan *plan)
 #ifdef TINOC_HAS_LIBTCC
     if (plan->profile == PROF_DEBUG && plan->artifact_kind == ARTIFACT_BIN &&
         plan->custom_profile_name == nullptr &&
-        plan->config_c_sources.len == 0 &&
+        plan->target_triple == nullptr && plan->config_c_sources.len == 0 &&
         (!plan->eff_profile_resolved ||
          (plan->eff_opt == TNCC_OPT_0 && plan->eff_lto == TNCC_LTO_NONE &&
           !plan->eff_strip && plan->eff_profile_c_flags.len == 0)))
@@ -1612,6 +1612,28 @@ static BuildPlan parse_cli(int argc, char **argv)
         if (strcmp(arg, "--stdin") == 0)
         {
             plan.fmt_stdin = true;
+            continue;
+        }
+        if (strncmp(arg, "--target=", 9) == 0)
+        {
+            plan.target_triple = arg + 9;
+            continue;
+        }
+        if (strcmp(arg, "--target") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "expected target triple after '--target'"
+                );
+            }
+            plan.target_triple = argv[++i];
+            continue;
+        }
+        if (strcmp(arg, "--no-build-script") == 0)
+        {
+            plan.no_build_script = true;
             continue;
         }
         if (strncmp(arg, "--package=", 10) == 0)
@@ -3740,8 +3762,12 @@ static Str run_frontend_ext(
     }
 
     SemaBuildCfg sema_cfg = {
-        .features     = plan != nullptr ? &plan->active_features : nullptr,
-        .profile_name = effective_profile_name(plan),
+        .features         = plan != nullptr ? &plan->active_features : nullptr,
+        .profile_name     = effective_profile_name(plan),
+        .target_os        = plan != nullptr ? plan->target_os : nullptr,
+        .target_arch      = plan != nullptr ? plan->target_arch : nullptr,
+        .target_ptr_width = plan != nullptr ? plan->target_ptr_width : 0U,
+        .target_endian    = plan != nullptr ? plan->target_endian : nullptr,
     };
     sema_set_build_cfg(&sema_cfg);
     double  t2  = now_ms();
@@ -4886,14 +4912,43 @@ static const char *resolve_artifact_out_path(
                    ? str_from_cstr(plan->selected_target_name)
                    : (plan->project_name != nullptr ? str_from_cstr(plan->project_name)
                                                     : stem);
-    const char *lib_ext =
+    bool tgt_macos = plan->target_os != nullptr
+                         ? strcmp(plan->target_os, "macos") == 0
+                         : (
 #ifdef __APPLE__
-        ".dylib";
-#elif defined(_WIN32)
-        ".dll";
+                               true
 #else
-        ".so";
+                               false
 #endif
+                           );
+    bool tgt_win = plan->target_os != nullptr
+                       ? strcmp(plan->target_os, "windows") == 0
+                       : (
+#ifdef _WIN32
+                             true
+#else
+                             false
+#endif
+                         );
+    const char *lib_ext = tgt_macos ? ".dylib" : (tgt_win ? ".dll" : ".so");
+    const char *bin_ext = tgt_win ? ".exe" : "";
+
+    StrBuilder prof_dir_sb = sb_init(arena);
+    if (plan->target_triple != nullptr && plan->target_triple[0] != '\0')
+    {
+        sb_append_fmt(
+            &prof_dir_sb,
+            "%s/%s",
+            plan->target_triple,
+            effective_profile_name(plan)
+        );
+    }
+    else
+    {
+        sb_append_cstr(&prof_dir_sb, effective_profile_name(plan));
+    }
+    const char *prof_dir = sb_to_cstr(&prof_dir_sb, arena);
+
     if (plan->artifact_kind == ARTIFACT_STATIC_LIB ||
         plan->artifact_kind == ARTIFACT_SHARED_LIB)
     {
@@ -4905,7 +4960,7 @@ static const char *resolve_artifact_out_path(
                 &ob,
                 "%s/%s/lib" STR_FMT "%s",
                 plan->project_out_dir,
-                effective_profile_name(plan),
+                prof_dir,
                 STR_ARG(target_name),
                 ext
             );
@@ -4919,16 +4974,18 @@ static const char *resolve_artifact_out_path(
     {
         sb_append_fmt(&ob, "%s/bin/", tinoc_dir);
         sb_append_str(&ob, target_name);
+        sb_append_cstr(&ob, bin_ext);
     }
     else if (plan->has_config && plan->project_out_dir != nullptr &&
              plan->target_example != nullptr)
     {
         sb_append_fmt(
             &ob,
-            "%s/%s/examples/%s",
+            "%s/%s/examples/%s%s",
             plan->project_out_dir,
-            effective_profile_name(plan),
-            plan->target_example
+            prof_dir,
+            plan->target_example,
+            bin_ext
         );
     }
     else if (plan->has_config && plan->project_out_dir != nullptr &&
@@ -4936,16 +4993,18 @@ static const char *resolve_artifact_out_path(
     {
         sb_append_fmt(
             &ob,
-            "%s/%s/" STR_FMT,
+            "%s/%s/" STR_FMT "%s",
             plan->project_out_dir,
-            effective_profile_name(plan),
-            STR_ARG(target_name)
+            prof_dir,
+            STR_ARG(target_name),
+            bin_ext
         );
     }
     else
     {
         sb_append_cstr(&ob, "./");
         sb_append_str(&ob, stem);
+        sb_append_cstr(&ob, bin_ext);
     }
     return sb_to_cstr(&ob, arena);
 }
@@ -5025,6 +5084,12 @@ static const char *build_native_binary(
     h = fnv1a_cstr(h, ";");
     h = fnv1a_cstr(h, plan->c_std != nullptr ? plan->c_std : "c11");
     h = fnv1a_cstr(h, ";");
+    if (plan->target_cc_triple != nullptr)
+    {
+        h = fnv1a_cstr(h, "tgt:");
+        h = fnv1a_cstr(h, plan->target_cc_triple);
+        h = fnv1a_cstr(h, ";");
+    }
     h = fnv1a_cstr(h, effective_profile_name(plan));
     h = fnv1a_cstr(h, ";");
     h = fnv1a_cstr(h, opt_level_flag(plan->eff_opt));
@@ -5217,6 +5282,13 @@ static const char *build_native_binary(
     }
     else
     {
+        if (plan->target_cc_triple != nullptr &&
+            plan->target_cc_triple[0] != '\0')
+        {
+            StrBuilder tb = sb_init(arena);
+            sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
+            cc_argv[ac++] = sb_to_cstr(&tb, arena);
+        }
         const char *std_flag =
             (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
                 ? "-std=c23"
@@ -5603,6 +5675,12 @@ static const char *build_native_modular(
     base_h = fnv1a_cstr(base_h, ";");
     base_h = fnv1a_cstr(base_h, plan->c_std != nullptr ? plan->c_std : "c11");
     base_h = fnv1a_cstr(base_h, ";");
+    if (plan->target_cc_triple != nullptr)
+    {
+        base_h = fnv1a_cstr(base_h, "tgt:");
+        base_h = fnv1a_cstr(base_h, plan->target_cc_triple);
+        base_h = fnv1a_cstr(base_h, ";");
+    }
     base_h = fnv1a_cstr(base_h, effective_profile_name(plan));
     base_h = fnv1a_cstr(base_h, ";");
     base_h = fnv1a_cstr(base_h, opt_level_flag(plan->eff_opt));
@@ -5680,12 +5758,18 @@ static const char *build_native_modular(
     link_h                 = fnv1a_cstr(link_h, ";");
     link_h                 = fnv1a_cstr(link_h, cc);
     link_h                 = fnv1a_cstr(link_h, ";");
-    link_h                 = fnv1a_cstr(
+    if (plan->target_cc_triple != nullptr)
+    {
+        link_h = fnv1a_cstr(link_h, "tgt:");
+        link_h = fnv1a_cstr(link_h, plan->target_cc_triple);
+        link_h = fnv1a_cstr(link_h, ";");
+    }
+    link_h = fnv1a_cstr(
         link_h,
         plan->artifact_kind == ARTIFACT_STATIC_LIB
-                            ? "static_lib"
-                            : (plan->artifact_kind == ARTIFACT_SHARED_LIB ? "shared_lib"
-                                                                          : "bin")
+            ? "static_lib"
+            : (plan->artifact_kind == ARTIFACT_SHARED_LIB ? "shared_lib"
+                                                          : "bin")
     );
     link_h = fnv1a_cstr(link_h, ";");
 
@@ -6019,6 +6103,13 @@ static const char *build_native_modular(
             }
             else
             {
+                if (plan->target_cc_triple != nullptr &&
+                    plan->target_cc_triple[0] != '\0')
+                {
+                    StrBuilder tb = sb_init(arena);
+                    sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
+                    cc_argv[ac++] = sb_to_cstr(&tb, arena);
+                }
                 const char *std_flag =
                     (plan->c_std != nullptr && strcmp(plan->c_std, "c23") == 0)
                         ? "-std=c23"
@@ -6287,6 +6378,13 @@ static const char *build_native_modular(
             arena_push_array(arena, char *, 16 + n + extra_libs + extra_flags);
         usize ac      = 0;
         ld_argv[ac++] = arena_strdup_mut(arena, cc);
+        if (!is_tcc_compiler(cc) && plan->target_cc_triple != nullptr &&
+            plan->target_cc_triple[0] != '\0')
+        {
+            StrBuilder tb = sb_init(arena);
+            sb_append_fmt(&tb, "--target=%s", plan->target_cc_triple);
+            ld_argv[ac++] = sb_to_cstr(&tb, arena);
+        }
         if (plan->artifact_kind == ARTIFACT_SHARED_LIB)
         {
             if (!is_tcc_compiler(cc))
@@ -7241,49 +7339,248 @@ static const char *join_root_rel(Arena *arena, Str root, Str rel)
     return sb_to_cstr(&sb, arena);
 }
 
-static bool host_matches_target_key(Str key)
+static const char *host_os_name(void)
 {
 #if defined(__ANDROID__)
-    const char *host_os = "android";
-    bool        is_unix = true;
+    return "android";
 #elif defined(__linux__)
-    const char *host_os = "linux";
-    bool        is_unix = true;
+    return "linux";
 #elif defined(__APPLE__)
-    const char *host_os = "macos";
-    bool        is_unix = true;
+    return "macos";
 #elif defined(_WIN32)
-    const char *host_os = "windows";
-    bool        is_unix = false;
+    return "windows";
 #elif defined(__FreeBSD__)
-    const char *host_os = "freebsd";
-    bool        is_unix = true;
+    return "freebsd";
 #elif defined(__OpenBSD__)
-    const char *host_os = "openbsd";
-    bool        is_unix = true;
+    return "openbsd";
 #elif defined(__NetBSD__)
-    const char *host_os = "netbsd";
-    bool        is_unix = true;
+    return "netbsd";
 #else
-    const char *host_os = "unknown";
-    bool        is_unix = false;
+    return "unknown";
 #endif
+}
 
+static const char *host_arch_name(void)
+{
 #if defined(__x86_64__) || defined(_M_X64)
-    const char *host_arch = "x86_64";
+    return "x86_64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
-    const char *host_arch = "aarch64";
+    return "aarch64";
 #elif defined(__arm__) || defined(_M_ARM)
-    const char *host_arch = "arm";
+    return "arm";
 #elif defined(__riscv) && (__riscv_xlen == 64)
-    const char *host_arch = "riscv64";
+    return "riscv64";
 #elif defined(__i386__) || defined(_M_IX86)
-    const char *host_arch = "x86";
+    return "x86";
 #else
-    const char *host_arch = "unknown";
+    return "unknown";
 #endif
+}
 
-    if (str_eq_cstr(key, host_os) || str_eq_cstr(key, host_arch))
+static void resolve_target_triple(Arena *arena, BuildPlan *plan)
+{
+    if (plan->target_triple == nullptr || plan->target_triple[0] == '\0')
+    {
+        return;
+    }
+    if (plan->target_os != nullptr && plan->target_arch != nullptr)
+    {
+        return;
+    }
+
+    const char *raw      = plan->target_triple;
+    const char *parts[6] = {};
+    usize       lens[6]  = {};
+    usize       pcount   = 0;
+    const char *p        = raw;
+    while (*p != '\0' && pcount < 6)
+    {
+        const char *start = p;
+        while (*p != '\0' && *p != '-')
+        {
+            p++;
+        }
+        parts[pcount] = start;
+        lens[pcount]  = (usize)(p - start);
+        pcount++;
+        if (*p == '-')
+        {
+            p++;
+        }
+    }
+
+    const char *arch      = nullptr;
+    const char *os        = nullptr;
+    u32         ptr_width = 64U;
+    const char *endian    = "little";
+
+    for (usize i = 0; i < pcount; i++)
+    {
+        Str tok = { .ptr = parts[i], .len = lens[i] };
+        if (arch == nullptr)
+        {
+            if (str_eq_cstr(tok, "x86_64") || str_eq_cstr(tok, "amd64"))
+            {
+                arch      = "x86_64";
+                ptr_width = 64U;
+            }
+            else if (str_eq_cstr(tok, "aarch64") || str_eq_cstr(tok, "arm64"))
+            {
+                arch      = "aarch64";
+                ptr_width = 64U;
+            }
+            else if (str_eq_cstr(tok, "arm") || str_eq_cstr(tok, "armv7") ||
+                     str_eq_cstr(tok, "armv7a") || str_eq_cstr(tok, "armhf"))
+            {
+                arch      = "arm";
+                ptr_width = 32U;
+            }
+            else if (str_eq_cstr(tok, "riscv64"))
+            {
+                arch      = "riscv64";
+                ptr_width = 64U;
+            }
+            else if (str_eq_cstr(tok, "riscv32"))
+            {
+                arch      = "riscv32";
+                ptr_width = 32U;
+            }
+            else if (str_eq_cstr(tok, "i386") || str_eq_cstr(tok, "i686") ||
+                     str_eq_cstr(tok, "x86"))
+            {
+                arch      = "x86";
+                ptr_width = 32U;
+            }
+            else if (str_eq_cstr(tok, "wasm32"))
+            {
+                arch      = "wasm32";
+                ptr_width = 32U;
+            }
+            else if (str_eq_cstr(tok, "wasm64"))
+            {
+                arch      = "wasm64";
+                ptr_width = 64U;
+            }
+            else if (str_eq_cstr(tok, "s390x") ||
+                     str_eq_cstr(tok, "powerpc64") || str_eq_cstr(tok, "ppc64"))
+            {
+                arch      = str_eq_cstr(tok, "s390x") ? "s390x" : "ppc64";
+                ptr_width = 64U;
+                endian    = "big";
+            }
+        }
+        if (str_eq_cstr(tok, "android") || str_eq_cstr(tok, "androideabi"))
+        {
+            os = "android";
+        }
+        else if (os == nullptr && str_eq_cstr(tok, "linux"))
+        {
+            os = "linux";
+        }
+        else if (str_eq_cstr(tok, "darwin") || str_eq_cstr(tok, "macos") ||
+                 str_eq_cstr(tok, "apple"))
+        {
+            os = "macos";
+        }
+        else if (str_eq_cstr(tok, "windows") || str_eq_cstr(tok, "win32") ||
+                 str_eq_cstr(tok, "mingw32") || str_eq_cstr(tok, "mingw"))
+        {
+            os = "windows";
+        }
+        else if (str_eq_cstr(tok, "freebsd"))
+        {
+            os = "freebsd";
+        }
+        else if (str_eq_cstr(tok, "openbsd"))
+        {
+            os = "openbsd";
+        }
+        else if (str_eq_cstr(tok, "netbsd"))
+        {
+            os = "netbsd";
+        }
+        else if (str_eq_cstr(tok, "wasi") || str_eq_cstr(tok, "freestanding") ||
+                 str_eq_cstr(tok, "none"))
+        {
+            os = str_eq_cstr(tok, "wasi") ? "wasi" : "freestanding";
+        }
+    }
+
+    if (arch == nullptr || os == nullptr)
+    {
+        char title_buf[192] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "unrecognized target triple '%s'",
+            raw
+        );
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = title_buf,
+            .help  = "examples: 'aarch64-linux-gnu', 'x86_64-linux-gnu', "
+                     "'aarch64-linux-android', 'aarch64-apple-darwin', "
+                     "'x86_64-windows-gnu', 'wasm32-wasi', or 'linux-aarch64'",
+        };
+        diag_emit(&d);
+    }
+
+    plan->target_os        = os;
+    plan->target_arch      = arch;
+    plan->target_ptr_width = ptr_width;
+    plan->target_endian    = endian;
+
+    // Normalize 2-part shorthand (e.g. `linux-aarch64`, `windows-x86_64`) into
+    // a standard Clang `--target=` triple; keep 3+ part triples verbatim.
+    if (pcount >= 3)
+    {
+        plan->target_cc_triple = arena_strdup_mut(arena, raw);
+    }
+    else
+    {
+        StrBuilder tb = sb_init(arena);
+        if (strcmp(os, "linux") == 0)
+        {
+            sb_append_fmt(&tb, "%s-linux-gnu", arch);
+        }
+        else if (strcmp(os, "android") == 0)
+        {
+            sb_append_fmt(&tb, "%s-linux-android", arch);
+        }
+        else if (strcmp(os, "macos") == 0)
+        {
+            sb_append_fmt(&tb, "%s-apple-darwin", arch);
+        }
+        else if (strcmp(os, "windows") == 0)
+        {
+            sb_append_fmt(&tb, "%s-windows-gnu", arch);
+        }
+        else if (strcmp(os, "wasi") == 0)
+        {
+            sb_append_fmt(&tb, "%s-wasi", arch);
+        }
+        else
+        {
+            sb_append_fmt(&tb, "%s-unknown-%s", arch, os);
+        }
+        plan->target_cc_triple = sb_to_cstr(&tb, arena);
+    }
+}
+
+static bool plan_matches_target_key(const BuildPlan *plan, Str key)
+{
+    const char *os   = (plan != nullptr && plan->target_os != nullptr)
+                           ? plan->target_os
+                           : host_os_name();
+    const char *arch = (plan != nullptr && plan->target_arch != nullptr)
+                           ? plan->target_arch
+                           : host_arch_name();
+    bool        is_unix =
+        (strcmp(os, "linux") == 0 || strcmp(os, "macos") == 0 ||
+         strcmp(os, "android") == 0 || strcmp(os, "freebsd") == 0 ||
+         strcmp(os, "openbsd") == 0 || strcmp(os, "netbsd") == 0);
+
+    if (str_eq_cstr(key, os) || str_eq_cstr(key, arch))
     {
         return true;
     }
@@ -7291,31 +7588,31 @@ static bool host_matches_target_key(Str key)
     {
         return true;
     }
-    if (strcmp(host_os, "macos") == 0 && str_eq_cstr(key, "darwin"))
+    if (strcmp(os, "macos") == 0 && str_eq_cstr(key, "darwin"))
     {
         return true;
     }
-    if (strcmp(host_os, "android") == 0 && str_eq_cstr(key, "linux"))
+    if (strcmp(os, "android") == 0 && str_eq_cstr(key, "linux"))
     {
         return true;
     }
     char combo[64] = {};
-    (void)snprintf(combo, sizeof(combo), "%s-%s", host_os, host_arch);
+    (void)snprintf(combo, sizeof(combo), "%s-%s", os, arch);
     if (str_eq_cstr(key, combo))
     {
         return true;
     }
-    if (strcmp(host_os, "macos") == 0)
+    if (strcmp(os, "macos") == 0)
     {
-        (void)snprintf(combo, sizeof(combo), "darwin-%s", host_arch);
+        (void)snprintf(combo, sizeof(combo), "darwin-%s", arch);
         if (str_eq_cstr(key, combo))
         {
             return true;
         }
     }
-    if (strcmp(host_os, "android") == 0)
+    if (strcmp(os, "android") == 0)
     {
-        (void)snprintf(combo, sizeof(combo), "linux-%s", host_arch);
+        (void)snprintf(combo, sizeof(combo), "linux-%s", arch);
         if (str_eq_cstr(key, combo))
         {
             return true;
@@ -7717,10 +8014,27 @@ static void apply_project_config(Arena *cfg_arena, BuildPlan *plan)
         );
     }
 
+    resolve_target_triple(cfg_arena, plan);
+
+    if (cfg.build_script.len > 0)
+    {
+        plan->config_build_script =
+            join_root_rel(cfg_arena, cfg.root_dir, cfg.build_script);
+    }
+    else
+    {
+        const char *auto_bs =
+            join_root_rel(cfg_arena, cfg.root_dir, STR_LIT("build.tnc"));
+        if (auto_bs != nullptr && file_exists(auto_bs))
+        {
+            plan->config_build_script = auto_bs;
+        }
+    }
+
     for (const TnccTargetCfg *tc = cfg.target_cfgs; tc != nullptr;
          tc                      = tc->next)
     {
-        if (!host_matches_target_key(tc->key))
+        if (!plan_matches_target_key(plan, tc->key))
         {
             continue;
         }
@@ -11429,6 +11743,383 @@ static int run_workspace_command(
     return 0;
 }
 
+static void
+apply_build_script_directives(Arena *arena, BuildPlan *plan, Str output)
+{
+    Str root_dir =
+        str_from_cstr(plan->project_root != nullptr ? plan->project_root : ".");
+    UiTheme t = ui_theme();
+    usize   i = 0;
+    while (i < output.len)
+    {
+        usize start = i;
+        while (i < output.len && output.ptr[i] != '\n')
+        {
+            i++;
+        }
+        usize end = i;
+        if (i < output.len && output.ptr[i] == '\n')
+        {
+            i++;
+        }
+        if (end > start && output.ptr[end - 1] == '\r')
+        {
+            end--;
+        }
+        Str line = { .ptr = output.ptr + start, .len = end - start };
+        if (line.len == 0)
+        {
+            continue;
+        }
+        if (str_starts_with(line, STR_LIT("tinoc:")))
+        {
+            Str body = str_drop(line, 6);
+            if (str_starts_with(body, STR_LIT("link-lib=")))
+            {
+                Str val = str_drop(body, 9);
+                if (val.len > 0)
+                {
+                    append_unique_str(arena, &plan->config_links, val);
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("link-search=")))
+            {
+                Str         val = str_drop(body, 12);
+                const char *dir = join_root_rel(arena, root_dir, val);
+                if (dir != nullptr && dir[0] != '\0')
+                {
+                    StrBuilder fb = sb_init(arena);
+                    sb_append_fmt(&fb, "-L%s", dir);
+                    vec_push(&plan->config_c_flags, arena, sb_as_str(&fb));
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("c-flag=")))
+            {
+                Str val = str_drop(body, 7);
+                if (val.len > 0)
+                {
+                    vec_push(
+                        &plan->config_c_flags,
+                        arena,
+                        arena_push_str(arena, val)
+                    );
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("c-include=")))
+            {
+                Str         val = str_drop(body, 10);
+                const char *dir = join_root_rel(arena, root_dir, val);
+                if (dir != nullptr && dir[0] != '\0')
+                {
+                    append_unique_str(
+                        arena,
+                        &plan->config_c_includes,
+                        str_from_cstr(dir)
+                    );
+                    StrBuilder ib = sb_init(arena);
+                    sb_append_fmt(&ib, "-I%s", dir);
+                    vec_push(&plan->config_c_flags, arena, sb_as_str(&ib));
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("c-source=")))
+            {
+                Str         val  = str_drop(body, 9);
+                const char *path = join_root_rel(arena, root_dir, val);
+                if (path != nullptr && path[0] != '\0')
+                {
+                    append_unique_str(
+                        arena,
+                        &plan->config_c_sources,
+                        str_from_cstr(path)
+                    );
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("feature=")))
+            {
+                Str val = str_drop(body, 8);
+                if (val.len > 0)
+                {
+                    append_unique_str(arena, &plan->active_features, val);
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("pkg-config=")))
+            {
+                Str val = str_drop(body, 11);
+                if (val.len > 0)
+                {
+                    append_unique_str(arena, &plan->config_pkg_config, val);
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("warning=")))
+            {
+                Str val = str_drop(body, 8);
+                if (!plan->quiet)
+                {
+                    (void)fprintf(
+                        stderr,
+                        "%s%swarning[BUILD.TNC]%s: " STR_FMT "\n",
+                        t.bold,
+                        t.yellow,
+                        t.reset,
+                        STR_ARG(val)
+                    );
+                }
+            }
+            else if (str_starts_with(body, STR_LIT("error=")))
+            {
+                Str val = str_drop(body, 6);
+                diag_fatal(
+                    DIAG_BUILD,
+                    "build.tnc failed: " STR_FMT,
+                    STR_ARG(val)
+                );
+            }
+        }
+        else if (plan->verbose && !plan->quiet)
+        {
+            (void)fprintf(
+                stderr,
+                "  %s[build.tnc]%s " STR_FMT "\n",
+                t.dim,
+                t.reset,
+                STR_ARG(line)
+            );
+        }
+    }
+}
+
+static void run_build_script(Arena *cfg_arena, BuildPlan *plan)
+{
+    if (plan->no_build_script || plan->config_build_script == nullptr ||
+        plan->config_build_script[0] == '\0')
+    {
+        return;
+    }
+    if (plan->cmd != CMD_BUILD && plan->cmd != CMD_RUN && plan->cmd != CMD_TEST)
+    {
+        return;
+    }
+    if (!file_exists(plan->config_build_script))
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "build script not found: '%s'",
+            plan->config_build_script
+        );
+    }
+
+    double t0       = now_ms();
+    Arena  bs_arena = arena_create(mb(32));
+
+    const char *bs_src = read_file_text(&bs_arena, plan->config_build_script);
+
+    // Compile build.tnc for the HOST machine (never cross-target)
+    BuildPlan bs_plan = {
+        .cmd                  = CMD_RUN,
+        .profile              = PROF_DEBUG,
+        .eff_opt              = TNCC_OPT_0,
+        .eff_debug_info       = true,
+        .eff_lto              = TNCC_LTO_NONE,
+        .eff_profile_name     = "debug",
+        .eff_profile_resolved = true,
+        .input_path           = plan->config_build_script,
+        .std_path             = plan->std_path,
+        .workspace_root       = plan->project_root,
+        .project_root         = plan->project_root,
+        .quiet                = true,
+    };
+
+    StrVec     bs_links = {};
+    StageTimes bs_times = {};
+    Str        bs_c     = run_frontend(
+        &bs_arena,
+        &bs_plan,
+        plan->config_build_script,
+        bs_src,
+        true,
+        &bs_links,
+        nullptr,
+        nullptr,
+        &bs_times
+    );
+
+    const char *root = plan->project_root != nullptr ? plan->project_root : ".";
+    char        out_dir[PATH_MAX] = {};
+    if (!path_fmt_checked(
+            out_dir,
+            sizeof(out_dir),
+            "%s/.tinoc/build_out",
+            root
+        ))
+    {
+        arena_destroy(&bs_arena);
+        diag_fatal(DIAG_BUILD, "build script output directory path too long");
+    }
+    (void)mkdir_p(out_dir);
+
+    StrBuilder feat_sb = sb_init(&bs_arena);
+    for (usize i = 0; i < plan->active_features.len; i++)
+    {
+        if (i > 0)
+        {
+            sb_append_char(&feat_sb, ',');
+        }
+        sb_append_str(&feat_sb, plan->active_features.items[i]);
+    }
+    const char *feat_csv = sb_to_cstr(&feat_sb, &bs_arena);
+    const char *tgt_os =
+        plan->target_os != nullptr ? plan->target_os : host_os_name();
+    const char *tgt_arch =
+        plan->target_arch != nullptr ? plan->target_arch : host_arch_name();
+    StrBuilder triple_sb = sb_init(&bs_arena);
+    if (plan->target_triple != nullptr && plan->target_triple[0] != '\0')
+    {
+        sb_append_cstr(&triple_sb, plan->target_triple);
+    }
+    else
+    {
+        sb_append_fmt(&triple_sb, "%s-%s", tgt_os, tgt_arch);
+    }
+    const char *tgt_triple = sb_to_cstr(&triple_sb, &bs_arena);
+
+#ifndef TINOC_HAS_LIBTCC
+    const char *bs_bin = build_native_binary(
+        &bs_arena,
+        &bs_plan,
+        plan->config_build_script,
+        bs_c,
+        &bs_links,
+        &bs_times
+    );
+#endif
+
+    int out_pipe[2] = { -1, -1 };
+    if (pipe(out_pipe) != 0)
+    {
+        arena_destroy(&bs_arena);
+        diag_fatal(DIAG_BUILD, "failed to create pipe for build.tnc");
+    }
+
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        (void)close(out_pipe[0]);
+        (void)close(out_pipe[1]);
+        arena_destroy(&bs_arena);
+        diag_fatal(DIAG_BUILD, "failed to fork process for build.tnc");
+    }
+    if (pid == 0)
+    {
+        (void)close(out_pipe[0]);
+        (void)dup2(out_pipe[1], STDOUT_FILENO);
+        (void)close(out_pipe[1]);
+        (void)setenv("TINOC_MANIFEST_DIR", root, 1);
+        (void)setenv("TINOC_OUT_DIR", out_dir, 1);
+        (void)setenv("TINOC_PROFILE", effective_profile_name(plan), 1);
+        (void)setenv("TINOC_TARGET_OS", tgt_os, 1);
+        (void)setenv("TINOC_TARGET_ARCH", tgt_arch, 1);
+        (void)setenv("TINOC_TARGET_TRIPLE", tgt_triple, 1);
+        (void)setenv("TINOC_FEATURES", feat_csv, 1);
+        if (chdir(root) != 0)
+        {
+            _exit(126);
+        }
+#ifdef TINOC_HAS_LIBTCC
+        char *jit_argv[2] = {
+            arena_strdup_mut(&bs_arena, plan->config_build_script),
+            nullptr,
+        };
+        int jit_exit = 0;
+        if (run_with_libtcc_jit(
+                &bs_arena,
+                &bs_plan,
+                plan->config_build_script,
+                bs_c,
+                &bs_links,
+                1,
+                jit_argv,
+                &bs_times,
+                &jit_exit
+            ))
+        {
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+            _exit(jit_exit);
+        }
+        _exit(1);
+#else
+        char *exec_argv[2] = {
+            arena_strdup_mut(&bs_arena, bs_bin),
+            nullptr,
+        };
+        execvp(exec_argv[0], exec_argv);
+        _exit(127);
+#endif
+    }
+
+    (void)close(out_pipe[1]);
+    StrBuilder out_sb    = sb_init(&bs_arena);
+    char       buf[1024] = {};
+    for (;;)
+    {
+        ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+        if (n > 0)
+        {
+            sb_append_bytes(&out_sb, buf, (usize)n);
+        }
+        else if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        else
+        {
+            break;
+        }
+    }
+    (void)close(out_pipe[0]);
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR)
+    {
+    }
+    int code    = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+    Str out_str = sb_as_str(&out_sb);
+    apply_build_script_directives(cfg_arena, plan, out_str);
+    if (code != 0)
+    {
+        arena_destroy(&bs_arena);
+        diag_fatal(
+            DIAG_BUILD,
+            "build script '%s' exited with status %d",
+            plan->config_build_script,
+            code
+        );
+    }
+
+    if (plan->verbose && !plan->quiet)
+    {
+        UiTheme t = ui_theme();
+        (void)fprintf(
+            stderr,
+            "%s%stinoc[BUILD.TNC]%s: %s (%6.2f ms, %s)\n",
+            t.bold,
+            t.cyan,
+            t.reset,
+            plan->config_build_script,
+            now_ms() - t0,
+#ifdef TINOC_HAS_LIBTCC
+            "libtcc JIT"
+#else
+            "native"
+#endif
+        );
+    }
+
+    arena_destroy(&bs_arena);
+}
+
 int tinoc_cli_main(int argc, char **argv)
 {
     BuildPlan plan = parse_cli(argc, argv);
@@ -11514,7 +12205,9 @@ int tinoc_cli_main(int argc, char **argv)
         }
     }
 
+    resolve_target_triple(&cfg_arena, &plan);
     resolve_profile_and_features(&cfg_arena, &plan);
+    run_build_script(&cfg_arena, &plan);
     resolve_pkg_config(&cfg_arena, &plan);
 
     if (plan.cmd == CMD_CLEAN)

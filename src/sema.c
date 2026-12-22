@@ -48,6 +48,11 @@ static bool sema_has_feature(Str name)
 
 static const char *sema_target_os(void)
 {
+    if (g_sema_build_cfg.target_os != nullptr &&
+        g_sema_build_cfg.target_os[0] != '\0')
+    {
+        return g_sema_build_cfg.target_os;
+    }
 #if defined(__ANDROID__)
     return "android";
 #elif defined(__APPLE__)
@@ -65,6 +70,11 @@ static const char *sema_target_os(void)
 
 static const char *sema_target_arch(void)
 {
+    if (g_sema_build_cfg.target_arch != nullptr &&
+        g_sema_build_cfg.target_arch[0] != '\0')
+    {
+        return g_sema_build_cfg.target_arch;
+    }
 #if defined(__x86_64__) || defined(_M_X64)
     return "x86_64";
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -82,6 +92,11 @@ static const char *sema_target_arch(void)
 
 static const char *sema_target_endian(void)
 {
+    if (g_sema_build_cfg.target_endian != nullptr &&
+        g_sema_build_cfg.target_endian[0] != '\0')
+    {
+        return g_sema_build_cfg.target_endian;
+    }
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     return "big";
@@ -7918,7 +7933,9 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_TARGET_PTR_WIDTH:
             {
                 node->kind = ND_NUM;
-                node->val  = (i64)(sizeof(void *) * 8U);
+                node->val  = g_sema_build_cfg.target_ptr_width != 0
+                                 ? (i64)g_sema_build_cfg.target_ptr_width
+                                 : (i64)(sizeof(void *) * 8U);
                 node->ty   = &ty_usize;
                 return node->ty;
             }

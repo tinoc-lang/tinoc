@@ -115,16 +115,17 @@ typedef struct
     Str      description; // package.description
     Str      license;     // package.license
 
-    Str            c_std;       // build.c_std ("c23" or "c11", default "c11")
-    Str            out_dir;     // build.out_dir (default "tinoc-out")
-    Str            cc;          // build.cc (optional)
-    StrVec         links;       // build.links
-    StrVec         c_flags;     // build.c_flags
-    StrVec         c_sources;   // build.c_sources
-    StrVec         c_includes;  // build.c_includes
-    StrVec         pkg_config;  // build.pkg_config
-    Str            std_path;    // build.std_path (optional)
-    TnccTargetCfg *target_cfgs; // target: { <os/arch>: { ... } }
+    Str            c_std;        // build.c_std ("c23" or "c11", default "c11")
+    Str            out_dir;      // build.out_dir (default "tinoc-out")
+    Str            cc;           // build.cc (optional)
+    StrVec         links;        // build.links
+    StrVec         c_flags;      // build.c_flags
+    StrVec         c_sources;    // build.c_sources
+    StrVec         c_includes;   // build.c_includes
+    StrVec         pkg_config;   // build.pkg_config
+    Str            std_path;     // build.std_path (optional)
+    Str            build_script; // build.script (optional, default build.tnc)
+    TnccTargetCfg *target_cfgs;  // target: { <os/arch>: { ... } }
 
     FmtStyle fmt_style;     // fmt.style (default modern)
     bool     has_fmt_style; // true if fmt.style was explicitly specified

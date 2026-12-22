@@ -1850,6 +1850,259 @@ else
     fail "Phase 5 workspace-wide clean failed: $(cat "$WORK_DIR/p5_clean.log")"
 fi
 
+
+
+# ==============================================================================
+# Phase 6: Cross-Compilation (--target) & JIT build.tnc Build Scripts
+# ==============================================================================
+echo "  [Phase 6] Cross-compilation (--target) & JIT build.tnc scripts..."
+
+# 1. Cross-target compile-time intrinsics (@target_os/@target_arch/@target_pointer_width/@target_endian) & when
+mkdir -p "$WORK_DIR/p6_cross/src"
+cat > "$WORK_DIR/p6_cross/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p6cross",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    target: {
+        linux: {
+            c_flags: ["-DP6_TARGET_LINUX=1"],
+        },
+        "linux-x86_64": {
+            c_flags: ["-DP6_TARGET_LINUX_X64=1"],
+        },
+        windows: {
+            c_flags: ["-DP6_TARGET_WINDOWS=1"],
+        },
+        macos: {
+            c_flags: ["-DP6_TARGET_MACOS=1"],
+        },
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p6_cross/src/main.tnc" << 'TNC_EOF'
+import std.io;
+
+proc main(): i32 {
+    io.println("OS:", @target_os());
+    io.println("ARCH:", @target_arch());
+    io.println("PTR:", @target_pointer_width());
+    io.println("END:", @target_endian());
+    when @target_os() == "windows" {
+        io.println("BRANCH:WIN");
+    } else when @target_os() == "macos" {
+        io.println("BRANCH:MAC");
+    } else when @target_os() == "wasi" {
+        io.println("BRANCH:WASI");
+    } else {
+        io.println("BRANCH:OTHER");
+    }
+    return 0;
+}
+TNC_EOF
+
+# 1a. Emit C for Windows x86_64 target -> folds @target_os()=="windows", ptr=64, little
+if (cd "$WORK_DIR/p6_cross" && "$BIN" emit --target x86_64-windows-gnu -std="$REPO_ROOT/std" -o "$WORK_DIR/p6_win.c") > "$WORK_DIR/p6_win_emit.log" 2>&1; then
+    pass "Phase 6 emit --target x86_64-windows-gnu succeeds"
+else
+    fail "Phase 6 emit --target x86_64-windows-gnu failed: $(cat "$WORK_DIR/p6_win_emit.log")"
+fi
+assert_contains "$WORK_DIR/p6_win.c" "BRANCH:WIN" "x86_64-windows-gnu folded when @target_os() == windows"
+
+# 1b. Emit C for macOS aarch64 shorthand target -> folds @target_os()=="macos"
+if (cd "$WORK_DIR/p6_cross" && "$BIN" emit --target=macos-aarch64 -std="$REPO_ROOT/std" -o "$WORK_DIR/p6_mac.c") > "$WORK_DIR/p6_mac_emit.log" 2>&1; then
+    pass "Phase 6 emit --target=macos-aarch64 shorthand succeeds"
+else
+    fail "Phase 6 emit --target=macos-aarch64 failed: $(cat "$WORK_DIR/p6_mac_emit.log")"
+fi
+assert_contains "$WORK_DIR/p6_mac.c" "BRANCH:MAC" "macos-aarch64 folded when @target_os() == macos"
+
+# 1c. Emit & verify wasm32-wasi (32-bit), s390x-linux-gnu (big endian), aarch64-linux-android
+cat > "$WORK_DIR/p6_cross/src/check_meta.tnc" << 'TNC_EOF'
+import std.io;
+
+proc main(): i32 {
+    when @target_os() == "wasi" and @target_arch() == "wasm32" and @target_pointer_width() == 32 and @target_endian() == "little" {
+        io.println("META:WASI32");
+    }
+    when @target_arch() == "s390x" and @target_pointer_width() == 64 and @target_endian() == "big" {
+        io.println("META:S390X_BIG");
+    }
+    when @target_os() == "android" and @target_arch() == "aarch64" and @target_pointer_width() == 64 {
+        io.println("META:ANDROID_ARM64");
+    }
+    return 0;
+}
+TNC_EOF
+
+if (cd "$WORK_DIR/p6_cross" && "$BIN" emit --target wasm32-wasi src/check_meta.tnc -std="$REPO_ROOT/std" -o "$WORK_DIR/p6_wasi.c") > "$WORK_DIR/p6_wasi.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_wasi.c" "META:WASI32" "wasm32-wasi folded 32-bit wasm32 little-endian when branch"
+else
+    fail "Phase 6 emit --target wasm32-wasi failed: $(cat "$WORK_DIR/p6_wasi.log")"
+fi
+
+if (cd "$WORK_DIR/p6_cross" && "$BIN" emit --target s390x-linux-gnu src/check_meta.tnc -std="$REPO_ROOT/std" -o "$WORK_DIR/p6_s390x.c") > "$WORK_DIR/p6_s390x.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_s390x.c" "META:S390X_BIG" "s390x-linux-gnu folded 64-bit s390x big-endian when branch"
+else
+    fail "Phase 6 emit --target s390x-linux-gnu failed: $(cat "$WORK_DIR/p6_s390x.log")"
+fi
+
+if (cd "$WORK_DIR/p6_cross" && "$BIN" emit --target aarch64-linux-android src/check_meta.tnc -std="$REPO_ROOT/std" -o "$WORK_DIR/p6_android.c") > "$WORK_DIR/p6_android.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_android.c" "META:ANDROID_ARM64" "aarch64-linux-android folded 64-bit android aarch64 when branch"
+else
+    fail "Phase 6 emit --target aarch64-linux-android failed: $(cat "$WORK_DIR/p6_android.log")"
+fi
+
+# 1d. Native host triple via --target: verifies output path tinoc-out/<triple>/debug/<app>, --target= flag passed to clang, and binary runs
+if (cd "$WORK_DIR/p6_cross" && "$BIN" build --target x86_64-linux-gnu -v -std="$REPO_ROOT/std") > "$WORK_DIR/p6_x64_build.log" 2>&1; then
+    pass "Phase 6 build --target x86_64-linux-gnu succeeds"
+else
+    fail "Phase 6 build --target x86_64-linux-gnu failed: $(cat "$WORK_DIR/p6_x64_build.log")"
+fi
+assert_file_exists "$WORK_DIR/p6_cross/tinoc-out/x86_64-linux-gnu/debug/p6cross" "cross build output placed under tinoc-out/<triple>/debug/"
+assert_contains "$WORK_DIR/p6_x64_build.log" "--target=x86_64-linux-gnu" "cc invoked with --target=x86_64-linux-gnu"
+assert_contains "$WORK_DIR/p6_x64_build.log" "-DP6_TARGET_LINUX_X64=1" "target.linux-x86_64 c_flags applied for cross target"
+if "$WORK_DIR/p6_cross/tinoc-out/x86_64-linux-gnu/debug/p6cross" > "$WORK_DIR/p6_x64_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_x64_run.log" "OS:linux" "built binary reports OS:linux"
+    assert_contains "$WORK_DIR/p6_x64_run.log" "ARCH:x86_64" "built binary reports ARCH:x86_64"
+    assert_contains "$WORK_DIR/p6_x64_run.log" "PTR:64" "built binary reports PTR:64"
+else
+    fail "Phase 6 --target x86_64-linux-gnu binary failed to run"
+fi
+
+# 1e. Invalid --target triple rejected cleanly
+if (cd "$WORK_DIR/p6_cross" && "$BIN" check --target bogus-triple -std="$REPO_ROOT/std") > "$WORK_DIR/p6_bad_tgt.log" 2>&1; then
+    fail "expected invalid --target triple to fail"
+else
+    assert_contains "$WORK_DIR/p6_bad_tgt.log" "unrecognized target triple" "invalid --target triple rejected cleanly"
+fi
+
+# 2. JIT-powered build.tnc build script (auto-discovered at project root)
+mkdir -p "$WORK_DIR/p6_bscript/src"
+cat > "$WORK_DIR/p6_bscript/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p6bs",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    features: {
+        default: [],
+        from_script: [],
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p6_bscript/build.tnc" << 'TNC_EOF'
+import std.io;
+import std.os;
+import std.fs;
+import std.path;
+import std.mem;
+
+proc main(): i32 {
+    let out_dir: str = os.env_or("TINOC_OUT_DIR", ".");
+    let profile: str = os.env_or("TINOC_PROFILE", "unknown");
+    let target_os: str = os.env_or("TINOC_TARGET_OS", "unknown");
+
+    mut a: mem.Arena = mem.Arena.create(4096);
+    defer a.destroy();
+
+    let hdr_path: str = path.join(&mut a, out_dir, "gen_build.h");
+    let src_path: str = path.join(&mut a, out_dir, "gen_build.c");
+
+    fs.write_file(hdr_path, "int bs_generated_val(void);\n") catch {
+        io.println("tinoc:error=failed to write gen_build.h");
+        return 1;
+    };
+    fs.write_file(src_path, "#include \"gen_build.h\"\n#ifndef BS_BONUS\n#define BS_BONUS 0\n#endif\nint bs_generated_val(void) { return 300 + BS_BONUS; }\n") catch {
+        io.println("tinoc:error=failed to write gen_build.c");
+        return 1;
+    };
+
+    io.println("tinoc:c-include=", out_dir);
+    io.println("tinoc:c-source=", src_path);
+    io.println("tinoc:c-flag=-DBS_BONUS=42");
+    io.println("tinoc:feature=from_script");
+    io.println("tinoc:warning=build.tnc ran for ", profile, "/", target_os);
+    return 0;
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p6_bscript/src/main.tnc" << 'TNC_EOF'
+import std.io;
+
+extern "gen_build.h" {
+    proc bs_generated_val(): c_int;
+}
+
+proc main(): i32 {
+    io.println("GENVAL:", bs_generated_val());
+    when @has_feature("from_script") {
+        io.println("SCRIPT_FEAT:YES");
+    } else {
+        io.println("SCRIPT_FEAT:NO");
+    }
+    return 0;
+}
+TNC_EOF
+
+# 2a. Run build with auto-discovered build.tnc (runs via libtcc JIT!)
+if (cd "$WORK_DIR/p6_bscript" && "$BIN" build -v -std="$REPO_ROOT/std") > "$WORK_DIR/p6_bs_build.log" 2>&1; then
+    pass "Phase 6 build with JIT build.tnc succeeds"
+else
+    fail "Phase 6 build with JIT build.tnc failed: $(cat "$WORK_DIR/p6_bs_build.log")"
+fi
+assert_contains "$WORK_DIR/p6_bs_build.log" "libtcc JIT" "build.tnc executed via libtcc JIT"
+assert_contains "$WORK_DIR/p6_bs_build.log" "build.tnc ran for debug/" "build.tnc warning directive printed with TINOC_PROFILE/TINOC_TARGET_OS"
+if "$WORK_DIR/p6_bscript/tinoc-out/debug/p6bs" > "$WORK_DIR/p6_bs_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_bs_run.log" "GENVAL:342" "main linked generated C file + c-flag (300+42=342)"
+    assert_contains "$WORK_DIR/p6_bs_run.log" "SCRIPT_FEAT:YES" "tinoc:feature=from_script activated @has_feature"
+else
+    fail "Phase 6 build.tnc binary failed to run"
+fi
+
+# 2b. --no-build-script skips build.tnc cleanly
+mkdir -p "$WORK_DIR/p6_nobs/src"
+cat > "$WORK_DIR/p6_nobs/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: { name: "p6nobs", kind: "bin", entry: "src/main.tnc" },
+    features: { from_script: [] },
+}
+TNCC_EOF
+cat > "$WORK_DIR/p6_nobs/build.tnc" << 'TNC_EOF'
+import std.io;
+proc main(): i32 {
+    io.println("tinoc:error=should not have executed");
+    return 1;
+}
+TNC_EOF
+cat > "$WORK_DIR/p6_nobs/src/main.tnc" << 'TNC_EOF'
+import std.io;
+proc main(): i32 {
+    io.println("NOBS_OK");
+    return 0;
+}
+TNC_EOF
+if (cd "$WORK_DIR/p6_nobs" && "$BIN" run --no-build-script -std="$REPO_ROOT/std") > "$WORK_DIR/p6_nobs.log" 2>&1; then
+    pass "Phase 6 --no-build-script skips build.tnc cleanly"
+else
+    fail "Phase 6 --no-build-script failed: $(cat "$WORK_DIR/p6_nobs.log")"
+fi
+assert_contains "$WORK_DIR/p6_nobs.log" "NOBS_OK" "--no-build-script built and ran project without invoking build.tnc"
+
+# 2c. tinoc:error= from build.tnc fails the build cleanly
+if (cd "$WORK_DIR/p6_nobs" && "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/p6_bserr.log" 2>&1; then
+    fail "expected build.tnc tinoc:error to fail build"
+else
+    assert_contains "$WORK_DIR/p6_bserr.log" "should not have executed" "build.tnc tinoc:error directive failed build cleanly"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1

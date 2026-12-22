@@ -179,8 +179,12 @@ void sema_analyze(Arena *arena, Program *prog);
 // `entry_mod`.
 typedef struct
 {
-    const StrVec *features;     // Active feature names (may be nullptr)
-    const char   *profile_name; // Active profile name (nullptr -> "debug")
+    const StrVec *features;         // Active feature names (may be nullptr)
+    const char   *profile_name;     // Active profile name (nullptr -> "debug")
+    const char   *target_os;        // Target OS override (nullptr -> host)
+    const char   *target_arch;      // Target arch override (nullptr -> host)
+    u32           target_ptr_width; // 32 or 64 (0 -> host)
+    const char   *target_endian;    // "little" or "big" (nullptr -> host)
 } SemaBuildCfg;
 
 void sema_set_build_cfg(const SemaBuildCfg *cfg);
