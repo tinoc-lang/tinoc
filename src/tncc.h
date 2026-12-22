@@ -166,6 +166,7 @@ struct TnccLockEntry
     Str            branch;
     Str            rev;
     Str            fingerprint;
+    Str            sha256;
 };
 
 // Finds the nearest `tinoc.tncc` walking upward from `start_dir` and loads it.

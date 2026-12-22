@@ -2591,6 +2591,10 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
                 {
                     lp->fingerprint = df->val->sval;
                 }
+                else if (str_eq_cstr(df->key, "sha256"))
+                {
+                    lp->sha256 = df->val->sval;
+                }
             }
             if (lp->git.len == 0 || lp->rev.len == 0)
             {

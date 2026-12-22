@@ -48,6 +48,8 @@ typedef enum
     PKG_CMD_REMOVE,
     PKG_CMD_UPDATE,
     PKG_CMD_SYNC,
+    PKG_CMD_TREE,
+    PKG_CMD_VENDOR,
 } PkgSubcmd;
 
 typedef struct
@@ -102,6 +104,7 @@ typedef struct
     bool              force_shared;         // --shared
     bool              emit_header;          // --emit-header or lib.emit_header
     const char       *header_out_path;      // optional --emit-header=<path>
+    const char       *target_package;       // -p / --package <member>
     const char       *target_bin;           // --bin <name>
     const char       *target_example;       // --example <name>
     const char       *selected_target_name; // resolved target name
@@ -121,6 +124,7 @@ typedef struct
     const char       *project_out_dir;
     const char       *project_test_dir;
     const TnccDep    *config_deps;
+    StrVec            config_workspace_members;
     StrVec            config_links;
     StrVec            config_c_flags;
     StrVec            config_c_sources;

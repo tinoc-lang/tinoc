@@ -1642,6 +1642,214 @@ else
     assert_contains "$WORK_DIR/p4_err_pkg.log" "pkg-config failed to resolve package" "unknown pkg_config package rejected cleanly"
 fi
 
+
+# ==============================================================================
+# Phase 5: Workspace build/test/check/fmt, -p <member>, pkg tree/vendor, SHA-256
+# ==============================================================================
+echo "  [Phase 5] Workspace commands, -p <member>, pkg tree/vendor, SHA-256 lockfile..."
+
+# Create a local git repo for dependency `utilgit`
+mkdir -p "$WORK_DIR/p5_utilgit/src"
+cat > "$WORK_DIR/p5_utilgit/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "utilgit",
+        version: "0.2.0",
+        kind: "lib",
+        entry: "src/mod.tnc",
+    },
+}
+TNCC_EOF
+cat > "$WORK_DIR/p5_utilgit/src/mod.tnc" << 'TNC_EOF'
+pub proc magic(): i32 {
+    return 100;
+}
+TNC_EOF
+(
+    cd "$WORK_DIR/p5_utilgit"
+    git init -q
+    git config user.email "test@tinoc.dev"
+    git config user.name "Tinoc Test"
+    git add .
+    git commit -q -m "init utilgit"
+)
+
+# Create multi-member workspace: crates/corelib + crates/app
+mkdir -p "$WORK_DIR/p5_ws/crates/corelib/src" "$WORK_DIR/p5_ws/crates/app/src"
+cat > "$WORK_DIR/p5_ws/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        kind: "workspace",
+    },
+    workspace: {
+        members: [
+            "crates/corelib",
+            "crates/app",
+        ],
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p5_ws/crates/corelib/tinoc.tncc" << TNCC_EOF
+{
+    package: {
+        name: "corelib",
+        version: "0.1.0",
+        kind: "lib",
+        entry: "src/mod.tnc",
+    },
+    deps: {
+        utilgit: { git: "$WORK_DIR/p5_utilgit" },
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p5_ws/crates/corelib/src/mod.tnc" << 'TNC_EOF'
+import utilgit;
+
+pub proc compute(x: i32): i32 {
+    return utilgit.magic() + x;
+}
+
+#test
+proc test_corelib_compute() {
+    @assert(compute(23) == 123);
+}
+TNC_EOF
+
+cat > "$WORK_DIR/p5_ws/crates/app/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "app",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    deps: {
+        corelib: { workspace: true },
+    },
+}
+TNCC_EOF
+
+cat > "$WORK_DIR/p5_ws/crates/app/src/main.tnc" << 'TNC_EOF'
+import std.io;
+import corelib;
+
+#test
+proc test_app_uses_corelib() {
+    @assert(corelib.compute(5) == 105);
+}
+
+proc main(): i32 {
+    io.println("WS_VAL:", corelib.compute(42));
+    return 0;
+}
+TNC_EOF
+
+# 1. Workspace-wide build (builds both corelib and app, syncs utilgit with SHA-256)
+if (cd "$WORK_DIR/p5_ws" && "$BIN" build -std="$REPO_ROOT/std") > "$WORK_DIR/p5_ws_build.log" 2>&1; then
+    pass "Phase 5 workspace-wide build succeeds"
+else
+    fail "Phase 5 workspace-wide build failed: $(cat "$WORK_DIR/p5_ws_build.log")"
+fi
+assert_contains "$WORK_DIR/p5_ws_build.log" "2/2 members succeeded" "workspace build reports 2/2 members succeeded"
+assert_file_exists "$WORK_DIR/p5_ws/crates/corelib/tinoc-out/debug/libcorelib.a" "workspace build created corelib static archive"
+assert_file_exists "$WORK_DIR/p5_ws/crates/app/tinoc-out/debug/app" "workspace build created app executable"
+
+# 2. Workspace-wide check, test, fmt --check
+if (cd "$WORK_DIR/p5_ws" && "$BIN" check -std="$REPO_ROOT/std") > "$WORK_DIR/p5_ws_check.log" 2>&1; then
+    pass "Phase 5 workspace-wide check succeeds"
+else
+    fail "Phase 5 workspace-wide check failed: $(cat "$WORK_DIR/p5_ws_check.log")"
+fi
+if (cd "$WORK_DIR/p5_ws" && "$BIN" test -std="$REPO_ROOT/std") > "$WORK_DIR/p5_ws_test.log" 2>&1; then
+    pass "Phase 5 workspace-wide test succeeds"
+else
+    fail "Phase 5 workspace-wide test failed: $(cat "$WORK_DIR/p5_ws_test.log")"
+fi
+assert_contains "$WORK_DIR/p5_ws_test.log" "2/2 members succeeded" "workspace test ran both members"
+if (cd "$WORK_DIR/p5_ws" && "$BIN" fmt && "$BIN" fmt --check) > "$WORK_DIR/p5_ws_fmt.log" 2>&1; then
+    pass "Phase 5 workspace-wide fmt and fmt --check succeed"
+else
+    fail "Phase 5 workspace-wide fmt failed: $(cat "$WORK_DIR/p5_ws_fmt.log")"
+fi
+
+# 3. Single-member selection with -p <member> (from root AND from sibling member)
+if (cd "$WORK_DIR/p5_ws" && "$BIN" run -p app -std="$REPO_ROOT/std") > "$WORK_DIR/p5_run_app.log" 2>&1; then
+    pass "Phase 5 workspace 'tinoc run -p app' succeeds"
+else
+    fail "Phase 5 'tinoc run -p app' failed: $(cat "$WORK_DIR/p5_run_app.log")"
+fi
+assert_contains "$WORK_DIR/p5_run_app.log" "WS_VAL:142" "workspace app computes 100+42 = 142"
+
+if (cd "$WORK_DIR/p5_ws/crates/app" && "$BIN" check -p corelib -std="$REPO_ROOT/std") > "$WORK_DIR/p5_sib_p.log" 2>&1; then
+    pass "Phase 5 '-p corelib' from sibling member resolves parent workspace"
+else
+    fail "Phase 5 '-p corelib' from sibling failed: $(cat "$WORK_DIR/p5_sib_p.log")"
+fi
+
+if (cd "$WORK_DIR/p5_ws" && "$BIN" build -p ghost -std="$REPO_ROOT/std") > "$WORK_DIR/p5_bad_p.log" 2>&1; then
+    fail "expected unknown -p ghost to fail"
+else
+    assert_contains "$WORK_DIR/p5_bad_p.log" "workspace member 'ghost' not found" "unknown -p member rejected cleanly"
+fi
+
+# 4. SHA-256 lockfile generation and tamper detection
+assert_file_exists "$WORK_DIR/p5_ws/crates/corelib/tinoc.lock" "tinoc.lock created for git dep utilgit"
+assert_contains "$WORK_DIR/p5_ws/crates/corelib/tinoc.lock" "sha256:" "tinoc.lock records SHA-256 integrity digest"
+
+# Tamper with cached git dep file -> pkg sync must reject with SHA-256 mismatch!
+echo "// tampered" >> "$WORK_DIR/p5_ws/crates/corelib/.tinoc/pkgs/utilgit/src/mod.tnc"
+if (cd "$WORK_DIR/p5_ws/crates/corelib" && "$BIN" pkg sync) > "$WORK_DIR/p5_tamper.log" 2>&1; then
+    fail "expected tampered dependency to fail SHA-256 lockfile check"
+else
+    assert_contains "$WORK_DIR/p5_tamper.log" "SHA-256 integrity mismatch" "tampered dependency rejected by SHA-256 lockfile verification"
+fi
+# Restore clean checkout inside .tinoc/pkgs/utilgit
+(cd "$WORK_DIR/p5_ws/crates/corelib/.tinoc/pkgs/utilgit" && git checkout -q -- src/mod.tnc)
+if (cd "$WORK_DIR/p5_ws/crates/corelib" && "$BIN" pkg sync) > "$WORK_DIR/p5_sync_ok.log" 2>&1; then
+    pass "Phase 5 pkg sync passes after restoring unmodified dependency"
+else
+    fail "Phase 5 pkg sync failed after restore: $(cat "$WORK_DIR/p5_sync_ok.log")"
+fi
+
+# 5. tinoc pkg tree (workspace root and member)
+if (cd "$WORK_DIR/p5_ws" && "$BIN" pkg tree) > "$WORK_DIR/p5_tree.log" 2>&1; then
+    pass "Phase 5 workspace 'tinoc pkg tree' succeeds"
+else
+    fail "Phase 5 'tinoc pkg tree' failed: $(cat "$WORK_DIR/p5_tree.log")"
+fi
+assert_contains "$WORK_DIR/p5_tree.log" "corelib" "pkg tree lists corelib"
+assert_contains "$WORK_DIR/p5_tree.log" "utilgit" "pkg tree shows transitive git dep utilgit"
+assert_contains "$WORK_DIR/p5_tree.log" "sha256:" "pkg tree displays sha256 digest prefix"
+
+# 6. tinoc pkg vendor + true offline build after deleting .tinoc/pkgs
+if (cd "$WORK_DIR/p5_ws" && "$BIN" pkg vendor) > "$WORK_DIR/p5_vendor.log" 2>&1; then
+    pass "Phase 5 workspace 'tinoc pkg vendor' succeeds"
+else
+    fail "Phase 5 'tinoc pkg vendor' failed: $(cat "$WORK_DIR/p5_vendor.log")"
+fi
+assert_file_exists "$WORK_DIR/p5_ws/vendor/utilgit/src/mod.tnc" "vendored dependency copied to vendor/utilgit"
+if [ ! -e "$WORK_DIR/p5_ws/vendor/utilgit/.git" ]; then
+    pass "vendored dependency strips .git metadata"
+else
+    fail "vendored dependency should not include .git"
+fi
+rm -rf "$WORK_DIR/p5_ws/crates/corelib/.tinoc/pkgs"
+if (cd "$WORK_DIR/p5_ws" && "$BIN" run -p app --offline -std="$REPO_ROOT/std") > "$WORK_DIR/p5_offline.log" 2>&1; then
+    pass "Phase 5 offline build/run succeeds using vendored dependency"
+else
+    fail "Phase 5 offline run with vendor/ failed: $(cat "$WORK_DIR/p5_offline.log")"
+fi
+assert_contains "$WORK_DIR/p5_offline.log" "WS_VAL:142" "offline vendored build produces WS_VAL:142"
+
+# 7. Workspace-wide clean
+if (cd "$WORK_DIR/p5_ws" && "$BIN" clean) > "$WORK_DIR/p5_clean.log" 2>&1; then
+    pass "Phase 5 workspace-wide clean succeeds"
+else
+    fail "Phase 5 workspace-wide clean failed: $(cat "$WORK_DIR/p5_clean.log")"
+fi
+
 printf "  passed: %d  failed: %d\n" "$PASS" "$FAIL"
 if [ "$FAIL" -ne 0 ]; then
     exit 1
