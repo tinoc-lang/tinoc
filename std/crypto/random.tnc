@@ -151,6 +151,8 @@ pub proc random_hex(num_bytes: usize): CryptoErr!String {
     if num_bytes == 0 {
         return String.init();
     }
+    let max_half: usize = (~@cast(usize, 0)) / 2;
+    @assert(num_bytes <= max_half);
     mut out: String = String.with_capacity(num_bytes * 2);
     errdefer out.deinit();
 

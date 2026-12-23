@@ -8118,6 +8118,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
                 check_not_opaque(obj_ty, base_expr->span, "for @field()");
+                ensure_type_layout_resolved(ctx, obj_ty);
                 const StructField *sf = ty_find_field(obj_ty, fname);
                 if (sf == nullptr)
                 {
@@ -10461,6 +10462,8 @@ static Proc *finish_mono_method(
     return inst;
 }
 
+static bool type_expr_all_bound(const TypeExpr *te, const GenEnv *env);
+
 static bool node_all_gen_bound(const Node *n, const GenEnv *env)
 {
     if (n == nullptr)
@@ -10471,8 +10474,15 @@ static bool node_all_gen_bound(const Node *n, const GenEnv *env)
     {
         return gen_env_lookup(env, n->name) != nullptr;
     }
+    if (!type_expr_all_bound(n->type_expr, env))
+    {
+        return false;
+    }
     if (!node_all_gen_bound(n->lhs, env) || !node_all_gen_bound(n->rhs, env) ||
-        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env))
+        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env) ||
+        !node_all_gen_bound(n->then_branch, env) ||
+        !node_all_gen_bound(n->else_branch, env) ||
+        !node_all_gen_bound(n->step, env) || !node_all_gen_bound(n->body, env))
     {
         return false;
     }
@@ -16311,6 +16321,7 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                         diag_emit(&d);
                     }
                     check_not_opaque(t, node->lhs->span, "for @fields_of()");
+                    ensure_type_layout_resolved(ctx, t);
                     usize fi = 0;
                     for (const StructField *sf = t->fields; sf != nullptr;
                          sf                    = sf->next)

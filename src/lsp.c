@@ -726,7 +726,7 @@ constexpr usize LSP_MAX_CONTENT_LEN  = 64ULL * 1024ULL * 1024ULL;
 constexpr usize LSP_MAX_DOC_BYTES    = 64ULL * 1024ULL * 1024ULL;
 constexpr usize LSP_MAX_HEADER_LINE  = 8192;
 constexpr usize LSP_MAX_HEADER_LINES = 32;
-constexpr usize LSP_WQ_MAX_BYTES     = 64ULL * 1024ULL * 1024ULL;
+constexpr usize LSP_WQ_MAX_BYTES     = LSP_MAX_CONTENT_LEN + 65536ULL;
 constexpr int   LSP_DEBOUNCE_MS      = 40;
 
 static int lsp_set_nonblock(int fd)
@@ -1459,6 +1459,11 @@ static void lsp_worker_peek_cancel(LspState *state)
     }
     for (usize drained = 0; drained < LSP_MAX_PEEK_FRAMES; drained++)
     {
+        if (state->pending_msgs.count >= LSP_MAX_PENDING_MSGS ||
+            state->pending_msgs.total_bytes >= LSP_MAX_PENDING_BYTES / 2)
+        {
+            break;
+        }
         struct pollfd pfd = { .fd = state->reader->fd, .events = POLLIN };
         if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0)
         {

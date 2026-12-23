@@ -1,0 +1,612 @@
+diff --git a/build.c b/build.c
+index 7222cfe..1dfffae 100644
+--- a/build.c
++++ b/build.c
+@@ -1295,6 +1295,12 @@ static void rebuild_self(int argc, char **argv)
+         die("failed to rebuild build.c");
+     }
+ 
++    if (chmod(tmp_bin, 0755) != 0)
++    {
++        (void)unlink(tmp_bin);
++        die("failed to chmod '%s': %s", tmp_bin, strerror(errno));
++    }
++
+     if (rename(tmp_bin, bin_path) != 0)
+     {
+         (void)unlink(tmp_bin);
+diff --git a/src/cli.c b/src/cli.c
+index 173d9ce..250341d 100644
+--- a/src/cli.c
++++ b/src/cli.c
+@@ -4288,13 +4288,19 @@ static void tcc_error_cb(void *opaque, const char *msg)
+     }
+ }
+ 
+-static void
+-apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
++static void apply_libtcc_flag_list(
++    Arena *arena,
++    TCCState *tcc,
++    const StrVec *flags
++)
+ {
+-    for (usize i = 0; i < plan->config_c_flags.len; i++)
++    if (flags == nullptr)
+     {
+-        const char *flag =
+-            arena_push_cstr(arena, plan->config_c_flags.items[i]);
++        return;
++    }
++    for (usize i = 0; i < flags->len; i++)
++    {
++        const char *flag = arena_push_cstr(arena, flags->items[i]);
+         if (flag[0] != '-' || flag[1] == '\0')
+         {
+             continue;
+@@ -4306,15 +4312,23 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+             {
+                 dir = flag + 2;
+             }
+-            else if (i + 1 < plan->config_c_flags.len)
++            else if (i + 1 < flags->len)
+             {
+-                dir = arena_push_cstr(arena, plan->config_c_flags.items[++i]);
++                dir = arena_push_cstr(arena, flags->items[++i]);
+             }
+             if (dir != nullptr && dir[0] != '\0')
+             {
+                 (void)tcc_add_include_path(tcc, dir);
+             }
+         }
++        else if (strcmp(flag, "-isystem") == 0 && i + 1 < flags->len)
++        {
++            const char *dir = arena_push_cstr(arena, flags->items[++i]);
++            if (dir != nullptr && dir[0] != '\0')
++            {
++                (void)tcc_add_sysinclude_path(tcc, dir);
++            }
++        }
+         else if (flag[1] == 'D')
+         {
+             const char *def = nullptr;
+@@ -4322,9 +4336,9 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+             {
+                 def = flag + 2;
+             }
+-            else if (i + 1 < plan->config_c_flags.len)
++            else if (i + 1 < flags->len)
+             {
+-                def = arena_push_cstr(arena, plan->config_c_flags.items[++i]);
++                def = arena_push_cstr(arena, flags->items[++i]);
+             }
+             if (def != nullptr && def[0] != '\0')
+             {
+@@ -4343,14 +4357,47 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+                 }
+             }
+         }
++        else if (flag[1] == 'U')
++        {
++            const char *sym = nullptr;
++            if (flag[2] != '\0')
++            {
++                sym = flag + 2;
++            }
++            else if (i + 1 < flags->len)
++            {
++                sym = arena_push_cstr(arena, flags->items[++i]);
++            }
++            if (sym != nullptr && sym[0] != '\0')
++            {
++                tcc_undefine_symbol(tcc, sym);
++            }
++        }
+         else if ((flag[1] == 'L' || flag[1] == 'l') && flag[2] == '\0' &&
+-                 i + 1 < plan->config_c_flags.len)
++                 i + 1 < flags->len)
+         {
+             i++;
+         }
+     }
+ }
+ 
++static void
++apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
++{
++    if (plan->target_sysroot != nullptr && plan->target_sysroot[0] != '\0')
++    {
++        StrBuilder sb = sb_init(arena);
++        sb_append_fmt(&sb, "%s/usr/include", plan->target_sysroot);
++        const char *sys_inc = sb_to_cstr(&sb, arena);
++        if (dir_exists(sys_inc))
++        {
++            (void)tcc_add_sysinclude_path(tcc, sys_inc);
++        }
++    }
++    apply_libtcc_flag_list(arena, tcc, &plan->config_c_flags);
++    apply_libtcc_flag_list(arena, tcc, &plan->eff_profile_c_flags);
++}
++
+ static void
+ apply_libtcc_lib_paths(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+ {
+@@ -4475,7 +4522,15 @@ static void build_with_libtcc(
+     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
+     {
+         tcc_set_lib_path(tcc, tcc_dir);
++        StrBuilder ib = sb_init(arena);
++        sb_append_fmt(&ib, "%s/include", tcc_dir);
++        const char *inc_dir = sb_to_cstr(&ib, arena);
++        if (dir_exists(inc_dir))
++        {
++            (void)tcc_add_sysinclude_path(tcc, inc_dir);
++        }
+     }
++    tcc_define_symbol(tcc, "__SIZE_MAX__", "((size_t)-1)");
+ 
+     (void)tcc_set_options(tcc, "-w");
+     if (plan->profile != PROF_DEBUG)
+@@ -4645,7 +4700,15 @@ static bool run_with_libtcc_jit(
+     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
+     {
+         tcc_set_lib_path(tcc, tcc_dir);
++        StrBuilder ib = sb_init(arena);
++        sb_append_fmt(&ib, "%s/include", tcc_dir);
++        const char *inc_dir = sb_to_cstr(&ib, arena);
++        if (dir_exists(inc_dir))
++        {
++            (void)tcc_add_sysinclude_path(tcc, inc_dir);
++        }
+     }
++    tcc_define_symbol(tcc, "__SIZE_MAX__", "((size_t)-1)");
+ 
+     (void)tcc_set_options(tcc, "-w");
+     if (plan->profile != PROF_DEBUG)
+diff --git a/src/codegen.c b/src/codegen.c
+index 3379e0a..28ac9e0 100644
+--- a/src/codegen.c
++++ b/src/codegen.c
+@@ -6092,6 +6092,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
+         );
+ 
+         bool is_eu = ty_is_err_union(fn->ret_ty);
++        bool eu_void = is_eu && (fn->ret_ty->base == nullptr || fn->ret_ty->base->kind == TY_VOID);
+         if (is_eu)
+         {
+             sb_append_fmt(sb, "        %s err_%zu = ", fn->ret_ty->c_name, idx);
+@@ -6116,7 +6117,9 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
+         {
+             sb_append_fmt(
+                 sb,
+-                "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n",
++                eu_void
++                    ? "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n"
++                    : "        if (g_tnc_test_fail == NULL && !err_%zu.is_err)\n",
+                 idx
+             );
+         }
+@@ -6185,10 +6188,15 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
+             const char *ename = ety->name != nullptr ? ety->name : "error";
+             sb_append_fmt(
+                 sb,
+-                "            else if (err_%zu != 0)\n"
+-                "            {\n"
+-                "                str_t en = tinoc_err_name_%s(err_%zu);\n"
+-                "                (void)fprintf(stderr, \"  ",
++                eu_void
++                    ? "            else if (err_%zu != 0)\n"
++                      "            {\n"
++                      "                str_t en = tinoc_err_name_%s(err_%zu);\n"
++                      "                (void)fprintf(stderr, \"  "
++                    : "            else if (err_%zu.is_err)\n"
++                      "            {\n"
++                      "                str_t en = tinoc_err_name_%s(err_%zu.err);\n"
++                      "                (void)fprintf(stderr, \"  ",
+                 idx,
+                 cname,
+                 idx
+@@ -6705,21 +6713,21 @@ static void emit_program_preamble(
+         "{\n"
+         "#ifndef TINOC_RELEASE\n"
+         "    if (v < 0) tinoc_trap(\"negative slice bound\");\n"
+-        "    if ((uint64_t)v > (uint64_t)SIZE_MAX)\n"
++        "    if ((uint64_t)v > (uint64_t)((size_t)-1))\n"
+         "        tinoc_trap(\"slice bound overflow\");\n"
+         "#else\n"
+         "    if (v < 0) return 0;\n"
+-        "    if ((uint64_t)v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
++        "    if ((uint64_t)v > (uint64_t)((size_t)-1)) return ((size_t)-1);\n"
+         "#endif\n"
+         "    return (size_t)v;\n"
+         "}\n"
+         "TNC_UNUSED static inline size_t tinoc_bound_u(uint64_t v)\n"
+         "{\n"
+         "#ifndef TINOC_RELEASE\n"
+-        "    if (v > (uint64_t)SIZE_MAX)\n"
++        "    if (v > (uint64_t)((size_t)-1))\n"
+         "        tinoc_trap(\"slice bound overflow\");\n"
+         "#else\n"
+-        "    if (v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
++        "    if (v > (uint64_t)((size_t)-1)) return ((size_t)-1);\n"
+         "#endif\n"
+         "    return (size_t)v;\n"
+         "}\n"
+@@ -7843,9 +7851,17 @@ static void header_emit_type_def(
+                 {
+                     sb_append_fmt(
+                         sb,
+-                        "_Alignas(%llu) ",
++                        "_Alignas((%lluULL) > _Alignof(",
+                         (unsigned long long)align_tag->int_val
+                     );
++                    gen_c_type(sb, sf->ty);
++                    sb_append_fmt(
++                        sb,
++                        ") ? (%lluULL) : _Alignof(",
++                        (unsigned long long)align_tag->int_val
++                    );
++                    gen_c_type(sb, sf->ty);
++                    sb_append_cstr(sb, ")) ");
+                 }
+                 first_field = false;
+                 gen_var_decl_head(sb, sf->ty, sf->name, false, true, false);
+diff --git a/src/fmt.c b/src/fmt.c
+index 877909a..5634292 100644
+--- a/src/fmt.c
++++ b/src/fmt.c
+@@ -771,6 +771,12 @@ static bool need_space_between(
+         return true;
+     }
+ 
++    // Prevent `..` followed by `.` or `=` from merging into `...` or `..=`
++    if (equal(prev, "..") && (equal(tok, ".") || equal(tok, "=")))
++    {
++        return true;
++    }
++
+     // Never space after these
+     if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
+         equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||
+diff --git a/src/lsp.c b/src/lsp.c
+index 5096f62..8beda1a 100644
+--- a/src/lsp.c
++++ b/src/lsp.c
+@@ -726,7 +726,7 @@ constexpr usize LSP_MAX_CONTENT_LEN  = 64ULL * 1024ULL * 1024ULL;
+ constexpr usize LSP_MAX_DOC_BYTES    = 64ULL * 1024ULL * 1024ULL;
+ constexpr usize LSP_MAX_HEADER_LINE  = 8192;
+ constexpr usize LSP_MAX_HEADER_LINES = 32;
+-constexpr usize LSP_WQ_MAX_BYTES     = 64ULL * 1024ULL * 1024ULL;
++constexpr usize LSP_WQ_MAX_BYTES     = LSP_MAX_CONTENT_LEN + 65536ULL;
+ constexpr int   LSP_DEBOUNCE_MS      = 40;
+ 
+ static int lsp_set_nonblock(int fd)
+@@ -1459,6 +1459,11 @@ static void lsp_worker_peek_cancel(LspState *state)
+     }
+     for (usize drained = 0; drained < LSP_MAX_PEEK_FRAMES; drained++)
+     {
++        if (state->pending_msgs.count >= LSP_MAX_PENDING_MSGS ||
++            state->pending_msgs.total_bytes >= LSP_MAX_PENDING_BYTES / 2)
++        {
++            break;
++        }
+         struct pollfd pfd = { .fd = state->reader->fd, .events = POLLIN };
+         if (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN) != 0)
+         {
+diff --git a/src/sema.c b/src/sema.c
+index 5856df0..72f789b 100644
+--- a/src/sema.c
++++ b/src/sema.c
+@@ -8118,6 +8118,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
+                     diag_emit(&d);
+                 }
+                 check_not_opaque(obj_ty, base_expr->span, "for @field()");
++                ensure_type_layout_resolved(ctx, obj_ty);
+                 const StructField *sf = ty_find_field(obj_ty, fname);
+                 if (sf == nullptr)
+                 {
+@@ -10461,6 +10462,8 @@ static Proc *finish_mono_method(
+     return inst;
+ }
+ 
++static bool type_expr_all_bound(const TypeExpr *te, const GenEnv *env);
++
+ static bool node_all_gen_bound(const Node *n, const GenEnv *env)
+ {
+     if (n == nullptr)
+@@ -10471,8 +10474,15 @@ static bool node_all_gen_bound(const Node *n, const GenEnv *env)
+     {
+         return gen_env_lookup(env, n->name) != nullptr;
+     }
++    if (!type_expr_all_bound(n->type_expr, env))
++    {
++        return false;
++    }
+     if (!node_all_gen_bound(n->lhs, env) || !node_all_gen_bound(n->rhs, env) ||
+-        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env))
++        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env) ||
++        !node_all_gen_bound(n->then_branch, env) ||
++        !node_all_gen_bound(n->else_branch, env) ||
++        !node_all_gen_bound(n->step, env) || !node_all_gen_bound(n->body, env))
+     {
+         return false;
+     }
+@@ -16311,6 +16321,7 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
+                         diag_emit(&d);
+                     }
+                     check_not_opaque(t, node->lhs->span, "for @fields_of()");
++                    ensure_type_layout_resolved(ctx, t);
+                     usize fi = 0;
+                     for (const StructField *sf = t->fields; sf != nullptr;
+                          sf                    = sf->next)
+diff --git a/src/tncc.c b/src/tncc.c
+index b85ff4f..4ecf820 100644
+--- a/src/tncc.c
++++ b/src/tncc.c
+@@ -2075,6 +2075,7 @@ static void tncc_parse_lib(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+         else if (str_eq_cstr(f->key, "entry"))
+         {
+             tncc_expect_kind(f->val, TNCC_V_STR, "lib.entry");
++            tncc_require_safe_rel(f->val, "lib.entry", true);
+             cfg->lib_entry = arena_push_str(arena, f->val->sval);
+         }
+         else if (str_eq_cstr(f->key, "kind"))
+@@ -2142,6 +2143,7 @@ tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
+             else if (str_eq_cstr(f->key, "entry"))
+             {
+                 tncc_expect_kind(f->val, TNCC_V_STR, section_name);
++                tncc_require_safe_rel(f->val, section_name, true);
+                 tgt->entry = arena_push_str(arena, f->val->sval);
+             }
+             else
+@@ -2465,6 +2467,19 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+                     "target.*.c_sources",
+                     &tc->c_sources
+                 );
++                for (usize i = 0; i < tc->c_sources.len; i++)
++                {
++                    if (!tncc_is_safe_rel_path(tc->c_sources.items[i], true))
++                    {
++                        Diag d = {
++                            .stage       = DIAG_BUILD,
++                            .title       = "invalid path in 'target.*.c_sources'",
++                            .primary     = f->val->span,
++                            .primary_msg = "expected a safe relative path",
++                        };
++                        diag_emit(&d);
++                    }
++                }
+             }
+             else if (str_eq_cstr(f->key, "c_includes"))
+             {
+@@ -2474,6 +2489,19 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
+                     "target.*.c_includes",
+                     &tc->c_includes
+                 );
++                for (usize i = 0; i < tc->c_includes.len; i++)
++                {
++                    if (!tncc_is_safe_rel_path(tc->c_includes.items[i], false))
++                    {
++                        Diag d = {
++                            .stage       = DIAG_BUILD,
++                            .title       = "invalid path in 'target.*.c_includes'",
++                            .primary     = f->val->span,
++                            .primary_msg = "expected a safe relative path",
++                        };
++                        diag_emit(&d);
++                    }
++                }
+             }
+             else if (str_eq_cstr(f->key, "pkg_config"))
+             {
+diff --git a/std/collections/bitset.tnc b/std/collections/bitset.tnc
+index 533196e..4c08e42 100644
+--- a/std/collections/bitset.tnc
++++ b/std/collections/bitset.tnc
+@@ -92,6 +92,9 @@ proc (b: &mut BitSet) ensure_words(needed: usize): void {
+ 
+ /// Returns the current bit capacity (always a multiple of 64).
+ pub proc (b: &BitSet) bit_cap(): usize {
++    if b.&.word_count > USIZE_MAX / 64 {
++        return USIZE_MAX;
++    }
+     return b.&.word_count * 64;
+ }
+ 
+diff --git a/std/collections/hash_map.tnc b/std/collections/hash_map.tnc
+index ee46784..2765ecc 100644
+--- a/std/collections/hash_map.tnc
++++ b/std/collections/hash_map.tnc
+@@ -202,13 +202,16 @@ pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
+ 
+     if m.&.capacity == 0 {
+         m.&.rehash(16);
+-    } else if (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
+-        mut next_cap: usize = m.&.capacity;
+-        if (m.&.count + 1) * 10 > m.&.capacity * 7 {
++    } else {
++        let max_load: usize = (m.&.capacity / 10) * 7 + ((m.&.capacity % 10) * 7) / 10;
++        if m.&.count + m.&.tombstones + 1 > max_load {
++            mut next_cap: usize = m.&.capacity;
++            if m.&.count + 1 > max_load {
+             @assert(m.&.capacity <= MAX_POW2_CAP / 2);
+-            next_cap = m.&.capacity * 2;
++                next_cap = m.&.capacity * 2;
++            }
++            m.&.rehash(next_cap);
+         }
+-        m.&.rehash(next_cap);
+     }
+ 
+     let mask: usize = m.&.capacity - 1;
+diff --git a/std/collections/str_pool.tnc b/std/collections/str_pool.tnc
+index bbf7477..7e58ef7 100644
+--- a/std/collections/str_pool.tnc
++++ b/std/collections/str_pool.tnc
+@@ -103,6 +103,7 @@ pub proc (p: &mut StrPool) intern(s: str): u32 {
+         p.&.arena = Arena.create(next_size);
+     }
+     let copied: str = string.clone(&mut p.&.arena, s);
++    @assert(p.&.strings.len() <= @cast(usize, 4294967295));
+     let id: u32 = @cast(u32, p.&.strings.len());
+     p.&.strings.push(copied);
+     p.&.index.put(copied, id);
+diff --git a/std/crypto/random.tnc b/std/crypto/random.tnc
+index 3dd3033..7fc4110 100644
+--- a/std/crypto/random.tnc
++++ b/std/crypto/random.tnc
+@@ -151,6 +151,8 @@ pub proc random_hex(num_bytes: usize): CryptoErr!String {
+     if num_bytes == 0 {
+         return String.init();
+     }
++    let max_half: usize = (~@cast(usize, 0)) / 2;
++    @assert(num_bytes <= max_half);
+     mut out: String = String.with_capacity(num_bytes * 2);
+     errdefer out.deinit();
+ 
+diff --git a/std/http/client.tnc b/std/http/client.tnc
+index 013bd8f..6850d45 100644
+--- a/std/http/client.tnc
++++ b/std/http/client.tnc
+@@ -129,7 +129,7 @@ pub proc (c: &Client) send(url_str: str, req: &Request): HttpErr!Response {
+         return HttpErr.IoFailed;
+     };
+ 
+-    mut raw: Vec(u8) = stream.read_all() catch {
++    mut raw: Vec(u8) = stream.read_all_limit(67174400) catch {
+         return HttpErr.IoFailed;
+     };
+     defer raw.deinit();
+diff --git a/std/http/message.tnc b/std/http/message.tnc
+index 9ee2f26..8307a66 100644
+--- a/std/http/message.tnc
++++ b/std/http/message.tnc
+@@ -572,7 +572,7 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
+     let sp2: usize = sp2_opt.unwrap();
+     let target_str: str = after_sp1[0..sp2];
+     let version_str: str = after_sp1[(sp2 + 1)..after_sp1.len];
+-    if target_str.len == 0 or !str_util.starts_with(version_str, "HTTP/1.") {
++    if target_str.len == 0 or (!str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0")) {
+         return HttpErr.InvalidRequest;
+     }
+ 
+@@ -597,6 +597,9 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
+         }
+     }
+ 
++    if req.headers.has("Transfer-Encoding") and req.headers.has("Content-Length") {
++        return HttpErr.InvalidRequest;
++    }
+     if is_chunked_headers(&req.headers) {
+         req.body.deinit();
+         req.body = try decode_chunked(body_bytes);
+@@ -640,7 +643,7 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
+     }
+     let sp1: usize = sp1_opt.unwrap();
+     let version_str: str = status_line[0..sp1];
+-    if !str_util.starts_with(version_str, "HTTP/1.") {
++    if !str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0") {
+         return HttpErr.InvalidResponse;
+     }
+ 
+@@ -681,6 +684,9 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
+         }
+     }
+ 
++    if resp.headers.has("Transfer-Encoding") and resp.headers.has("Content-Length") {
++        return HttpErr.InvalidResponse;
++    }
+     if is_chunked_headers(&resp.headers) {
+         resp.body.deinit();
+         resp.body = try decode_chunked(body_bytes);
+diff --git a/std/http/url.tnc b/std/http/url.tnc
+index 4953f4d..78ba5d7 100644
+--- a/std/http/url.tnc
++++ b/std/http/url.tnc
+@@ -168,6 +168,18 @@ pub proc Url.parse(raw: str): HttpErr!Url {
+     }
+ 
+     let path: str = rest;
++    for 0..path.len -> i {
++        let b: u8 = path[i];
++        if b <= 32 or b == 127 {
++            return HttpErr.InvalidUrl;
++        }
++    }
++    for 0..query.len -> i {
++        let b: u8 = query[i];
++        if b <= 32 or b == 127 {
++            return HttpErr.InvalidUrl;
++        }
++    }
+ 
+     return .{
+         .scheme = scheme,
+diff --git a/std/mem.tnc b/std/mem.tnc
+index e9e363e..7bc3831 100644
+--- a/std/mem.tnc
++++ b/std/mem.tnc
+@@ -347,9 +347,13 @@ pub proc (a: &mut Arena) try_realloc_aligned(
+     if old_ptr == nullptr {
+         return a.&.try_alloc_aligned(new_size, align);
+     }
+-    let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
+     let aligned_ok: bool = (@cast(usize, old_ptr) & (align - 1)) == 0;
+-    if aligned_ok and old_ptr == last_ptr and a.&.last_offset + old_size == a.&.offset {
++    mut is_last: bool = false;
++    if a.&.cap > 0 and a.&.last_offset < a.&.cap and old_size <= a.&.offset and a.&.last_offset == a.&.offset - old_size {
++        let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
++        is_last = old_ptr == last_ptr;
++    }
++    if aligned_ok and is_last {
+         if new_size > USIZE_MAX - a.&.last_offset {
+             return MemErr.Overflow;
+         }
+@@ -830,8 +834,12 @@ proc fba_realloc_impl(
+         return ptr;
+     }
+     // In-place resize when `ptr` is the most recent allocation and properly aligned
+-    let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
+-    if aligned_ok and ptr == last_ptr and f.*.last_offset + old_size == f.*.offset {
++    mut is_last: bool = false;
++    if f.*.buf.len > 0 and f.*.last_offset < f.*.buf.len and old_size <= f.*.offset and f.*.last_offset == f.*.offset - old_size {
++        let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
++        is_last = ptr == last_ptr;
++    }
++    if aligned_ok and is_last {
+         if new_size <= f.*.buf.len and f.*.last_offset <= f.*.buf.len - new_size {
+             f.*.offset = f.*.last_offset + new_size;
+             return ptr;
+diff --git a/std/net/tcp.tnc b/std/net/tcp.tnc
+index 4bce608..1c477f0 100644
+--- a/std/net/tcp.tnc
++++ b/std/net/tcp.tnc
+@@ -194,6 +194,28 @@ pub proc (s: &mut TcpStream) read_all(): NetErr!Vec(u8) {
+     return out;
+ }
+ 
++/// Reads up to `max_bytes` from the stream until EOF, failing with `NetErr.ReadFailed` if exceeded.
++pub proc (s: &mut TcpStream) read_all_limit(max_bytes: usize): NetErr!Vec(u8) {
++    if s.&.fd < 0 {
++        return NetErr.Closed;
++    }
++    mut out: Vec(u8) = Vec(u8).init();
++    errdefer out.deinit();
++    mut chunk: [4096]u8 = [0; 4096];
++    let slice: []mut u8 = chunk[0..4096];
++    while true {
++        let n: usize = try s.&.read(slice);
++        if n == 0 {
++            break;
++        }
++        if n > max_bytes or out.len() > max_bytes - n {
++            return NetErr.ReadFailed;
++        }
++        out.append_slice(chunk[0..n]);
++    }
++    return out;
++}
++
+ /// Writes up to `data.len` bytes to the stream and returns how many were sent.
+ pub proc (s: &mut TcpStream) write(data: []u8): NetErr!usize {
+     if s.&.fd < 0 {

@@ -2075,6 +2075,7 @@ static void tncc_parse_lib(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         else if (str_eq_cstr(f->key, "entry"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "lib.entry");
+            tncc_require_safe_rel(f->val, "lib.entry", true);
             cfg->lib_entry = arena_push_str(arena, f->val->sval);
         }
         else if (str_eq_cstr(f->key, "kind"))
@@ -2142,6 +2143,7 @@ tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
             else if (str_eq_cstr(f->key, "entry"))
             {
                 tncc_expect_kind(f->val, TNCC_V_STR, section_name);
+                tncc_require_safe_rel(f->val, section_name, true);
                 tgt->entry = arena_push_str(arena, f->val->sval);
             }
             else
@@ -2465,6 +2467,19 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                     "target.*.c_sources",
                     &tc->c_sources
                 );
+                for (usize i = 0; i < tc->c_sources.len; i++)
+                {
+                    if (!tncc_is_safe_rel_path(tc->c_sources.items[i], true))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_BUILD,
+                            .title       = "invalid path in 'target.*.c_sources'",
+                            .primary     = f->val->span,
+                            .primary_msg = "expected a safe relative path",
+                        };
+                        diag_emit(&d);
+                    }
+                }
             }
             else if (str_eq_cstr(f->key, "c_includes"))
             {
@@ -2474,6 +2489,19 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                     "target.*.c_includes",
                     &tc->c_includes
                 );
+                for (usize i = 0; i < tc->c_includes.len; i++)
+                {
+                    if (!tncc_is_safe_rel_path(tc->c_includes.items[i], false))
+                    {
+                        Diag d = {
+                            .stage       = DIAG_BUILD,
+                            .title       = "invalid path in 'target.*.c_includes'",
+                            .primary     = f->val->span,
+                            .primary_msg = "expected a safe relative path",
+                        };
+                        diag_emit(&d);
+                    }
+                }
             }
             else if (str_eq_cstr(f->key, "pkg_config"))
             {

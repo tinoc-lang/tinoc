@@ -129,7 +129,7 @@ pub proc (c: &Client) send(url_str: str, req: &Request): HttpErr!Response {
         return HttpErr.IoFailed;
     };
 
-    mut raw: Vec(u8) = stream.read_all() catch {
+    mut raw: Vec(u8) = stream.read_all_limit(67174400) catch {
         return HttpErr.IoFailed;
     };
     defer raw.deinit();

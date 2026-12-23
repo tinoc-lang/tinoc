@@ -202,13 +202,16 @@ pub proc (m: &mut HashMap($K, $V)) put(key: $K, val: $V): Option($V) {
 
     if m.&.capacity == 0 {
         m.&.rehash(16);
-    } else if (m.&.count + m.&.tombstones + 1) * 10 > m.&.capacity * 7 {
-        mut next_cap: usize = m.&.capacity;
-        if (m.&.count + 1) * 10 > m.&.capacity * 7 {
+    } else {
+        let max_load: usize = (m.&.capacity / 10) * 7 + ((m.&.capacity % 10) * 7) / 10;
+        if m.&.count + m.&.tombstones + 1 > max_load {
+            mut next_cap: usize = m.&.capacity;
+            if m.&.count + 1 > max_load {
             @assert(m.&.capacity <= MAX_POW2_CAP / 2);
-            next_cap = m.&.capacity * 2;
+                next_cap = m.&.capacity * 2;
+            }
+            m.&.rehash(next_cap);
         }
-        m.&.rehash(next_cap);
     }
 
     let mask: usize = m.&.capacity - 1;

@@ -168,6 +168,18 @@ pub proc Url.parse(raw: str): HttpErr!Url {
     }
 
     let path: str = rest;
+    for 0..path.len -> i {
+        let b: u8 = path[i];
+        if b <= 32 or b == 127 {
+            return HttpErr.InvalidUrl;
+        }
+    }
+    for 0..query.len -> i {
+        let b: u8 = query[i];
+        if b <= 32 or b == 127 {
+            return HttpErr.InvalidUrl;
+        }
+    }
 
     return .{
         .scheme = scheme,

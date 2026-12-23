@@ -4288,13 +4288,19 @@ static void tcc_error_cb(void *opaque, const char *msg)
     }
 }
 
-static void
-apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+static void apply_libtcc_flag_list(
+    Arena *arena,
+    TCCState *tcc,
+    const StrVec *flags
+)
 {
-    for (usize i = 0; i < plan->config_c_flags.len; i++)
+    if (flags == nullptr)
     {
-        const char *flag =
-            arena_push_cstr(arena, plan->config_c_flags.items[i]);
+        return;
+    }
+    for (usize i = 0; i < flags->len; i++)
+    {
+        const char *flag = arena_push_cstr(arena, flags->items[i]);
         if (flag[0] != '-' || flag[1] == '\0')
         {
             continue;
@@ -4306,13 +4312,21 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
             {
                 dir = flag + 2;
             }
-            else if (i + 1 < plan->config_c_flags.len)
+            else if (i + 1 < flags->len)
             {
-                dir = arena_push_cstr(arena, plan->config_c_flags.items[++i]);
+                dir = arena_push_cstr(arena, flags->items[++i]);
             }
             if (dir != nullptr && dir[0] != '\0')
             {
                 (void)tcc_add_include_path(tcc, dir);
+            }
+        }
+        else if (strcmp(flag, "-isystem") == 0 && i + 1 < flags->len)
+        {
+            const char *dir = arena_push_cstr(arena, flags->items[++i]);
+            if (dir != nullptr && dir[0] != '\0')
+            {
+                (void)tcc_add_sysinclude_path(tcc, dir);
             }
         }
         else if (flag[1] == 'D')
@@ -4322,9 +4336,9 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
             {
                 def = flag + 2;
             }
-            else if (i + 1 < plan->config_c_flags.len)
+            else if (i + 1 < flags->len)
             {
-                def = arena_push_cstr(arena, plan->config_c_flags.items[++i]);
+                def = arena_push_cstr(arena, flags->items[++i]);
             }
             if (def != nullptr && def[0] != '\0')
             {
@@ -4343,12 +4357,45 @@ apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
                 }
             }
         }
+        else if (flag[1] == 'U')
+        {
+            const char *sym = nullptr;
+            if (flag[2] != '\0')
+            {
+                sym = flag + 2;
+            }
+            else if (i + 1 < flags->len)
+            {
+                sym = arena_push_cstr(arena, flags->items[++i]);
+            }
+            if (sym != nullptr && sym[0] != '\0')
+            {
+                tcc_undefine_symbol(tcc, sym);
+            }
+        }
         else if ((flag[1] == 'L' || flag[1] == 'l') && flag[2] == '\0' &&
-                 i + 1 < plan->config_c_flags.len)
+                 i + 1 < flags->len)
         {
             i++;
         }
     }
+}
+
+static void
+apply_libtcc_compile_flags(Arena *arena, TCCState *tcc, const BuildPlan *plan)
+{
+    if (plan->target_sysroot != nullptr && plan->target_sysroot[0] != '\0')
+    {
+        StrBuilder sb = sb_init(arena);
+        sb_append_fmt(&sb, "%s/usr/include", plan->target_sysroot);
+        const char *sys_inc = sb_to_cstr(&sb, arena);
+        if (dir_exists(sys_inc))
+        {
+            (void)tcc_add_sysinclude_path(tcc, sys_inc);
+        }
+    }
+    apply_libtcc_flag_list(arena, tcc, &plan->config_c_flags);
+    apply_libtcc_flag_list(arena, tcc, &plan->eff_profile_c_flags);
 }
 
 static void
@@ -4475,7 +4522,15 @@ static void build_with_libtcc(
     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
     {
         tcc_set_lib_path(tcc, tcc_dir);
+        StrBuilder ib = sb_init(arena);
+        sb_append_fmt(&ib, "%s/include", tcc_dir);
+        const char *inc_dir = sb_to_cstr(&ib, arena);
+        if (dir_exists(inc_dir))
+        {
+            (void)tcc_add_sysinclude_path(tcc, inc_dir);
+        }
     }
+    tcc_define_symbol(tcc, "__SIZE_MAX__", "((size_t)-1)");
 
     (void)tcc_set_options(tcc, "-w");
     if (plan->profile != PROF_DEBUG)
@@ -4645,7 +4700,15 @@ static bool run_with_libtcc_jit(
     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
     {
         tcc_set_lib_path(tcc, tcc_dir);
+        StrBuilder ib = sb_init(arena);
+        sb_append_fmt(&ib, "%s/include", tcc_dir);
+        const char *inc_dir = sb_to_cstr(&ib, arena);
+        if (dir_exists(inc_dir))
+        {
+            (void)tcc_add_sysinclude_path(tcc, inc_dir);
+        }
     }
+    tcc_define_symbol(tcc, "__SIZE_MAX__", "((size_t)-1)");
 
     (void)tcc_set_options(tcc, "-w");
     if (plan->profile != PROF_DEBUG)

@@ -103,6 +103,7 @@ pub proc (p: &mut StrPool) intern(s: str): u32 {
         p.&.arena = Arena.create(next_size);
     }
     let copied: str = string.clone(&mut p.&.arena, s);
+    @assert(p.&.strings.len() <= @cast(usize, 4294967295));
     let id: u32 = @cast(u32, p.&.strings.len());
     p.&.strings.push(copied);
     p.&.index.put(copied, id);

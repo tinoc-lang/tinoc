@@ -1295,6 +1295,12 @@ static void rebuild_self(int argc, char **argv)
         die("failed to rebuild build.c");
     }
 
+    if (chmod(tmp_bin, 0755) != 0)
+    {
+        (void)unlink(tmp_bin);
+        die("failed to chmod '%s': %s", tmp_bin, strerror(errno));
+    }
+
     if (rename(tmp_bin, bin_path) != 0)
     {
         (void)unlink(tmp_bin);

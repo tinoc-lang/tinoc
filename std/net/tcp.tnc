@@ -194,6 +194,28 @@ pub proc (s: &mut TcpStream) read_all(): NetErr!Vec(u8) {
     return out;
 }
 
+/// Reads up to `max_bytes` from the stream until EOF, failing with `NetErr.ReadFailed` if exceeded.
+pub proc (s: &mut TcpStream) read_all_limit(max_bytes: usize): NetErr!Vec(u8) {
+    if s.&.fd < 0 {
+        return NetErr.Closed;
+    }
+    mut out: Vec(u8) = Vec(u8).init();
+    errdefer out.deinit();
+    mut chunk: [4096]u8 = [0; 4096];
+    let slice: []mut u8 = chunk[0..4096];
+    while true {
+        let n: usize = try s.&.read(slice);
+        if n == 0 {
+            break;
+        }
+        if n > max_bytes or out.len() > max_bytes - n {
+            return NetErr.ReadFailed;
+        }
+        out.append_slice(chunk[0..n]);
+    }
+    return out;
+}
+
 /// Writes up to `data.len` bytes to the stream and returns how many were sent.
 pub proc (s: &mut TcpStream) write(data: []u8): NetErr!usize {
     if s.&.fd < 0 {

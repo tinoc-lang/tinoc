@@ -92,6 +92,9 @@ proc (b: &mut BitSet) ensure_words(needed: usize): void {
 
 /// Returns the current bit capacity (always a multiple of 64).
 pub proc (b: &BitSet) bit_cap(): usize {
+    if b.&.word_count > USIZE_MAX / 64 {
+        return USIZE_MAX;
+    }
     return b.&.word_count * 64;
 }
 

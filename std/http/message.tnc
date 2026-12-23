@@ -572,7 +572,7 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
     let sp2: usize = sp2_opt.unwrap();
     let target_str: str = after_sp1[0..sp2];
     let version_str: str = after_sp1[(sp2 + 1)..after_sp1.len];
-    if target_str.len == 0 or !str_util.starts_with(version_str, "HTTP/1.") {
+    if target_str.len == 0 or (!str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0")) {
         return HttpErr.InvalidRequest;
     }
 
@@ -597,6 +597,9 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
         }
     }
 
+    if req.headers.has("Transfer-Encoding") and req.headers.has("Content-Length") {
+        return HttpErr.InvalidRequest;
+    }
     if is_chunked_headers(&req.headers) {
         req.body.deinit();
         req.body = try decode_chunked(body_bytes);
@@ -640,7 +643,7 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
     }
     let sp1: usize = sp1_opt.unwrap();
     let version_str: str = status_line[0..sp1];
-    if !str_util.starts_with(version_str, "HTTP/1.") {
+    if !str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0") {
         return HttpErr.InvalidResponse;
     }
 
@@ -681,6 +684,9 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
         }
     }
 
+    if resp.headers.has("Transfer-Encoding") and resp.headers.has("Content-Length") {
+        return HttpErr.InvalidResponse;
+    }
     if is_chunked_headers(&resp.headers) {
         resp.body.deinit();
         resp.body = try decode_chunked(body_bytes);

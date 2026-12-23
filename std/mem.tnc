@@ -347,9 +347,13 @@ pub proc (a: &mut Arena) try_realloc_aligned(
     if old_ptr == nullptr {
         return a.&.try_alloc_aligned(new_size, align);
     }
-    let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
     let aligned_ok: bool = (@cast(usize, old_ptr) & (align - 1)) == 0;
-    if aligned_ok and old_ptr == last_ptr and a.&.last_offset + old_size == a.&.offset {
+    mut is_last: bool = false;
+    if a.&.cap > 0 and a.&.last_offset < a.&.cap and old_size <= a.&.offset and a.&.last_offset == a.&.offset - old_size {
+        let last_ptr: *mut void = @cast(*mut void, &raw mut a.&.base[a.&.last_offset]);
+        is_last = old_ptr == last_ptr;
+    }
+    if aligned_ok and is_last {
         if new_size > USIZE_MAX - a.&.last_offset {
             return MemErr.Overflow;
         }
@@ -830,8 +834,12 @@ proc fba_realloc_impl(
         return ptr;
     }
     // In-place resize when `ptr` is the most recent allocation and properly aligned
-    let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
-    if aligned_ok and ptr == last_ptr and f.*.last_offset + old_size == f.*.offset {
+    mut is_last: bool = false;
+    if f.*.buf.len > 0 and f.*.last_offset < f.*.buf.len and old_size <= f.*.offset and f.*.last_offset == f.*.offset - old_size {
+        let last_ptr: *mut void = @cast(*mut void, &raw mut f.*.buf[f.*.last_offset]);
+        is_last = ptr == last_ptr;
+    }
+    if aligned_ok and is_last {
         if new_size <= f.*.buf.len and f.*.last_offset <= f.*.buf.len - new_size {
             f.*.offset = f.*.last_offset + new_size;
             return ptr;

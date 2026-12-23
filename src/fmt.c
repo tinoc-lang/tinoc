@@ -771,6 +771,12 @@ static bool need_space_between(
         return true;
     }
 
+    // Prevent `..` followed by `.` or `=` from merging into `...` or `..=`
+    if (equal(prev, "..") && (equal(tok, ".") || equal(tok, "=")))
+    {
+        return true;
+    }
+
     // Never space after these
     if (equal(prev, "(") || equal(prev, "[") || equal(prev, "@") ||
         equal(prev, "#") || equal(prev, "!") || equal(prev, "~") ||

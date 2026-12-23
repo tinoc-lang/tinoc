@@ -6092,6 +6092,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         );
 
         bool is_eu = ty_is_err_union(fn->ret_ty);
+        bool eu_void = is_eu && (fn->ret_ty->base == nullptr || fn->ret_ty->base->kind == TY_VOID);
         if (is_eu)
         {
             sb_append_fmt(sb, "        %s err_%zu = ", fn->ret_ty->c_name, idx);
@@ -6116,7 +6117,9 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         {
             sb_append_fmt(
                 sb,
-                "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n",
+                eu_void
+                    ? "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n"
+                    : "        if (g_tnc_test_fail == NULL && !err_%zu.is_err)\n",
                 idx
             );
         }
@@ -6185,10 +6188,15 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             const char *ename = ety->name != nullptr ? ety->name : "error";
             sb_append_fmt(
                 sb,
-                "            else if (err_%zu != 0)\n"
-                "            {\n"
-                "                str_t en = tinoc_err_name_%s(err_%zu);\n"
-                "                (void)fprintf(stderr, \"  ",
+                eu_void
+                    ? "            else if (err_%zu != 0)\n"
+                      "            {\n"
+                      "                str_t en = tinoc_err_name_%s(err_%zu);\n"
+                      "                (void)fprintf(stderr, \"  "
+                    : "            else if (err_%zu.is_err)\n"
+                      "            {\n"
+                      "                str_t en = tinoc_err_name_%s(err_%zu.err);\n"
+                      "                (void)fprintf(stderr, \"  ",
                 idx,
                 cname,
                 idx
@@ -6705,21 +6713,21 @@ static void emit_program_preamble(
         "{\n"
         "#ifndef TINOC_RELEASE\n"
         "    if (v < 0) tinoc_trap(\"negative slice bound\");\n"
-        "    if ((uint64_t)v > (uint64_t)SIZE_MAX)\n"
+        "    if ((uint64_t)v > (uint64_t)((size_t)-1))\n"
         "        tinoc_trap(\"slice bound overflow\");\n"
         "#else\n"
         "    if (v < 0) return 0;\n"
-        "    if ((uint64_t)v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
+        "    if ((uint64_t)v > (uint64_t)((size_t)-1)) return ((size_t)-1);\n"
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
         "TNC_UNUSED static inline size_t tinoc_bound_u(uint64_t v)\n"
         "{\n"
         "#ifndef TINOC_RELEASE\n"
-        "    if (v > (uint64_t)SIZE_MAX)\n"
+        "    if (v > (uint64_t)((size_t)-1))\n"
         "        tinoc_trap(\"slice bound overflow\");\n"
         "#else\n"
-        "    if (v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
+        "    if (v > (uint64_t)((size_t)-1)) return ((size_t)-1);\n"
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
@@ -7843,9 +7851,17 @@ static void header_emit_type_def(
                 {
                     sb_append_fmt(
                         sb,
-                        "_Alignas(%llu) ",
+                        "_Alignas((%lluULL) > _Alignof(",
                         (unsigned long long)align_tag->int_val
                     );
+                    gen_c_type(sb, sf->ty);
+                    sb_append_fmt(
+                        sb,
+                        ") ? (%lluULL) : _Alignof(",
+                        (unsigned long long)align_tag->int_val
+                    );
+                    gen_c_type(sb, sf->ty);
+                    sb_append_cstr(sb, ")) ");
                 }
                 first_field = false;
                 gen_var_decl_head(sb, sf->ty, sf->name, false, true, false);
