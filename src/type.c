@@ -34,8 +34,84 @@ Type ty_error   = { .kind = TY_ERROR };
 
 enum
 {
-    TY_MAX_DEPTH = 128,
+    TY_LAYOUT_MEMO_CAP = 256,
 };
+
+typedef struct
+{
+    const Type *ty;
+    usize       size;
+    usize       align;
+} TyLayoutMemoEntry;
+
+typedef struct
+{
+    TyLayoutMemoEntry entries[TY_LAYOUT_MEMO_CAP];
+    usize             count;
+} TyLayoutMemo;
+
+static bool ty_memo_lookup(
+    const TyLayoutMemo *memo,
+    const Type         *ty,
+    usize              *out_size,
+    usize              *out_align
+)
+{
+    if (memo == nullptr || memo->count == 0)
+    {
+        return false;
+    }
+    usize mask = TY_LAYOUT_MEMO_CAP - 1;
+    usize idx  = ((((uptr)ty >> 4) ^ ((uptr)ty >> 11)) & mask);
+    for (usize i = 0; i < TY_LAYOUT_MEMO_CAP; i++)
+    {
+        const TyLayoutMemoEntry *e = &memo->entries[(idx + i) & mask];
+        if (e->ty == nullptr)
+        {
+            return false;
+        }
+        if (e->ty == ty)
+        {
+            *out_size  = e->size;
+            *out_align = e->align;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ty_memo_store(
+    TyLayoutMemo *memo,
+    const Type   *ty,
+    usize         size,
+    usize         align
+)
+{
+    if (memo == nullptr)
+    {
+        return;
+    }
+    usize mask = TY_LAYOUT_MEMO_CAP - 1;
+    usize idx  = ((((uptr)ty >> 4) ^ ((uptr)ty >> 11)) & mask);
+    for (usize i = 0; i < TY_LAYOUT_MEMO_CAP; i++)
+    {
+        TyLayoutMemoEntry *e = &memo->entries[(idx + i) & mask];
+        if (e->ty == ty)
+        {
+            e->size  = size;
+            e->align = align;
+            return;
+        }
+        if (e->ty == nullptr)
+        {
+            e->ty    = ty;
+            e->size  = size;
+            e->align = align;
+            memo->count++;
+            return;
+        }
+    }
+}
 
 static bool checked_align_up(usize value, usize align, usize *out)
 {
@@ -52,20 +128,25 @@ static bool checked_align_up(usize value, usize align, usize *out)
     return true;
 }
 
-static usize ty_align_impl(const Type *ty, u32 depth);
-static usize ty_size_impl(const Type *ty, u32 depth);
+static usize ty_align_impl(const Type *ty, u32 depth, TyLayoutMemo *memo);
+static usize ty_size_impl(const Type *ty, u32 depth, TyLayoutMemo *memo);
 
 static bool ty_compute_record_layout(
-    const Type *ty,
-    u32         depth,
-    usize      *out_size,
-    usize      *out_align
+    const Type   *ty,
+    u32           depth,
+    TyLayoutMemo *memo,
+    usize        *out_size,
+    usize        *out_align
 )
 {
     if (ty == nullptr || ty->is_opaque || !ty->fields_resolved ||
         depth >= TY_MAX_DEPTH)
     {
         return false;
+    }
+    if (ty_memo_lookup(memo, ty, out_size, out_align))
+    {
+        return true;
     }
     if (ty->layout_cached)
     {
@@ -77,7 +158,7 @@ static bool ty_compute_record_layout(
     usize max_a = 1;
     for (const StructField *sf = ty->fields; sf != nullptr; sf = sf->next)
     {
-        usize fa = ty_align_impl(sf->ty, depth + 1);
+        usize fa = ty_align_impl(sf->ty, depth + 1, memo);
         if (fa == 0)
         {
             return false;
@@ -108,8 +189,8 @@ static bool ty_compute_record_layout(
             for (const StructField *sf = ty->fields; sf != nullptr;
                  sf                    = sf->next)
             {
-                usize fa = ty_align_impl(sf->ty, depth + 1);
-                usize fs = ty_size_impl(sf->ty, depth + 1);
+                usize fa = ty_align_impl(sf->ty, depth + 1, memo);
+                usize fs = ty_size_impl(sf->ty, depth + 1, memo);
                 if (fa == 0 || fs == 0)
                 {
                     return false;
@@ -133,7 +214,7 @@ static bool ty_compute_record_layout(
         usize max_sz = 1;
         for (const StructField *sf = ty->fields; sf != nullptr; sf = sf->next)
         {
-            usize fs = ty_size_impl(sf->ty, depth + 1);
+            usize fs = ty_size_impl(sf->ty, depth + 1, memo);
             if (fs == 0)
             {
                 return false;
@@ -154,16 +235,13 @@ static bool ty_compute_record_layout(
         return false;
     }
 
-    Type *mut_ty          = (Type *)(uptr)ty;
-    mut_ty->cached_size   = res;
-    mut_ty->cached_align  = max_a;
-    mut_ty->layout_cached = true;
-    *out_size             = res;
-    *out_align            = max_a;
+    ty_memo_store(memo, ty, res, max_a);
+    *out_size  = res;
+    *out_align = max_a;
     return true;
 }
 
-static usize ty_size_impl(const Type *ty, u32 depth)
+static usize ty_size_impl(const Type *ty, u32 depth, TyLayoutMemo *memo)
 {
     if (ty == nullptr || depth >= TY_MAX_DEPTH)
     {
@@ -201,22 +279,22 @@ static usize ty_size_impl(const Type *ty, u32 depth)
         case TY_FN:
             return sizeof(void *);
         case TY_ENUM:
-            return ty_size_impl(ty->base, depth + 1);
+            return ty_size_impl(ty->base, depth + 1, memo);
         case TY_ERR_UNION:
             {
                 if (ty->base == nullptr || ty->base->kind == TY_VOID)
                 {
-                    return ty_size_impl(ty->err_ty, depth + 1);
+                    return ty_size_impl(ty->err_ty, depth + 1, memo);
                 }
-                usize a_err = ty_align_impl(ty->err_ty, depth + 1);
-                usize a_ok  = ty_align_impl(ty->base, depth + 1);
+                usize a_err = ty_align_impl(ty->err_ty, depth + 1, memo);
+                usize a_ok  = ty_align_impl(ty->base, depth + 1, memo);
                 if (a_err == 0 || a_ok == 0)
                 {
                     return 0;
                 }
                 usize u_align = a_err > a_ok ? a_err : a_ok;
-                usize s_err   = ty_size_impl(ty->err_ty, depth + 1);
-                usize s_ok    = ty_size_impl(ty->base, depth + 1);
+                usize s_err   = ty_size_impl(ty->err_ty, depth + 1, memo);
+                usize s_ok    = ty_size_impl(ty->base, depth + 1, memo);
                 if (s_err == 0 || s_ok == 0)
                 {
                     return 0;
@@ -235,7 +313,7 @@ static usize ty_size_impl(const Type *ty, u32 depth)
 
         case TY_ARRAY:
             {
-                usize elem_sz = ty_size_impl(ty->base, depth + 1);
+                usize elem_sz = ty_size_impl(ty->base, depth + 1, memo);
                 if (elem_sz == 0 || ty->array_len == 0)
                 {
                     return 0;
@@ -256,14 +334,15 @@ static usize ty_size_impl(const Type *ty, u32 depth)
             {
                 usize sz = 0;
                 usize al = 0;
-                return ty_compute_record_layout(ty, depth, &sz, &al) ? sz : 0;
+                return ty_compute_record_layout(ty, depth, memo, &sz, &al) ? sz
+                                                                           : 0;
             }
         default:
             return 0;
     }
 }
 
-static usize ty_align_impl(const Type *ty, u32 depth)
+static usize ty_align_impl(const Type *ty, u32 depth, TyLayoutMemo *memo)
 {
     if (ty == nullptr || depth >= TY_MAX_DEPTH)
     {
@@ -287,9 +366,11 @@ static usize ty_align_impl(const Type *ty, u32 depth)
         case TY_F32:
             return 4;
         case TY_I64:
+            return alignof(i64);
         case TY_U64:
+            return alignof(u64);
         case TY_F64:
-            return 8;
+            return alignof(f64);
         case TY_ISIZE:
             return alignof(isize);
         case TY_USIZE:
@@ -307,15 +388,15 @@ static usize ty_align_impl(const Type *ty, u32 depth)
         case TY_VA_LIST:
             return alignof(va_list);
         case TY_ENUM:
-            return ty_align_impl(ty->base, depth + 1);
+            return ty_align_impl(ty->base, depth + 1, memo);
         case TY_ERR_UNION:
             {
                 if (ty->base == nullptr || ty->base->kind == TY_VOID)
                 {
-                    return ty_align_impl(ty->err_ty, depth + 1);
+                    return ty_align_impl(ty->err_ty, depth + 1, memo);
                 }
-                usize a_err = ty_align_impl(ty->err_ty, depth + 1);
-                usize a_ok  = ty_align_impl(ty->base, depth + 1);
+                usize a_err = ty_align_impl(ty->err_ty, depth + 1, memo);
+                usize a_ok  = ty_align_impl(ty->base, depth + 1, memo);
                 if (a_err == 0 || a_ok == 0)
                 {
                     return 0;
@@ -324,13 +405,14 @@ static usize ty_align_impl(const Type *ty, u32 depth)
             }
 
         case TY_ARRAY:
-            return ty_align_impl(ty->base, depth + 1);
+            return ty_align_impl(ty->base, depth + 1, memo);
         case TY_STRUCT:
         case TY_UNION:
             {
                 usize sz = 0;
                 usize al = 0;
-                return ty_compute_record_layout(ty, depth, &sz, &al) ? al : 0;
+                return ty_compute_record_layout(ty, depth, memo, &sz, &al) ? al
+                                                                           : 0;
             }
         default:
             return 0;
@@ -339,12 +421,14 @@ static usize ty_align_impl(const Type *ty, u32 depth)
 
 usize ty_size(const Type *ty)
 {
-    return ty_size_impl(ty, 0);
+    TyLayoutMemo memo = {};
+    return ty_size_impl(ty, 0, &memo);
 }
 
 usize ty_align(const Type *ty)
 {
-    return ty_align_impl(ty, 0);
+    TyLayoutMemo memo = {};
+    return ty_align_impl(ty, 0, &memo);
 }
 
 Type *ty_from_kind(TypeKind kind)
@@ -821,11 +905,16 @@ Type *ty_from_name(Str name)
     return nullptr;
 }
 
-static void ty_mangle_into(StrBuilder *sb, const Type *ty)
+static void ty_mangle_into(StrBuilder *sb, const Type *ty, u32 depth)
 {
     if (ty == nullptr)
     {
         sb_append_cstr(sb, "null");
+        return;
+    }
+    if (depth >= TY_MAX_DEPTH)
+    {
+        sb_append_cstr(sb, "err");
         return;
     }
 
@@ -887,38 +976,40 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
             return;
         case TY_PTR:
             sb_append_cstr(sb, ty->is_mut ? "pm_" : "p_");
-            ty_mangle_into(sb, ty->base);
+            ty_mangle_into(sb, ty->base, depth + 1);
             return;
         case TY_MPTR:
             sb_append_cstr(sb, ty->is_mut ? "mpm_" : "mp_");
-            ty_mangle_into(sb, ty->base);
+            ty_mangle_into(sb, ty->base, depth + 1);
             return;
         case TY_REF:
             sb_append_cstr(sb, ty->is_mut ? "rm_" : "r_");
-            ty_mangle_into(sb, ty->base);
+            ty_mangle_into(sb, ty->base, depth + 1);
             return;
         case TY_ARRAY:
             sb_append_fmt(sb, "a%zu_", ty->array_len);
-            ty_mangle_into(sb, ty->base);
+            ty_mangle_into(sb, ty->base, depth + 1);
             return;
         case TY_SLICE:
             sb_append_cstr(sb, ty->is_mut ? "sm_" : "s_");
-            ty_mangle_into(sb, ty->base);
+            ty_mangle_into(sb, ty->base, depth + 1);
             return;
         case TY_ERR_UNION:
             {
                 StrBuilder eb = sb_init(sb->arena);
-                ty_mangle_into(&eb, ty->err_ty);
+                ty_mangle_into(&eb, ty->err_ty, depth + 1);
                 Str es = sb_as_str(&eb);
 
                 StrBuilder ob = sb_init(sb->arena);
-                ty_mangle_into(&ob, ty->base);
+                ty_mangle_into(&ob, ty->base, depth + 1);
                 Str os = sb_as_str(&ob);
 
                 sb_append_fmt(sb, "eu_%zu_", es.len);
                 sb_append_str(sb, es);
                 sb_append_fmt(sb, "_%zu_", os.len);
                 sb_append_str(sb, os);
+                sb_free(&eb);
+                sb_free(&ob);
                 return;
             }
         case TY_FN:
@@ -939,7 +1030,7 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
                     bool ok = (c >= 'a' && c <= 'z') ||
                               (c >= 'A' && c <= 'Z') ||
                               (c >= '0' && c <= '9') || c == '_';
-                    sb_append_char(sb, ok ? c : '_');
+                    sb_append_char(sb, (char)(ok ? c : '_'));
                 }
             }
             else
@@ -956,6 +1047,6 @@ static void ty_mangle_into(StrBuilder *sb, const Type *ty)
 Str ty_mangle(Arena *arena, const Type *ty)
 {
     StrBuilder sb = sb_init(arena);
-    ty_mangle_into(&sb, ty);
+    ty_mangle_into(&sb, ty, 0);
     return sb_to_str(&sb, arena);
 }

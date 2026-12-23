@@ -305,9 +305,15 @@ NODISCARD static inline bool ty_is_slice(const Type *ty)
     return ty != nullptr && ty->kind == TY_SLICE;
 }
 
-NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
+enum
 {
-    if (a == nullptr || b == nullptr)
+    TY_MAX_DEPTH = 128,
+};
+
+NODISCARD static inline bool
+ty_eq_depth(const Type *a, const Type *b, u32 depth)
+{
+    if (a == nullptr || b == nullptr || depth >= TY_MAX_DEPTH)
     {
         return false;
     }
@@ -322,19 +328,23 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
     if (a->kind == TY_PTR || a->kind == TY_MPTR || a->kind == TY_REF ||
         a->kind == TY_SLICE)
     {
-        return a->is_mut == b->is_mut && ty_eq(a->base, b->base);
+        return a->is_mut == b->is_mut &&
+               ty_eq_depth(a->base, b->base, depth + 1);
     }
     if (a->kind == TY_ARRAY)
     {
-        return a->array_len == b->array_len && ty_eq(a->base, b->base);
+        return a->array_len == b->array_len &&
+               ty_eq_depth(a->base, b->base, depth + 1);
     }
     if (a->kind == TY_ERR_UNION)
     {
-        return ty_eq(a->err_ty, b->err_ty) && ty_eq(a->base, b->base);
+        return ty_eq_depth(a->err_ty, b->err_ty, depth + 1) &&
+               ty_eq_depth(a->base, b->base, depth + 1);
     }
     if (a->kind == TY_FN)
     {
-        if (a->is_variadic != b->is_variadic || !ty_eq(a->base, b->base))
+        if (a->is_variadic != b->is_variadic ||
+            !ty_eq_depth(a->base, b->base, depth + 1))
         {
             return false;
         }
@@ -342,7 +352,7 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
         const TypeList *pb = b->params;
         while (pa != nullptr && pb != nullptr)
         {
-            if (!ty_eq(pa->ty, pb->ty))
+            if (!ty_eq_depth(pa->ty, pb->ty, depth + 1))
             {
                 return false;
             }
@@ -352,6 +362,11 @@ NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
         return pa == nullptr && pb == nullptr;
     }
     return true;
+}
+
+NODISCARD static inline bool ty_eq(const Type *a, const Type *b)
+{
+    return ty_eq_depth(a, b, 0);
 }
 
 NODISCARD static inline bool ty_is_scalar(const Type *ty)

@@ -17,9 +17,32 @@
 #include <stdlib.h>
 #include <string.h>
 
+static Span span_between(const char *start, const char *end)
+{
+    if (start == nullptr || end == nullptr || end <= start)
+    {
+        return span_make(start, 0);
+    }
+    usize diff = (usize)(end - start);
+    return span_make(start, diff > (usize)UINT32_MAX ? UINT32_MAX : (u32)diff);
+}
+
+static const char *fmt_src_byte(char buf[static 8], unsigned char ch)
+{
+    if (ch < 0x20U || ch == 0x7FU || (ch >= 0x80U && ch <= 0x9FU) ||
+        !isprint(ch))
+    {
+        (void)snprintf(buf, 8, "\\x%02x", (unsigned int)ch);
+        return buf;
+    }
+    buf[0] = (char)ch;
+    buf[1] = '\0';
+    return buf;
+}
+
 Span tok_span(const Token *tok)
 {
-    return span_make(tok->loc, (u32)tok->len);
+    return span_make(tok->loc, tok->len > 0 ? (u32)tok->len : 0);
 }
 
 NORETURN void error(const char *fmt, ...)
@@ -204,7 +227,12 @@ static i64 read_int_literal(const char **rest, const char *start)
 
     if (isalpha((unsigned char)*p) || *p == '_')
     {
-        error_at(p, "invalid suffix '%c' on integer literal", *p);
+        char ch_buf[8] = {};
+        error_at(
+            p,
+            "invalid suffix '%s' on integer literal",
+            fmt_src_byte(ch_buf, (unsigned char)*p)
+        );
     }
 
     *rest = p;
@@ -338,7 +366,12 @@ static double read_float_literal(const char **rest, const char *start)
 
     if (isalpha((unsigned char)*p) || *p == '_')
     {
-        error_at(p, "invalid suffix '%c' on float literal", *p);
+        char ch_buf[8] = {};
+        error_at(
+            p,
+            "invalid suffix '%s' on float literal",
+            fmt_src_byte(ch_buf, (unsigned char)*p)
+        );
     }
 
     char *end  = nullptr;
@@ -435,7 +468,12 @@ static char read_escaped_char(const char **rest, const char *p)
             }
         default:
             {
-                error_at(p - 1, "unknown escape sequence '\\%c'", *p);
+                char ch_buf[8] = {};
+                error_at(
+                    p - 1,
+                    "unknown escape sequence '\\%s'",
+                    fmt_src_byte(ch_buf, (unsigned char)*p)
+                );
             }
     }
 }
@@ -531,7 +569,7 @@ Token *lexme(Arena *arena, const char *p)
                 if (nl_streak >= 2 && has_doc)
                 {
                     lex_doc_error(
-                        span_make(doc_start, (u32)(doc_end - doc_start)),
+                        span_between(doc_start, doc_end),
                         "detached doc comment ('///') separated from "
                         "declaration by a blank line",
                         "remove the blank line to attach '///' to the "
@@ -566,7 +604,7 @@ Token *lexme(Arena *arena, const char *p)
                 if (!at_line_start)
                 {
                     lex_doc_error(
-                        span_make(tok_start, (u32)(raw_end - tok_start)),
+                        span_between(tok_start, raw_end),
                         "doc comment cannot appear after code on the same line",
                         "move the doc comment to its own line above the "
                         "declaration, or use '//' for a trailing comment"
@@ -580,7 +618,7 @@ Token *lexme(Arena *arena, const char *p)
                 {
                     pending_doc = sb_to_str(&doc_sb, arena);
                     pending_doc_span =
-                        span_make(doc_start, (u32)(doc_end - doc_start));
+                        span_between(doc_start, doc_end);
                     sb_clear(&doc_sb);
                     has_doc   = false;
                     doc_start = nullptr;
@@ -626,10 +664,7 @@ Token *lexme(Arena *arena, const char *p)
                 if (!at_line_start)
                 {
                     lex_doc_error(
-                        span_make(
-                            line_raw_start,
-                            (u32)(line_raw_end - line_raw_start)
-                        ),
+                        span_between(line_raw_start, line_raw_end),
                         "doc comment cannot appear after code on the same line",
                         "move the doc comment to its own line above the "
                         "declaration, or use '//' for a trailing comment"
@@ -677,7 +712,7 @@ Token *lexme(Arena *arena, const char *p)
                 if (has_doc)
                 {
                     lex_doc_error(
-                        span_make(doc_start, (u32)(doc_end - doc_start)),
+                        span_between(doc_start, doc_end),
                         "doc comment ('///') cannot be followed by a regular "
                         "comment",
                         "place regular '//' comments above '///' or convert "
@@ -712,6 +747,10 @@ Token *lexme(Arena *arena, const char *p)
                 }
                 else
                 {
+                    if (*p == '\n')
+                    {
+                        at_line_start = true;
+                    }
                     p++;
                 }
             }
@@ -728,7 +767,7 @@ Token *lexme(Arena *arena, const char *p)
             if (has_doc)
             {
                 lex_doc_error(
-                    span_make(doc_start, (u32)(doc_end - doc_start)),
+                    span_between(doc_start, doc_end),
                     "doc comment ('///') cannot be followed by a regular "
                     "comment",
                     "place regular '//' comments above '///' or convert them "
@@ -739,7 +778,6 @@ Token *lexme(Arena *arena, const char *p)
                 doc_start = nullptr;
                 doc_end   = nullptr;
             }
-            at_line_start = false;
             continue;
         }
 
@@ -748,7 +786,7 @@ Token *lexme(Arena *arena, const char *p)
         if (has_doc)
         {
             pending_doc      = sb_to_str(&doc_sb, arena);
-            pending_doc_span = span_make(doc_start, (u32)(doc_end - doc_start));
+            pending_doc_span = span_between(doc_start, doc_end);
             sb_clear(&doc_sb);
             has_doc   = false;
             doc_start = nullptr;
@@ -846,7 +884,7 @@ Token *lexme(Arena *arena, const char *p)
             {
                 Diag d = {
                     .stage       = DIAG_LEX,
-                    .primary     = span_make(start, (u32)(p - start)),
+                    .primary     = span_between(start, p),
                     .primary_msg = "unclosed string literal",
                     .expected    = "closing '\"'",
                 };
@@ -890,17 +928,19 @@ Token *lexme(Arena *arena, const char *p)
             continue;
         }
 
-        if (isprint((unsigned char)*p))
+        unsigned char bad = (unsigned char)*p;
+        if (bad >= 0x20U && bad != 0x7FU && !(bad >= 0x80U && bad <= 0x9FU) &&
+            isprint(bad))
         {
             error_at(p, "invalid token: '%c'", *p);
         }
-        error_at(p, "invalid token: 0x%02x", (unsigned int)(unsigned char)*p);
+        error_at(p, "invalid token: \\x%02x", (unsigned int)bad);
     }
 
     if (has_doc)
     {
         lex_doc_error(
-            span_make(doc_start, (u32)(doc_end - doc_start)),
+            span_between(doc_start, doc_end),
             "dangling doc comment ('///') at end of file",
             "attach '///' directly above a declaration, or use '//' for a "
             "regular comment"
