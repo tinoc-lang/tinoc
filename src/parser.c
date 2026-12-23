@@ -3765,19 +3765,16 @@ static Str parse_system_header_path(Token **rest, Token *tok, Span open_sp)
             "system header path '<>' cannot be empty"
         );
     }
-    for (usize i = 0; i < len; i++)
+    Str path = str_from_parts(s, len);
+    if (!str_is_safe_extern_header(path, true))
     {
-        char c = s[i];
-        if (c == '\n' || c == '\r' || c == '"' || c == '>' || c == '#')
-        {
-            diag_error(
-                DIAG_PARSE,
-                path_sp,
-                "invalid character in system header path '<...>'"
-            );
-        }
+        diag_error(
+            DIAG_PARSE,
+            path_sp,
+            "invalid character or path traversal in system header path '<...>'"
+        );
     }
-    return str_from_parts(s, len);
+    return path;
 }
 
 Program parse(Arena *arena, Token *tok)
@@ -3996,7 +3993,15 @@ Program parse(Arena *arena, Token *tok)
                     {
                         eh->is_system = false;
                         eh->path      = tok->str;
-                        tok           = tok->next;
+                        if (!str_is_safe_extern_header(eh->path, false))
+                        {
+                            diag_error(
+                                DIAG_PARSE,
+                                tok_span(tok),
+                                "invalid character in extern header path"
+                            );
+                        }
+                        tok = tok->next;
                     }
                     else
                     {
@@ -4043,7 +4048,15 @@ Program parse(Arena *arena, Token *tok)
                 {
                     eh->is_system = false;
                     eh->path      = tok->str;
-                    tok           = tok->next;
+                    if (!str_is_safe_extern_header(eh->path, false))
+                    {
+                        diag_error(
+                            DIAG_PARSE,
+                            tok_span(tok),
+                            "invalid character in extern header path"
+                        );
+                    }
+                    tok = tok->next;
                 }
                 ehcur = ehcur->next = eh;
 
@@ -4232,6 +4245,10 @@ Program parse(Arena *arena, Token *tok)
             if (pushed)
             {
                 diag_recover_pop();
+            }
+            while (icur->next != nullptr)
+            {
+                icur = icur->next;
             }
             continue;
         }

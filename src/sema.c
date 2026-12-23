@@ -4020,7 +4020,10 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
     switch (n->kind)
     {
         case ND_ADDR:
-            return lvalue_is_local_storage(scope, n->lhs);
+            return n->is_rvalue_temp || lvalue_is_local_storage(scope, n->lhs);
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+            return expr_has_local_provenance(scope, n->lhs);
         case ND_SLICE:
             if (n->lhs != nullptr && n->lhs->ty != nullptr &&
                 n->lhs->ty->kind == TY_ARRAY)
@@ -6279,10 +6282,18 @@ eval_const_str(Arena *arena, Scope *scope, const Node *node, Str *out)
     }
     if (node->kind == ND_STR_CONCAT)
     {
+        if (arena == nullptr)
+        {
+            return false;
+        }
         Str a = STR_EMPTY;
         Str b = STR_EMPTY;
         if (!eval_const_str(arena, scope, node->lhs, &a) ||
             !eval_const_str(arena, scope, node->rhs, &b))
+        {
+            return false;
+        }
+        if (a.len > mb(16) || b.len > mb(16) - a.len)
         {
             return false;
         }
@@ -6524,12 +6535,26 @@ static bool eval_const_int(Scope *scope, const Node *node, i64 *out)
                     node->lhs->ty->kind == TY_STR &&
                     node->rhs->ty->kind == TY_STR)
                 {
-                    Str ls = STR_EMPTY;
-                    Str rs = STR_EMPTY;
-                    if (eval_const_str(nullptr, scope, node->lhs, &ls) &&
-                        eval_const_str(nullptr, scope, node->rhs, &rs))
+                    Str   ls        = STR_EMPTY;
+                    Str   rs        = STR_EMPTY;
+                    bool  need_tmp  = (node->lhs->kind == ND_STR_CONCAT ||
+                                       node->rhs->kind == ND_STR_CONCAT);
+                    Arena eq_arena  = {};
+                    Arena *eq_ap    = nullptr;
+                    if (need_tmp)
                     {
-                        bool eq = str_eq(ls, rs);
+                        eq_arena = arena_create(kb(1));
+                        eq_ap    = &eq_arena;
+                    }
+                    bool ok = eval_const_str(eq_ap, scope, node->lhs, &ls) &&
+                              eval_const_str(eq_ap, scope, node->rhs, &rs);
+                    bool eq = ok && str_eq(ls, rs);
+                    if (need_tmp)
+                    {
+                        arena_destroy(&eq_arena);
+                    }
+                    if (ok)
+                    {
                         *out =
                             (node->kind == ND_EQ) ? (eq ? 1 : 0) : (eq ? 0 : 1);
                         return true;
@@ -11767,6 +11792,19 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                 }
 
                 if (sym->global_entry != nullptr &&
+                    sym->global_entry->decl != nullptr &&
+                    sym->global_entry->decl->gen_params != nullptr)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->span,
+                        .primary_msg = "generic const must be called with "
+                                       "type arguments",
+                    };
+                    diag_emit(&d);
+                }
+
+                if (sym->global_entry != nullptr &&
                     sym->global_entry->state != RES_RESOLVED)
                 {
                     resolve_global(ctx, sym->global_entry, node->span);
@@ -12015,6 +12053,18 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                         if (exp->kind == EXP_GLOBAL)
                         {
                             GlobalEntry *ge = exp->global;
+                            if (ge->decl != nullptr &&
+                                ge->decl->gen_params != nullptr)
+                            {
+                                Diag d = {
+                                    .stage   = DIAG_SEMA,
+                                    .primary = node->span,
+                                    .primary_msg =
+                                        "generic const must be called with "
+                                        "type arguments",
+                                };
+                                diag_emit(&d);
+                            }
                             if (ge->state != RES_RESOLVED)
                             {
                                 resolve_global(ctx, ge, node->span);
@@ -14112,7 +14162,10 @@ analyze_expr_expected(SemaCtx *ctx, Scope *scope, Node *node, Type *expected)
                     diag_emit(&d);
                 }
 
-                check_shift_count(scope, lhs, node->rhs);
+                if (!ctx->in_short_circuited_rhs)
+                {
+                    check_shift_count(scope, lhs, node->rhs);
+                }
                 node->ty = lhs;
                 return node->ty;
             }
@@ -14642,7 +14695,7 @@ static void sub_when_for_node(Arena *arena, Node *n, WhenForSub sub)
         return;
     }
 
-    if (n->kind == ND_FOR)
+    if (n->kind == ND_FOR || n->kind == ND_FOR_RANGE || n->kind == ND_FOR_EACH)
     {
         sub_when_for_node(arena, n->init, sub);
         sub_when_for_node(arena, n->lhs, sub);
@@ -14659,6 +14712,43 @@ static void sub_when_for_node(Arena *arena, Node *n, WhenForSub sub)
                                        str_eq(n->idx_name, inner.idx_name)))
         {
             inner.idx_name = STR_EMPTY;
+        }
+        sub_when_for_node(arena, n->body, inner);
+        return;
+    }
+
+    if (n->kind == ND_CATCH)
+    {
+        sub_when_for_node(arena, n->lhs, sub);
+        WhenForSub inner = sub;
+        if (n->name.len > 0)
+        {
+            if (inner.item_name.len > 0 && str_eq(n->name, inner.item_name))
+            {
+                inner.item_name = STR_EMPTY;
+            }
+            if (inner.idx_name.len > 0 && str_eq(n->name, inner.idx_name))
+            {
+                inner.idx_name = STR_EMPTY;
+            }
+        }
+        sub_when_for_node(arena, n->rhs, inner);
+        return;
+    }
+
+    if (n->kind == ND_ERRDEFER)
+    {
+        WhenForSub inner = sub;
+        if (n->name.len > 0)
+        {
+            if (inner.item_name.len > 0 && str_eq(n->name, inner.item_name))
+            {
+                inner.item_name = STR_EMPTY;
+            }
+            if (inner.idx_name.len > 0 && str_eq(n->name, inner.idx_name))
+            {
+                inner.idx_name = STR_EMPTY;
+            }
         }
         sub_when_for_node(arena, n->body, inner);
         return;
@@ -14911,6 +15001,15 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                         );
                     }
 
+                    if (sym->global_entry != nullptr)
+                    {
+                        check_not_glob_ambiguous(
+                            ctx->cur_mod,
+                            node->lhs->name,
+                            GLOB_NS_GLOBAL,
+                            node->lhs->span
+                        );
+                    }
                     if (!sym->is_mut)
                     {
                         emit_immutable_assign_err(sym, node->lhs->span);
@@ -15614,18 +15713,21 @@ static void analyze_stmt(SemaCtx *ctx, Scope *scope, Node *node)
                 {
                     check_condition(ctx, &loop_scope, node->cond, "for");
                 }
+                LocalRefSnap loop_before =
+                    local_ref_snapshot(ctx->arena, &loop_scope);
+                push_loop(ctx, node);
                 if (node->step != nullptr)
                 {
                     analyze_stmt(ctx, &loop_scope, node->step);
                 }
-
-                LocalRefSnap loop_before =
-                    local_ref_snapshot(ctx->arena, &loop_scope);
-                push_loop(ctx, node);
                 analyze_block_stmts(ctx, &loop_scope, node->body);
                 if (local_ref_any_grew(loop_before))
                 {
                     check_loop_carried_escapes(&loop_scope, node->body);
+                    if (node->step != nullptr)
+                    {
+                        check_loop_carried_escapes(&loop_scope, node->step);
+                    }
                 }
                 pop_loop(ctx, node);
                 break;
@@ -16599,6 +16701,21 @@ static void validate_tags(const Tag *tags, TagTarget target, bool is_main)
                         .stage       = DIAG_SEMA,
                         .primary     = t->span,
                         .primary_msg = "'#cname' symbol name cannot be empty",
+                    };
+                    diag_emit(&d);
+                }
+                if ((t->kind == TAG_CNAME ||
+                     (t->kind == TAG_EXPORT && t->str_val.len > 0)) &&
+                    !str_is_c_ident(t->str_val))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = t->span,
+                        .primary_msg = t->kind == TAG_CNAME
+                                           ? "'#cname' symbol name must be a "
+                                             "valid C identifier"
+                                           : "'#export' symbol name must be a "
+                                             "valid C identifier",
                     };
                     diag_emit(&d);
                 }

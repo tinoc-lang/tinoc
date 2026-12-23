@@ -580,7 +580,34 @@ Type *ty_make_enum(Arena *arena, Str name, Type *backing)
     return ty;
 }
 
-static bool ty_has_ref_impl(const Type *ty, u32 depth)
+typedef struct
+{
+    const Type *items[512];
+    usize       len;
+    bool        overflow;
+} TyRefVisited;
+
+static bool ty_ref_visited_has_or_add(TyRefVisited *vis, const Type *ty)
+{
+    for (usize i = 0; i < vis->len; i++)
+    {
+        if (vis->items[i] == ty)
+        {
+            return true;
+        }
+    }
+    if (vis->len < sizeof(vis->items) / sizeof(vis->items[0]))
+    {
+        vis->items[vis->len++] = ty;
+    }
+    else
+    {
+        vis->overflow = true;
+    }
+    return false;
+}
+
+static bool ty_has_ref_impl(const Type *ty, u32 depth, TyRefVisited *vis)
 {
     if (ty == nullptr || depth >= TY_MAX_DEPTH)
     {
@@ -593,17 +620,21 @@ static bool ty_has_ref_impl(const Type *ty, u32 depth)
             return true;
         case TY_ARRAY:
         case TY_ERR_UNION:
-            return ty_has_ref_impl(ty->base, depth + 1);
+            return ty_has_ref_impl(ty->base, depth + 1, vis);
         case TY_STRUCT:
         case TY_UNION:
             if (ty->has_ref)
             {
                 return true;
             }
+            if (ty_ref_visited_has_or_add(vis, ty) || vis->overflow)
+            {
+                return false;
+            }
             for (const StructField *sf = ty->fields; sf != nullptr;
                  sf                    = sf->next)
             {
-                if (ty_has_ref_impl(sf->ty, depth + 1))
+                if (ty_has_ref_impl(sf->ty, depth + 1, vis))
                 {
                     return true;
                 }
@@ -616,7 +647,8 @@ static bool ty_has_ref_impl(const Type *ty, u32 depth)
 
 bool ty_has_ref(const Type *ty)
 {
-    return ty_has_ref_impl(ty, 0);
+    TyRefVisited vis = {};
+    return ty_has_ref_impl(ty, 0, &vis);
 }
 
 Type *ty_make_array(Arena *arena, Type *elem, usize len, u32 type_id)

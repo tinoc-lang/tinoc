@@ -847,8 +847,9 @@ static bool lsp_wq_enqueue_frame(LspWriteQueue *q, Str payload)
     {
         return false;
     }
-    usize total = (usize)hlen + payload.len;
-    if (q->len > LSP_WQ_MAX_BYTES || total > LSP_WQ_MAX_BYTES - q->len)
+    usize total = lsp_wq_frame_bytes(payload.len);
+    if (total == ~(usize)0 || q->len > LSP_WQ_MAX_BYTES ||
+        total > LSP_WQ_MAX_BYTES - q->len)
     {
         return false;
     }
@@ -1301,6 +1302,7 @@ typedef struct
     usize   workspace_folder_cap;
     char   *workspace_root; // Aliased to workspace_folders[0] when non-empty
     Arena  *config_arena;   // Owns parsed tinoc.tncc config strings & deps
+    bool    std_path_from_config;
     StrMap  uri_cache;      // heap-backed: fs_path -> heap char* uri
     WsFileEntry    *ws_files;
     usize           ws_file_count;
@@ -2122,6 +2124,11 @@ static void state_destroy(LspState *st, BuildPlan *plan)
             plan->project_root        = nullptr;
             plan->project_config_path = nullptr;
             plan->config_deps         = nullptr;
+            if (st->std_path_from_config)
+            {
+                plan->std_path           = nullptr;
+                st->std_path_from_config = false;
+            }
         }
         arena_destroy(st->config_arena);
         free(st->config_arena);
@@ -3653,17 +3660,12 @@ static void lsp_emit_doc_sym_entry(
     sb_append_cstr(sb, "{\"name\":");
     if (e->kind == LSP_SYM_PROC && e->is_assoc && e->owner.len > 0)
     {
-        sb_append_char(sb, '"');
-        for (usize ci = 0; ci < e->owner.len; ci++)
-        {
-            sb_append_char(sb, e->owner.ptr[ci]);
-        }
-        sb_append_char(sb, '.');
-        for (usize ci = 0; ci < e->name.len; ci++)
-        {
-            sb_append_char(sb, e->name.ptr[ci]);
-        }
-        sb_append_char(sb, '"');
+        StrBuilder nsb = sb_init(nullptr);
+        sb_append_str(&nsb, e->owner);
+        sb_append_char(&nsb, '.');
+        sb_append_str(&nsb, e->name);
+        sb_append_json_str(sb, sb_as_str(&nsb));
+        sb_free(&nsb);
     }
     else
     {
@@ -3902,26 +3904,33 @@ static void lsp_handle_references(
         StrMap open_paths = strmap_init(&scratch);
         bool   first      = true;
 
-        for (usize di = 0; di < st->count; di++)
+    for (usize di = 0; di < st->count; di++)
+    {
+        if (st->docs[di].path != nullptr)
         {
-            lsp_worker_peek_cancel(st);
-            if (st->cancel_flag != 0)
-            {
-                arena_destroy(&scratch);
-                lsp_send_error_code(
-                    req_arena,
-                    id_raw,
-                    -32800,
-                    "Request cancelled"
-                );
-                return;
-            }
-            const LspDoc *d = &st->docs[di];
-            if (d->path != nullptr)
-            {
-                strmap_put_ptr(&open_paths, str_from_cstr(d->path), (void *)1);
-            }
-            if (!d->has_index)
+            strmap_put_ptr(
+                &open_paths,
+                str_from_cstr(st->docs[di].path),
+                (void *)1
+            );
+        }
+    }
+    for (usize di = 0; di < st->count; di++)
+    {
+        lsp_worker_peek_cancel(st);
+        if (st->cancel_flag != 0)
+        {
+            arena_destroy(&scratch);
+            lsp_send_error_code(
+                req_arena,
+                id_raw,
+                -32800,
+                "Request cancelled"
+            );
+            return;
+        }
+        const LspDoc *d = &st->docs[di];
+        if (!d->has_index)
             {
                 continue;
             }
@@ -4618,6 +4627,11 @@ lsp_reload_project_config(LspState *st, BuildPlan *plan, const char *hint_dir)
     plan->project_root        = nullptr;
     plan->project_config_path = nullptr;
     plan->config_deps         = nullptr;
+    if (st->std_path_from_config)
+    {
+        plan->std_path           = nullptr;
+        st->std_path_from_config = false;
+    }
 
     if (start == nullptr || start[0] == '\0')
     {
@@ -4658,7 +4672,8 @@ lsp_reload_project_config(LspState *st, BuildPlan *plan, const char *hint_dir)
     }
     if (plan->std_path == nullptr && cfg.std_path.len > 0)
     {
-        plan->std_path = arena_push_cstr(ca, cfg.std_path);
+        plan->std_path           = arena_push_cstr(ca, cfg.std_path);
+        st->std_path_from_config = true;
     }
 }
 
@@ -5654,6 +5669,11 @@ static void lsp_emit_module_pub_exports(
                             while (p < nread && is_ident_char(buf[p]))
                             {
                                 p++;
+                            }
+                            if (p == is0)
+                            {
+                                p++;
+                                continue;
                             }
                             Str iname = str_from_parts(buf + is0, p - is0);
                             while (p < nread &&
@@ -10638,6 +10658,17 @@ static void lsp_handle_rename(
     RenameLoc *locs       = nullptr;
     for (usize di = 0; di < st->count; di++)
     {
+        if (st->docs[di].path != nullptr)
+        {
+            strmap_put_ptr(
+                &open_paths,
+                str_from_cstr(st->docs[di].path),
+                (void *)1
+            );
+        }
+    }
+    for (usize di = 0; di < st->count; di++)
+    {
         lsp_worker_peek_cancel(st);
         if (st->cancel_flag != 0)
         {
@@ -10646,10 +10677,6 @@ static void lsp_handle_rename(
             return;
         }
         const LspDoc *d = &st->docs[di];
-        if (d->path != nullptr)
-        {
-            strmap_put_ptr(&open_paths, str_from_cstr(d->path), (void *)1);
-        }
         if (!d->has_index)
         {
             continue;
@@ -11090,9 +11117,9 @@ static void ws_scan_file(LspState *st, const char *filepath)
     Str interned_mod =
         wf->mod_path != nullptr ? str_from_cstr(wf->mod_path) : STR_EMPTY;
 
-    usize   lex_cap   = nread * 12 + kb(64);
-    Arena   lex_arena = arena_create(lex_cap);
-    Token  *toks      = nullptr;
+    usize lex_cap = nread <= (mb(4) - kb(64)) / 4 ? (nread * 4 + kb(64)) : mb(4);
+    Arena lex_arena = arena_create(lex_cap);
+    Token *volatile toks = nullptr;
     jmp_buf env;
     diag_trap_begin(&env, nullptr);
     if (setjmp(env) == 0)
@@ -12175,10 +12202,24 @@ static void lsp_handle_signature_help(
                                 // Generic assoc proc `proc FixedStack($T, $N:
                                 // usize).init(...)` has a generic param group
                                 // before `.name(`
-                                const char *first_lp = (const char *)
-                                    memchr(sig_label.ptr, '(', sig_label.len);
-                                const char *dot_p = (const char *)
-                                    memchr(sig_label.ptr, '.', sig_label.len);
+                                const char *first_lp =
+                                    (sig_label.len > 0 &&
+                                     sig_label.ptr != nullptr)
+                                        ? (const char *)memchr(
+                                              sig_label.ptr,
+                                              '(',
+                                              sig_label.len
+                                          )
+                                        : nullptr;
+                                const char *dot_p =
+                                    (sig_label.len > 0 &&
+                                     sig_label.ptr != nullptr)
+                                        ? (const char *)memchr(
+                                              sig_label.ptr,
+                                              '.',
+                                              sig_label.len
+                                          )
+                                        : nullptr;
                                 if (first_lp != nullptr && dot_p != nullptr &&
                                     first_lp < dot_p && dot_p > sig_label.ptr &&
                                     dot_p[-1] == ')')
@@ -12252,7 +12293,9 @@ static void lsp_handle_signature_help(
                           e->kind == LSP_SYM_UNION || e->kind == LSP_SYM_ENUM ||
                           e->kind == LSP_SYM_ALIAS ||
                           e->kind == LSP_SYM_GLOBAL) &&
-                         memchr(e->hover.ptr, '(', e->hover.len) != nullptr);
+                         e->hover.len > 0 && e->hover.ptr != nullptr &&
+                             memchr(e->hover.ptr, '(', e->hover.len) !=
+                                 nullptr);
                     if (is_callable_decl)
                     {
                         sig_label = e->hover;
@@ -14423,7 +14466,9 @@ static void lsp_handle_folding_range(Arena *req_arena, LspDoc *doc, Str id_raw)
         bool first = true;
 
         // 1. Multi-line { ... } brace blocks via trapped lexme()
-        usize  lex_cap   = doc->text_len * 12 + kb(64);
+        usize lex_cap = doc->text_len <= (mb(4) - kb(64)) / 4
+                            ? (doc->text_len * 4 + kb(64))
+                            : mb(4);
         Arena  lex_arena = arena_create(lex_cap);
         Token *toks      = lsp_lex_trapped(&lex_arena, doc->text);
 
@@ -14745,7 +14790,9 @@ static void lsp_handle_selection_range(
         doc_ensure_lines(doc);
 
         // Lex once for all requested positions
-        usize  lex_cap   = doc->text_len * 12 + kb(64);
+        usize lex_cap = doc->text_len <= (mb(4) - kb(64)) / 4
+                            ? (doc->text_len * 4 + kb(64))
+                            : mb(4);
         Arena  lex_arena = arena_create(lex_cap);
         Token *toks      = lsp_lex_trapped(&lex_arena, doc->text);
 
@@ -14998,7 +15045,9 @@ static void lsp_handle_code_lens(Arena *req_arena, LspDoc *doc, Str id_raw)
         doc->uri != nullptr)
     {
         doc_ensure_lines(doc);
-        usize  lex_cap   = doc->text_len * 12 + kb(64);
+        usize lex_cap = doc->text_len <= (mb(4) - kb(64)) / 4
+                            ? (doc->text_len * 4 + kb(64))
+                            : mb(4);
         Arena  lex_arena = arena_create(lex_cap);
         Token *toks      = lsp_lex_trapped(&lex_arena, doc->text);
 

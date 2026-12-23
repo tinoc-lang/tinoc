@@ -274,6 +274,13 @@ static void gen_export_name(StrBuilder *sb, const Proc *fn)
 {
     if (fn->c_name.len > 0)
     {
+        if (!str_is_c_ident(fn->c_name))
+        {
+            diag_fatal(
+                DIAG_CODEGEN,
+                "invalid C identifier in '#cname' or '#export'"
+            );
+        }
         sb_append_str(sb, fn->c_name);
         return;
     }
@@ -1441,10 +1448,15 @@ static bool try_eval_const_int(
                 {
                     return false;
                 }
+                bool is_shift = (node->kind == ND_SHL || node->kind == ND_SHR);
                 bool is_u = (node->ty != nullptr && ty_is_unsigned(node->ty)) ||
                             (node->lhs->ty != nullptr &&
                              ty_is_unsigned(node->lhs->ty)) ||
-                            lu;
+                            lu ||
+                            (!is_shift &&
+                             ((node->rhs->ty != nullptr &&
+                               ty_is_unsigned(node->rhs->ty)) ||
+                              ru));
                 u64 l   = (u64)lv;
                 u64 r   = (u64)rv;
                 i64 res = 0;
@@ -4795,6 +4807,12 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
     {
         needs->need_math = true;
     }
+    if (node->kind == ND_BUILTIN && node->builtin == BLT_BIT_CAST &&
+        node->ty != nullptr &&
+        (node->ty->kind == TY_F32 || node->ty->kind == TY_F64))
+    {
+        needs->need_math = true;
+    }
 
     if (node->kind == ND_ARRAY_LIT && node->rhs != nullptr && !in_const &&
         needs->arr_needs_fill != nullptr && node->ty != nullptr &&
@@ -6254,16 +6272,12 @@ static void emit_program_preamble(
         {
             continue;
         }
-        for (usize i = 0; i < eh->path.len; i++)
+        if (!str_is_safe_extern_header(eh->path, eh->is_system))
         {
-            char c = eh->path.ptr[i];
-            if (c == '\n' || c == '\r' || c == '"' || c == '>' || c == '\0')
-            {
-                diag_fatal(
-                    DIAG_CODEGEN,
-                    "invalid character in extern header path"
-                );
-            }
+            diag_fatal(
+                DIAG_CODEGEN,
+                "invalid character or path traversal in extern header path"
+            );
         }
         if (eh->is_system)
         {
@@ -6350,8 +6364,11 @@ static void emit_program_preamble(
         "{\n"
         "#ifndef TINOC_RELEASE\n"
         "    if (v < 0) tinoc_trap(\"negative slice bound\");\n"
+        "    if ((uint64_t)v > (uint64_t)SIZE_MAX)\n"
+        "        tinoc_trap(\"slice bound overflow\");\n"
         "#else\n"
         "    if (v < 0) return 0;\n"
+        "    if ((uint64_t)v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
@@ -7431,6 +7448,10 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
                         (unsigned long long)(u64)v->val
                     );
                 }
+                else if (v->val == INT64_MIN)
+                {
+                    sb_append_cstr(&sb, "(-9223372036854775807LL - 1))\n");
+                }
                 else
                 {
                     sb_append_fmt(&sb, "%lldLL)\n", (long long)v->val);
@@ -7461,7 +7482,7 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         }
     }
 
-    // Forward declarations + definitions for referenced structs/unions
+    // Forward declarations for referenced structs/unions
     {
         usize idx = 0;
         for (const StructDecl *sd = prog->structs; sd != nullptr;
@@ -7506,7 +7527,31 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
                 sb_append_cstr(&sb, ";\n");
             }
         }
-        idx = 0;
+    }
+
+    // Emit referenced slice typedefs before struct bodies (slices only hold ptrs)
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t == nullptr || t->type_id == 0 || t->type_id > hd.anon_cap ||
+            !hd.anon_used[t->type_id] || t->kind != TY_SLICE)
+        {
+            continue;
+        }
+        sb_append_cstr(&sb, "typedef struct {\n    ");
+        gen_c_type(&sb, t->base);
+        sb_append_cstr(
+            &sb,
+            t->is_mut ? " *ptr;\n    size_t len;\n} "
+                      : " const *ptr;\n    size_t len;\n} "
+        );
+        sb_append_cstr(&sb, t->c_name);
+        sb_append_cstr(&sb, ";\n\n");
+    }
+
+    // Emit definitions for referenced structs/unions
+    {
+        usize idx = 0;
         for (const StructDecl *sd = prog->structs; sd != nullptr;
              sd                   = sd->next, idx++)
         {
@@ -7515,8 +7560,9 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
             {
                 continue;
             }
-            const char *kw     = sd->is_union ? "union " : "struct ";
-            const char *scname = sd->ty->c_name;
+            const char *kw        = sd->is_union ? "union " : "struct ";
+            const char *scname    = sd->ty->c_name;
+            const Tag  *align_tag = find_tag(sd->tags, TAG_ALIGN);
             sb_append_cstr(&sb, kw);
             if (scname != nullptr)
             {
@@ -7527,12 +7573,39 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
                 gen_ident(&sb, sd->name);
             }
             sb_append_cstr(&sb, " {\n");
-            for (const StructField *sf = sd->ty->fields; sf != nullptr;
-                 sf                    = sf->next)
+            if (sd->ty->fields == nullptr)
             {
                 sb_append_cstr(&sb, "    ");
-                gen_var_decl_head(&sb, sf->ty, sf->name, false, true, false);
-                sb_append_cstr(&sb, ";\n");
+                if (align_tag != nullptr && align_tag->int_val > 1)
+                {
+                    sb_append_fmt(
+                        &sb,
+                        "_Alignas(%llu) ",
+                        (unsigned long long)align_tag->int_val
+                    );
+                }
+                sb_append_cstr(&sb, "uint8_t _tnc_empty;\n");
+            }
+            else
+            {
+                bool first_field = true;
+                for (const StructField *sf = sd->ty->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    sb_append_cstr(&sb, "    ");
+                    if (first_field && align_tag != nullptr &&
+                        align_tag->int_val > 1)
+                    {
+                        sb_append_fmt(
+                            &sb,
+                            "_Alignas(%llu) ",
+                            (unsigned long long)align_tag->int_val
+                        );
+                    }
+                    first_field = false;
+                    gen_var_decl_head(&sb, sf->ty, sf->name, false, true, false);
+                    sb_append_cstr(&sb, ";\n");
+                }
             }
             sb_append_cstr(&sb, "};\n");
             if (scname != nullptr && !sd->ty->is_c_struct &&
@@ -7548,38 +7621,23 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         }
     }
 
-    // Emit referenced slice / array typedefs
+    // Emit referenced array typedefs
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
     {
         const Type *t = tl->ty;
         if (t == nullptr || t->type_id == 0 || t->type_id > hd.anon_cap ||
-            !hd.anon_used[t->type_id])
+            !hd.anon_used[t->type_id] || t->kind != TY_ARRAY)
         {
             continue;
         }
-        if (t->kind == TY_SLICE)
-        {
-            sb_append_cstr(&sb, "typedef struct {\n    ");
-            if (!t->is_mut)
-            {
-                sb_append_cstr(&sb, "const ");
-            }
-            gen_c_type(&sb, t->base);
-            sb_append_cstr(&sb, " *ptr;\n    size_t len;\n} ");
-            sb_append_cstr(&sb, t->c_name);
-            sb_append_cstr(&sb, ";\n\n");
-        }
-        else if (t->kind == TY_ARRAY)
-        {
-            sb_append_cstr(&sb, "typedef struct {\n    ");
-            gen_c_type(&sb, t->base);
-            sb_append_fmt(
-                &sb,
-                " data[%zu];\n} %s;\n\n",
-                (size_t)t->array_len,
-                t->c_name
-            );
-        }
+        sb_append_cstr(&sb, "typedef struct {\n    ");
+        gen_c_type(&sb, t->base);
+        sb_append_fmt(
+            &sb,
+            " data[%zu];\n} %s;\n\n",
+            (size_t)t->array_len,
+            t->c_name
+        );
     }
 
     // Emit all `#export` procedure prototypes

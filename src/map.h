@@ -635,6 +635,11 @@ NODISCARD static inline Str strpool_intern(StrPool *pool, Str s)
     }
     else
     {
+        if (s.len == USIZE_MAX_VAL)
+        {
+            (void)fprintf(stderr, "StrPool error: string length overflow\n");
+            abort();
+        }
         char *dst = (char *)malloc(s.len + 1);
         if (dst == nullptr)
         {
@@ -644,6 +649,11 @@ NODISCARD static inline Str strpool_intern(StrPool *pool, Str s)
         memcpy(dst, s.ptr, s.len);
         dst[s.len] = '\0';
         canonical  = (Str){ .ptr = dst, .len = s.len };
+    }
+    if (pool->map.len > (usize)U32_MAX_VAL)
+    {
+        (void)fprintf(stderr, "StrPool error: entry count overflow\n");
+        abort();
     }
     u32 id = (u32)pool->map.len;
     (void)strmap_put_u32(&pool->map, canonical, id);

@@ -247,6 +247,10 @@ static void diag_file_ensure_lines(DiagFile *df)
         cap = est > (usize)UINT32_MAX ? UINT32_MAX : (u32)est;
     }
 
+    if ((usize)cap > USIZE_MAX_VAL / sizeof(u32))
+    {
+        return;
+    }
     u32 *starts = (u32 *)malloc((usize)cap * sizeof(u32));
     if (starts == nullptr)
     {
@@ -269,7 +273,12 @@ static void diag_file_ensure_lines(DiagFile *df)
                     free(starts);
                     return;
                 }
-                u32  new_cap = cap <= UINT32_MAX / 2 ? cap * 2 : UINT32_MAX;
+                u32 new_cap = cap <= UINT32_MAX / 2 ? cap * 2 : UINT32_MAX;
+                if ((usize)new_cap > USIZE_MAX_VAL / sizeof(u32))
+                {
+                    free(starts);
+                    return;
+                }
                 u32 *grown =
                     (u32 *)realloc(starts, (usize)new_cap * sizeof(u32));
                 if (grown == nullptr)
@@ -474,7 +483,7 @@ Span span_join(Span start, Span end)
 
     DiagFile *start_df = find_span_file(start);
     DiagFile *end_df   = find_span_file(end);
-    if (start_df != end_df)
+    if (start_df == nullptr || start_df != end_df)
     {
         return start;
     }
@@ -482,7 +491,7 @@ Span span_join(Span start, Span end)
     uptr start_lo = (uptr)start.loc;
     uptr start_hi = start_lo + (uptr)start.len;
     uptr end_hi   = (uptr)end.loc + (uptr)end.len;
-    if (end_hi < (uptr)end.loc)
+    if (start_hi < start_lo || end_hi < (uptr)end.loc)
     {
         return start;
     }
@@ -1968,7 +1977,7 @@ u32 diag_edit_distance(Str a, Str b, u32 max_dist)
         memcpy(prev, curr, (b.len + 1) * sizeof(u32));
     }
 
-    return prev[b.len];
+    return prev[b.len] > max_dist ? fail_dist : prev[b.len];
 }
 
 const char *diag_find_closest_cstr(

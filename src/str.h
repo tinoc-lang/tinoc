@@ -415,14 +415,111 @@ static inline void sb_append_fmt(StrBuilder *sb, const char *fmt, ...)
         }
     }
 
-    (void)vsnprintf(tmp, add_len + 1, fmt, args);
+    int written = vsnprintf(tmp, add_len + 1, fmt, args);
     va_end(args);
+    if (written < 0)
+    {
+        if (tmp != stack_buf)
+        {
+            free(tmp);
+        }
+        (void)fprintf(stderr, "StrBuilder error: vsnprintf failed\n");
+        abort();
+    }
 
-    sb_append_bytes(sb, tmp, add_len);
+    usize copy_len = (usize)written < add_len ? (usize)written : add_len;
+    sb_append_bytes(sb, tmp, copy_len);
     if (tmp != stack_buf)
     {
         free(tmp);
     }
+}
+
+NODISCARD static inline bool str_is_c_ident(Str s)
+{
+    if (s.len == 0 || s.ptr == nullptr)
+    {
+        return false;
+    }
+    unsigned char c0 = (unsigned char)s.ptr[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'))
+    {
+        return false;
+    }
+    for (usize i = 1; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_'))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+NODISCARD static inline bool str_is_safe_extern_header(Str s, bool is_system)
+{
+    if (s.len == 0 || s.ptr == nullptr)
+    {
+        return false;
+    }
+    if (!is_system && s.ptr[0] == '/')
+    {
+        return false;
+    }
+    for (usize i = 0; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (c < 0x20U || c == 0x7FU || c == '"' || c == '\'' || c == '>' ||
+            c == '\\' || c == '#')
+        {
+            return false;
+        }
+        if (is_system && c == '<')
+        {
+            return false;
+        }
+        if (c == '/' && i + 1 < s.len)
+        {
+            char next = s.ptr[i + 1];
+            if (next == '*' || next == '/')
+            {
+                return false;
+            }
+        }
+        if (c == '*' && i + 1 < s.len && s.ptr[i + 1] == '/')
+        {
+            return false;
+        }
+        // Reject '..' path traversal segments in non-system headers
+        if (!is_system && c == '.' && i + 1 < s.len && s.ptr[i + 1] == '.')
+        {
+            bool at_start = (i == 0 || s.ptr[i - 1] == '/');
+            bool at_end   = (i + 2 == s.len || s.ptr[i + 2] == '/');
+            if (at_start && at_end)
+            {
+                return false;
+            }
+        }
+    }
+    if (is_system)
+    {
+        // Also reject '..' path traversal segments in system headers
+        for (usize i = 0; i + 1 < s.len; i++)
+        {
+            if (s.ptr[i] == '.' && s.ptr[i + 1] == '.')
+            {
+                bool at_start = (i == 0 || s.ptr[i - 1] == '/');
+                bool at_end   = (i + 2 == s.len || s.ptr[i + 2] == '/');
+                if (at_start && at_end)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 static inline void sb_append_indent(StrBuilder *sb, u32 level)
