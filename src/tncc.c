@@ -4,11 +4,13 @@
 #ifndef TINOC_UNITY_BUILD
 #include "tncc.h"
 #include "diag.h"
+#include "map.h"
 #endif
 
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -66,10 +68,16 @@ struct TnccVal
 typedef struct
 {
     Arena      *arena;
+    const char *file_label;
     const char *src;
     const char *p;
     const char *end;
 } TnccParser;
+
+static const char *tncc_file(const TnccParser *tp)
+{
+    return tp->file_label != nullptr ? tp->file_label : "tinoc.tncc";
+}
 
 static bool tncc_file_exists(const char *path)
 {
@@ -85,6 +93,30 @@ static bool tncc_is_ident_start(char c)
 static bool tncc_is_ident_char(char c)
 {
     return isalnum((unsigned char)c) || c == '_';
+}
+
+NORETURN static void tncc_parse_err(
+    const TnccParser *tp,
+    const char       *msg,
+    Span              primary,
+    const char       *primary_msg
+)
+{
+    char title_buf[160] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "%s in %s",
+        msg,
+        tncc_file(tp)
+    );
+    Diag d = {
+        .stage       = DIAG_PARSE,
+        .title       = title_buf,
+        .primary     = primary,
+        .primary_msg = primary_msg,
+    };
+    diag_emit(&d);
 }
 
 static void tncc_skip_ws_and_comments(TnccParser *tp)
@@ -123,13 +155,12 @@ static void tncc_skip_ws_and_comments(TnccParser *tp)
             }
             if (!closed)
             {
-                Diag d = {
-                    .stage       = DIAG_PARSE,
-                    .title       = "unterminated block comment in tinoc.tncc",
-                    .primary     = span_make(start, 2),
-                    .primary_msg = "comment starts here",
-                };
-                diag_emit(&d);
+                tncc_parse_err(
+                    tp,
+                    "unterminated block comment",
+                    span_make(start, 2),
+                    "comment starts here"
+                );
             }
             continue;
         }
@@ -152,13 +183,12 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
     const char *start = tp->p;
     if (tp->p >= tp->end || *tp->p != '"')
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "expected string literal in tinoc.tncc",
-            .primary     = tncc_cur_span(tp),
-            .primary_msg = "expected '\"'",
-        };
-        diag_emit(&d);
+        tncc_parse_err(
+            tp,
+            "expected string literal",
+            tncc_cur_span(tp),
+            "expected '\"'"
+        );
     }
     tp->p++;
 
@@ -168,25 +198,21 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
         char ch = *tp->p++;
         if (ch == '\n')
         {
-            Diag d = {
-                .stage       = DIAG_PARSE,
-                .title       = "unterminated string literal in tinoc.tncc",
-                .primary     = span_make(start, (u32)(tp->p - start)),
-                .primary_msg = "string is not closed before end of line",
-            };
-            diag_emit(&d);
+            tncc_parse_err(
+                tp,
+                "unterminated string literal",
+                span_make(start, (u32)(tp->p - start)),
+                "string is not closed before end of line"
+            );
         }
         if ((unsigned char)ch < 0x20)
         {
-            Diag d = {
-                .stage = DIAG_PARSE,
-                .title =
-                    "invalid control character in string literal in tinoc.tncc",
-                .primary     = span_make(tp->p - 1, 1),
-                .primary_msg = "raw control characters and NUL bytes are not "
-                               "allowed in strings",
-            };
-            diag_emit(&d);
+            tncc_parse_err(
+                tp,
+                "invalid control character in string literal",
+                span_make(tp->p - 1, 1),
+                "raw control characters and NUL bytes are not allowed in strings"
+            );
         }
         if (ch != '\\')
         {
@@ -229,16 +255,12 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                 {
                     if (tp->end - tp->p < 4)
                     {
-                        Diag d = {
-                            .stage = DIAG_PARSE,
-                            .title = "incomplete unicode escape in tinoc.tncc",
-                            .primary = span_make(
-                                esc_start,
-                                (u32)(tp->end - esc_start)
-                            ),
-                            .primary_msg = "expected 4 hex digits after '\\u'",
-                        };
-                        diag_emit(&d);
+                        tncc_parse_err(
+                            tp,
+                            "incomplete unicode escape",
+                            span_make(esc_start, (u32)(tp->end - esc_start)),
+                            "expected 4 hex digits after '\\u'"
+                        );
                     }
                     u32 cp = 0;
                     for (int i = 0; i < 4; i++)
@@ -259,28 +281,24 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         }
                         else
                         {
-                            Diag err = {
-                                .stage = DIAG_PARSE,
-                                .title = "invalid unicode escape in tinoc.tncc",
-                                .primary = span_make(esc_start, 6),
-                                .primary_msg =
-                                    "expected hexadecimal digit in '\\uXXXX'",
-                            };
-                            diag_emit(&err);
+                            tncc_parse_err(
+                                tp,
+                                "invalid unicode escape",
+                                span_make(esc_start, 6),
+                                "expected hexadecimal digit in '\\uXXXX'"
+                            );
                         }
                         cp = (cp << 4) | d;
                     }
                     tp->p += 4;
                     if (cp == 0)
                     {
-                        Diag err = {
-                            .stage   = DIAG_PARSE,
-                            .title   = "embedded NUL escape in tinoc.tncc",
-                            .primary = span_make(esc_start, 6),
-                            .primary_msg =
-                                "NUL byte '\\u0000' is not allowed in strings",
-                        };
-                        diag_emit(&err);
+                        tncc_parse_err(
+                            tp,
+                            "embedded NUL escape",
+                            span_make(esc_start, 6),
+                            "NUL byte '\\u0000' is not allowed in strings"
+                        );
                     }
                     if (cp >= 0xD800 && cp <= 0xDBFF)
                     {
@@ -323,27 +341,24 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                         }
                         if (!paired)
                         {
-                            Diag err = {
-                                .stage = DIAG_PARSE,
-                                .title =
-                                    "invalid unicode surrogate in tinoc.tncc",
-                                .primary     = span_make(esc_start, 6),
-                                .primary_msg = "unpaired UTF-16 surrogate code "
-                                               "point is not allowed",
-                            };
-                            diag_emit(&err);
+                            tncc_parse_err(
+                                tp,
+                                "invalid unicode surrogate",
+                                span_make(esc_start, 6),
+                                "unpaired UTF-16 surrogate code point is not "
+                                "allowed"
+                            );
                         }
                     }
                     else if (cp >= 0xDC00 && cp <= 0xDFFF)
                     {
-                        Diag err = {
-                            .stage = DIAG_PARSE,
-                            .title = "invalid unicode surrogate in tinoc.tncc",
-                            .primary     = span_make(esc_start, 6),
-                            .primary_msg = "unpaired UTF-16 surrogate code "
-                                           "point is not allowed",
-                        };
-                        diag_emit(&err);
+                        tncc_parse_err(
+                            tp,
+                            "invalid unicode surrogate",
+                            span_make(esc_start, 6),
+                            "unpaired UTF-16 surrogate code point is not "
+                            "allowed"
+                        );
                     }
                     if (cp <= 0x7F)
                     {
@@ -380,28 +395,26 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                 }
             default:
                 {
-                    Diag d = {
-                        .stage       = DIAG_PARSE,
-                        .title       = "invalid escape sequence in tinoc.tncc",
-                        .primary     = span_make(esc_start, 2),
-                        .primary_msg = esc == '0' ? "embedded NUL escape '\\0' "
-                                                    "is not allowed in strings"
-                                                  : "unknown escape sequence",
-                    };
-                    diag_emit(&d);
+                    tncc_parse_err(
+                        tp,
+                        "invalid escape sequence",
+                        span_make(esc_start, 2),
+                        esc == '0' ? "embedded NUL escape '\\0' is not allowed "
+                                     "in strings"
+                                   : "unknown escape sequence"
+                    );
                 }
         }
     }
 
     if (tp->p >= tp->end || *tp->p != '"')
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "unterminated string literal in tinoc.tncc",
-            .primary     = span_make(start, 1),
-            .primary_msg = "missing closing '\"'",
-        };
-        diag_emit(&d);
+        tncc_parse_err(
+            tp,
+            "unterminated string literal",
+            span_make(start, 1),
+            "missing closing '\"'"
+        );
     }
     tp->p++;
     if (out_span != nullptr)
@@ -433,9 +446,16 @@ static Str tncc_parse_key(TnccParser *tp, Span *out_span)
         return str_from_parts(start, len);
     }
 
+    char title_buf[160] = {};
+    (void)snprintf(
+        title_buf,
+        sizeof(title_buf),
+        "expected key name in %s object",
+        tncc_file(tp)
+    );
     Diag d = {
         .stage       = DIAG_PARSE,
-        .title       = "expected key name in tinoc.tncc object",
+        .title       = title_buf,
         .primary     = tncc_cur_span(tp),
         .primary_msg = "expected identifier or quoted string key",
     };
@@ -474,11 +494,15 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         }
     }
 
-    char  clean[128]    = {};
-    usize clen          = 0;
-    bool  is_float      = false;
-    bool  has_exp       = false;
-    bool  exp_has_digit = false;
+    char  clean[128]      = {};
+    usize clen            = 0;
+    bool  is_float        = false;
+    bool  saw_dot         = false;
+    bool  frac_has_digit  = false;
+    bool  has_exp         = false;
+    bool  exp_has_digit   = false;
+    bool  prev_underscore = false;
+    bool  prev_non_digit  = true;
 
     if (neg)
     {
@@ -490,6 +514,16 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         char c = *tp->p;
         if (c == '_')
         {
+            if (prev_non_digit || prev_underscore)
+            {
+                tncc_parse_err(
+                    tp,
+                    "invalid number literal",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "invalid underscore position in number literal"
+                );
+            }
+            prev_underscore = true;
             tp->p++;
             continue;
         }
@@ -515,34 +549,49 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         {
             if (clen + 1 >= sizeof(clean))
             {
-                Diag d = {
-                    .stage       = DIAG_PARSE,
-                    .title       = "number literal too long in tinoc.tncc",
-                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
-                    .primary_msg = "exceeds maximum literal length",
-                };
-                diag_emit(&d);
+                tncc_parse_err(
+                    tp,
+                    "number literal too long",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "exceeds maximum literal length"
+                );
             }
-            clean[clen++] = c;
+            clean[clen++]   = c;
+            prev_underscore = false;
+            prev_non_digit  = false;
             if (has_exp)
             {
                 exp_has_digit = true;
+            }
+            else if (saw_dot)
+            {
+                frac_has_digit = true;
             }
             tp->p++;
             continue;
         }
         if (base == 10 && c == '.' && !is_float && !has_exp)
         {
-            is_float = true;
+            if (prev_underscore)
+            {
+                tncc_parse_err(
+                    tp,
+                    "invalid number literal",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "underscore cannot precede decimal point"
+                );
+            }
+            saw_dot        = true;
+            is_float       = true;
+            prev_non_digit = true;
             if (clen + 1 >= sizeof(clean))
             {
-                Diag d = {
-                    .stage       = DIAG_PARSE,
-                    .title       = "number literal too long in tinoc.tncc",
-                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
-                    .primary_msg = "exceeds maximum literal length",
-                };
-                diag_emit(&d);
+                tncc_parse_err(
+                    tp,
+                    "number literal too long",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "exceeds maximum literal length"
+                );
             }
             clean[clen++] = c;
             tp->p++;
@@ -550,17 +599,35 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
         }
         if (base == 10 && !has_exp && (c == 'e' || c == 'E'))
         {
-            is_float = true;
-            has_exp  = true;
+            if (prev_underscore)
+            {
+                tncc_parse_err(
+                    tp,
+                    "invalid number literal",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "underscore cannot precede exponent"
+                );
+            }
+            if (saw_dot && !frac_has_digit)
+            {
+                tncc_parse_err(
+                    tp,
+                    "invalid number literal",
+                    span_make(start, (u32)(tp->p - start)),
+                    "expected at least one digit after decimal point"
+                );
+            }
+            is_float       = true;
+            has_exp        = true;
+            prev_non_digit = true;
             if (clen + 1 >= sizeof(clean))
             {
-                Diag d = {
-                    .stage       = DIAG_PARSE,
-                    .title       = "number literal too long in tinoc.tncc",
-                    .primary     = span_make(start, (u32)(tp->p - start + 1)),
-                    .primary_msg = "exceeds maximum literal length",
-                };
-                diag_emit(&d);
+                tncc_parse_err(
+                    tp,
+                    "number literal too long",
+                    span_make(start, (u32)(tp->p - start + 1)),
+                    "exceeds maximum literal length"
+                );
             }
             clean[clen++] = c;
             tp->p++;
@@ -568,13 +635,12 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
             {
                 if (clen + 1 >= sizeof(clean))
                 {
-                    Diag d = {
-                        .stage   = DIAG_PARSE,
-                        .title   = "number literal too long in tinoc.tncc",
-                        .primary = span_make(start, (u32)(tp->p - start + 1)),
-                        .primary_msg = "exceeds maximum literal length",
-                    };
-                    diag_emit(&d);
+                    tncc_parse_err(
+                        tp,
+                        "number literal too long",
+                        span_make(start, (u32)(tp->p - start + 1)),
+                        "exceeds maximum literal length"
+                    );
                 }
                 clean[clen++] = *tp->p;
                 tp->p++;
@@ -589,24 +655,37 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
 
     if (clen == 0 || (clen == 1 && clean[0] == '-'))
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "invalid number literal in tinoc.tncc",
-            .primary     = sp,
-            .primary_msg = "expected digits",
-        };
-        diag_emit(&d);
+        tncc_parse_err(tp, "invalid number literal", sp, "expected digits");
+    }
+
+    if (prev_underscore)
+    {
+        tncc_parse_err(
+            tp,
+            "invalid number literal",
+            sp,
+            "trailing underscore in number literal"
+        );
+    }
+
+    if (saw_dot && !frac_has_digit)
+    {
+        tncc_parse_err(
+            tp,
+            "invalid number literal",
+            sp,
+            "expected at least one digit after decimal point"
+        );
     }
 
     if (has_exp && !exp_has_digit)
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "invalid number literal in tinoc.tncc",
-            .primary     = sp,
-            .primary_msg = "expected at least one digit in exponent",
-        };
-        diag_emit(&d);
+        tncc_parse_err(
+            tp,
+            "invalid number literal",
+            sp,
+            "expected at least one digit in exponent"
+        );
     }
 
     TnccVal *v   = arena_push(tp->arena, TnccVal);
@@ -625,14 +704,13 @@ static TnccVal *tncc_parse_number(TnccParser *tp)
     }
     if (errno == ERANGE || endptr != clean + clen)
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "invalid number literal in tinoc.tncc",
-            .primary     = sp,
-            .primary_msg = errno == ERANGE ? "number literal out of range"
-                                           : "malformed number literal",
-        };
-        diag_emit(&d);
+        tncc_parse_err(
+            tp,
+            "invalid number literal",
+            sp,
+            errno == ERANGE ? "number literal out of range"
+                            : "malformed number literal"
+        );
     }
     return v;
 }
@@ -641,9 +719,16 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
 {
     if (depth > 64)
     {
+        char title_buf[160] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "%s nesting exceeds maximum depth",
+            tncc_file(tp)
+        );
         Diag d = {
             .stage       = DIAG_PARSE,
-            .title       = "tinoc.tncc nesting exceeds maximum depth",
+            .title       = title_buf,
             .primary     = tncc_cur_span(tp),
             .primary_msg = "too deeply nested",
         };
@@ -653,13 +738,12 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
     tncc_skip_ws_and_comments(tp);
     if (tp->p >= tp->end)
     {
-        Diag d = {
-            .stage       = DIAG_PARSE,
-            .title       = "unexpected end of file in tinoc.tncc",
-            .primary     = tncc_cur_span(tp),
-            .primary_msg = "expected a value",
-        };
-        diag_emit(&d);
+        tncc_parse_err(
+            tp,
+            "unexpected end of file",
+            tncc_cur_span(tp),
+            "expected a value"
+        );
     }
 
     const char *start = tp->p;
@@ -677,6 +761,7 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
         tp->p++;
         TnccField  head = {};
         TnccField *cur  = &head;
+        StrMap     seen = strmap_init(tp->arena);
 
         for (;;)
         {
@@ -687,43 +772,42 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
                 break;
             }
 
-            Span kspan = {};
-            Str  key   = tncc_parse_key(tp, &kspan);
+            Span kspan    = {};
+            Str  key      = tncc_parse_key(tp, &kspan);
+            u64  prev_raw = 0;
 
-            for (const TnccField *prev = head.next; prev != nullptr;
-                 prev                  = prev->next)
+            if (strmap_get(&seen, key, &prev_raw))
             {
-                if (str_eq(prev->key, key))
-                {
-                    char title_buf[128] = {};
-                    (void)snprintf(
-                        title_buf,
-                        sizeof(title_buf),
-                        "duplicate key '" STR_FMT "' in tinoc.tncc",
-                        STR_ARG(key)
-                    );
-                    Diag d = {
-                        .stage         = DIAG_PARSE,
-                        .title         = title_buf,
-                        .primary       = kspan,
-                        .primary_msg   = "duplicate key defined here",
-                        .secondary     = prev->key_span,
-                        .secondary_msg = "first defined here",
-                    };
-                    diag_emit(&d);
-                }
+                const TnccField *prev =
+                    (const TnccField *)(uintptr_t)prev_raw;
+                char title_buf[160] = {};
+                (void)snprintf(
+                    title_buf,
+                    sizeof(title_buf),
+                    "duplicate key '" STR_FMT "' in %s",
+                    STR_ARG(key),
+                    tncc_file(tp)
+                );
+                Diag d = {
+                    .stage         = DIAG_PARSE,
+                    .title         = title_buf,
+                    .primary       = kspan,
+                    .primary_msg   = "duplicate key defined here",
+                    .secondary     = prev->key_span,
+                    .secondary_msg = "first defined here",
+                };
+                diag_emit(&d);
             }
 
             tncc_skip_ws_and_comments(tp);
             if (tp->p >= tp->end || *tp->p != ':')
             {
-                Diag d = {
-                    .stage       = DIAG_PARSE,
-                    .title       = "expected ':' after key in tinoc.tncc",
-                    .primary     = tncc_cur_span(tp),
-                    .primary_msg = "expected ':'",
-                };
-                diag_emit(&d);
+                tncc_parse_err(
+                    tp,
+                    "expected ':' after key",
+                    tncc_cur_span(tp),
+                    "expected ':'"
+                );
             }
             tp->p++;
 
@@ -735,6 +819,7 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
                            .val      = fv,
                            .next     = nullptr,
             };
+            (void)strmap_put(&seen, key, (u64)(uintptr_t)f);
             cur = cur->next = f;
 
             tncc_skip_ws_and_comments(tp);
@@ -748,9 +833,16 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
                 tp->p++;
                 break;
             }
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "expected ',' or '}' in %s object",
+                tncc_file(tp)
+            );
             Diag d = {
                 .stage       = DIAG_PARSE,
-                .title       = "expected ',' or '}' in tinoc.tncc object",
+                .title       = title_buf,
                 .primary     = tncc_cur_span(tp),
                 .primary_msg = "expected ',' or '}'",
             };
@@ -797,9 +889,16 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
                 tp->p++;
                 break;
             }
+            char title_buf[160] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "expected ',' or ']' in %s array",
+                tncc_file(tp)
+            );
             Diag d = {
                 .stage       = DIAG_PARSE,
-                .title       = "expected ',' or ']' in tinoc.tncc array",
+                .title       = title_buf,
                 .primary     = tncc_cur_span(tp),
                 .primary_msg = "expected ',' or ']'",
             };
@@ -849,12 +948,13 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
             return v;
         }
 
-        char title_buf[128] = {};
+        char title_buf[160] = {};
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
-            "unexpected identifier '" STR_FMT "' in tinoc.tncc",
-            STR_ARG(word)
+            "unexpected identifier '" STR_FMT "' in %s",
+            STR_ARG(word),
+            tncc_file(tp)
         );
         Diag d = {
             .stage       = DIAG_PARSE,
@@ -866,13 +966,12 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
         diag_emit(&d);
     }
 
-    Diag d = {
-        .stage       = DIAG_PARSE,
-        .title       = "unexpected token in tinoc.tncc",
-        .primary     = tncc_cur_span(tp),
-        .primary_msg = "expected a value",
-    };
-    diag_emit(&d);
+    tncc_parse_err(
+        tp,
+        "unexpected token",
+        tncc_cur_span(tp),
+        "expected a value"
+    );
 }
 
 // === Schema validation helpers ===
@@ -1017,6 +1116,38 @@ typedef struct
     Str  pre_suffix; // e.g. "beta.1" from "1.0.0-beta.1"
 } TnccVersionParts;
 
+static bool tncc_valid_dot_segments(const char *p, const char *end)
+{
+    if (p >= end)
+    {
+        return false;
+    }
+    for (;;)
+    {
+        const char *seg_start = p;
+        while (p < end && *p != '.')
+        {
+            unsigned char c = (unsigned char)*p;
+            bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') || c == '-';
+            if (!ok)
+            {
+                return false;
+            }
+            p++;
+        }
+        if (p == seg_start)
+        {
+            return false;
+        }
+        if (p == end)
+        {
+            return true;
+        }
+        p++;
+    }
+}
+
 static bool tncc_parse_version_parts(Str text, TnccVersionParts *out)
 {
     if (text.len == 0 || text.ptr == nullptr)
@@ -1088,14 +1219,14 @@ static bool tncc_parse_version_parts(Str text, TnccVersionParts *out)
 
     if (p < pre_end)
     {
-        if (*p != '-' || (p + 1) >= pre_end)
+        if (*p != '-' || !tncc_valid_dot_segments(p + 1, pre_end))
         {
             return false;
         }
         pre        = true;
         pre_suffix = str_from_parts(p + 1, (usize)(pre_end - (p + 1)));
     }
-    else if (meta < end && (meta + 1) >= end)
+    if (meta < end && !tncc_valid_dot_segments(meta + 1, end))
     {
         return false;
     }
@@ -1351,16 +1482,21 @@ u64 tncc_generate_fingerprint(Str pkg_name)
     FILE *urand   = fopen("/dev/urandom", "rb");
     if (urand != nullptr)
     {
-        (void)fread(&entropy, sizeof(entropy), 1, urand);
+        if (fread(&entropy, sizeof(entropy), 1, urand) != 1)
+        {
+            entropy = 0;
+        }
         (void)fclose(urand);
     }
     if (entropy == 0)
     {
         struct timespec ts = {};
-        (void)clock_gettime(CLOCK_REALTIME, &ts);
-        entropy = ((u64)ts.tv_sec * 1000000007ULL) ^
-                  ((u64)ts.tv_nsec * 2654435761ULL) ^
-                  ((u64)(u32)getpid() << 32);
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0)
+        {
+            entropy = ((u64)ts.tv_sec * 1000000007ULL) ^
+                      ((u64)ts.tv_nsec * 2654435761ULL);
+        }
+        entropy ^= ((u64)(u32)getpid() << 32);
     }
 
     u64 h = 14695981039346656037ULL;
@@ -1994,6 +2130,7 @@ tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
 
     TnccTarget  head = {};
     TnccTarget *cur  = &head;
+    StrMap      seen = strmap_init(arena);
 
     for (const TnccItem *it = arr->items; it != nullptr; it = it->next)
     {
@@ -2042,27 +2179,23 @@ tncc_parse_targets(Arena *arena, const TnccVal *arr, const char *section_name)
             diag_emit(&d);
         }
 
-        for (const TnccTarget *prev = head.next; prev != nullptr;
-             prev                   = prev->next)
+        if (!strmap_put(&seen, tgt->name, 1))
         {
-            if (str_eq(prev->name, tgt->name))
-            {
-                char title_buf[128] = {};
-                (void)snprintf(
-                    title_buf,
-                    sizeof(title_buf),
-                    "duplicate target name '" STR_FMT "' in '%s'",
-                    STR_ARG(tgt->name),
-                    section_name
-                );
-                Diag d = {
-                    .stage       = DIAG_BUILD,
-                    .title       = title_buf,
-                    .primary     = it->val->span,
-                    .primary_msg = "duplicate target name",
-                };
-                diag_emit(&d);
-            }
+            char title_buf[128] = {};
+            (void)snprintf(
+                title_buf,
+                sizeof(title_buf),
+                "duplicate target name '" STR_FMT "' in '%s'",
+                STR_ARG(tgt->name),
+                section_name
+            );
+            Diag d = {
+                .stage       = DIAG_BUILD,
+                .title       = title_buf,
+                .primary     = it->val->span,
+                .primary_msg = "duplicate target name",
+            };
+            diag_emit(&d);
         }
 
         cur = cur->next = tgt;
@@ -2526,10 +2659,11 @@ bool tncc_load_file(Arena *arena, const char *path, TinocConfig *out)
     diag_set_source(arena_push_cstr(arena, cfg_path_str), buf);
 
     TnccParser tp = {
-        .arena = arena,
-        .src   = buf,
-        .p     = buf,
-        .end   = buf + sz,
+        .arena      = arena,
+        .file_label = "tinoc.tncc",
+        .src        = buf,
+        .p          = buf,
+        .end        = buf + sz,
     };
 
     TnccVal *root = tncc_parse_val_depth(&tp, 0);
@@ -2691,10 +2825,11 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     diag_set_source(arena_push_cstr(arena, str_from_cstr(path)), buf);
 
     TnccParser tp = {
-        .arena = arena,
-        .src   = buf,
-        .p     = buf,
-        .end   = buf + sz,
+        .arena      = arena,
+        .file_label = "tinoc.lock",
+        .src        = buf,
+        .p          = buf,
+        .end        = buf + sz,
     };
 
     jmp_buf       renv   = {};

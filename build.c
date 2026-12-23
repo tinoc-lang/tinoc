@@ -149,6 +149,10 @@ static bool cmd_in_path(const char *name)
         {
             n = snprintf(cand, sizeof(cand), "./%s", name);
         }
+        else if (dlen >= sizeof(cand))
+        {
+            n = -1;
+        }
         else
         {
             n = snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, name);
@@ -181,18 +185,9 @@ static const char *resolve_cc(void)
         return cached;
     }
 
-    if (cmd_in_path("clang"))
-    {
-        cached = "clang";
-    }
-    else if (cmd_in_path("gcc"))
-    {
-        cached = "gcc";
-    }
-    else
-    {
-        cached = "clang";
-    }
+    cached = cmd_in_path("clang") ? "clang"
+             : cmd_in_path("gcc") ? "gcc"
+                                  : "clang";
     return cached;
 }
 
@@ -318,8 +313,9 @@ static void cmd_push_common_flags(Cmd *cmd)
 #elif defined(__riscv)
             "riscv64-linux-android",
             "riscv64-linux-gnu",
-#endif
+#else
             "aarch64-linux-android",
+#endif
         };
         for (size_t ti = 0; ti < sizeof(triplets) / sizeof(triplets[0]); ti++)
         {
@@ -420,9 +416,6 @@ static LibTccInfo detect_libtcc(void)
             (
                 void
             )snprintf(info.inc_dir, sizeof(info.inc_dir), "%s/include", prefix);
-            (
-                void
-            )snprintf(info.lib_dir, sizeof(info.lib_dir), "-L%s/lib", prefix);
             if (file_exists(stat_a))
             {
                 int n_lib =
@@ -435,6 +428,12 @@ static LibTccInfo detect_libtcc(void)
             }
             else
             {
+                (void)snprintf(
+                    info.lib_dir,
+                    sizeof(info.lib_dir),
+                    "-L%s/lib",
+                    prefix
+                );
                 (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
             }
             return info;
@@ -477,17 +476,9 @@ static LibTccInfo detect_libtcc(void)
         return info;
     }
 
-    // 4. Standard Linux / macOS locations
-    const char *std_hdr = nullptr;
-    if (file_exists("/usr/include/libtcc.h"))
-    {
-        std_hdr = "/usr/include/libtcc.h";
-    }
-    else if (file_exists("/usr/local/include/libtcc.h"))
-    {
-        std_hdr = "/usr/local/include/libtcc.h";
-    }
-    if (std_hdr != nullptr &&
+    // 4. Standard Linux / macOS locations (keep header and library prefixes
+    // paired)
+    if (file_exists("/usr/include/libtcc.h") &&
         (file_exists("/usr/lib/libtcc.a") ||
          file_exists("/usr/lib/libtcc.so") ||
          file_exists("/usr/lib/libtcc.dylib") ||
@@ -496,13 +487,33 @@ static LibTccInfo detect_libtcc(void)
          file_exists("/usr/lib/aarch64-linux-gnu/libtcc.a") ||
          file_exists("/usr/lib/aarch64-linux-gnu/libtcc.so") ||
          file_exists("/usr/lib/x86_64-linux-gnu/libtcc.a") ||
-         file_exists("/usr/lib/x86_64-linux-gnu/libtcc.so") ||
-         file_exists("/usr/local/lib/libtcc.a") ||
+         file_exists("/usr/lib/x86_64-linux-gnu/libtcc.so")))
+    {
+        info.enabled = true;
+        (void)snprintf(
+            info.hdr_path,
+            sizeof(info.hdr_path),
+            "/usr/include/libtcc.h"
+        );
+        (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
+        return info;
+    }
+
+    if (file_exists("/usr/local/include/libtcc.h") &&
+        (file_exists("/usr/local/lib/libtcc.a") ||
          file_exists("/usr/local/lib/libtcc.so") ||
          file_exists("/usr/local/lib/libtcc.dylib")))
     {
         info.enabled = true;
-        (void)snprintf(info.hdr_path, sizeof(info.hdr_path), "%s", std_hdr);
+        (void)snprintf(
+            info.hdr_path,
+            sizeof(info.hdr_path),
+            "/usr/local/include/libtcc.h"
+        );
+        (
+            void
+        )snprintf(info.inc_dir, sizeof(info.inc_dir), "/usr/local/include");
+        (void)snprintf(info.lib_dir, sizeof(info.lib_dir), "-L/usr/local/lib");
         (void)snprintf(info.lib_arg, sizeof(info.lib_arg), "-ltcc");
         return info;
     }
@@ -601,6 +612,11 @@ static void cmd_push_link_flags(Cmd *cmd)
 
 static bool cmd_run(const Cmd *cmd)
 {
+    if (cmd->count == 0)
+    {
+        die("cannot run empty command");
+    }
+
     bool c = use_color(STDOUT_FILENO);
     (void)printf(
         "%s[build]%s%s",
@@ -643,7 +659,79 @@ static bool cmd_run(const Cmd *cmd)
         }
     }
 
+    if (WIFSIGNALED(status))
+    {
+        (void)fprintf(
+            stderr,
+            "[build] command '%s' terminated by signal %d\n",
+            cmd->items[0],
+            WTERMSIG(status)
+        );
+        return false;
+    }
+
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// === atomic file writes & heap FileList ===
+
+static FileList *filelist_alloc(void)
+{
+    FileList *fl = (FileList *)calloc(1, sizeof(FileList));
+    if (fl == nullptr)
+    {
+        die("out of memory allocating file list");
+    }
+    return fl;
+}
+
+static FILE *open_atomic_tmp(const char *path, char *tmp_path, size_t tmp_cap)
+{
+    int n = snprintf(tmp_path, tmp_cap, "%s.tmp.XXXXXX", path);
+    if (n < 0 || (size_t)n >= tmp_cap)
+    {
+        die("temporary path too long for '%s'", path);
+    }
+    int fd = mkstemp(tmp_path);
+    if (fd < 0)
+    {
+        die("failed to create temporary file for '%s': %s",
+            path,
+            strerror(errno));
+    }
+    FILE *fp = fdopen(fd, "w");
+    if (fp == nullptr)
+    {
+        int err = errno;
+        (void)close(fd);
+        (void)unlink(tmp_path);
+        die("failed to open temporary file for '%s': %s",
+            path,
+            strerror(err));
+    }
+    return fp;
+}
+
+static void commit_atomic_tmp(FILE *fp, const char *tmp_path, const char *path)
+{
+    bool had_err   = ferror(fp) != 0;
+    int  saved_err = errno;
+    if (fclose(fp) != 0 && !had_err)
+    {
+        had_err   = true;
+        saved_err = errno;
+    }
+    if (had_err)
+    {
+        (void)unlink(tmp_path);
+        die("failed to write '%s': %s", path, strerror(saved_err));
+    }
+    if (rename(tmp_path, path) != 0)
+    {
+        int err = errno;
+        (void)unlink(tmp_path);
+        die("failed to replace '%s': %s", path, strerror(err));
+    }
 }
 
 // === file discovery ===
@@ -662,8 +750,23 @@ static void collect_files(const char *dir_path, const char *ext, FileList *out)
     }
 
     struct dirent *entry = nullptr;
-    while ((entry = readdir(dir)) != nullptr)
+    for (;;)
     {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == nullptr)
+        {
+            if (errno != 0)
+            {
+                int err = errno;
+                (void)closedir(dir);
+                die("failed to read directory '%s': %s",
+                    dir_path,
+                    strerror(err));
+            }
+            break;
+        }
+
         if (entry->d_name[0] == '.')
         {
             continue;
@@ -674,25 +777,28 @@ static void collect_files(const char *dir_path, const char *ext, FileList *out)
             continue;
         }
 
+        char cand[MAX_PATH_LEN] = {};
+        int  written =
+            snprintf(cand, sizeof(cand), "%s/%s", dir_path, entry->d_name);
+        if (written < 0 || (size_t)written >= sizeof(cand))
+        {
+            (void)closedir(dir);
+            die("file path too long in '%s'", dir_path);
+        }
+
+        struct stat st = {};
+        if (stat(cand, &st) != 0 || !S_ISREG(st.st_mode))
+        {
+            continue;
+        }
+
         if (out->count >= MAX_SRC_FILES)
         {
             (void)closedir(dir);
             die("too many files in '%s'", dir_path);
         }
 
-        int written = snprintf(
-            out->paths[out->count],
-            MAX_PATH_LEN,
-            "%s/%s",
-            dir_path,
-            entry->d_name
-        );
-        if (written < 0 || (size_t)written >= MAX_PATH_LEN)
-        {
-            (void)closedir(dir);
-            die("file path too long in '%s'", dir_path);
-        }
-
+        memcpy(out->paths[out->count], cand, (size_t)written + 1);
         out->count++;
     }
 
@@ -811,14 +917,11 @@ static void generate_compdb(BuildMode mode)
         die("getcwd failed: %s", strerror(errno));
     }
 
-    FileList c_files = {};
-    collect_files("src", ".c", &c_files);
+    FileList *c_files = filelist_alloc();
+    collect_files("src", ".c", c_files);
 
-    FILE *fp = fopen(COMPDB_OUT, "w");
-    if (fp == nullptr)
-    {
-        die("failed to write '%s': %s", COMPDB_OUT, strerror(errno));
-    }
+    char  tmp_path[MAX_PATH_LEN] = {};
+    FILE *fp = open_atomic_tmp(COMPDB_OUT, tmp_path, sizeof(tmp_path));
 
     bool first = true;
     (void)fprintf(fp, "[\n");
@@ -828,14 +931,16 @@ static void generate_compdb(BuildMode mode)
         write_compdb_entry(fp, cwd, UNITY_FILE, mode, &first);
     }
 
-    for (size_t i = 0; i < c_files.count; i++)
+    for (size_t i = 0; i < c_files->count; i++)
     {
-        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        if (strcmp(c_files->paths[i], UNITY_FILE) == 0)
         {
             continue;
         }
-        write_compdb_entry(fp, cwd, c_files.paths[i], mode, &first);
+        write_compdb_entry(fp, cwd, c_files->paths[i], mode, &first);
     }
+
+    free(c_files);
 
     if (file_exists(TEST_FILE))
     {
@@ -845,25 +950,46 @@ static void generate_compdb(BuildMode mode)
     write_compdb_entry(fp, cwd, "build.c", MODE_FAST, &first);
 
     (void)fprintf(fp, "\n]\n");
-    if (ferror(fp) != 0 || fclose(fp) != 0)
-    {
-        die("failed to write '%s': %s", COMPDB_OUT, strerror(errno));
-    }
+    commit_atomic_tmp(fp, tmp_path, COMPDB_OUT);
 }
 
 // === whole-build cache ===
 
-static bool any_source_newer(const char *dir_path, const char *target_path)
+static bool
+any_source_newer_depth(const char *dir_path, const char *target_path, int depth)
 {
+    if (depth > 64)
+    {
+        die("directory nesting too deep in '%s'", dir_path);
+    }
+
     DIR *dir = opendir(dir_path);
     if (dir == nullptr)
     {
         return false;
     }
 
-    struct dirent *entry = nullptr;
-    while ((entry = readdir(dir)) != nullptr)
+    FileList      *subdirs = nullptr;
+    bool           newer   = false;
+    struct dirent *entry   = nullptr;
+    for (;;)
     {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == nullptr)
+        {
+            if (errno != 0)
+            {
+                int err = errno;
+                free(subdirs);
+                (void)closedir(dir);
+                die("failed to read directory '%s': %s",
+                    dir_path,
+                    strerror(err));
+            }
+            break;
+        }
+
         if (entry->d_name[0] == '.')
         {
             continue;
@@ -879,6 +1005,7 @@ static bool any_source_newer(const char *dir_path, const char *target_path)
         );
         if (written < 0 || (size_t)written >= sizeof(child_path))
         {
+            free(subdirs);
             (void)closedir(dir);
             die("path too long in '%s'", dir_path);
         }
@@ -891,11 +1018,22 @@ static bool any_source_newer(const char *dir_path, const char *target_path)
 
         if (S_ISDIR(st.st_mode))
         {
-            if (any_source_newer(child_path, target_path))
+            if (subdirs == nullptr)
             {
-                (void)closedir(dir);
-                return true;
+                subdirs = filelist_alloc();
             }
+            if (subdirs->count >= MAX_SRC_FILES)
+            {
+                free(subdirs);
+                (void)closedir(dir);
+                die("too many subdirectories in '%s'", dir_path);
+            }
+            memcpy(
+                subdirs->paths[subdirs->count],
+                child_path,
+                (size_t)written + 1
+            );
+            subdirs->count++;
             continue;
         }
 
@@ -903,13 +1041,36 @@ static bool any_source_newer(const char *dir_path, const char *target_path)
                          str_ends_with(entry->d_name, ".h");
         if (is_c_or_h && is_newer_than(child_path, target_path))
         {
-            (void)closedir(dir);
-            return true;
+            newer = true;
+            break;
         }
     }
 
     (void)closedir(dir);
-    return false;
+
+    if (!newer && subdirs != nullptr)
+    {
+        for (size_t i = 0; i < subdirs->count; i++)
+        {
+            if (any_source_newer_depth(
+                    subdirs->paths[i],
+                    target_path,
+                    depth + 1
+                ))
+            {
+                newer = true;
+                break;
+            }
+        }
+    }
+
+    free(subdirs);
+    return newer;
+}
+
+static bool any_source_newer(const char *dir_path, const char *target_path)
+{
+    return any_source_newer_depth(dir_path, target_path, 0);
 }
 
 static bool matches_last_mode(BuildMode mode)
@@ -935,17 +1096,10 @@ static bool matches_last_mode(BuildMode mode)
 
 static void write_last_mode(BuildMode mode)
 {
-    FILE *fp = fopen(MODE_FILE, "w");
-    if (fp == nullptr)
-    {
-        die("failed to write '%s': %s", MODE_FILE, strerror(errno));
-    }
-
+    char  tmp_path[MAX_PATH_LEN] = {};
+    FILE *fp = open_atomic_tmp(MODE_FILE, tmp_path, sizeof(tmp_path));
     (void)fprintf(fp, "%s\n", mode_name(mode));
-    if (ferror(fp) != 0 || fclose(fp) != 0)
-    {
-        die("failed to write '%s': %s", MODE_FILE, strerror(errno));
-    }
+    commit_atomic_tmp(fp, tmp_path, MODE_FILE);
 }
 
 static void format_build_stamp(
@@ -983,7 +1137,7 @@ static void format_build_stamp(
         }
     }
 
-    (void)snprintf(
+    int written = snprintf(
         out,
         out_cap,
         "mode=%s\ncc=%s\nprefix=%s\nldflags=%s\nno_libtcc=%s\n"
@@ -1003,6 +1157,10 @@ static void format_build_stamp(
         hdr_mtime,
         hdr_size
     );
+    if (written < 0 || (size_t)written >= out_cap)
+    {
+        die("build stamp exceeds buffer capacity (%zu bytes)", out_cap);
+    }
 }
 
 static bool matches_build_stamp(BuildMode mode, const LibTccInfo *tcc)
@@ -1028,17 +1186,10 @@ static void write_build_stamp(BuildMode mode, const LibTccInfo *tcc)
     char stamp[4096] = {};
     format_build_stamp(mode, tcc, stamp, sizeof(stamp));
 
-    FILE *fp = fopen(STAMP_FILE, "w");
-    if (fp == nullptr)
-    {
-        die("failed to write '%s': %s", STAMP_FILE, strerror(errno));
-    }
-
+    char  tmp_path[MAX_PATH_LEN] = {};
+    FILE *fp = open_atomic_tmp(STAMP_FILE, tmp_path, sizeof(tmp_path));
     (void)fputs(stamp, fp);
-    if (ferror(fp) != 0 || fclose(fp) != 0)
-    {
-        die("failed to write '%s': %s", STAMP_FILE, strerror(errno));
-    }
+    commit_atomic_tmp(fp, tmp_path, STAMP_FILE);
 }
 
 static bool is_build_up_to_date(BuildMode mode, const LibTccInfo *tcc)
@@ -1274,15 +1425,15 @@ static int cmd_check(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    FileList c_files = {};
-    collect_files("src", ".c", &c_files);
+    FileList *c_files = filelist_alloc();
+    collect_files("src", ".c", c_files);
 
     bool   all_ok  = true;
     size_t checked = 0;
 
-    for (size_t i = 0; i < c_files.count; i++)
+    for (size_t i = 0; i < c_files->count; i++)
     {
-        if (strcmp(c_files.paths[i], UNITY_FILE) == 0)
+        if (strcmp(c_files->paths[i], UNITY_FILE) == 0)
         {
             continue;
         }
@@ -1294,7 +1445,7 @@ static int cmd_check(int argc, char **argv)
         cmd_push_common_flags(&cmd);
         cmd_push_tcc_compile_flags(&cmd, &tcc);
         cmd_push(&cmd, "-fsyntax-only");
-        cmd_push(&cmd, c_files.paths[i]);
+        cmd_push(&cmd, c_files->paths[i]);
 
         if (!cmd_run(&cmd))
         {
@@ -1303,6 +1454,7 @@ static int cmd_check(int argc, char **argv)
         checked++;
     }
 
+    free(c_files);
     (void)printf("[build] checked %zu standalone unit(s)\n", checked);
     return all_ok ? 0 : 1;
 }
@@ -1344,10 +1496,10 @@ static int cmd_fmt(int argc, char **argv)
     (void)argc;
     (void)argv;
 
-    FileList c_files = {};
-    FileList h_files = {};
-    collect_files("src", ".c", &c_files);
-    collect_files("src", ".h", &h_files);
+    FileList *c_files = filelist_alloc();
+    FileList *h_files = filelist_alloc();
+    collect_files("src", ".c", c_files);
+    collect_files("src", ".h", h_files);
 
     Cmd cmd = {};
     cmd_push(&cmd, "clang-format");
@@ -1359,17 +1511,20 @@ static int cmd_fmt(int argc, char **argv)
         cmd_push(&cmd, TEST_FILE);
     }
 
-    for (size_t i = 0; i < h_files.count; i++)
+    for (size_t i = 0; i < h_files->count; i++)
     {
-        cmd_push(&cmd, h_files.paths[i]);
+        cmd_push(&cmd, h_files->paths[i]);
     }
 
-    for (size_t i = 0; i < c_files.count; i++)
+    for (size_t i = 0; i < c_files->count; i++)
     {
-        cmd_push(&cmd, c_files.paths[i]);
+        cmd_push(&cmd, c_files->paths[i]);
     }
 
-    return cmd_run(&cmd) ? 0 : 1;
+    bool ok = cmd_run(&cmd);
+    free(h_files);
+    free(c_files);
+    return ok ? 0 : 1;
 }
 
 static int cmd_tidy(int argc, char **argv)
@@ -1390,21 +1545,24 @@ static int cmd_tidy(int argc, char **argv)
         cmd_push(&cmd, TEST_FILE);
     }
 
+    FileList *c_files = nullptr;
     if (file_exists(UNITY_FILE))
     {
         cmd_push(&cmd, UNITY_FILE);
     }
     else
     {
-        FileList c_files = {};
-        collect_files("src", ".c", &c_files);
-        for (size_t i = 0; i < c_files.count; i++)
+        c_files = filelist_alloc();
+        collect_files("src", ".c", c_files);
+        for (size_t i = 0; i < c_files->count; i++)
         {
-            cmd_push(&cmd, c_files.paths[i]);
+            cmd_push(&cmd, c_files->paths[i]);
         }
     }
 
-    return cmd_run(&cmd) ? 0 : 1;
+    bool ok = cmd_run(&cmd);
+    free(c_files);
+    return ok ? 0 : 1;
 }
 
 static int cmd_compdb(int argc, char **argv)

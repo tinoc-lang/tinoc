@@ -23,6 +23,12 @@ typedef enum
     BRACE_EXTERN_IMPORT,
 } BraceKind;
 
+enum
+{
+    DELIM_BRACE_HAS_NL     = 1 << 0,
+    DELIM_PROC_LPAREN_RECV = 1 << 1,
+};
+
 typedef struct
 {
     Arena       *arena;
@@ -45,6 +51,8 @@ typedef struct
     const Token *ident_chain_before;
     usize        paren_track_depth;
     bool         last_rparen_is_generic_struct_lit;
+    u8          *delim_flags;
+    usize        tok_count;
     Vec(BraceKind) brace_stack;
     Vec(bool) bracket_is_index;
 } Fmt;
@@ -240,6 +248,11 @@ static bool fmt_needs_space_after_inline_comment(const Token *next_tok)
            !equal(next_tok, ",") && !equal(next_tok, ";");
 }
 
+static bool is_horiz_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\v' || c == '\f';
+}
+
 static bool fmt_emit_gap(
     Fmt         *f,
     const char  *start,
@@ -258,7 +271,7 @@ static bool fmt_emit_gap(
     if (!is_file_start && !f->at_line_start)
     {
         const char *q = p;
-        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r'))
+        while (q < end && is_horiz_space(*q))
         {
             q++;
         }
@@ -270,8 +283,7 @@ static bool fmt_emit_gap(
                 c_end++;
             }
             const char *trim = c_end;
-            while (trim > q &&
-                   (trim[-1] == ' ' || trim[-1] == '\t' || trim[-1] == '\r'))
+            while (trim > q && is_horiz_space(trim[-1]))
             {
                 trim--;
             }
@@ -299,8 +311,7 @@ static bool fmt_emit_gap(
             fmt_emit_raw(f, q, (usize)(c_end - q));
             p                 = c_end;
             const char *after = p;
-            while (after < end &&
-                   (*after == ' ' || *after == '\t' || *after == '\r'))
+            while (after < end && is_horiz_space(*after))
             {
                 after++;
             }
@@ -546,27 +557,84 @@ static bool is_struct_lit_lbrace(
     return false;
 }
 
-static bool brace_pair_has_newline(const Token *lbrace)
+typedef struct
 {
-    int          depth = 1;
-    const Token *cur   = lbrace->next;
-    while (cur != nullptr && cur->kind != TK_EOF && depth > 0)
+    usize idx;
+    u64   nl_count;
+} OpenBraceInfo;
+
+static void fmt_precompute_delims(Fmt *f, const Token *tokens)
+{
+    usize count = 0;
+    for (const Token *cur = tokens; cur != nullptr && cur->kind != TK_EOF;
+         cur              = cur->next)
     {
+        count++;
+    }
+    f->tok_count = count;
+    if (count == 0)
+    {
+        f->delim_flags = nullptr;
+        return;
+    }
+
+    f->delim_flags = arena_push_array(f->arena, u8, count);
+
+    Vec(OpenBraceInfo) open_braces = {};
+    Vec(usize) open_parens         = {};
+    const Token *prev              = nullptr;
+    u64          nl_count          = 0;
+    usize        idx               = 0;
+
+    for (const Token *cur = tokens; cur != nullptr && cur->kind != TK_EOF;
+         prev = cur, cur = cur->next, idx++)
+    {
+        if (prev != nullptr &&
+            has_newline_between(prev->loc + prev->len, cur->loc))
+        {
+            nl_count++;
+        }
+
         if (equal(cur, "{"))
         {
-            depth++;
+            OpenBraceInfo ob = { .idx = idx, .nl_count = nl_count };
+            vec_push(&open_braces, f->arena, ob);
         }
         else if (equal(cur, "}"))
         {
-            depth--;
-            if (depth == 0)
+            if (open_braces.len > 0)
             {
-                return has_newline_between(lbrace->loc, cur->loc);
+                OpenBraceInfo ob = vec_last(open_braces);
+                vec_pop(&open_braces);
+                if (nl_count > ob.nl_count)
+                {
+                    f->delim_flags[ob.idx] |= DELIM_BRACE_HAS_NL;
+                }
             }
         }
-        cur = cur->next;
+        else if (equal(cur, "("))
+        {
+            vec_push(&open_parens, f->arena, idx);
+        }
+        else if (equal(cur, ")"))
+        {
+            if (open_parens.len > 0)
+            {
+                usize open_idx = vec_last(open_parens);
+                vec_pop(&open_parens);
+                if (cur->next != nullptr && cur->next->kind == TK_IDENT)
+                {
+                    f->delim_flags[open_idx] |= DELIM_PROC_LPAREN_RECV;
+                }
+            }
+        }
     }
-    return false;
+}
+
+static bool brace_pair_has_newline(const Fmt *f, usize tok_idx)
+{
+    return f->delim_flags != nullptr && tok_idx < f->tok_count &&
+           (f->delim_flags[tok_idx] & DELIM_BRACE_HAS_NL) != 0;
 }
 
 static bool for_is_three_clause(const Token *for_tok)
@@ -672,7 +740,8 @@ static bool need_space_between(
     const Token *prev,
     const Token *prev2,
     const Token *prev3,
-    const Token *tok
+    const Token *tok,
+    usize        tok_idx
 )
 {
     if (prev == nullptr || f->at_line_start || prev->kind == TK_MOD_DOC)
@@ -766,34 +835,8 @@ static bool need_space_between(
             // Distinguish receiver proc `proc (self: T) name(` (space before
             // `(`) from function pointer type `proc(a: T): R` (no space before
             // `(`).
-            const Token *scan  = tok;
-            u32          depth = 0;
-            while (scan != nullptr && scan->kind != TK_EOF)
-            {
-                if (equal(scan, "("))
-                {
-                    depth++;
-                }
-                else if (equal(scan, ")"))
-                {
-                    if (depth == 0)
-                    {
-                        break;
-                    }
-                    depth--;
-                    if (depth == 0)
-                    {
-                        if (scan->next != nullptr &&
-                            scan->next->kind == TK_IDENT)
-                        {
-                            return true;
-                        }
-                        break;
-                    }
-                }
-                scan = scan->next;
-            }
-            return false;
+            return f->delim_flags != nullptr && tok_idx < f->tok_count &&
+                   (f->delim_flags[tok_idx] & DELIM_PROC_LPAREN_RECV) != 0;
         }
         if (!prev_is_cap &&
             (prev->kind == TK_IDENT || equal(prev, ")") || equal(prev, "]")))
@@ -925,13 +968,16 @@ Str tinoc_format_source(
         .at_line_start = true,
     };
 
+    fmt_precompute_delims(&f, tokens);
+
     const char  *source_end = source + strlen(source);
     const Token *prev       = nullptr;
     const Token *prev2      = nullptr;
     const Token *prev3      = nullptr;
+    usize        tok_idx    = 0;
 
     for (const Token *tok = tokens; tok != nullptr && tok->kind != TK_EOF;
-         prev3 = prev2, prev2 = prev, prev = tok, tok = tok->next)
+         prev3 = prev2, prev2 = prev, prev = tok, tok = tok->next, tok_idx++)
     {
         const char *gap_start =
             prev != nullptr ? (prev->loc + prev->len) : source;
@@ -971,7 +1017,7 @@ Str tinoc_format_source(
                     void
                 )fmt_emit_gap(&f, gap_start, gap_end, prev == nullptr, tok, 0);
                 vec_pop(&f.brace_stack);
-                if (need_space_between(&f, prev, prev2, prev3, tok))
+                if (need_space_between(&f, prev, prev2, prev3, tok, tok_idx))
                 {
                     f.pending_space = true;
                 }
@@ -1004,12 +1050,9 @@ Str tinoc_format_source(
             }
             else
             {
-                if (tok_is(nxt, ",") || tok_is(nxt, ";") || tok_is(nxt, ")"))
-                {
-                    keep_line = true;
-                }
-                else if (f.style == FMT_MODERN && tok_is(nxt, "else") &&
-                         !has_comment_between(tok->loc + tok->len, nxt->loc))
+                if (tok_is(nxt, ",") || tok_is(nxt, ";") || tok_is(nxt, ")") ||
+                    (f.style == FMT_MODERN && tok_is(nxt, "else") &&
+                     !has_comment_between(tok->loc + tok->len, nxt->loc)))
                 {
                     keep_line = true;
                 }
@@ -1055,15 +1098,9 @@ Str tinoc_format_source(
         if (saw_nl && !f.at_line_start)
         {
             bool preserve_nl = false;
-            if (f.paren_depth > 0 || f.bracket_depth > 0)
-            {
-                preserve_nl = true;
-            }
-            else if (tok_is(prev, ","))
-            {
-                preserve_nl = true;
-            }
-            else if (current_brace_kind(&f) == BRACE_STRUCT_LIT_MULTI)
+            if (f.paren_depth > 0 || f.bracket_depth > 0 ||
+                tok_is(prev, ",") ||
+                current_brace_kind(&f) == BRACE_STRUCT_LIT_MULTI)
             {
                 preserve_nl = true;
             }
@@ -1097,8 +1134,9 @@ Str tinoc_format_source(
                          f.last_rparen_is_generic_struct_lit
                      ))
             {
-                bk = brace_pair_has_newline(tok) ? BRACE_STRUCT_LIT_MULTI
-                                                 : BRACE_STRUCT_LIT_INLINE;
+                bk = brace_pair_has_newline(&f, tok_idx)
+                         ? BRACE_STRUCT_LIT_MULTI
+                         : BRACE_STRUCT_LIT_INLINE;
             }
 
             if (bk == BRACE_BLOCK)
@@ -1175,8 +1213,14 @@ Str tinoc_format_source(
             {
                 fmt_emit_raw(&f, "}", 1);
                 vec_pop(&f.brace_stack);
-                tok = nxt;
+                prev2 = prev;
+                prev  = tok;
+                tok   = nxt;
+                tok_idx++;
+                f.ident_chain_before                = nullptr;
+                f.last_rparen_is_generic_struct_lit = false;
                 if (!tok_is(tok->next, ",") && !tok_is(tok->next, ";") &&
+                    !tok_is(tok->next, ")") &&
                     !(tok_is(tok->next, "else") &&
                       !has_comment_between(tok->loc + 1, tok->next->loc)))
                 {
@@ -1306,7 +1350,7 @@ Str tinoc_format_source(
                 f.pending_space = true;
             }
         }
-        else if (need_space_between(&f, prev, prev2, prev3, tok))
+        else if (need_space_between(&f, prev, prev2, prev3, tok, tok_idx))
         {
             f.pending_space = true;
         }

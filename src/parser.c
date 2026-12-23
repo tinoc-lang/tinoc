@@ -297,7 +297,8 @@ static bool looks_like_const_type_arg(const Token *tok)
     return false;
 }
 
-static TypeArg *parse_type_args(Arena *arena, Token **rest, Token *tok)
+static TypeArg *
+parse_type_args(Arena *arena, Token **rest, Token *tok, Span *end_span)
 {
     tok = expect_punct(tok, "(");
 
@@ -333,6 +334,10 @@ static TypeArg *parse_type_args(Arena *arena, Token **rest, Token *tok)
         }
     }
 
+    if (end_span != nullptr)
+    {
+        *end_span = tok_span(tok);
+    }
     *rest = expect_punct(tok, ")");
     return head.next;
 }
@@ -671,14 +676,15 @@ static TypeExpr *parse_type_atom(Arena *arena, Token **rest, Token *tok)
 
     if (equal(tok, "("))
     {
-        TypeArg  *targs = parse_type_args(arena, &tok, tok);
-        TypeExpr *te    = arena_push_array(arena, TypeExpr, 1);
-        te->kind        = TYE_GENERIC_INST;
-        te->mod_name    = mod_name;
-        te->name        = name;
-        te->type_args   = targs;
-        te->span        = sp;
-        *rest           = tok;
+        Span      end_sp = sp;
+        TypeArg  *targs  = parse_type_args(arena, &tok, tok, &end_sp);
+        TypeExpr *te     = arena_push_array(arena, TypeExpr, 1);
+        te->kind         = TYE_GENERIC_INST;
+        te->mod_name     = mod_name;
+        te->name         = name;
+        te->type_args    = targs;
+        te->span         = span_join(sp, end_sp);
+        *rest            = tok;
         return te;
     }
 
@@ -796,11 +802,22 @@ static Tag *parse_one_tag(Arena *arena, Token **rest, Token *tok)
 
 static Tag *parse_tags(Arena *arena, Token **rest, Token *tok)
 {
-    Tag  head = {};
-    Tag *cur  = &head;
+    Tag  head  = {};
+    Tag *cur   = &head;
+    bool first = true;
 
     while (equal(tok, "#"))
     {
+        if (!first && tok->doc_span.len > 0)
+        {
+            parse_doc_error(
+                tok->doc_span,
+                "doc comment ('///') is not allowed between tags",
+                "place a single '///' block above the first tag or directly "
+                "above the declaration"
+            );
+        }
+        first = false;
         cur = cur->next = parse_one_tag(arena, &tok, tok);
     }
 
@@ -3369,8 +3386,7 @@ static StructDecl *struct_decl_ext(
                 }
                 else
                 {
-                    fdoc    = tok->doc;
-                    fdoc_sp = tok->doc_span;
+                    fdoc = tok->doc;
                 }
             }
         }
@@ -3861,7 +3877,11 @@ Program parse(Arena *arena, Token *tok)
         {
             g_no_struct_lit = false;
             g_parse_depth   = 0;
-            tok             = sync_top_level(item_start);
+            while (icur->next != nullptr)
+            {
+                icur = icur->next;
+            }
+            tok = sync_top_level(item_start);
             continue;
         }
 
@@ -3963,6 +3983,15 @@ Program parse(Arena *arena, Token *tok)
             // 1. `extern import c { <errno.h>; "local.h"; }`
             if (equal(tok, "import"))
             {
+                if (doc_sp.len > 0)
+                {
+                    parse_doc_error(
+                        doc_sp,
+                        "doc comment ('///') is not allowed on 'extern import' "
+                        "blocks",
+                        "use '//' for a regular comment"
+                    );
+                }
                 tok       = tok->next;
                 Str ns_nm = consume_ident(&tok, tok);
                 tok       = expect_punct(tok, "{");
@@ -4017,6 +4046,15 @@ Program parse(Arena *arena, Token *tok)
                     ehcur = ehcur->next = eh;
                 }
                 tok = expect_punct(tok, "}");
+                if (tags != nullptr)
+                {
+                    diag_error(
+                        DIAG_PARSE,
+                        tags->span,
+                        "tags cannot be applied to an empty 'extern import' "
+                        "block"
+                    );
+                }
 
                 ExternImport *ei = arena_push_array(arena, ExternImport, 1);
                 ei->vis          = vis;
@@ -4093,8 +4131,7 @@ Program parse(Arena *arena, Token *tok)
                         }
                         else
                         {
-                            mdoc    = tok->doc;
-                            mdoc_sp = tok->doc_span;
+                            mdoc = tok->doc;
                         }
                     }
                     if (equal(tok, "proc"))
@@ -4269,10 +4306,21 @@ Program parse(Arena *arena, Token *tok)
         }
 
         char found_buf[64] = {};
-        char help_buf[96]  = {};
-        (
-            void
-        )snprintf(found_buf, sizeof(found_buf), "'%.*s'", tok->len, tok->loc);
+        char help_buf[128] = {};
+        if (tok->kind == TK_EOF)
+        {
+            (void)snprintf(found_buf, sizeof(found_buf), "end of file");
+        }
+        else
+        {
+            (void)snprintf(
+                found_buf,
+                sizeof(found_buf),
+                "'%.*s'",
+                tok->len,
+                tok->loc
+            );
+        }
 
         const char *help = nullptr;
         if (equal(tok, "fn") || equal(tok, "func") || equal(tok, "function") ||

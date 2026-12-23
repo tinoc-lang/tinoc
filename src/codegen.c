@@ -15,6 +15,11 @@
 #include <stdio.h>
 #include <string.h>
 
+enum
+{
+    MAX_CG_DEPTH = 512,
+};
+
 static bool is_c_keyword(Str name)
 {
     static const char *const C_RESERVED[] = {
@@ -346,8 +351,12 @@ static Str map_c_type_from_ty(const Type *ty)
 
 // Emits a C23 type declarator using east-const (`T const *`) so arbitrary
 // pointer/reference nesting (`**mut i32`, `*c_str`, etc.) is unambiguous.
-static void gen_c_type(StrBuilder *sb, const Type *ty)
+static void gen_c_type_d(StrBuilder *sb, const Type *ty, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (ty == nullptr)
     {
         sb_append_cstr(sb, "int");
@@ -356,7 +365,7 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
 
     if (ty->kind == TY_PTR || ty->kind == TY_MPTR || ty->kind == TY_REF)
     {
-        gen_c_type(sb, ty->base);
+        gen_c_type_d(sb, ty->base, depth + 1);
         sb_append_cstr(sb, ty->is_mut ? " *" : " const *");
         return;
     }
@@ -364,6 +373,10 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
     if (ty->kind == TY_ARRAY || ty->kind == TY_SLICE || ty->kind == TY_FN ||
         ty->kind == TY_ERR_UNION)
     {
+        if (ty->c_name == nullptr)
+        {
+            diag_fatal(DIAG_CODEGEN, "missing C name for compound type");
+        }
         sb_append_cstr(sb, ty->c_name);
         return;
     }
@@ -375,7 +388,11 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
             sb_append_cstr(sb, ty->kind == TY_UNION ? "union " : "struct ");
         }
         const char *cname = ty->c_name != nullptr ? ty->c_name : ty->name;
-        Str         nm    = { .ptr = cname, .len = strlen(cname) };
+        if (cname == nullptr)
+        {
+            diag_fatal(DIAG_CODEGEN, "missing name for composite/enum type");
+        }
+        Str nm = { .ptr = cname, .len = strlen(cname) };
         if (ty->c_name != nullptr)
         {
             sb_append_str(sb, nm);
@@ -388,6 +405,11 @@ static void gen_c_type(StrBuilder *sb, const Type *ty)
     }
 
     sb_append_str(sb, map_c_type_from_ty(ty));
+}
+
+static void gen_c_type(StrBuilder *sb, const Type *ty)
+{
+    gen_c_type_d(sb, ty, 0);
 }
 
 static void gen_char_lit(StrBuilder *sb, u8 ch)
@@ -577,6 +599,11 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
     {
         case BLT_CAST:
             {
+                if (node->args == nullptr || node->args->ty == nullptr ||
+                    node->target_ty == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument or type in '@cast'");
+                }
                 if (ty_eq(node->args->ty, node->target_ty))
                 {
                     gen_expr_opt(sb, node->args, parens, in_const);
@@ -634,7 +661,14 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_BIT_CAST:
             {
-                const Node *arg    = node->args;
+                const Node *arg = node->args;
+                if (arg == nullptr || node->target_ty == nullptr)
+                {
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument or type in '@bit_cast'"
+                    );
+                }
                 const Type *src_ty = arg->ty;
                 const Type *dst_ty = node->target_ty;
                 if (in_const && src_ty != nullptr && dst_ty != nullptr)
@@ -756,7 +790,11 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_MAX:
             {
                 const Node *a = node->args;
-                const Node *b = a->next;
+                const Node *b = a != nullptr ? a->next : nullptr;
+                if (a == nullptr || b == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@min'/'@max'");
+                }
                 if (in_const)
                 {
                     const char *cmp = node->builtin == BLT_MIN ? " < " : " > ";
@@ -788,8 +826,12 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_CLAMP:
             {
                 const Node *x  = node->args;
-                const Node *lo = x->next;
-                const Node *hi = lo->next;
+                const Node *lo = x != nullptr ? x->next : nullptr;
+                const Node *hi = lo != nullptr ? lo->next : nullptr;
+                if (x == nullptr || lo == nullptr || hi == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@clamp'");
+                }
                 if (in_const)
                 {
                     sb_append_char(sb, '(');
@@ -823,6 +865,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_ABS:
             {
                 const Node *x = node->args;
+                if (x == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@abs'");
+                }
                 if (in_const)
                 {
                     Str c_ty = map_c_type_from_ty(node->ty);
@@ -900,57 +946,47 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
         case BLT_ASSERT:
             {
                 const Node *cond = node->args;
-                Str         expr_s =
+                if (cond == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@assert'");
+                }
+                Str expr_s =
                     cond->span.loc != nullptr
-                                ? str_from_parts(cond->span.loc, cond->span.len)
-                                : STR_LIT("assertion");
-                SpanLoc loc      = diag_locate_span(node->span);
-                char    buf[256] = {};
+                        ? str_from_parts(cond->span.loc, cond->span.len)
+                        : STR_LIT("assertion");
+                SpanLoc    loc = diag_locate_span(node->span);
+                StrBuilder msg = sb_init(sb->arena);
                 if (loc.ok)
                 {
-                    (void)snprintf(
-                        buf,
-                        sizeof(buf),
-                        "line %u: " STR_FMT,
-                        loc.line + 1,
-                        STR_ARG(expr_s)
-                    );
+                    sb_append_fmt(&msg, "line %u: ", loc.line + 1);
                 }
-                else
-                {
-                    (void)snprintf(buf, sizeof(buf), STR_FMT, STR_ARG(expr_s));
-                }
+                sb_append_str(&msg, expr_s);
                 sb_append_cstr(sb, "tinoc_assert(");
                 gen_expr_top(sb, cond);
                 sb_append_cstr(sb, ", ");
-                sb_append_escaped_cstr(sb, str_from_cstr(buf));
+                sb_append_escaped_cstr(sb, sb_as_str(&msg));
                 sb_append_char(sb, ')');
                 return;
             }
         case BLT_ASSERT_EQ:
             {
                 const Node *a = node->args;
-                const Node *b = a->next;
-                Str         expr_s =
+                const Node *b = a != nullptr ? a->next : nullptr;
+                if (a == nullptr || b == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@assert_eq'");
+                }
+                Str expr_s =
                     node->span.loc != nullptr
-                                ? str_from_parts(node->span.loc, node->span.len)
-                                : STR_LIT("@assert_eq");
-                SpanLoc loc      = diag_locate_span(node->span);
-                char    buf[256] = {};
+                        ? str_from_parts(node->span.loc, node->span.len)
+                        : STR_LIT("@assert_eq");
+                SpanLoc    loc = diag_locate_span(node->span);
+                StrBuilder msg = sb_init(sb->arena);
                 if (loc.ok)
                 {
-                    (void)snprintf(
-                        buf,
-                        sizeof(buf),
-                        "line %u: " STR_FMT,
-                        loc.line + 1,
-                        STR_ARG(expr_s)
-                    );
+                    sb_append_fmt(&msg, "line %u: ", loc.line + 1);
                 }
-                else
-                {
-                    (void)snprintf(buf, sizeof(buf), STR_FMT, STR_ARG(expr_s));
-                }
+                sb_append_str(&msg, expr_s);
                 sb_append_cstr(sb, "tinoc_assert(");
                 if (a->ty != nullptr && a->ty->kind == TY_STR)
                 {
@@ -969,7 +1005,7 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_char(sb, ')');
                 }
                 sb_append_cstr(sb, ", ");
-                sb_append_escaped_cstr(sb, str_from_cstr(buf));
+                sb_append_escaped_cstr(sb, sb_as_str(&msg));
                 sb_append_char(sb, ')');
                 return;
             }
@@ -983,9 +1019,20 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             return;
         case BLT_ENUM_NAME:
             {
+                if (node->args == nullptr || node->args->ty == nullptr)
+                {
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument or type in '@enum_name'"
+                    );
+                }
                 const Type *ety = node->args->ty;
                 const char *cname =
                     ety->c_name != nullptr ? ety->c_name : ety->name;
+                if (cname == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing enum name in '@enum_name'");
+                }
                 sb_append_fmt(sb, "tinoc_enum_name_%s(", cname);
                 gen_expr_top(sb, node->args);
                 sb_append_char(sb, ')');
@@ -993,9 +1040,23 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_ERROR_NAME:
             {
+                if (node->args == nullptr || node->args->ty == nullptr)
+                {
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument or type in '@error_name'"
+                    );
+                }
                 const Type *ety = node->args->ty;
                 const char *cname =
                     ety->c_name != nullptr ? ety->c_name : ety->name;
+                if (cname == nullptr)
+                {
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing error name in '@error_name'"
+                    );
+                }
                 sb_append_fmt(sb, "tinoc_err_name_%s(", cname);
                 gen_expr_top(sb, node->args);
                 sb_append_char(sb, ')');
@@ -1003,6 +1064,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_VA_START:
             {
+                if (node->args == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@va_start'");
+                }
                 const Proc  *cur_fn = codegen_cur_proc();
                 const Param *last_p = nullptr;
                 if (cur_fn != nullptr)
@@ -1031,6 +1096,13 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_VA_ARG:
             {
+                if (node->args == nullptr || node->target_ty == nullptr)
+                {
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument or type in '@va_arg'"
+                    );
+                }
                 sb_append_cstr(sb, "va_arg(*(");
                 gen_expr_top(sb, node->args);
                 sb_append_cstr(sb, "), ");
@@ -1040,6 +1112,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_VA_END:
             {
+                if (node->args == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@va_end'");
+                }
                 sb_append_cstr(sb, "va_end(*(");
                 gen_expr_top(sb, node->args);
                 sb_append_cstr(sb, "))");
@@ -1047,6 +1123,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
             }
         case BLT_VA_COPY:
             {
+                if (node->args == nullptr || node->args->next == nullptr)
+                {
+                    diag_fatal(DIAG_CODEGEN, "missing argument in '@va_copy'");
+                }
                 sb_append_cstr(sb, "va_copy(*(");
                 gen_expr_top(sb, node->args);
                 sb_append_cstr(sb, "), *(");
@@ -1235,10 +1315,13 @@ static u32 const_int_bit_width(const Type *ty)
 
 static void gen_const_int_literal(StrBuilder *sb, const Type *ty, i64 val)
 {
+    const Type *base_ty =
+        (ty != nullptr && ty->kind == TY_ENUM && ty->base != nullptr) ? ty->base
+                                                                      : ty;
     sb_append_cstr(sb, "((");
     gen_c_type(sb, ty);
     sb_append_cstr(sb, ")");
-    if (ty != nullptr && ty_is_unsigned(ty))
+    if (base_ty != nullptr && ty_is_unsigned(base_ty))
     {
         sb_append_fmt(sb, "%lluULL)", (unsigned long long)(u64)val);
     }
@@ -1257,6 +1340,10 @@ static i64 trunc_const_int_for_ty(const Type *ty, i64 val)
     if (ty == nullptr)
     {
         return val;
+    }
+    if (ty->kind == TY_ENUM && ty->base != nullptr)
+    {
+        ty = ty->base;
     }
     u64 u = (u64)val;
     switch (ty->kind)
@@ -1280,7 +1367,6 @@ static i64 trunc_const_int_for_ty(const Type *ty, i64 val)
         case TY_ISIZE:
         case TY_U64:
         case TY_USIZE:
-            return val;
         default:
             return val;
     }
@@ -1443,8 +1529,25 @@ static bool try_eval_const_int(
                 i64  rv = 0;
                 bool lu = false;
                 bool ru = false;
-                if (!try_eval_const_int(node->lhs, &lv, &lu, depth + 1) ||
-                    !try_eval_const_int(node->rhs, &rv, &ru, depth + 1))
+                if (!try_eval_const_int(node->lhs, &lv, &lu, depth + 1))
+                {
+                    return false;
+                }
+                if (node->kind == ND_LOGAND && lv == 0)
+                {
+                    *out_val      = 0;
+                    *out_unsigned = node->ty != nullptr &&
+                                    ty_is_unsigned(node->ty);
+                    return true;
+                }
+                if (node->kind == ND_LOGOR && lv != 0)
+                {
+                    *out_val      = 1;
+                    *out_unsigned = node->ty != nullptr &&
+                                    ty_is_unsigned(node->ty);
+                    return true;
+                }
+                if (!try_eval_const_int(node->rhs, &rv, &ru, depth + 1))
                 {
                     return false;
                 }
@@ -1672,8 +1775,12 @@ static void const_map_push(Str key, const Type *ty, const Node *init)
 static const HoistEntry *hoist_lookup(const Node *node);
 static void              gen_local_ident(StrBuilder *sb, Str name);
 
-static bool is_array_lvalue(const Node *node)
+static bool is_array_lvalue_d(const Node *node, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node == nullptr)
     {
         return false;
@@ -1688,7 +1795,7 @@ static bool is_array_lvalue(const Node *node)
             if (node->lhs != nullptr && node->lhs->ty != nullptr &&
                 node->lhs->ty->kind == TY_ARRAY)
             {
-                return is_array_lvalue(node->lhs);
+                return is_array_lvalue_d(node->lhs, depth + 1);
             }
             return true;
         case ND_FIELD:
@@ -1698,11 +1805,18 @@ static bool is_array_lvalue(const Node *node)
             {
                 return true;
             }
-            return is_array_lvalue(node->lhs);
+            return is_array_lvalue_d(node->lhs, depth + 1);
         default:
             return false;
     }
 }
+
+static bool is_array_lvalue(const Node *node)
+{
+    return is_array_lvalue_d(node, 0);
+}
+
+static u32 g_expr_depth = 0;
 
 static void
 gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const);
@@ -1710,20 +1824,26 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const);
 static void
 gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
+    if (++g_expr_depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node->coerce_ty != nullptr && node->coerce_ty->kind == TY_SLICE &&
         node->ty != nullptr && node->ty->kind == TY_SLICE)
     {
         sb_append_fmt(sb, "tinoc_ro_%s(", node->ty->c_name);
         gen_expr_raw(sb, node, false, in_const);
         sb_append_char(sb, ')');
+        g_expr_depth--;
         return;
     }
 
     gen_expr_raw(sb, node, parens, in_const);
+    g_expr_depth--;
 }
 
 static void
-gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
+gen_expr_raw_impl(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
     switch (node->kind)
     {
@@ -1926,6 +2046,13 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 
                 if (node->rhs != nullptr)
                 {
+                    if (node->ty == nullptr)
+                    {
+                        diag_fatal(
+                            DIAG_CODEGEN,
+                            "missing type for array repeat literal"
+                        );
+                    }
                     if (!in_const)
                     {
                         sb_append_fmt(sb, "tinoc_fill_%s(", node->ty->c_name);
@@ -1937,6 +2064,15 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(sb, "{0}");
                         return;
+                    }
+                    if (node->ty->array_len > 65536)
+                    {
+                        diag_fatal(
+                            DIAG_CODEGEN,
+                            "constant array repeat length %zu exceeds limit "
+                            "(65536)",
+                            (size_t)node->ty->array_len
+                        );
                     }
                     sb_append_cstr(sb, "{ .data = { ");
                     for (usize i = 0; i < node->ty->array_len; i++)
@@ -2068,10 +2204,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         {
                             sb_append_cstr(
                                 sb,
-                                lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                                lo_s ? "tinoc_bound_s((int64_t)("
+                                     : "tinoc_bound_u((uint64_t)("
                             );
                             gen_expr_top(sb, node->init);
-                            sb_append_cstr(sb, lo_s ? "))" : ")");
+                            sb_append_cstr(sb, "))");
                         }
                         else
                         {
@@ -2079,10 +2216,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                         }
                         sb_append_cstr(
                             sb,
-                            hi_s ? ", tinoc_bound_s((int64_t)(" : ", (size_t)("
+                            hi_s ? ", tinoc_bound_s((int64_t)("
+                                 : ", tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->rhs);
-                        sb_append_cstr(sb, hi_s ? ")))" : "))");
+                        sb_append_cstr(sb, ")))");
                         return;
                     }
 
@@ -2093,10 +2231,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(
                             sb,
-                            lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                            lo_s ? "tinoc_bound_s((int64_t)("
+                                 : "tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->init);
-                        sb_append_cstr(sb, lo_s ? "))" : ")");
+                        sb_append_cstr(sb, "))");
                     }
                     else
                     {
@@ -2135,10 +2274,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(
                             sb,
-                            lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                            lo_s ? "tinoc_bound_s((int64_t)("
+                                 : "tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->init);
-                        sb_append_cstr(sb, lo_s ? "))" : ")");
+                        sb_append_cstr(sb, "))");
                     }
                     else
                     {
@@ -2149,10 +2289,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(
                             sb,
-                            hi_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                            hi_s ? "tinoc_bound_s((int64_t)("
+                                 : "tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->rhs);
-                        sb_append_cstr(sb, hi_s ? "))" : ")");
+                        sb_append_cstr(sb, "))");
                     }
                     else
                     {
@@ -2164,6 +2305,14 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 
                 if (lhs_ty->kind == TY_MPTR)
                 {
+                    if (node->rhs == nullptr)
+                    {
+                        diag_fatal(
+                            DIAG_CODEGEN,
+                            "unbounded slice on multipointer requires upper "
+                            "bound"
+                        );
+                    }
                     sb_append_fmt(sb, "tinoc_mk_%s(", dst_ty->c_name);
                     gen_expr(sb, node->lhs);
                     sb_append_cstr(sb, ", ((size_t)-1), ");
@@ -2171,10 +2320,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(
                             sb,
-                            lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                            lo_s ? "tinoc_bound_s((int64_t)("
+                                 : "tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->init);
-                        sb_append_cstr(sb, lo_s ? "))" : ")");
+                        sb_append_cstr(sb, "))");
                     }
                     else
                     {
@@ -2182,10 +2332,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     sb_append_cstr(
                         sb,
-                        hi_s ? ", tinoc_bound_s((int64_t)(" : ", (size_t)("
+                        hi_s ? ", tinoc_bound_s((int64_t)("
+                             : ", tinoc_bound_u((uint64_t)("
                     );
                     gen_expr_top(sb, node->rhs);
-                    sb_append_cstr(sb, hi_s ? ")))" : "))");
+                    sb_append_cstr(sb, ")))");
                     return;
                 }
 
@@ -2208,10 +2359,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     {
                         sb_append_cstr(
                             sb,
-                            lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                            lo_s ? "tinoc_bound_s((int64_t)("
+                                 : "tinoc_bound_u((uint64_t)("
                         );
                         gen_expr_top(sb, node->init);
-                        sb_append_cstr(sb, lo_s ? "))" : ")");
+                        sb_append_cstr(sb, "))");
                     }
                     else
                     {
@@ -2219,10 +2371,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     }
                     sb_append_cstr(
                         sb,
-                        hi_s ? ", tinoc_bound_s((int64_t)(" : ", (size_t)("
+                        hi_s ? ", tinoc_bound_s((int64_t)("
+                             : ", tinoc_bound_u((uint64_t)("
                     );
                     gen_expr_top(sb, node->rhs);
-                    sb_append_cstr(sb, hi_s ? ")))" : "))");
+                    sb_append_cstr(sb, ")))");
                     return;
                 }
 
@@ -2242,10 +2395,11 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 {
                     sb_append_cstr(
                         sb,
-                        lo_s ? "tinoc_bound_s((int64_t)(" : "(size_t)("
+                        lo_s ? "tinoc_bound_s((int64_t)("
+                             : "tinoc_bound_u((uint64_t)("
                     );
                     gen_expr_top(sb, node->init);
-                    sb_append_cstr(sb, lo_s ? "))" : ")");
+                    sb_append_cstr(sb, "))");
                 }
                 else
                 {
@@ -2781,6 +2935,17 @@ gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
     );
 }
 
+static void
+gen_expr_raw(StrBuilder *sb, const Node *node, bool parens, bool in_const)
+{
+    if (++g_expr_depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
+    gen_expr_raw_impl(sb, node, parens, in_const);
+    g_expr_depth--;
+}
+
 static bool type_supports_c23_constexpr(const Type *ty)
 {
     if (ty == nullptr)
@@ -2833,6 +2998,13 @@ static void gen_var_decl_head_ex(
     }
     if (raw_name)
     {
+        if (!str_is_c_ident(name))
+        {
+            diag_fatal(
+                DIAG_CODEGEN,
+                "invalid C identifier in '#cname' or '#export'"
+            );
+        }
         sb_append_str(sb, name);
     }
     else
@@ -2840,7 +3012,7 @@ static void gen_var_decl_head_ex(
         gen_ident(sb, name);
         if (local_suffix > 0)
         {
-            sb_append_fmt(sb, "_s%u", local_suffix);
+            sb_append_fmt(sb, "_tnc_s%u", local_suffix);
         }
     }
 }
@@ -2901,6 +3073,7 @@ typedef struct
 static DeferCtx g_defer        = {};
 static bool     g_test_mode    = false;
 static bool     g_modular_mode = false;
+static u32      g_stmt_depth   = 0;
 
 static const Proc *codegen_cur_proc(void)
 {
@@ -2963,7 +3136,7 @@ static void gen_local_ident(StrBuilder *sb, Str name)
             gen_ident(sb, name);
             if (suf > 0)
             {
-                sb_append_fmt(sb, "_s%u", suf);
+                sb_append_fmt(sb, "_tnc_s%u", suf);
             }
             return;
         }
@@ -3147,7 +3320,7 @@ static void emit_defer_item(
         gen_ident(sb, it->err_capture);
         if (cap_suf > 0)
         {
-            sb_append_fmt(sb, "_s%u", cap_suf);
+            sb_append_fmt(sb, "_tnc_s%u", cap_suf);
         }
         sb_append_fmt(sb, " = %s;\n", err_expr_cstr);
         local_push(it->err_capture, cap_suf);
@@ -3243,8 +3416,12 @@ static void defer_emit_range(
 
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
-static bool expr_may_assert(const Node *node)
+static bool expr_may_assert_d(const Node *node, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node == nullptr)
     {
         return false;
@@ -3258,28 +3435,36 @@ static bool expr_may_assert(const Node *node)
     {
         return true;
     }
-    if (expr_may_assert(node->lhs) || expr_may_assert(node->rhs) ||
-        expr_may_assert(node->cond) || expr_may_assert(node->init) ||
-        expr_may_assert(node->step) || expr_may_assert(node->then_branch) ||
-        expr_may_assert(node->else_branch))
+    if (expr_may_assert_d(node->lhs, depth + 1) ||
+        expr_may_assert_d(node->rhs, depth + 1) ||
+        expr_may_assert_d(node->cond, depth + 1) ||
+        expr_may_assert_d(node->init, depth + 1) ||
+        expr_may_assert_d(node->step, depth + 1) ||
+        expr_may_assert_d(node->then_branch, depth + 1) ||
+        expr_may_assert_d(node->else_branch, depth + 1))
     {
         return true;
     }
     for (const Node *a = node->args; a != nullptr; a = a->next)
     {
-        if (expr_may_assert(a))
+        if (expr_may_assert_d(a, depth + 1))
         {
             return true;
         }
     }
     for (const Node *s = node->body; s != nullptr; s = s->next)
     {
-        if (expr_may_assert(s))
+        if (expr_may_assert_d(s, depth + 1))
         {
             return true;
         }
     }
     return false;
+}
+
+static bool expr_may_assert(const Node *node)
+{
+    return expr_may_assert_d(node, 0);
 }
 
 static void emit_test_fail_unwind(StrBuilder *sb, u32 indent, u32 *tmp_id)
@@ -3319,6 +3504,10 @@ static void emit_test_fail_unwind(StrBuilder *sb, u32 indent, u32 *tmp_id)
 static void
 gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
 {
+    if (++g_stmt_depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     usize saved_consts = g_const_bindings.len;
     usize saved_locals = g_defer.locals.len;
     defer_push_scope();
@@ -3354,6 +3543,7 @@ gen_block_body(StrBuilder *sb, const Node *block, u32 indent, u32 *tmp_id)
     defer_pop_scope();
     g_defer.locals.len   = saved_locals;
     g_const_bindings.len = saved_consts;
+    g_stmt_depth--;
 }
 
 static void
@@ -3575,8 +3765,12 @@ gen_return_value(StrBuilder *sb, const Type *ret_ty, const Node *expr)
     gen_expr_top(sb, expr);
 }
 
-static bool expr_has_try_or_catch(const Node *node)
+static bool expr_has_try_or_catch_d(const Node *node, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node == nullptr)
     {
         return false;
@@ -3592,15 +3786,17 @@ static bool expr_has_try_or_catch(const Node *node)
     {
         return true;
     }
-    if (expr_has_try_or_catch(node->lhs) || expr_has_try_or_catch(node->rhs) ||
-        expr_has_try_or_catch(node->cond) || expr_has_try_or_catch(node->init))
+    if (expr_has_try_or_catch_d(node->lhs, depth + 1) ||
+        expr_has_try_or_catch_d(node->rhs, depth + 1) ||
+        expr_has_try_or_catch_d(node->cond, depth + 1) ||
+        expr_has_try_or_catch_d(node->init, depth + 1))
     {
         return true;
     }
 
     for (const Node *a = node->args; a != nullptr; a = a->next)
     {
-        if (expr_has_try_or_catch(a))
+        if (expr_has_try_or_catch_d(a, depth + 1))
         {
             return true;
         }
@@ -3608,9 +3804,23 @@ static bool expr_has_try_or_catch(const Node *node)
     return false;
 }
 
-static void
-gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
+static bool expr_has_try_or_catch(const Node *node)
 {
+    return expr_has_try_or_catch_d(node, 0);
+}
+
+static void gen_hoist_expr_d(
+    StrBuilder *sb,
+    const Node *node,
+    u32         indent,
+    u32        *tmp_id,
+    u32         depth
+)
+{
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node == nullptr || !expr_has_try_or_catch(node))
     {
         return;
@@ -3618,7 +3828,11 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
     if (node->kind == ND_TRY)
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
+        if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->lhs))
+        {
+            emit_test_fail_unwind(sb, indent, tmp_id);
+        }
 
         const Type *eu_ty   = node->lhs->ty;
         const Type *ret_ty  = g_defer.cur_proc->ret_ty;
@@ -3631,6 +3845,10 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         sb_append_fmt(sb, " _tnc_try_%u = ", id);
         gen_expr_top(sb, node->lhs);
         sb_append_cstr(sb, ";\n");
+        if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->lhs))
+        {
+            emit_test_fail_unwind(sb, indent, tmp_id);
+        }
 
         char err_expr[64] = {};
         if (in_void)
@@ -3672,7 +3890,11 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
     if (node->kind == ND_CATCH)
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
+        if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->lhs))
+        {
+            emit_test_fail_unwind(sb, indent, tmp_id);
+        }
 
         const Type *eu_ty   = node->lhs->ty;
         bool        in_void = eu_ty->base->kind == TY_VOID;
@@ -3683,6 +3905,10 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         sb_append_fmt(sb, " _tnc_res_%u = ", id);
         gen_expr_top(sb, node->lhs);
         sb_append_cstr(sb, ";\n");
+        if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->lhs))
+        {
+            emit_test_fail_unwind(sb, indent, tmp_id);
+        }
 
         if (!in_void)
         {
@@ -3713,7 +3939,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             gen_ident(sb, node->name);
             if (cap_suf > 0)
             {
-                sb_append_fmt(sb, "_s%u", cap_suf);
+                sb_append_fmt(sb, "_tnc_s%u", cap_suf);
             }
             sb_append_fmt(
                 sb,
@@ -3729,14 +3955,22 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         }
         else if (in_void)
         {
-            gen_hoist_expr(sb, node->rhs, indent + 1, tmp_id);
+            gen_hoist_expr_d(sb, node->rhs, indent + 1, tmp_id, depth + 1);
+            if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->rhs))
+            {
+                emit_test_fail_unwind(sb, indent + 1, tmp_id);
+            }
             sb_append_indent(sb, indent + 1);
             gen_expr_top(sb, node->rhs);
             sb_append_cstr(sb, ";\n");
         }
         else
         {
-            gen_hoist_expr(sb, node->rhs, indent + 1, tmp_id);
+            gen_hoist_expr_d(sb, node->rhs, indent + 1, tmp_id, depth + 1);
+            if (g_test_mode && !g_defer.in_defer && expr_may_assert(node->rhs))
+            {
+                emit_test_fail_unwind(sb, indent + 1, tmp_id);
+            }
             sb_append_indent(sb, indent + 1);
             sb_append_fmt(sb, "_tnc_cat_%u = ", id);
             gen_expr_top(sb, node->rhs);
@@ -3766,7 +4000,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
     if ((node->kind == ND_LOGAND || node->kind == ND_LOGOR) &&
         expr_has_try_or_catch(node->rhs))
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
         u32 id = ++(*tmp_id);
 
         sb_append_indent(sb, indent);
@@ -3785,7 +4019,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         }
         sb_append_indent(sb, indent);
         sb_append_cstr(sb, "{\n");
-        gen_hoist_expr(sb, node->rhs, indent + 1, tmp_id);
+        gen_hoist_expr_d(sb, node->rhs, indent + 1, tmp_id, depth + 1);
         sb_append_indent(sb, indent + 1);
         sb_append_fmt(sb, "_tnc_sc_%u = ", id);
         gen_expr_top(sb, node->rhs);
@@ -3799,7 +4033,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
     if (node->kind == ND_ADDR && node->is_rvalue_temp)
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
         u32 id = ++(*tmp_id);
         sb_append_indent(sb, indent);
         gen_c_type(sb, node->lhs->ty);
@@ -3812,7 +4046,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 
     if (node->kind == ND_SLICE)
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
         if (node->lhs != nullptr && node->lhs->ty != nullptr &&
             node->lhs->ty->kind == TY_ARRAY && !is_array_lvalue(node->lhs))
         {
@@ -3830,8 +4064,8 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             sb_append_cstr(sb, ";\n");
             hoist_record_rtmp(node, id);
         }
-        gen_hoist_expr(sb, node->init, indent, tmp_id);
-        gen_hoist_expr(sb, node->rhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->init, indent, tmp_id, depth + 1);
+        gen_hoist_expr_d(sb, node->rhs, indent, tmp_id, depth + 1);
         return;
     }
 
@@ -3839,7 +4073,7 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         node->lhs->ty != nullptr && node->lhs->ty->kind == TY_ARRAY &&
         str_eq_cstr(node->name, "ptr") && !is_array_lvalue(node->lhs))
     {
-        gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
         u32 id = ++(*tmp_id);
         sb_append_indent(sb, indent);
         gen_c_type(sb, node->lhs->ty);
@@ -3856,17 +4090,24 @@ gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         return;
     }
 
-    gen_hoist_expr(sb, node->lhs, indent, tmp_id);
-    gen_hoist_expr(sb, node->rhs, indent, tmp_id);
-    gen_hoist_expr(sb, node->cond, indent, tmp_id);
-    gen_hoist_expr(sb, node->init, indent, tmp_id);
+    gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
+    gen_hoist_expr_d(sb, node->rhs, indent, tmp_id, depth + 1);
+    gen_hoist_expr_d(sb, node->cond, indent, tmp_id, depth + 1);
+    gen_hoist_expr_d(sb, node->init, indent, tmp_id, depth + 1);
     for (const Node *a = node->args; a != nullptr; a = a->next)
     {
-        gen_hoist_expr(sb, a, indent, tmp_id);
+        gen_hoist_expr_d(sb, a, indent, tmp_id, depth + 1);
     }
 }
 
-static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
+static void
+gen_hoist_expr(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
+{
+    gen_hoist_expr_d(sb, node, indent, tmp_id, 0);
+}
+
+static void
+gen_stmt_impl(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
 {
     switch (node->kind)
     {
@@ -3897,7 +4138,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                                   ty_eq(node->lhs->ty, ret_ty);
                 bool need_errdef = known_err || dynamic_eu;
 
-                if (defer_has_any_from(0, need_errdef))
+                if (!g_defer.in_defer && defer_has_any_from(0, need_errdef))
                 {
                     if (node->lhs != nullptr)
                     {
@@ -4326,7 +4567,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     gen_ident(sb, node->name);
                     if (it_suf > 0)
                     {
-                        sb_append_fmt(sb, "_s%u", it_suf);
+                        sb_append_fmt(sb, "_tnc_s%u", it_suf);
                     }
                     sb_append_fmt(sb, " = _tnc_it_%u;\n", id);
                     local_push(node->name, it_suf);
@@ -4411,7 +4652,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
                     gen_ident(sb, node->name);
                     if (it_suf > 0)
                     {
-                        sb_append_fmt(sb, "_s%u", it_suf);
+                        sb_append_fmt(sb, "_tnc_s%u", it_suf);
                     }
                     if (col_ty->kind == TY_ARRAY)
                     {
@@ -4534,7 +4775,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         case ND_BREAK:
             {
                 u32 loop_scope = defer_innermost_loop_scope();
-                if (loop_scope < g_defer.depth)
+                if (!g_defer.in_defer && loop_scope < g_defer.depth)
                 {
                     defer_emit_range(
                         sb,
@@ -4564,7 +4805,7 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         case ND_CONTINUE:
             {
                 u32 loop_scope = defer_innermost_loop_scope();
-                if (loop_scope < g_defer.depth)
+                if (!g_defer.in_defer && loop_scope < g_defer.depth)
                 {
                     defer_emit_range(
                         sb,
@@ -4602,6 +4843,16 @@ static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
         "invalid statement node kind: %d",
         (int)node->kind
     );
+}
+
+static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
+{
+    if (++g_stmt_depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
+    gen_stmt_impl(sb, node, indent, tmp_id);
+    g_stmt_depth--;
 }
 
 static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
@@ -4693,9 +4944,12 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
         sb_append_cstr(sb, "    int32_t const ");
         gen_ident(sb, p0->name);
         sb_append_cstr(sb, " = (int32_t)_tnc_argc;\n");
-        sb_append_cstr(sb, "    const char * const * const ");
-        gen_ident(sb, p1->name);
-        sb_append_cstr(sb, " = (const char * const *)_tnc_argv;\n");
+        if (p1 != nullptr)
+        {
+            sb_append_cstr(sb, "    const char * const * const ");
+            gen_ident(sb, p1->name);
+            sb_append_cstr(sb, " = (const char * const *)_tnc_argv;\n");
+        }
     }
     else
     {
@@ -4762,8 +5016,12 @@ typedef struct
     u32   anon_count;
 } RuntimeNeeds;
 
-static bool type_uses_va_list(const Type *ty)
+static bool type_uses_va_list_d(const Type *ty, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (ty == nullptr)
     {
         return false;
@@ -4776,17 +5034,17 @@ static bool type_uses_va_list(const Type *ty)
         ty->kind == TY_ARRAY || ty->kind == TY_SLICE ||
         ty->kind == TY_ERR_UNION)
     {
-        return type_uses_va_list(ty->base);
+        return type_uses_va_list_d(ty->base, depth + 1);
     }
     if (ty->kind == TY_FN)
     {
-        if (type_uses_va_list(ty->base))
+        if (type_uses_va_list_d(ty->base, depth + 1))
         {
             return true;
         }
         for (const TypeList *p = ty->params; p != nullptr; p = p->next)
         {
-            if (type_uses_va_list(p->ty))
+            if (type_uses_va_list_d(p->ty, depth + 1))
             {
                 return true;
             }
@@ -4795,9 +5053,22 @@ static bool type_uses_va_list(const Type *ty)
     return false;
 }
 
-static void
-scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
+static bool type_uses_va_list(const Type *ty)
 {
+    return type_uses_va_list_d(ty, 0);
+}
+
+static void scan_runtime_needs_d(
+    const Node   *node,
+    RuntimeNeeds *needs,
+    bool          in_const,
+    u32           depth
+)
+{
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (node == nullptr)
     {
         return;
@@ -4903,7 +5174,7 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
         }
         bool use_const = in_const || (node->is_const &&
                                       type_supports_c23_constexpr(node->ty));
-        scan_runtime_needs(node->init, needs, use_const);
+        scan_runtime_needs_d(node->init, needs, use_const, depth + 1);
         return;
     }
 
@@ -4911,9 +5182,9 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
     {
         for (const Node *a = node->args; a != nullptr; a = a->next)
         {
-            scan_runtime_needs(a, needs, true);
+            scan_runtime_needs_d(a, needs, true, depth + 1);
         }
-        scan_runtime_needs(node->body, needs, in_const);
+        scan_runtime_needs_d(node->body, needs, in_const, depth + 1);
         return;
     }
 
@@ -4950,26 +5221,32 @@ scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
 
     if (node->kind == ND_WHEN)
     {
-        scan_runtime_needs(node->then_branch, needs, in_const);
+        scan_runtime_needs_d(node->then_branch, needs, in_const, depth + 1);
         return;
     }
 
-    scan_runtime_needs(node->init, needs, in_const);
-    scan_runtime_needs(node->step, needs, in_const);
-    scan_runtime_needs(node->lhs, needs, in_const);
-    scan_runtime_needs(node->rhs, needs, in_const);
-    scan_runtime_needs(node->cond, needs, in_const);
-    scan_runtime_needs(node->then_branch, needs, in_const);
-    scan_runtime_needs(node->else_branch, needs, in_const);
+    scan_runtime_needs_d(node->init, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->step, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->lhs, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->rhs, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->cond, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->then_branch, needs, in_const, depth + 1);
+    scan_runtime_needs_d(node->else_branch, needs, in_const, depth + 1);
 
     for (const Node *a = node->args; a != nullptr; a = a->next)
     {
-        scan_runtime_needs(a, needs, in_const);
+        scan_runtime_needs_d(a, needs, in_const, depth + 1);
     }
     for (const Node *s = node->body; s != nullptr; s = s->next)
     {
-        scan_runtime_needs(s, needs, in_const);
+        scan_runtime_needs_d(s, needs, in_const, depth + 1);
     }
+}
+
+static void
+scan_runtime_needs(const Node *node, RuntimeNeeds *needs, bool in_const)
+{
+    scan_runtime_needs_d(node, needs, in_const, 0);
 }
 
 static void
@@ -4977,10 +5254,24 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
 {
     if (test_mode)
     {
+        if (g_modular_mode)
+        {
+            sb_append_cstr(
+                sb,
+                "extern TNC_INTERNAL bool        g_tnc_test_active;\n"
+                "extern TNC_INTERNAL const char *g_tnc_test_fail;\n\n"
+            );
+        }
+        else
+        {
+            sb_append_cstr(
+                sb,
+                "static bool        g_tnc_test_active = false;\n"
+                "static const char *g_tnc_test_fail   = NULL;\n\n"
+            );
+        }
         sb_append_cstr(
             sb,
-            "static bool        g_tnc_test_active = false;\n"
-            "static const char *g_tnc_test_fail   = NULL;\n\n"
             "TNC_UNUSED static inline void tinoc_assert(bool cond, const char "
             "*msg)\n"
             "{\n"
@@ -5536,9 +5827,17 @@ typedef struct
     u32                anon_count;
 } TypeEmitCtx;
 
-static void
-emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
+static void emit_type_def_if_needed_d(
+    StrBuilder  *sb,
+    const Type  *ty,
+    TypeEmitCtx *ctx,
+    u32          depth
+)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (ty == nullptr)
     {
         return;
@@ -5551,8 +5850,15 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
         {
             return;
         }
+        if (ty->array_len == 0)
+        {
+            diag_fatal(
+                DIAG_CODEGEN,
+                "zero-length array types are not supported in C"
+            );
+        }
         ctx->anon_state[ty->type_id] = 1;
-        emit_type_def_if_needed(sb, ty->base, ctx);
+        emit_type_def_if_needed_d(sb, ty->base, ctx, depth + 1);
         sb_append_fmt(sb, "struct %s { ", ty->c_name);
         gen_c_type(sb, ty->base);
         sb_append_fmt(sb, " data[%zu]; };\n", (size_t)ty->array_len);
@@ -5569,7 +5875,7 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
             return;
         }
         ctx->anon_state[ty->type_id] = 1;
-        emit_type_def_if_needed(sb, ty->base, ctx);
+        emit_type_def_if_needed_d(sb, ty->base, ctx, depth + 1);
         sb_append_fmt(sb, "struct %s { bool is_err; union { ", ty->c_name);
         gen_c_type(sb, ty->base);
         sb_append_cstr(sb, " ok; ");
@@ -5595,7 +5901,8 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
             return;
         }
         const StructDecl *sd = ctx->sdecls[idx];
-        if (sd->is_header_extern || sd->is_opaque)
+        if (sd->is_header_extern || sd->ty == nullptr || sd->is_opaque ||
+            sd->ty->is_opaque)
         {
             ctx->struct_state[idx] = 2;
             return;
@@ -5605,7 +5912,7 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
         for (const StructField *sf = sd->ty->fields; sf != nullptr;
              sf                    = sf->next)
         {
-            emit_type_def_if_needed(sb, sf->ty, ctx);
+            emit_type_def_if_needed_d(sb, sf->ty, ctx, depth + 1);
         }
 
         const Tag *align_tag = find_tag(sd->tags, TAG_ALIGN);
@@ -5666,6 +5973,12 @@ emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
         ctx->struct_state[idx] = 2;
         return;
     }
+}
+
+static void
+emit_type_def_if_needed(StrBuilder *sb, const Type *ty, TypeEmitCtx *ctx)
+{
+    emit_type_def_if_needed_d(sb, ty, ctx, 0);
 }
 
 static void
@@ -5853,11 +6166,12 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         sb_append_cstr(sb, reset);
         sb_append_cstr(sb, " %s\\n\", g_tnc_test_fail);\n            }\n");
 
-        if (is_eu)
+        if (is_eu && fn->ret_ty->err_ty != nullptr)
         {
-            const Type *ety = fn->ret_ty->err_ty;
+            const Type *ety   = fn->ret_ty->err_ty;
             const char *cname =
                 ety->c_name != nullptr ? ety->c_name : ety->name;
+            const char *ename = ety->name != nullptr ? ety->name : "error";
             sb_append_fmt(
                 sb,
                 "            else if (err_%zu != 0)\n"
@@ -5875,11 +6189,12 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             sb_append_cstr(sb, red);
             sb_append_cstr(sb, "returned error:");
             sb_append_cstr(sb, reset);
-            sb_append_fmt(
+            sb_append_cstr(sb, " %s.%.*s\\n\", ");
+            sb_append_escaped_cstr(sb, str_from_cstr(ename));
+            sb_append_cstr(
                 sb,
-                " %s.%%.*s\\n\", (int)en.len, (const char *)en.ptr);\n"
-                "            }\n",
-                ety->name
+                ", (int)en.len, (const char *)en.ptr);\n"
+                "            }\n"
             );
         }
 
@@ -5964,8 +6279,12 @@ static void live_mark_proc(LiveCtx *lc, Proc *fn)
     lc->queue[lc->q_len++] = fn;
 }
 
-static void live_walk_node(LiveCtx *lc, const Node *n)
+static void live_walk_node_d(LiveCtx *lc, const Node *n, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     for (; n != nullptr; n = n->next)
     {
         if (n->callee != nullptr)
@@ -5994,41 +6313,46 @@ static void live_walk_node(LiveCtx *lc, const Node *n)
         }
         if (n->lhs != nullptr)
         {
-            live_walk_node(lc, n->lhs);
+            live_walk_node_d(lc, n->lhs, depth + 1);
         }
         if (n->rhs != nullptr)
         {
-            live_walk_node(lc, n->rhs);
+            live_walk_node_d(lc, n->rhs, depth + 1);
         }
         if (n->body != nullptr)
         {
-            live_walk_node(lc, n->body);
+            live_walk_node_d(lc, n->body, depth + 1);
         }
         if (n->init != nullptr)
         {
-            live_walk_node(lc, n->init);
+            live_walk_node_d(lc, n->init, depth + 1);
         }
         if (n->args != nullptr)
         {
-            live_walk_node(lc, n->args);
+            live_walk_node_d(lc, n->args, depth + 1);
         }
         if (n->cond != nullptr)
         {
-            live_walk_node(lc, n->cond);
+            live_walk_node_d(lc, n->cond, depth + 1);
         }
         if (n->step != nullptr)
         {
-            live_walk_node(lc, n->step);
+            live_walk_node_d(lc, n->step, depth + 1);
         }
         if (n->then_branch != nullptr)
         {
-            live_walk_node(lc, n->then_branch);
+            live_walk_node_d(lc, n->then_branch, depth + 1);
         }
         if (n->else_branch != nullptr)
         {
-            live_walk_node(lc, n->else_branch);
+            live_walk_node_d(lc, n->else_branch, depth + 1);
         }
     }
+}
+
+static void live_walk_node(LiveCtx *lc, const Node *n)
+{
+    live_walk_node_d(lc, n, 0);
 }
 
 void mark_live_program(Arena *arena, Program *prog, CodegenOpts opts)
@@ -6237,17 +6561,23 @@ static void emit_program_preamble(
     sb_append_cstr(
         &sb,
         "#ifdef __TINYC__\n"
+        "#ifndef __builtin_bswap16\n"
         "static inline uint16_t __builtin_bswap16(uint16_t x) { return "
         "(uint16_t)((x >> 8) | (x << 8)); }\n"
+        "#endif\n"
+        "#ifndef __builtin_bswap32\n"
         "static inline uint32_t __builtin_bswap32(uint32_t x) { return ((x & "
         "0x000000FFu) << 24) | ((x & 0x0000FF00u) << 8) | ((x & 0x00FF0000u) "
         ">> 8) | ((x & 0xFF000000u) >> 24); }\n"
+        "#endif\n"
+        "#ifndef __builtin_bswap64\n"
         "static inline uint64_t __builtin_bswap64(uint64_t x) { return ((x & "
         "0x00000000000000FFull) << 56) | ((x & 0x000000000000FF00ull) << 40) | "
         "((x & 0x0000000000FF0000ull) << 24) | ((x & 0x00000000FF000000ull) << "
         "8) | ((x & 0x000000FF00000000ull) >> 8) | ((x & "
         "0x0000FF0000000000ull) >> 24) | ((x & 0x00FF000000000000ull) >> 40) | "
         "((x & 0xFF00000000000000ull) >> 56); }\n"
+        "#endif\n"
         "#endif\n"
     );
     if (opts.test_mode)
@@ -6372,6 +6702,16 @@ static void emit_program_preamble(
         "#endif\n"
         "    return (size_t)v;\n"
         "}\n"
+        "TNC_UNUSED static inline size_t tinoc_bound_u(uint64_t v)\n"
+        "{\n"
+        "#ifndef TINOC_RELEASE\n"
+        "    if (v > (uint64_t)SIZE_MAX)\n"
+        "        tinoc_trap(\"slice bound overflow\");\n"
+        "#else\n"
+        "    if (v > (uint64_t)SIZE_MAX) return SIZE_MAX;\n"
+        "#endif\n"
+        "    return (size_t)v;\n"
+        "}\n"
         "TNC_UNUSED static inline const uint8_t *tinoc_str_at_s(str_t s, "
         "int64_t idx)\n"
         "{ return s.ptr + tinoc_idx_s(idx, s.len); }\n"
@@ -6425,6 +6765,10 @@ static void emit_program_preamble(
     {
         for (const EnumDecl *ed = prog->enums; ed != nullptr; ed = ed->next)
         {
+            if (ed->ty == nullptr || ed->ty->base == nullptr)
+            {
+                continue;
+            }
             const char *ecname = ed->ty->c_name;
             sb_append_cstr(&sb, "typedef ");
             gen_c_type(&sb, ed->ty->base);
@@ -6601,7 +6945,7 @@ static void emit_program_preamble(
         bool emitted_fwd = false;
         for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
         {
-            if (sd->is_header_extern)
+            if (sd->is_header_extern || sd->ty == nullptr)
             {
                 continue;
             }
@@ -6655,7 +6999,7 @@ static void emit_program_preamble(
         if (t->kind == TY_ERR_UNION)
         {
             has_anon_fwd = true;
-            if (t->base->kind == TY_VOID)
+            if (t->base == nullptr || t->base->kind == TY_VOID)
             {
                 sb_append_cstr(&sb, "typedef ");
                 gen_c_type(&sb, t->err_ty);
@@ -6789,7 +7133,8 @@ static void emit_program_preamble(
     {
         const Type *t = tl->ty;
         if ((t->kind == TY_ARRAY ||
-             (t->kind == TY_ERR_UNION && t->base->kind != TY_VOID)) &&
+             (t->kind == TY_ERR_UNION && t->base != nullptr &&
+              t->base->kind != TY_VOID)) &&
             t->type_id > 0 && t->type_id <= prog->anon_count &&
             emit_ctx.anon_state[t->type_id] == 0)
         {
@@ -7058,7 +7403,9 @@ static bool is_runtime_global(const Node *g)
     {
         return false;
     }
-    if (g->is_const && type_supports_c23_constexpr(g->ty))
+    bool is_exp = find_tag(g->tags, TAG_EXPORT) != nullptr ||
+                  find_tag(g->tags, TAG_CNAME) != nullptr;
+    if (!is_exp && g->is_const && type_supports_c23_constexpr(g->ty))
     {
         return false;
     }
@@ -7164,10 +7511,12 @@ typedef struct
     usize          enum_count;
 } HeaderDeps;
 
-static void header_mark_type(HeaderDeps *hd, const Type *ty);
-
-static void header_mark_type(HeaderDeps *hd, const Type *ty)
+static void header_mark_type_d(HeaderDeps *hd, const Type *ty, u32 depth)
 {
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
     if (ty == nullptr)
     {
         return;
@@ -7183,7 +7532,7 @@ static void header_mark_type(HeaderDeps *hd, const Type *ty)
         case TY_PTR:
         case TY_REF:
         case TY_MPTR:
-            header_mark_type(hd, ty->base);
+            header_mark_type_d(hd, ty->base, depth + 1);
             return;
         case TY_SLICE:
         case TY_ARRAY:
@@ -7195,17 +7544,37 @@ static void header_mark_type(HeaderDeps *hd, const Type *ty)
                 }
                 hd->anon_used[ty->type_id] = 1;
             }
-            header_mark_type(hd, ty->base);
+            header_mark_type_d(hd, ty->base, depth + 1);
+            return;
+        case TY_ERR_UNION:
+            if (ty->type_id > 0 && ty->type_id <= hd->anon_cap)
+            {
+                if (hd->anon_used[ty->type_id])
+                {
+                    return;
+                }
+                hd->anon_used[ty->type_id] = 1;
+            }
+            header_mark_type_d(hd, ty->base, depth + 1);
+            header_mark_type_d(hd, ty->err_ty, depth + 1);
             return;
         case TY_FN:
+            if (ty->type_id > 0 && ty->type_id <= hd->anon_cap)
+            {
+                if (hd->anon_used[ty->type_id])
+                {
+                    return;
+                }
+                hd->anon_used[ty->type_id] = 1;
+            }
             if (ty->is_variadic)
             {
                 hd->need_stdarg = true;
             }
-            header_mark_type(hd, ty->base);
+            header_mark_type_d(hd, ty->base, depth + 1);
             for (const TypeList *tp = ty->params; tp != nullptr; tp = tp->next)
             {
-                header_mark_type(hd, tp->ty);
+                header_mark_type_d(hd, tp->ty, depth + 1);
             }
             return;
         case TY_STRUCT:
@@ -7224,7 +7593,7 @@ static void header_mark_type(HeaderDeps *hd, const Type *ty)
                                  sf != nullptr;
                                  sf = sf->next)
                             {
-                                header_mark_type(hd, sf->ty);
+                                header_mark_type_d(hd, sf->ty, depth + 1);
                             }
                         }
                         return;
@@ -7240,9 +7609,13 @@ static void header_mark_type(HeaderDeps *hd, const Type *ty)
                 {
                     if (ed->ty == ty)
                     {
-                        if (idx < hd->enum_count)
+                        if (idx < hd->enum_count && !hd->enum_used[idx])
                         {
                             hd->enum_used[idx] = 1;
+                            if (ed->ty != nullptr && ed->ty->base != nullptr)
+                            {
+                                header_mark_type_d(hd, ed->ty->base, depth + 1);
+                            }
                         }
                         return;
                     }
@@ -7251,6 +7624,228 @@ static void header_mark_type(HeaderDeps *hd, const Type *ty)
             }
         default:
             return;
+    }
+}
+
+static void header_mark_type(HeaderDeps *hd, const Type *ty)
+{
+    header_mark_type_d(hd, ty, 0);
+}
+
+typedef struct
+{
+    const StructDecl **sdecls;
+    usize              scount;
+    const u8          *struct_used;
+    u8                *struct_state;
+    const u8          *anon_used;
+    u8                *anon_state;
+    usize              anon_cap;
+} HeaderEmitCtx;
+
+static void
+header_emit_fn_typedef(StrBuilder *sb, const Type *ty, HeaderEmitCtx *ctx, u32 depth)
+{
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
+    if (ty == nullptr || ty->kind != TY_FN || ty->type_id == 0 ||
+        ty->type_id > ctx->anon_cap || !ctx->anon_used[ty->type_id] ||
+        ctx->anon_state[ty->type_id] != 0)
+    {
+        return;
+    }
+    ctx->anon_state[ty->type_id] = 1;
+    header_emit_fn_typedef(sb, ty->base, ctx, depth + 1);
+    for (const TypeList *p = ty->params; p != nullptr; p = p->next)
+    {
+        header_emit_fn_typedef(sb, p->ty, ctx, depth + 1);
+    }
+    sb_append_cstr(sb, "typedef ");
+    gen_c_type(sb, ty->base);
+    sb_append_fmt(sb, " (*%s)(", ty->c_name);
+    if (ty->params == nullptr && !ty->is_variadic)
+    {
+        sb_append_cstr(sb, "void");
+    }
+    else
+    {
+        for (const TypeList *p = ty->params; p != nullptr; p = p->next)
+        {
+            if (p != ty->params)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            gen_c_type(sb, p->ty);
+        }
+        if (ty->is_variadic)
+        {
+            if (ty->params != nullptr)
+            {
+                sb_append_cstr(sb, ", ");
+            }
+            else
+            {
+                sb_append_cstr(sb, "int, ");
+            }
+            sb_append_cstr(sb, "...");
+        }
+    }
+    sb_append_cstr(sb, ");\n");
+    ctx->anon_state[ty->type_id] = 2;
+}
+
+static void
+header_emit_type_def(StrBuilder *sb, const Type *ty, HeaderEmitCtx *ctx, u32 depth)
+{
+    if (depth > MAX_CG_DEPTH)
+    {
+        diag_fatal(DIAG_CODEGEN, "nesting depth limit exceeded");
+    }
+    if (ty == nullptr)
+    {
+        return;
+    }
+
+    if (ty->kind == TY_ARRAY)
+    {
+        if (ty->type_id == 0 || ty->type_id > ctx->anon_cap ||
+            !ctx->anon_used[ty->type_id] || ctx->anon_state[ty->type_id] != 0)
+        {
+            return;
+        }
+        if (ty->array_len == 0)
+        {
+            diag_fatal(
+                DIAG_CODEGEN,
+                "zero-length array types are not supported in C"
+            );
+        }
+        ctx->anon_state[ty->type_id] = 1;
+        header_emit_type_def(sb, ty->base, ctx, depth + 1);
+        sb_append_fmt(sb, "struct %s {\n    ", ty->c_name);
+        gen_c_type(sb, ty->base);
+        sb_append_fmt(sb, " data[%zu];\n};\n\n", (size_t)ty->array_len);
+        ctx->anon_state[ty->type_id] = 2;
+        return;
+    }
+
+    if (ty->kind == TY_ERR_UNION)
+    {
+        if (ty->base == nullptr || ty->base->kind == TY_VOID ||
+            ty->type_id == 0 || ty->type_id > ctx->anon_cap ||
+            !ctx->anon_used[ty->type_id] || ctx->anon_state[ty->type_id] != 0)
+        {
+            return;
+        }
+        ctx->anon_state[ty->type_id] = 1;
+        header_emit_type_def(sb, ty->base, ctx, depth + 1);
+        header_emit_type_def(sb, ty->err_ty, ctx, depth + 1);
+        sb_append_fmt(
+            sb,
+            "struct %s {\n    bool is_err;\n    union {\n        ",
+            ty->c_name
+        );
+        gen_c_type(sb, ty->base);
+        sb_append_cstr(sb, " ok;\n        ");
+        gen_c_type(sb, ty->err_ty);
+        sb_append_cstr(sb, " err;\n    };\n};\n\n");
+        ctx->anon_state[ty->type_id] = 2;
+        return;
+    }
+
+    if (ty->kind == TY_STRUCT || ty->kind == TY_UNION)
+    {
+        usize idx = ctx->scount;
+        for (usize i = 0; i < ctx->scount; i++)
+        {
+            if (ctx->sdecls[i]->ty == ty)
+            {
+                idx = i;
+                break;
+            }
+        }
+        if (idx >= ctx->scount || !ctx->struct_used[idx] ||
+            ctx->struct_state[idx] != 0)
+        {
+            return;
+        }
+        const StructDecl *sd = ctx->sdecls[idx];
+        if (sd->is_header_extern || sd->ty == nullptr || sd->is_opaque ||
+            sd->ty->is_opaque)
+        {
+            ctx->struct_state[idx] = 2;
+            return;
+        }
+        ctx->struct_state[idx] = 1;
+
+        for (const StructField *sf = sd->ty->fields; sf != nullptr;
+             sf                    = sf->next)
+        {
+            header_emit_type_def(sb, sf->ty, ctx, depth + 1);
+        }
+
+        const char *kw        = sd->is_union ? "union " : "struct ";
+        const char *scname    = sd->ty->c_name;
+        const Tag  *align_tag = find_tag(sd->tags, TAG_ALIGN);
+        sb_append_cstr(sb, kw);
+        if (scname != nullptr)
+        {
+            sb_append_cstr(sb, scname);
+        }
+        else
+        {
+            gen_ident(sb, sd->name);
+        }
+        sb_append_cstr(sb, " {\n");
+        if (sd->ty->fields == nullptr)
+        {
+            sb_append_cstr(sb, "    ");
+            if (align_tag != nullptr && align_tag->int_val > 1)
+            {
+                sb_append_fmt(
+                    sb,
+                    "_Alignas(%llu) ",
+                    (unsigned long long)align_tag->int_val
+                );
+            }
+            sb_append_cstr(sb, "uint8_t _tnc_empty;\n");
+        }
+        else
+        {
+            bool first_field = true;
+            for (const StructField *sf = sd->ty->fields; sf != nullptr;
+                 sf                    = sf->next)
+            {
+                sb_append_cstr(sb, "    ");
+                if (first_field && align_tag != nullptr &&
+                    align_tag->int_val > 1)
+                {
+                    sb_append_fmt(
+                        sb,
+                        "_Alignas(%llu) ",
+                        (unsigned long long)align_tag->int_val
+                    );
+                }
+                first_field = false;
+                gen_var_decl_head(sb, sf->ty, sf->name, false, true, false);
+                sb_append_cstr(sb, ";\n");
+            }
+        }
+        sb_append_cstr(sb, "};\n");
+        if (scname != nullptr && !sd->ty->is_c_struct &&
+            !str_eq_cstr(sd->name, scname))
+        {
+            sb_append_cstr(sb, "typedef ");
+            sb_append_cstr(sb, scname);
+            sb_append_char(sb, ' ');
+            gen_ident(sb, sd->name);
+            sb_append_cstr(sb, ";\n");
+        }
+        sb_append_char(sb, '\n');
+        ctx->struct_state[idx] = 2;
+        return;
     }
 }
 
@@ -7399,7 +7994,8 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         for (const EnumDecl *ed = prog->enums; ed != nullptr;
              ed                 = ed->next, idx++)
         {
-            if (ed->ty == nullptr || !hd.enum_used[idx])
+            if (ed->ty == nullptr || ed->ty->base == nullptr ||
+                !hd.enum_used[idx])
             {
                 continue;
             }
@@ -7529,7 +8125,89 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         }
     }
 
-    // Emit referenced slice typedefs before struct bodies (slices only hold ptrs)
+    // Forward declarations for referenced error unions, arrays, and slices
+    bool has_anon_fwd = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t == nullptr || t->type_id == 0 || t->type_id > hd.anon_cap ||
+            !hd.anon_used[t->type_id])
+        {
+            continue;
+        }
+        if (t->kind == TY_ERR_UNION)
+        {
+            has_anon_fwd = true;
+            if (t->base == nullptr || t->base->kind == TY_VOID)
+            {
+                sb_append_cstr(&sb, "typedef ");
+                gen_c_type(&sb, t->err_ty);
+                sb_append_fmt(&sb, " %s;\n", t->c_name);
+            }
+            else
+            {
+                sb_append_fmt(
+                    &sb,
+                    "typedef struct %s %s;\n",
+                    t->c_name,
+                    t->c_name
+                );
+            }
+        }
+        else if (t->kind == TY_ARRAY || t->kind == TY_SLICE)
+        {
+            has_anon_fwd = true;
+            sb_append_fmt(&sb, "typedef struct %s %s;\n", t->c_name, t->c_name);
+        }
+    }
+    if (has_anon_fwd)
+    {
+        sb_append_char(&sb, '\n');
+    }
+
+    HeaderEmitCtx emit_ctx = {
+        .sdecls = struct_count > 0
+                      ? arena_push_array(arena, const StructDecl *, struct_count)
+                      : nullptr,
+        .scount      = struct_count,
+        .struct_used = hd.struct_used,
+        .struct_state =
+            struct_count > 0 ? arena_push_array(arena, u8, struct_count)
+                             : nullptr,
+        .anon_used = hd.anon_used,
+        .anon_state =
+            hd.anon_cap > 0 ? arena_push_array(arena, u8, hd.anon_cap + 1)
+                            : nullptr,
+        .anon_cap = hd.anon_cap,
+    };
+    {
+        usize si = 0;
+        for (const StructDecl *sd = prog->structs; sd != nullptr; sd = sd->next)
+        {
+            emit_ctx.sdecls[si++] = sd;
+        }
+    }
+
+    // Emit referenced function pointer typedefs (DFS for nested fn pointers)
+    bool has_fns = false;
+    for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
+    {
+        const Type *t = tl->ty;
+        if (t == nullptr || t->kind != TY_FN || t->type_id == 0 ||
+            t->type_id > hd.anon_cap || !hd.anon_used[t->type_id] ||
+            emit_ctx.anon_state[t->type_id] != 0)
+        {
+            continue;
+        }
+        has_fns = true;
+        header_emit_fn_typedef(&sb, t, &emit_ctx, 0);
+    }
+    if (has_fns)
+    {
+        sb_append_char(&sb, '\n');
+    }
+
+    // Emit referenced slice definitions before struct bodies (slices only hold ptrs)
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
     {
         const Type *t = tl->ty;
@@ -7538,106 +8216,38 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         {
             continue;
         }
-        sb_append_cstr(&sb, "typedef struct {\n    ");
+        sb_append_fmt(&sb, "struct %s {\n    ", t->c_name);
         gen_c_type(&sb, t->base);
         sb_append_cstr(
             &sb,
-            t->is_mut ? " *ptr;\n    size_t len;\n} "
-                      : " const *ptr;\n    size_t len;\n} "
+            t->is_mut ? " *ptr;\n    size_t len;\n};\n\n"
+                      : " const *ptr;\n    size_t len;\n};\n\n"
         );
-        sb_append_cstr(&sb, t->c_name);
-        sb_append_cstr(&sb, ";\n\n");
     }
 
-    // Emit definitions for referenced structs/unions
+    // Emit definitions for referenced structs/unions, arrays, and error unions
+    // in topological dependency order so nested by-value types compile in C.
+    for (usize i = 0; i < struct_count; i++)
     {
-        usize idx = 0;
-        for (const StructDecl *sd = prog->structs; sd != nullptr;
-             sd                   = sd->next, idx++)
+        if (hd.struct_used[i])
         {
-            if (sd->is_header_extern || sd->ty == nullptr ||
-                !hd.struct_used[idx] || sd->ty->is_opaque)
-            {
-                continue;
-            }
-            const char *kw        = sd->is_union ? "union " : "struct ";
-            const char *scname    = sd->ty->c_name;
-            const Tag  *align_tag = find_tag(sd->tags, TAG_ALIGN);
-            sb_append_cstr(&sb, kw);
-            if (scname != nullptr)
-            {
-                sb_append_cstr(&sb, scname);
-            }
-            else
-            {
-                gen_ident(&sb, sd->name);
-            }
-            sb_append_cstr(&sb, " {\n");
-            if (sd->ty->fields == nullptr)
-            {
-                sb_append_cstr(&sb, "    ");
-                if (align_tag != nullptr && align_tag->int_val > 1)
-                {
-                    sb_append_fmt(
-                        &sb,
-                        "_Alignas(%llu) ",
-                        (unsigned long long)align_tag->int_val
-                    );
-                }
-                sb_append_cstr(&sb, "uint8_t _tnc_empty;\n");
-            }
-            else
-            {
-                bool first_field = true;
-                for (const StructField *sf = sd->ty->fields; sf != nullptr;
-                     sf                    = sf->next)
-                {
-                    sb_append_cstr(&sb, "    ");
-                    if (first_field && align_tag != nullptr &&
-                        align_tag->int_val > 1)
-                    {
-                        sb_append_fmt(
-                            &sb,
-                            "_Alignas(%llu) ",
-                            (unsigned long long)align_tag->int_val
-                        );
-                    }
-                    first_field = false;
-                    gen_var_decl_head(&sb, sf->ty, sf->name, false, true, false);
-                    sb_append_cstr(&sb, ";\n");
-                }
-            }
-            sb_append_cstr(&sb, "};\n");
-            if (scname != nullptr && !sd->ty->is_c_struct &&
-                !str_eq_cstr(sd->name, scname))
-            {
-                sb_append_cstr(&sb, "typedef ");
-                sb_append_cstr(&sb, scname);
-                sb_append_char(&sb, ' ');
-                gen_ident(&sb, sd->name);
-                sb_append_cstr(&sb, ";\n");
-            }
-            sb_append_char(&sb, '\n');
+            header_emit_type_def(&sb, emit_ctx.sdecls[i]->ty, &emit_ctx, 0);
         }
     }
-
-    // Emit referenced array typedefs
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
     {
         const Type *t = tl->ty;
         if (t == nullptr || t->type_id == 0 || t->type_id > hd.anon_cap ||
-            !hd.anon_used[t->type_id] || t->kind != TY_ARRAY)
+            !hd.anon_used[t->type_id] || emit_ctx.anon_state[t->type_id] != 0)
         {
             continue;
         }
-        sb_append_cstr(&sb, "typedef struct {\n    ");
-        gen_c_type(&sb, t->base);
-        sb_append_fmt(
-            &sb,
-            " data[%zu];\n} %s;\n\n",
-            (size_t)t->array_len,
-            t->c_name
-        );
+        if (t->kind == TY_ARRAY ||
+            (t->kind == TY_ERR_UNION && t->base != nullptr &&
+             t->base->kind != TY_VOID))
+        {
+            header_emit_type_def(&sb, t, &emit_ctx, 0);
+        }
     }
 
     // Emit all `#export` procedure prototypes
@@ -7673,10 +8283,10 @@ codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
 
     // Top-level globals in header:
     //   - extern globals: `extern ...;`
-    //   - compile-time constexpr consts: `static const ... = ...;` (pushes
-    //   const_map)
-    //   - runtime globals: `extern TNC_INTERNAL/TNC_EXPORT ...;` (defined in
-    //   mod_globals.c)
+    //   - non-exported compile-time constexpr consts: `static const ... = ...;`
+    //     (pushes const_map)
+    //   - runtime and exported globals: `extern TNC_INTERNAL/TNC_EXPORT ...;`
+    //     (defined in mod_globals.c)
     bool has_runtime_globals = false;
     if (prog->globals != nullptr)
     {
@@ -7686,11 +8296,14 @@ codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
             {
                 continue;
             }
+            bool is_exp = find_tag(g->tags, TAG_EXPORT) != nullptr ||
+                          find_tag(g->tags, TAG_CNAME) != nullptr;
             if (g->is_extern)
             {
                 gen_var_decl(&hsb, g, 0);
             }
-            else if (g->is_const && type_supports_c23_constexpr(g->ty))
+            else if (!is_exp && g->is_const &&
+                     type_supports_c23_constexpr(g->ty))
             {
                 sb_append_cstr(&hsb, "static ");
                 gen_var_decl_inline(&hsb, g, true);
@@ -7699,8 +8312,6 @@ codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
             else
             {
                 has_runtime_globals = true;
-                bool is_exp = find_tag(g->tags, TAG_EXPORT) != nullptr ||
-                              find_tag(g->tags, TAG_CNAME) != nullptr;
                 sb_append_cstr(
                     &hsb,
                     is_exp ? "extern TNC_EXPORT " : "extern TNC_INTERNAL "
@@ -7794,11 +8405,12 @@ codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
         }
     }
 
-    usize        total_units = mod_count + (has_runtime_globals ? 1 : 0);
-    CodegenUnit *units       = total_units > 0
-                                   ? arena_push_array(arena, CodegenUnit, total_units)
-                                   : nullptr;
-    usize        ui          = 0;
+    usize total_units =
+        mod_count + (has_runtime_globals ? 1 : 0) + (opts.test_mode ? 1 : 0);
+    CodegenUnit *units = total_units > 0
+                             ? arena_push_array(arena, CodegenUnit, total_units)
+                             : nullptr;
+    usize        ui    = 0;
 
     // 3. Emit optional globals unit (`mod_globals.c`)
     if (has_runtime_globals)
@@ -7868,6 +8480,24 @@ codegen_modular(Arena *arena, const Program *prog, CodegenOpts opts)
             .mod_id = mid,
             .name   = sb_as_str(&nb),
             .c_src  = sb_as_str(&msb),
+        };
+    }
+
+    // 5. Emit dedicated test runner unit in modular test mode
+    if (opts.test_mode)
+    {
+        StrBuilder tsb = sb_init(arena);
+        sb_append_cstr(
+            &tsb,
+            "#include \"_tnc_common.h\"\n\n"
+            "TNC_INTERNAL bool        g_tnc_test_active = false;\n"
+            "TNC_INTERNAL const char *g_tnc_test_fail   = NULL;\n"
+        );
+        emit_test_harness(&tsb, prog, opts);
+        units[ui++] = (CodegenUnit){
+            .mod_id = UINT32_MAX - 1,
+            .name   = STR_LIT("mod_test_main"),
+            .c_src  = sb_as_str(&tsb),
         };
     }
 

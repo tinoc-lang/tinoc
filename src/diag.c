@@ -338,7 +338,15 @@ void diag_set_source(const char *path, const char *source)
 
     if (diag_file_count >= diag_file_cap)
     {
-        usize     new_cap = diag_file_cap == 0 ? 64 : diag_file_cap * 2;
+        if (diag_file_cap > USIZE_MAX_VAL / 2)
+        {
+            return;
+        }
+        usize new_cap = diag_file_cap == 0 ? 64 : diag_file_cap * 2;
+        if (new_cap > USIZE_MAX_VAL / sizeof(DiagFile))
+        {
+            return;
+        }
         DiagFile *grown =
             (DiagFile *)realloc(diag_files, new_cap * sizeof(DiagFile));
         if (grown == nullptr)
@@ -736,6 +744,124 @@ static u32 count_total_lines(DiagFile *df, const char *src)
     return lines;
 }
 
+// Decodes one UTF-8 scalar value from [p, end). Returns the byte length
+// consumed (1..4). Invalid, truncated, overlong, surrogate, or > U+10FFFF
+// sequences consume 1 byte and yield `*out_cp = 0xFFFD` with `*out_valid =
+// false`.
+static usize utf8_decode_one(
+    const char *p,
+    const char *end,
+    u32        *out_cp,
+    bool       *out_valid
+)
+{
+    usize         rem = (usize)(end - p);
+    unsigned char b0  = (unsigned char)p[0];
+
+    if (b0 < 0x80U)
+    {
+        *out_cp    = (u32)b0;
+        *out_valid = true;
+        return 1;
+    }
+
+    if (b0 >= 0xC2U && b0 <= 0xDFU && rem >= 2)
+    {
+        unsigned char b1 = (unsigned char)p[1];
+        if ((b1 & 0xC0U) == 0x80U)
+        {
+            u32 cp = ((u32)(b0 & 0x1FU) << 6) | (u32)(b1 & 0x3FU);
+            if (cp >= 0x80U)
+            {
+                *out_cp    = cp;
+                *out_valid = true;
+                return 2;
+            }
+        }
+    }
+    else if (b0 >= 0xE0U && b0 <= 0xEFU && rem >= 3)
+    {
+        unsigned char b1 = (unsigned char)p[1];
+        unsigned char b2 = (unsigned char)p[2];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U)
+        {
+            u32 cp = ((u32)(b0 & 0x0FU) << 12) | ((u32)(b1 & 0x3FU) << 6) |
+                     (u32)(b2 & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU))
+            {
+                *out_cp    = cp;
+                *out_valid = true;
+                return 3;
+            }
+        }
+    }
+    else if (b0 >= 0xF0U && b0 <= 0xF4U && rem >= 4)
+    {
+        unsigned char b1 = (unsigned char)p[1];
+        unsigned char b2 = (unsigned char)p[2];
+        unsigned char b3 = (unsigned char)p[3];
+        if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U &&
+            (b3 & 0xC0U) == 0x80U)
+        {
+            u32 cp = ((u32)(b0 & 0x07U) << 18) | ((u32)(b1 & 0x3FU) << 12) |
+                     ((u32)(b2 & 0x3FU) << 6) | (u32)(b3 & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU)
+            {
+                *out_cp    = cp;
+                *out_valid = true;
+                return 4;
+            }
+        }
+    }
+
+    *out_cp    = 0xFFFDU;
+    *out_valid = false;
+    return 1;
+}
+
+static void print_sanitized(const char *s, bool allow_newline)
+{
+    if (s == nullptr)
+    {
+        return;
+    }
+    const char *end = s + strlen(s);
+    for (const char *p = s; p < end;)
+    {
+        u32   cp    = 0;
+        bool  valid = false;
+        usize step  = utf8_decode_one(p, end, &cp, &valid);
+        if (!valid)
+        {
+            (void)fprintf(stderr, "\\x%02x", (unsigned int)(unsigned char)*p);
+        }
+        else if (cp == '\n')
+        {
+            if (allow_newline)
+            {
+                (void)fputc('\n', stderr);
+            }
+            else
+            {
+                (void)fputs("\\n", stderr);
+            }
+        }
+        else if (cp == '\t')
+        {
+            (void)fputc('\t', stderr);
+        }
+        else if (cp < 0x20U || cp == 0x7FU || (cp >= 0x80U && cp <= 0x9FU))
+        {
+            (void)fprintf(stderr, "\\x%02x", (unsigned int)cp);
+        }
+        else
+        {
+            (void)fwrite(p, 1, step, stderr);
+        }
+        p += step;
+    }
+}
+
 static u32 byte_to_vis_col(
     const char *line_start,
     const char *line_end,
@@ -752,16 +878,20 @@ static u32 byte_to_vis_col(
     }
 
     u32 col = 0;
-    for (const char *p = line_start; p < target; p++)
+    for (const char *p = line_start; p < target;)
     {
-        if (*p == '\t')
+        u32   cp    = 0;
+        bool  valid = false;
+        usize step  = utf8_decode_one(p, line_end, &cp, &valid);
+        if (valid && cp == '\t')
         {
             col += 4 - (col % 4);
         }
-        else if (((unsigned char)*p & 0xC0) != 0x80)
+        else
         {
             col += 1;
         }
+        p += step;
     }
     return col;
 }
@@ -784,34 +914,11 @@ static u32 byte_to_utf16_col(
     u32 col = 0;
     for (const char *p = line_start; p < target;)
     {
-        unsigned char c = (unsigned char)*p;
-        if (c < 0x80U)
-        {
-            col += 1;
-            p += 1;
-            continue;
-        }
-        usize rem = (usize)(target - p);
-        if ((c & 0xE0U) == 0xC0U && rem >= 2)
-        {
-            col += 1;
-            p += 2;
-        }
-        else if ((c & 0xF0U) == 0xE0U && rem >= 3)
-        {
-            col += 1;
-            p += 3;
-        }
-        else if ((c & 0xF8U) == 0xF0U && rem >= 4)
-        {
-            col += 2;
-            p += 4;
-        }
-        else
-        {
-            col += 1;
-            p += 1;
-        }
+        u32   cp    = 0;
+        bool  valid = false;
+        usize step  = utf8_decode_one(p, line_end, &cp, &valid);
+        col += (valid && cp > 0xFFFFU) ? 2U : 1U;
+        p += step;
     }
     return col;
 }
@@ -843,28 +950,28 @@ static void span_vis_range(
 static void print_expanded_line(const char *line_start, const char *line_end)
 {
     u32 col = 0;
-    for (const char *p = line_start; p < line_end; p++)
+    for (const char *p = line_start; p < line_end;)
     {
-        unsigned char c = (unsigned char)*p;
-        if (c == '\t')
+        u32   cp    = 0;
+        bool  valid = false;
+        usize step  = utf8_decode_one(p, line_end, &cp, &valid);
+        if (!valid || cp < 0x20U || cp == 0x7FU || (cp >= 0x80U && cp <= 0x9FU))
+        {
+            (void)fputc('?', stderr);
+            col += 1;
+        }
+        else if (cp == '\t')
         {
             u32 pad = 4 - (col % 4);
             print_spaces(pad);
             col += pad;
         }
-        else if (c < 0x20U || c == 0x7FU)
-        {
-            (void)fputc('?', stderr);
-            col += 1;
-        }
         else
         {
-            (void)fputc(*p, stderr);
-            if ((c & 0xC0U) != 0x80U)
-            {
-                col += 1;
-            }
+            (void)fwrite(p, 1, step, stderr);
+            col += 1;
         }
+        p += step;
     }
 }
 
@@ -898,7 +1005,8 @@ static void render_line_annotations(
         print_repeat("^", pri_len);
         if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
         {
-            (void)fprintf(stderr, " %s", diag->primary_msg);
+            (void)fputc(' ', stderr);
+            print_sanitized(diag->primary_msg, false);
         }
         (void)fputs(reset, stderr);
         (void)fputc('\n', stderr);
@@ -925,7 +1033,8 @@ static void render_line_annotations(
             print_rail_bar(gutter_w, dim, reset);
             print_spaces(sec_mid);
             (void)fputs(cyan, stderr);
-            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs("╰── ", stderr);
+            print_sanitized(diag->secondary_msg, false);
             (void)fputs(reset, stderr);
             (void)fputc('\n', stderr);
         }
@@ -971,7 +1080,8 @@ static void render_line_annotations(
         print_repeat("^", pri_len);
         if (has_pmsg)
         {
-            (void)fprintf(stderr, " %s", diag->primary_msg);
+            (void)fputc(' ', stderr);
+            print_sanitized(diag->primary_msg, false);
         }
         (void)fputs(reset, stderr);
         (void)fputc('\n', stderr);
@@ -981,7 +1091,8 @@ static void render_line_annotations(
             print_rail_bar(gutter_w, dim, reset);
             print_spaces(sec_mid);
             (void)fputs(cyan, stderr);
-            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs("╰── ", stderr);
+            print_sanitized(diag->secondary_msg, false);
             (void)fputs(reset, stderr);
             (void)fputc('\n', stderr);
         }
@@ -998,7 +1109,8 @@ static void render_line_annotations(
         print_repeat("^", pri_len);
         if (has_pmsg)
         {
-            (void)fprintf(stderr, " %s", diag->primary_msg);
+            (void)fputc(' ', stderr);
+            print_sanitized(diag->primary_msg, false);
         }
         (void)fputs(reset, stderr);
         (void)fputc('\n', stderr);
@@ -1019,7 +1131,8 @@ static void render_line_annotations(
             print_rail_bar(gutter_w, dim, reset);
             print_spaces(sec_mid);
             (void)fputs(cyan, stderr);
-            (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+            (void)fputs("╰── ", stderr);
+            print_sanitized(diag->secondary_msg, false);
             (void)fputs(reset, stderr);
             (void)fputc('\n', stderr);
         }
@@ -1040,7 +1153,8 @@ static void render_line_annotations(
     print_repeat("^", pri_len);
     if (has_pmsg)
     {
-        (void)fprintf(stderr, " %s", diag->primary_msg);
+        (void)fputc(' ', stderr);
+        print_sanitized(diag->primary_msg, false);
     }
     (void)fputs(reset, stderr);
     (void)fputc('\n', stderr);
@@ -1050,7 +1164,8 @@ static void render_line_annotations(
         print_rail_bar(gutter_w, dim, reset);
         print_spaces(sec_col);
         (void)fputs(cyan, stderr);
-        (void)fprintf(stderr, "╰── %s", diag->secondary_msg);
+        (void)fputs("╰── ", stderr);
+        print_sanitized(diag->secondary_msg, false);
         (void)fputs(reset, stderr);
         (void)fputc('\n', stderr);
     }
@@ -1097,16 +1212,16 @@ static void render_footer(
         print_spaces(gutter_w + 1);
         (void)fprintf(
             stderr,
-            "%s%s%s %sfound:%s    %s%s%s\n",
+            "%s%s%s %sfound:%s    %s",
             dim,
             arm,
             reset,
             bold,
             reset,
-            red,
-            diag->found,
-            reset
+            red
         );
+        print_sanitized(diag->found, false);
+        (void)fprintf(stderr, "%s\n", reset);
     }
 
     if (has_exp)
@@ -1116,16 +1231,16 @@ static void render_footer(
         print_spaces(gutter_w + 1);
         (void)fprintf(
             stderr,
-            "%s%s%s %sexpected:%s %s%s%s\n",
+            "%s%s%s %sexpected:%s %s",
             dim,
             arm,
             reset,
             bold,
             reset,
-            green,
-            diag->expected,
-            reset
+            green
         );
+        print_sanitized(diag->expected, false);
+        (void)fprintf(stderr, "%s\n", reset);
     }
 
     if (has_note)
@@ -1135,14 +1250,15 @@ static void render_footer(
         print_spaces(gutter_w + 1);
         (void)fprintf(
             stderr,
-            "%s%s%s %snote:%s     %s\n",
+            "%s%s%s %snote:%s     ",
             dim,
             arm,
             reset,
             cyan,
-            reset,
-            diag->note
+            reset
         );
+        print_sanitized(diag->note, true);
+        (void)fputc('\n', stderr);
     }
 
     if (has_help)
@@ -1152,15 +1268,16 @@ static void render_footer(
         print_spaces(gutter_w + 1);
         (void)fprintf(
             stderr,
-            "%s%s%s %s%shelp:%s     %s\n",
+            "%s%s%s %s%shelp:%s     ",
             dim,
             arm,
             reset,
             bold,
             yellow,
-            reset,
-            diag->help
+            reset
         );
+        print_sanitized(diag->help, true);
+        (void)fputc('\n', stderr);
     }
 
     if (has_fix)
@@ -1184,15 +1301,15 @@ static void render_footer(
         print_spaces(gutter_w + 4);
         (void)fprintf(
             stderr,
-            "%s%*u │%s %s%s%s\n",
+            "%s%*u │%s %s",
             dim,
             (int)gutter_w,
             fl,
             reset,
-            green,
-            diag->fix_text,
-            reset
+            green
         );
+        print_sanitized(diag->fix_text, true);
+        (void)fprintf(stderr, "%s\n", reset);
     }
 }
 
@@ -1216,7 +1333,7 @@ SpanLoc diag_locate_span(Span sp)
     const char *ep      = sp.loc + eff_len;
 
     u32 end_ln = ln;
-    u32 c1     = c0;
+    u32 c1     = 0;
     if (ep <= le)
     {
         c1 = byte_to_utf16_col(ls, le, ep);
@@ -1372,7 +1489,8 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
     const char *src_end     = nullptr;
     bool        pri_ok =
         find_span_source(diag->primary, &df, &active_path, &src, &src_end);
-    Span active_pri = diag->primary;
+    bool sec_promoted = false;
+    Span active_pri   = diag->primary;
     if (!pri_ok && diag->secondary.len > 0)
     {
         pri_ok = find_span_source(
@@ -1382,7 +1500,8 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
             &src,
             &src_end
         );
-        active_pri = diag->secondary;
+        active_pri   = diag->secondary;
+        sec_promoted = pri_ok;
     }
 
     if (active_path != nullptr)
@@ -1402,7 +1521,7 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         const char *end_p = active_pri.loc + eff_len;
 
         u32 end_ln = ln;
-        u32 c1     = c0;
+        u32 c1     = 0;
         if (end_p <= le)
         {
             c1 = byte_to_utf16_col(ls, le, end_p);
@@ -1427,7 +1546,7 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         cap->end_col  = c1;
     }
 
-    if (diag->secondary.len > 0)
+    if (!sec_promoted && diag->secondary.len > 0)
     {
         SpanLoc sloc = diag_locate_span(diag->secondary);
         if (sloc.ok)
@@ -1614,15 +1733,15 @@ NORETURN void diag_emit(const Diag *diag)
 
     (void)fprintf(
         stderr,
-        "%s%serror[%s]%s%s: %s%s\n",
+        "%s%serror[%s]%s%s: ",
         bold,
         red,
         stage_name(diag->stage),
         reset,
-        bold,
-        title,
-        reset
+        bold
     );
+    print_sanitized(title, false);
+    (void)fprintf(stderr, "%s\n", reset);
 
     DiagFile   *df          = nullptr;
     const char *active_path = diag_path;
@@ -1729,13 +1848,11 @@ NORETURN void diag_emit(const Diag *diag)
     u32 gutter_w = digit_count(max_line);
 
     print_spaces(gutter_w + 1);
+    (void)fprintf(stderr, "%s╭─[%s %s", dim, reset, bold);
+    print_sanitized(active_path, false);
     (void)fprintf(
         stderr,
-        "%s╭─[%s %s%s:%u:%u%s %s]%s\n",
-        dim,
-        reset,
-        bold,
-        active_path,
+        ":%u:%u%s %s]%s\n",
         pri_line,
         pri_col + 1,
         reset,
@@ -1818,13 +1935,11 @@ NORETURN void diag_emit(const Diag *diag)
         }
 
         print_spaces(xgutter_w + 1);
+        (void)fprintf(stderr, "%s├─[%s %s", dim, reset, bold);
+        print_sanitized(sec_path, false);
         (void)fprintf(
             stderr,
-            "%s├─[%s %s%s:%u:%u%s %s]%s\n",
-            dim,
-            reset,
-            bold,
-            sec_path,
+            ":%u:%u%s %s]%s\n",
             xsec_line,
             xsec_col + 1,
             reset,

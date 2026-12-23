@@ -133,6 +133,11 @@ NODISCARD static inline bool str_eq(Str a, Str b)
         return true;
     }
 
+    if (a.ptr == nullptr || b.ptr == nullptr)
+    {
+        return false;
+    }
+
     return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 

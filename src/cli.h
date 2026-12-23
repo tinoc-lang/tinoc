@@ -64,78 +64,35 @@ typedef enum
 
 typedef struct
 {
-    CliCmd             cmd;
-    BuildProfile       profile;
     const char        *custom_profile_name; // --profile <name>
-    const char        *cli_feature_specs[64];
     usize              cli_feature_spec_count;
-    bool               no_default_features; // --no-default-features
-    bool               all_features;        // --all-features
     const TnccProfile *config_profiles;
     const TnccFeature *config_features;
-    bool               config_has_features;
     const char        *eff_profile_name;
-    TnccOptLevel       eff_opt;
-    bool               eff_debug_info;
-    TnccLtoMode        eff_lto;
-    bool               eff_strip;
-    bool               eff_is_release;
-    bool               eff_profile_resolved;
-    StrVec             eff_profile_c_flags;
-    StrVec             active_features;
-    const char *input_path; // Source file path (auto-detected if omitted)
-    const char *eval_code;  // Inline code from `-e <code>`
-    const char *out_path;   // Explicit `-o <path>` (nullptr = default)
+    const char        *input_path; // Source file path (auto-detected if omitted)
+    const char        *eval_code;  // Inline code from `-e <code>`
+    const char        *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
     const char *workspace_root; // Optional LSP workspace root for imports
-    const char *cc;        // C23 compiler override (`--cc`, $CC, or "clang")
-    bool        keep_c;    // Keep generated `.c` next to output binary
-    bool        no_cache;  // Bypass `.tinoc/` incremental cache
-    bool        verbose;   // Print exact backend command & stage timings
-    bool        timings;   // Print detailed per-stage & cache hit telemetry
-    u32         jobs;      // Max parallel C compiler workers (0 = auto)
-    bool        quiet;     // Suppress non-error status output
-    FmtStyle    fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
-    bool        fmt_style_set; // true if style was explicitly passed on CLI
-    bool        fmt_check;     // Exit non-zero if any file needs formatting
-    bool        fmt_stdin; // Read from stdin, write formatted source to stdout
-    const char *test_filter; // Optional substring filter for `tinoc test`
-    bool test_all; // Include `#test` procs from imported non-std modules /
-                   // clean --all
-    bool test_include_std; // Include `#test` procs from imported std modules
-    bool test_only_fail;   // Only print failing `#test` cases
-    bool init_lib;         // `tinoc init/new --lib`
-    bool init_force;       // `tinoc init --force`
-    const char       *init_name; // `tinoc init --name <name>`
-    const char       *c_std;     // "c23" | "c11" (nullptr = default c11)
-    BuildArtifactKind artifact_kind;
-    bool              target_lib;          // --lib on build/check/emit
-    bool              force_static;        // --static
-    bool              force_shared;        // --shared
-    bool              emit_header;         // --emit-header or lib.emit_header
-    const char       *header_out_path;     // optional --emit-header=<path>
-    const char       *target_triple;       // --target <triple>
-    const char       *target_cc_triple;    // normalized clang --target=
-    const char       *target_sysroot;      // --sysroot / ~/.tinoc/sysroots/<t>
-    TargetSubcmd      target_subcmd;       // `tinoc target <subcmd>`
-    const char       *target_arg;          // `tinoc target add/remove <triple>`
-    const char       *target_os;           // resolved target OS
-    const char       *target_arch;         // resolved target arch
-    u32               target_ptr_width;    // 32 or 64 (0 = host)
-    const char       *target_endian;       // "little" or "big"
-    const char       *config_build_script; // resolved build.tnc path
-    bool              no_build_script;     // --no-build-script
-    const char       *target_package;      // -p / --package <member>
-    const char       *target_bin;          // --bin <name>
-    const char       *target_example;      // --example <name>
-    const char       *selected_target_name; // resolved target name
-    bool              has_config;           // true if loaded from `tinoc.tncc`
-    TnccKind          config_kind;
-    bool              config_has_lib;
-    const char       *config_lib_name;
-    const char       *config_lib_entry;
-    TnccLibKind       config_lib_kind;
-    bool              config_lib_emit_header;
+    const char *cc;             // C23 compiler override (`--cc`, $CC, or "clang")
+    const char *test_filter;    // Optional substring filter for `tinoc test`
+    const char *init_name;      // `tinoc init --name <name>`
+    const char *c_std;          // "c23" | "c11" (nullptr = default c11)
+    const char *header_out_path;      // optional --emit-header=<path>
+    const char *target_triple;        // --target <triple>
+    const char *target_cc_triple;     // normalized clang --target=
+    const char *target_sysroot;       // --sysroot / ~/.tinoc/sysroots/<t>
+    const char *target_arg;           // `tinoc target add/remove <triple>`
+    const char *target_os;            // resolved target OS
+    const char *target_arch;          // resolved target arch
+    const char *target_endian;        // "little" or "big"
+    const char *config_build_script;  // resolved build.tnc path
+    const char *target_package;       // -p / --package <member>
+    const char *target_bin;           // --bin <name>
+    const char *target_example;       // --example <name>
+    const char *selected_target_name; // resolved target name
+    const char *config_lib_name;
+    const char *config_lib_entry;
     const TnccTarget *config_bins;
     const TnccTarget *config_examples;
     const char       *project_name;
@@ -145,6 +102,16 @@ typedef struct
     const char       *project_out_dir;
     const char       *project_test_dir;
     const TnccDep    *config_deps;
+    const char       *pkg_name;
+    const char       *pkg_path;
+    const char       *pkg_git;
+    const char       *pkg_tag;
+    const char       *pkg_branch;
+    const char       *pkg_rev;
+    usize             fmt_path_count;
+    char            **run_argv;
+    StrVec            eff_profile_c_flags;
+    StrVec            active_features;
     StrVec            config_workspace_members;
     StrVec            config_links;
     StrVec            config_c_flags;
@@ -152,19 +119,51 @@ typedef struct
     StrVec            config_c_includes;
     StrVec            config_pkg_config;
     StrVec            config_fmt_ignore;
+    const char       *cli_feature_specs[64];
+    const char       *fmt_paths[256];
+    CliCmd            cmd;
+    BuildProfile      profile;
+    TnccOptLevel      eff_opt;
+    TnccLtoMode       eff_lto;
+    u32               jobs; // Max parallel C compiler workers (0 = auto)
+    FmtStyle          fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
+    BuildArtifactKind artifact_kind;
+    TargetSubcmd      target_subcmd;    // `tinoc target <subcmd>`
+    u32               target_ptr_width; // 32 or 64 (0 = host)
+    TnccKind          config_kind;
+    TnccLibKind       config_lib_kind;
     PkgSubcmd         pkg_subcmd;
-    const char       *pkg_name;
-    const char       *pkg_path;
-    const char       *pkg_git;
-    const char       *pkg_tag;
-    const char       *pkg_branch;
-    const char       *pkg_rev;
+    int               run_argc; // Arguments after `--` for `tinoc run`
+    bool              no_default_features; // --no-default-features
+    bool              all_features;        // --all-features
+    bool              config_has_features;
+    bool              eff_debug_info;
+    bool              eff_strip;
+    bool              eff_is_release;
+    bool              eff_profile_resolved;
+    bool              keep_c;   // Keep generated `.c` next to output binary
+    bool              no_cache; // Bypass `.tinoc/` incremental cache
+    bool              verbose;  // Print exact backend command & stage timings
+    bool              timings;  // Print detailed per-stage & cache hit telemetry
+    bool              quiet;    // Suppress non-error status output
+    bool              fmt_style_set; // true if style was explicitly passed
+    bool              fmt_check;     // Exit non-zero if any file needs fmt
+    bool              fmt_stdin;     // Read stdin, write formatted to stdout
+    bool              test_all;      // Include `#test` procs from non-std mods
+    bool              test_include_std; // Include `#test` procs from std mods
+    bool              test_only_fail;   // Only print failing `#test` cases
+    bool              init_lib;         // `tinoc init/new --lib`
+    bool              init_force;       // `tinoc init --force`
+    bool              target_lib;       // --lib on build/check/emit
+    bool              force_static;     // --static
+    bool              force_shared;     // --shared
+    bool              emit_header;      // --emit-header or lib.emit_header
+    bool              no_build_script;  // --no-build-script
+    bool              has_config;       // true if loaded from `tinoc.tncc`
+    bool              config_has_lib;
+    bool              config_lib_emit_header;
     bool              pkg_workspace;
     bool              offline;
-    const char       *fmt_paths[256];
-    usize             fmt_path_count;
-    int               run_argc; // Arguments after `--` for `tinoc run`
-    char            **run_argv;
 } BuildPlan;
 
 typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);
