@@ -5396,7 +5396,8 @@ static Type *instantiate_generic_type(
 
     if (entry->kind == TY_DECL_ALIAS)
     {
-        Type *cached_alias = (Type *)strmap_get_ptr(&ctx->mono_aliases, mangled);
+        Type *cached_alias =
+            (Type *)strmap_get_ptr(&ctx->mono_aliases, mangled);
         if (cached_alias != nullptr)
         {
             if (!allow_void && cached_alias->kind == TY_VOID)
@@ -6721,11 +6722,12 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
                     node->lhs->ty->kind == TY_STR &&
                     node->rhs->ty->kind == TY_STR)
                 {
-                    Str   ls        = STR_EMPTY;
-                    Str   rs        = STR_EMPTY;
-                    bool  need_tmp  = (node->lhs->kind == ND_STR_CONCAT ||
-                                       node->rhs->kind == ND_STR_CONCAT);
-                    Arena eq_arena  = {};
+                    Str  ls = STR_EMPTY;
+                    Str  rs = STR_EMPTY;
+                    bool need_tmp =
+                        (node->lhs->kind == ND_STR_CONCAT ||
+                         node->rhs->kind == ND_STR_CONCAT);
+                    Arena  eq_arena = {};
                     Arena *eq_ap    = nullptr;
                     if (need_tmp)
                     {
@@ -8696,9 +8698,9 @@ static Node *subst_const_node(
         {
             if (str_eq(gp->name, node->name) && gp->is_const)
             {
-                const Node *rep =
-                    (ta != nullptr && ta->expr != nullptr) ? ta->expr
-                                                           : gp->default_expr;
+                const Node *rep = (ta != nullptr && ta->expr != nullptr)
+                                      ? ta->expr
+                                      : gp->default_expr;
                 if (rep != nullptr)
                 {
                     return clone_node(arena, rep);
@@ -8716,13 +8718,11 @@ static Node *subst_const_node(
     *copy      = *node;
     if (node->lhs != nullptr)
     {
-        copy->lhs =
-            subst_const_node(arena, node->lhs, params, args, depth + 1);
+        copy->lhs = subst_const_node(arena, node->lhs, params, args, depth + 1);
     }
     if (node->rhs != nullptr)
     {
-        copy->rhs =
-            subst_const_node(arena, node->rhs, params, args, depth + 1);
+        copy->rhs = subst_const_node(arena, node->rhs, params, args, depth + 1);
     }
     return copy;
 }
@@ -8747,10 +8747,9 @@ static TypeExpr *subst_type_expr(
         {
             if (str_eq(gp->name, te->name) && !gp->is_const)
             {
-                TypeExpr *rep =
-                    (ta != nullptr && ta->type_expr != nullptr)
-                        ? ta->type_expr
-                        : gp->default_type;
+                TypeExpr *rep = (ta != nullptr && ta->type_expr != nullptr)
+                                    ? ta->type_expr
+                                    : gp->default_type;
                 if (rep != nullptr)
                 {
                     return rep;
@@ -8787,9 +8786,9 @@ static TypeExpr *subst_type_expr(
         Param *pcur  = &phead;
         for (const Param *fp = te->params; fp != nullptr; fp = fp->next)
         {
-            Param *np     = arena_push(arena, Param);
-            *np           = *fp;
-            np->next      = nullptr;
+            Param *np = arena_push(arena, Param);
+            *np       = *fp;
+            np->next  = nullptr;
             np->type_expr =
                 subst_type_expr(arena, fp->type_expr, params, args, depth + 1);
             pcur = pcur->next = np;
@@ -9232,11 +9231,13 @@ static Proc *instantiate_generic_proc_call(
     GenEnv env = { .parent = nullptr, .binds = nullptr };
 
     typedef struct RtArgRef RtArgRef;
+
     struct RtArgRef
     {
         RtArgRef *next;
         Node     *node;
     };
+
     RtArgRef  rt_head = {};
     RtArgRef *rt_cur  = &rt_head;
 
@@ -15149,10 +15150,10 @@ static void
 sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth);
 
 static void sub_when_for_type_expr_depth(
-    Arena      *arena,
-    TypeExpr   *te,
-    WhenForSub  sub,
-    u32         depth
+    Arena     *arena,
+    TypeExpr  *te,
+    WhenForSub sub,
+    u32        depth
 )
 {
     if (te == nullptr || depth >= MAX_SEMA_DEPTH)
@@ -16255,10 +16256,11 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                             if (ctx->when_for_stmts >= MAX_WHEN_FOR_STMTS)
                             {
                                 Diag d = {
-                                    .stage       = DIAG_SEMA,
-                                    .primary     = node->span,
-                                    .primary_msg = "maximum 'when for' unrolled "
-                                                   "statement limit exceeded",
+                                    .stage   = DIAG_SEMA,
+                                    .primary = node->span,
+                                    .primary_msg =
+                                        "maximum 'when for' unrolled "
+                                        "statement limit exceeded",
                                 };
                                 diag_emit(&d);
                             }
@@ -17118,11 +17120,10 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     if (ctx->global_res_depth >= MAX_SEMA_DEPTH)
     {
         Diag d = {
-            .stage         = DIAG_SEMA,
-            .primary       = ref_span,
-            .primary_msg   = "global resolution exceeds maximum depth",
-            .secondary     = entry->decl != nullptr ? entry->decl->span
-                                                    : ref_span,
+            .stage       = DIAG_SEMA,
+            .primary     = ref_span,
+            .primary_msg = "global resolution exceeds maximum depth",
+            .secondary = entry->decl != nullptr ? entry->decl->span : ref_span,
             .secondary_msg = "global declared here",
         };
         diag_emit(&d);
@@ -17132,8 +17133,7 @@ static void resolve_global(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
     ctx->global_res_depth--;
 }
 
-static void
-resolve_global_impl(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
+static void resolve_global_impl(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
 {
     if (entry->state == RES_RESOLVED)
     {
@@ -18019,9 +18019,8 @@ static void resolve_proc_sig(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         if (!ok)
         {
             Diag d = {
-                .stage       = DIAG_SEMA,
-                .primary     = fn->params != nullptr ? fn->params->span
-                                                     : fn->span,
+                .stage   = DIAG_SEMA,
+                .primary = fn->params != nullptr ? fn->params->span : fn->span,
                 .primary_msg = "invalid 'main' parameters",
                 .expected    = "proc main(): c_int or proc main(argc: c_int, "
                                "argv: [*]c_str): c_int",
@@ -18619,11 +18618,7 @@ static void resolve_enum_decl(SemaCtx *ctx, ModInfo *mi, EnumDecl *ed)
             sb_append_str(&hsb, v->name);
             if (ed->ty->base != nullptr && ty_is_unsigned(ed->ty->base))
             {
-                sb_append_fmt(
-                    &hsb,
-                    " = %llu",
-                    (unsigned long long)(u64)v->val
-                );
+                sb_append_fmt(&hsb, " = %llu", (unsigned long long)(u64)v->val);
             }
             else
             {

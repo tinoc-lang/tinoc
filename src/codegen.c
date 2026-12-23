@@ -602,7 +602,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 if (node->args == nullptr || node->args->ty == nullptr ||
                     node->target_ty == nullptr)
                 {
-                    diag_fatal(DIAG_CODEGEN, "missing argument or type in '@cast'");
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument or type in '@cast'"
+                    );
                 }
                 if (ty_eq(node->args->ty, node->target_ty))
                 {
@@ -793,7 +796,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 const Node *b = a != nullptr ? a->next : nullptr;
                 if (a == nullptr || b == nullptr)
                 {
-                    diag_fatal(DIAG_CODEGEN, "missing argument in '@min'/'@max'");
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument in '@min'/'@max'"
+                    );
                 }
                 if (in_const)
                 {
@@ -974,7 +980,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 const Node *b = a != nullptr ? a->next : nullptr;
                 if (a == nullptr || b == nullptr)
                 {
-                    diag_fatal(DIAG_CODEGEN, "missing argument in '@assert_eq'");
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing argument in '@assert_eq'"
+                    );
                 }
                 Str expr_s =
                     node->span.loc != nullptr
@@ -1031,7 +1040,10 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     ety->c_name != nullptr ? ety->c_name : ety->name;
                 if (cname == nullptr)
                 {
-                    diag_fatal(DIAG_CODEGEN, "missing enum name in '@enum_name'");
+                    diag_fatal(
+                        DIAG_CODEGEN,
+                        "missing enum name in '@enum_name'"
+                    );
                 }
                 sb_append_fmt(sb, "tinoc_enum_name_%s(", cname);
                 gen_expr_top(sb, node->args);
@@ -1535,16 +1547,16 @@ static bool try_eval_const_int(
                 }
                 if (node->kind == ND_LOGAND && lv == 0)
                 {
-                    *out_val      = 0;
-                    *out_unsigned = node->ty != nullptr &&
-                                    ty_is_unsigned(node->ty);
+                    *out_val = 0;
+                    *out_unsigned =
+                        node->ty != nullptr && ty_is_unsigned(node->ty);
                     return true;
                 }
                 if (node->kind == ND_LOGOR && lv != 0)
                 {
-                    *out_val      = 1;
-                    *out_unsigned = node->ty != nullptr &&
-                                    ty_is_unsigned(node->ty);
+                    *out_val = 1;
+                    *out_unsigned =
+                        node->ty != nullptr && ty_is_unsigned(node->ty);
                     return true;
                 }
                 if (!try_eval_const_int(node->rhs, &rv, &ru, depth + 1))
@@ -1556,10 +1568,9 @@ static bool try_eval_const_int(
                             (node->lhs->ty != nullptr &&
                              ty_is_unsigned(node->lhs->ty)) ||
                             lu ||
-                            (!is_shift &&
-                             ((node->rhs->ty != nullptr &&
-                               ty_is_unsigned(node->rhs->ty)) ||
-                              ru));
+                            (!is_shift && ((node->rhs->ty != nullptr &&
+                                            ty_is_unsigned(node->rhs->ty)) ||
+                                           ru));
                 u64 l   = (u64)lv;
                 u64 r   = (u64)rv;
                 i64 res = 0;
@@ -6168,7 +6179,7 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
 
         if (is_eu && fn->ret_ty->err_ty != nullptr)
         {
-            const Type *ety   = fn->ret_ty->err_ty;
+            const Type *ety = fn->ret_ty->err_ty;
             const char *cname =
                 ety->c_name != nullptr ? ety->c_name : ety->name;
             const char *ename = ety->name != nullptr ? ety->name : "error";
@@ -7643,8 +7654,12 @@ typedef struct
     usize              anon_cap;
 } HeaderEmitCtx;
 
-static void
-header_emit_fn_typedef(StrBuilder *sb, const Type *ty, HeaderEmitCtx *ctx, u32 depth)
+static void header_emit_fn_typedef(
+    StrBuilder    *sb,
+    const Type    *ty,
+    HeaderEmitCtx *ctx,
+    u32            depth
+)
 {
     if (depth > MAX_CG_DEPTH)
     {
@@ -7696,8 +7711,12 @@ header_emit_fn_typedef(StrBuilder *sb, const Type *ty, HeaderEmitCtx *ctx, u32 d
     ctx->anon_state[ty->type_id] = 2;
 }
 
-static void
-header_emit_type_def(StrBuilder *sb, const Type *ty, HeaderEmitCtx *ctx, u32 depth)
+static void header_emit_type_def(
+    StrBuilder    *sb,
+    const Type    *ty,
+    HeaderEmitCtx *ctx,
+    u32            depth
+)
 {
     if (depth > MAX_CG_DEPTH)
     {
@@ -8166,19 +8185,20 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
     }
 
     HeaderEmitCtx emit_ctx = {
-        .sdecls = struct_count > 0
-                      ? arena_push_array(arena, const StructDecl *, struct_count)
-                      : nullptr,
-        .scount      = struct_count,
-        .struct_used = hd.struct_used,
-        .struct_state =
-            struct_count > 0 ? arena_push_array(arena, u8, struct_count)
-                             : nullptr,
-        .anon_used = hd.anon_used,
-        .anon_state =
-            hd.anon_cap > 0 ? arena_push_array(arena, u8, hd.anon_cap + 1)
+        .sdecls =
+            struct_count > 0
+                ? arena_push_array(arena, const StructDecl *, struct_count)
+                : nullptr,
+        .scount       = struct_count,
+        .struct_used  = hd.struct_used,
+        .struct_state = struct_count > 0
+                            ? arena_push_array(arena, u8, struct_count)
                             : nullptr,
-        .anon_cap = hd.anon_cap,
+        .anon_used    = hd.anon_used,
+        .anon_state   = hd.anon_cap > 0
+                            ? arena_push_array(arena, u8, hd.anon_cap + 1)
+                            : nullptr,
+        .anon_cap     = hd.anon_cap,
     };
     {
         usize si = 0;
@@ -8207,7 +8227,8 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
         sb_append_char(&sb, '\n');
     }
 
-    // Emit referenced slice definitions before struct bodies (slices only hold ptrs)
+    // Emit referenced slice definitions before struct bodies (slices only hold
+    // ptrs)
     for (const TypeList *tl = prog->anon_types; tl != nullptr; tl = tl->next)
     {
         const Type *t = tl->ty;

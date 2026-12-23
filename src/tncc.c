@@ -103,13 +103,9 @@ NORETURN static void tncc_parse_err(
 )
 {
     char title_buf[160] = {};
-    (void)snprintf(
-        title_buf,
-        sizeof(title_buf),
-        "%s in %s",
-        msg,
-        tncc_file(tp)
-    );
+    (
+        void
+    )snprintf(title_buf, sizeof(title_buf), "%s in %s", msg, tncc_file(tp));
     Diag d = {
         .stage       = DIAG_PARSE,
         .title       = title_buf,
@@ -211,7 +207,8 @@ static Str tncc_parse_string(TnccParser *tp, Span *out_span)
                 tp,
                 "invalid control character in string literal",
                 span_make(tp->p - 1, 1),
-                "raw control characters and NUL bytes are not allowed in strings"
+                "raw control characters and NUL bytes are not allowed in "
+                "strings"
             );
         }
         if (ch != '\\')
@@ -778,9 +775,8 @@ static TnccVal *tncc_parse_val_depth(TnccParser *tp, int depth)
 
             if (strmap_get(&seen, key, &prev_raw))
             {
-                const TnccField *prev =
-                    (const TnccField *)(uintptr_t)prev_raw;
-                char title_buf[160] = {};
+                const TnccField *prev = (const TnccField *)(uintptr_t)prev_raw;
+                char             title_buf[160] = {};
                 (void)snprintf(
                     title_buf,
                     sizeof(title_buf),
@@ -1537,7 +1533,7 @@ static bool tncc_is_safe_name(Str s, bool allow_dot)
     }
     for (usize i = 0; i < s.len; i++)
     {
-        unsigned char c = (unsigned char)s.ptr[i];
+        unsigned char c  = (unsigned char)s.ptr[i];
         bool          ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '_' || c == '-' ||
                   (allow_dot && c == '.');
@@ -1609,17 +1605,15 @@ static bool tncc_is_safe_pkg_config(Str s)
     return true;
 }
 
-static void tncc_require_safe_rel(const TnccVal *val, const char *field, bool reject_dot)
+static void
+tncc_require_safe_rel(const TnccVal *val, const char *field, bool reject_dot)
 {
     if (!tncc_is_safe_rel_path(val->sval, reject_dot))
     {
         char title[128] = {};
-        (void)snprintf(
-            title,
-            sizeof(title),
-            "invalid %s path in tinoc.tncc",
-            field
-        );
+        (
+            void
+        )snprintf(title, sizeof(title), "invalid %s path in tinoc.tncc", field);
         Diag d = {
             .stage       = DIAG_BUILD,
             .title       = title,

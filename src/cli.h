@@ -69,15 +69,15 @@ typedef struct
     const TnccProfile *config_profiles;
     const TnccFeature *config_features;
     const char        *eff_profile_name;
-    const char        *input_path; // Source file path (auto-detected if omitted)
-    const char        *eval_code;  // Inline code from `-e <code>`
-    const char        *out_path;   // Explicit `-o <path>` (nullptr = default)
+    const char *input_path; // Source file path (auto-detected if omitted)
+    const char *eval_code;  // Inline code from `-e <code>`
+    const char *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
     const char *workspace_root; // Optional LSP workspace root for imports
-    const char *cc;             // C23 compiler override (`--cc`, $CC, or "clang")
-    const char *test_filter;    // Optional substring filter for `tinoc test`
-    const char *init_name;      // `tinoc init --name <name>`
-    const char *c_std;          // "c23" | "c11" (nullptr = default c11)
+    const char *cc;          // C23 compiler override (`--cc`, $CC, or "clang")
+    const char *test_filter; // Optional substring filter for `tinoc test`
+    const char *init_name;   // `tinoc init --name <name>`
+    const char *c_std;       // "c23" | "c11" (nullptr = default c11)
     const char *header_out_path;      // optional --emit-header=<path>
     const char *target_triple;        // --target <triple>
     const char *target_cc_triple;     // normalized clang --target=
@@ -125,7 +125,7 @@ typedef struct
     BuildProfile      profile;
     TnccOptLevel      eff_opt;
     TnccLtoMode       eff_lto;
-    u32               jobs; // Max parallel C compiler workers (0 = auto)
+    u32               jobs;      // Max parallel C compiler workers (0 = auto)
     FmtStyle          fmt_style; // FMT_MODERN (default) or FMT_CLASSIC
     BuildArtifactKind artifact_kind;
     TargetSubcmd      target_subcmd;    // `tinoc target <subcmd>`
@@ -144,8 +144,8 @@ typedef struct
     bool              keep_c;   // Keep generated `.c` next to output binary
     bool              no_cache; // Bypass `.tinoc/` incremental cache
     bool              verbose;  // Print exact backend command & stage timings
-    bool              timings;  // Print detailed per-stage & cache hit telemetry
-    bool              quiet;    // Suppress non-error status output
+    bool              timings; // Print detailed per-stage & cache hit telemetry
+    bool              quiet;   // Suppress non-error status output
     bool              fmt_style_set; // true if style was explicitly passed
     bool              fmt_check;     // Exit non-zero if any file needs fmt
     bool              fmt_stdin;     // Read stdin, write formatted to stdout

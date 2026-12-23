@@ -748,12 +748,8 @@ static u32 count_total_lines(DiagFile *df, const char *src)
 // consumed (1..4). Invalid, truncated, overlong, surrogate, or > U+10FFFF
 // sequences consume 1 byte and yield `*out_cp = 0xFFFD` with `*out_valid =
 // false`.
-static usize utf8_decode_one(
-    const char *p,
-    const char *end,
-    u32        *out_cp,
-    bool       *out_valid
-)
+static usize
+utf8_decode_one(const char *p, const char *end, u32 *out_cp, bool *out_valid)
 {
     usize         rem = (usize)(end - p);
     unsigned char b0  = (unsigned char)p[0];
@@ -1248,15 +1244,9 @@ static void render_footer(
         bool        last = (++idx == total);
         const char *arm  = last ? "╰─" : "├─";
         print_spaces(gutter_w + 1);
-        (void)fprintf(
-            stderr,
-            "%s%s%s %snote:%s     ",
-            dim,
-            arm,
-            reset,
-            cyan,
-            reset
-        );
+        (
+            void
+        )fprintf(stderr, "%s%s%s %snote:%s     ", dim, arm, reset, cyan, reset);
         print_sanitized(diag->note, true);
         (void)fputc('\n', stderr);
     }
@@ -1299,15 +1289,9 @@ static void render_footer(
         );
 
         print_spaces(gutter_w + 4);
-        (void)fprintf(
-            stderr,
-            "%s%*u │%s %s",
-            dim,
-            (int)gutter_w,
-            fl,
-            reset,
-            green
-        );
+        (
+            void
+        )fprintf(stderr, "%s%*u │%s %s", dim, (int)gutter_w, fl, reset, green);
         print_sanitized(diag->fix_text, true);
         (void)fprintf(stderr, "%s\n", reset);
     }

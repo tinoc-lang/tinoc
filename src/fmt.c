@@ -1098,8 +1098,7 @@ Str tinoc_format_source(
         if (saw_nl && !f.at_line_start)
         {
             bool preserve_nl = false;
-            if (f.paren_depth > 0 || f.bracket_depth > 0 ||
-                tok_is(prev, ",") ||
+            if (f.paren_depth > 0 || f.bracket_depth > 0 || tok_is(prev, ",") ||
                 current_brace_kind(&f) == BRACE_STRUCT_LIT_MULTI)
             {
                 preserve_nl = true;

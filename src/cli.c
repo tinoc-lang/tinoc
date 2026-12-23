@@ -23,8 +23,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1412,8 +1412,8 @@ static void fmt_paths_push(const char *path)
     if (g_fmt_path_count >= g_fmt_path_cap)
     {
         usize        new_cap = g_fmt_path_cap == 0 ? 16 : g_fmt_path_cap * 2;
-        const char **grown =
-            (const char **)realloc((void *)g_fmt_paths, new_cap * sizeof(const char *));
+        const char **grown   = (const char **)
+            realloc((void *)g_fmt_paths, new_cap * sizeof(const char *));
         if (grown == nullptr)
         {
             diag_fatal(DIAG_BUILD, "out of memory storing format paths");
@@ -2755,8 +2755,8 @@ static void mod_cache_invalidate_canon_paths(const char *path, const char *real)
         return;
     }
 
-    usize cap = g_mod_cache.canon_paths.cap;
-    Str  *rm_keys = (Str *)malloc(cap * sizeof(Str));
+    usize  cap     = g_mod_cache.canon_paths.cap;
+    Str   *rm_keys = (Str *)malloc(cap * sizeof(Str));
     void **rm_vals = (void **)malloc(cap * sizeof(void *));
     if (rm_keys == nullptr || rm_vals == nullptr)
     {
@@ -3394,7 +3394,10 @@ static void resolve_import_target(
             sb_append_fmt(&sb1, "%s/src/", dep_root);
             for (usize i = 0; i < tail.len; i++)
             {
-                sb_append_char(&sb1, (char)(tail.ptr[i] == '.' ? '/' : tail.ptr[i]));
+                sb_append_char(
+                    &sb1,
+                    (char)(tail.ptr[i] == '.' ? '/' : tail.ptr[i])
+                );
             }
             if (try_module_file_candidates(
                     arena,
@@ -3410,7 +3413,10 @@ static void resolve_import_target(
             sb_append_fmt(&sb2, "%s/", dep_root);
             for (usize i = 0; i < tail.len; i++)
             {
-                sb_append_char(&sb2, (char)(tail.ptr[i] == '.' ? '/' : tail.ptr[i]));
+                sb_append_char(
+                    &sb2,
+                    (char)(tail.ptr[i] == '.' ? '/' : tail.ptr[i])
+                );
             }
             (
                 void
@@ -3432,7 +3438,10 @@ static void resolve_import_target(
     sb_append_char(&sb, '/');
     for (usize i = 0; i < imp->path.len; i++)
     {
-        sb_append_char(&sb, (char)(imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i]));
+        sb_append_char(
+            &sb,
+            (char)(imp->path.ptr[i] == '.' ? '/' : imp->path.ptr[i])
+        );
     }
     if (try_module_file_candidates(arena, sb_as_str(&sb), out, out_cap))
     {
@@ -3642,8 +3651,11 @@ static Token *load_or_lex_module_tokens(
                     g_mod_cache.pending_arena = arena_create(est_cap);
                     g_mod_cache.has_pending   = true;
                     usize fsz                 = (usize)st.st_size;
-                    char *cached_src =
-                        arena_push_array(&g_mod_cache.pending_arena, char, fsz + 1);
+                    char *cached_src          = arena_push_array(
+                        &g_mod_cache.pending_arena,
+                        char,
+                        fsz + 1
+                    );
                     usize actual_len = fread(cached_src, 1, fsz, fp);
                     bool  read_err   = ferror(fp) != 0;
                     int   extra_ch   = fgetc(fp);
@@ -3663,11 +3675,11 @@ static Token *load_or_lex_module_tokens(
 
                         if (diag_error_count_get() == errs_before)
                         {
-                            usize entry_bytes =
-                                mod_cache_arena_bytes(
-                                    &g_mod_cache.pending_arena
-                                ) +
-                                sizeof(CachedModule) + canon.len + 1;
+                            usize entry_bytes = mod_cache_arena_bytes(
+                                                    &g_mod_cache.pending_arena
+                                                ) +
+                                                sizeof(CachedModule) +
+                                                canon.len + 1;
                             if (hit != nullptr &&
                                 (g_mod_cache.pin_epoch == 0 ||
                                  hit->last_used <= g_mod_cache.pin_epoch))
@@ -3687,7 +3699,7 @@ static Token *load_or_lex_module_tokens(
                                 if (cm != nullptr && ck != nullptr)
                                 {
                                     memcpy(ck, canon.ptr, canon.len);
-                                    ck[canon.len] = '\0';
+                                    ck[canon.len]  = '\0';
                                     cm->canon_path = ck;
                                     cm->arena      = g_mod_cache.pending_arena;
                                     cm->source     = cached_src;
@@ -3697,13 +3709,13 @@ static Token *load_or_lex_module_tokens(
                                     cm->mtime_sec  = mtime_sec;
                                     cm->mtime_nsec = mtime_nsec;
                                     cm->file_size  = (off_t)actual_len;
-                                    cm->from_overlay        = false;
-                                    cm->tokens              = tok;
-                                    g_mod_cache.has_pending = false;
+                                    cm->from_overlay           = false;
+                                    cm->tokens                 = tok;
+                                    g_mod_cache.has_pending    = false;
                                     g_mod_cache.pending_source = nullptr;
-                                    Str ckey = {
-                                        .ptr = ck,
-                                        .len = canon.len,
+                                    Str ckey                   = {
+                                                          .ptr = ck,
+                                                          .len = canon.len,
                                     };
                                     if (!strmap_put_ptr(
                                             &g_mod_cache.files,
@@ -3849,7 +3861,11 @@ static Module *load_module_recursive(
         Str         *nk   = arena_push_array(ldr->arena, Str, ncap);
         if (ldr->stack_len > 0)
         {
-            memcpy((void *)np, (const void *)ldr->stack_paths, ldr->stack_len * sizeof(const char *));
+            memcpy(
+                (void *)np,
+                (const void *)ldr->stack_paths,
+                ldr->stack_len * sizeof(const char *)
+            );
             memcpy(nk, ldr->stack_keys, ldr->stack_len * sizeof(Str));
         }
         ldr->stack_paths = np;
@@ -6121,9 +6137,8 @@ static const char *build_native_binary(
         cc_argv[ac++] =
             arena_strdup_mut(arena, safe_cli_path(arena, gen_c_path));
         cc_argv[ac++] = arena_strdup_mut(arena, "-o");
-        cc_argv[ac++] =
-            arena_strdup_mut(arena, safe_cli_path(arena, obj_path));
-        cc_argv[ac] = nullptr;
+        cc_argv[ac++] = arena_strdup_mut(arena, safe_cli_path(arena, obj_path));
+        cc_argv[ac]   = nullptr;
     }
     else if (plan->artifact_kind == ARTIFACT_SHARED_LIB)
     {
@@ -6166,9 +6181,8 @@ static const char *build_native_binary(
             }
         }
         cc_argv[ac++] = arena_strdup_mut(arena, "-o");
-        cc_argv[ac++] =
-            arena_strdup_mut(arena, safe_cli_path(arena, out_path));
-        cc_argv[ac] = nullptr;
+        cc_argv[ac++] = arena_strdup_mut(arena, safe_cli_path(arena, out_path));
+        cc_argv[ac]   = nullptr;
     }
     else
     {
@@ -6228,9 +6242,8 @@ static const char *build_native_binary(
             );
         }
         cc_argv[ac++] = arena_strdup_mut(arena, "-o");
-        cc_argv[ac++] =
-            arena_strdup_mut(arena, safe_cli_path(arena, out_path));
-        cc_argv[ac] = nullptr;
+        cc_argv[ac++] = arena_strdup_mut(arena, safe_cli_path(arena, out_path));
+        cc_argv[ac]   = nullptr;
     }
 
     if (plan->verbose && !plan->quiet)
@@ -6366,15 +6379,13 @@ static const char *build_native_binary(
             cs_argv[cac++] = sb_to_cstr(&cib2, arena);
             for (usize fi = 0; fi < plan->config_c_flags.len; fi++)
             {
-                Str  f         = plan->config_c_flags.items[fi];
-                bool has_value = flag_takes_value(f) &&
-                                 (fi + 1 < plan->config_c_flags.len);
+                Str  f = plan->config_c_flags.items[fi];
+                bool has_value =
+                    flag_takes_value(f) && (fi + 1 < plan->config_c_flags.len);
                 if (!is_linker_only_flag(f))
                 {
-                    cs_argv[cac++] = arena_strdup_mut(
-                        arena,
-                        arena_push_cstr(arena, f)
-                    );
+                    cs_argv[cac++] =
+                        arena_strdup_mut(arena, arena_push_cstr(arena, f));
                     if (has_value)
                     {
                         cs_argv[cac++] = arena_strdup_mut(
@@ -6398,10 +6409,8 @@ static const char *build_native_binary(
                                  (fi + 1 < plan->eff_profile_c_flags.len);
                 if (!is_linker_only_flag(f))
                 {
-                    cs_argv[cac++] = arena_strdup_mut(
-                        arena,
-                        arena_push_cstr(arena, f)
-                    );
+                    cs_argv[cac++] =
+                        arena_strdup_mut(arena, arena_push_cstr(arena, f));
                     if (has_value)
                     {
                         cs_argv[cac++] = arena_strdup_mut(
@@ -6575,9 +6584,9 @@ static const char *build_native_modular(
     base_h = fnv1a_cstr(base_h, ";");
     for (usize i = 0; i < plan->eff_profile_c_flags.len; i++)
     {
-        Str  f         = plan->eff_profile_c_flags.items[i];
-        bool has_value = flag_takes_value(f) &&
-                         (i + 1 < plan->eff_profile_c_flags.len);
+        Str  f = plan->eff_profile_c_flags.items[i];
+        bool has_value =
+            flag_takes_value(f) && (i + 1 < plan->eff_profile_c_flags.len);
         if (!is_linker_only_flag(f))
         {
             base_h = fnv1a_update(base_h, f.ptr, f.len);
@@ -6804,9 +6813,9 @@ static const char *build_native_modular(
     link_h = fnv1a_cstr(link_h, plan->eff_strip ? ";strip=1;" : ";strip=0;");
     for (usize i = 0; i < plan->eff_profile_c_flags.len; i++)
     {
-        Str  f         = plan->eff_profile_c_flags.items[i];
-        bool has_value = flag_takes_value(f) &&
-                         (i + 1 < plan->eff_profile_c_flags.len);
+        Str  f = plan->eff_profile_c_flags.items[i];
+        bool has_value =
+            flag_takes_value(f) && (i + 1 < plan->eff_profile_c_flags.len);
         if (is_link_step_flag(f))
         {
             link_h = fnv1a_update(link_h, f.ptr, f.len);
@@ -7144,15 +7153,13 @@ static const char *build_native_modular(
 
             for (usize fi = 0; fi < plan->config_c_flags.len; fi++)
             {
-                Str  f         = plan->config_c_flags.items[fi];
-                bool has_value = flag_takes_value(f) &&
-                                 (fi + 1 < plan->config_c_flags.len);
+                Str  f = plan->config_c_flags.items[fi];
+                bool has_value =
+                    flag_takes_value(f) && (fi + 1 < plan->config_c_flags.len);
                 if (!is_linker_only_flag(f))
                 {
-                    cc_argv[ac++] = arena_strdup_mut(
-                        arena,
-                        arena_push_cstr(arena, f)
-                    );
+                    cc_argv[ac++] =
+                        arena_strdup_mut(arena, arena_push_cstr(arena, f));
                     if (has_value)
                     {
                         cc_argv[ac++] = arena_strdup_mut(
@@ -7176,10 +7183,8 @@ static const char *build_native_modular(
                                  (fi + 1 < plan->eff_profile_c_flags.len);
                 if (!is_linker_only_flag(f))
                 {
-                    cc_argv[ac++] = arena_strdup_mut(
-                        arena,
-                        arena_push_cstr(arena, f)
-                    );
+                    cc_argv[ac++] =
+                        arena_strdup_mut(arena, arena_push_cstr(arena, f));
                     if (has_value)
                     {
                         cc_argv[ac++] = arena_strdup_mut(
@@ -7285,10 +7290,9 @@ static const char *build_native_modular(
             {
                 if (active[j].pid == done)
                 {
-                    int code =
-                        WIFEXITED(st)
-                            ? WEXITSTATUS(st)
-                            : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1);
+                    int code = WIFEXITED(st)
+                                   ? WEXITSTATUS(st)
+                                   : (WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 1);
                     dump_and_unlink_err_log(
                         active[j].err_log,
                         code != 0 || plan->verbose
@@ -7496,23 +7500,18 @@ static const char *build_native_modular(
         }
         for (usize fi = 0; fi < plan->config_c_flags.len; fi++)
         {
-            Str  f         = plan->config_c_flags.items[fi];
-            bool has_value = flag_takes_value(f) &&
-                             (fi + 1 < plan->config_c_flags.len);
+            Str  f = plan->config_c_flags.items[fi];
+            bool has_value =
+                flag_takes_value(f) && (fi + 1 < plan->config_c_flags.len);
             if (is_link_step_flag(f))
             {
-                ld_argv[ac++] = arena_strdup_mut(
-                    arena,
-                    arena_push_cstr(arena, f)
-                );
+                ld_argv[ac++] =
+                    arena_strdup_mut(arena, arena_push_cstr(arena, f));
                 if (has_value)
                 {
                     ld_argv[ac++] = arena_strdup_mut(
                         arena,
-                        arena_push_cstr(
-                            arena,
-                            plan->config_c_flags.items[++fi]
-                        )
+                        arena_push_cstr(arena, plan->config_c_flags.items[++fi])
                     );
                 }
             }
@@ -7539,15 +7538,13 @@ static const char *build_native_modular(
         }
         for (usize fi = 0; fi < plan->eff_profile_c_flags.len; fi++)
         {
-            Str  f         = plan->eff_profile_c_flags.items[fi];
-            bool has_value = flag_takes_value(f) &&
-                             (fi + 1 < plan->eff_profile_c_flags.len);
+            Str  f = plan->eff_profile_c_flags.items[fi];
+            bool has_value =
+                flag_takes_value(f) && (fi + 1 < plan->eff_profile_c_flags.len);
             if (is_link_step_flag(f))
             {
-                ld_argv[ac++] = arena_strdup_mut(
-                    arena,
-                    arena_push_cstr(arena, f)
-                );
+                ld_argv[ac++] =
+                    arena_strdup_mut(arena, arena_push_cstr(arena, f));
                 if (has_value)
                 {
                     ld_argv[ac++] = arena_strdup_mut(
@@ -7590,9 +7587,8 @@ static const char *build_native_modular(
             );
         }
         ld_argv[ac++] = arena_strdup_mut(arena, "-o");
-        ld_argv[ac++] =
-            arena_strdup_mut(arena, safe_cli_path(arena, out_path));
-        ld_argv[ac] = nullptr;
+        ld_argv[ac++] = arena_strdup_mut(arena, safe_cli_path(arena, out_path));
+        ld_argv[ac]   = nullptr;
 
         if (plan->verbose && !plan->quiet)
         {
@@ -9000,11 +8996,11 @@ static bool run_capture_stdout_stderr(
     (void)close(out_pipe[1]);
     (void)close(err_pipe[1]);
 
-    StrBuilder ob       = sb_init(arena);
-    StrBuilder eb       = sb_init(arena);
-    char       buf[512] = {};
-    const usize max_cap = mb(16);
-    struct pollfd pfds[2] = {
+    StrBuilder    ob       = sb_init(arena);
+    StrBuilder    eb       = sb_init(arena);
+    char          buf[512] = {};
+    const usize   max_cap  = mb(16);
+    struct pollfd pfds[2]  = {
         { .fd = out_pipe[0], .events = POLLIN },
         { .fd = err_pipe[0], .events = POLLIN },
     };
@@ -9033,7 +9029,11 @@ static bool run_capture_stdout_stderr(
                 if (dst->len < max_cap)
                 {
                     usize room = max_cap - dst->len;
-                    sb_append_bytes(dst, buf, (usize)n < room ? (usize)n : room);
+                    sb_append_bytes(
+                        dst,
+                        buf,
+                        (usize)n < room ? (usize)n : room
+                    );
                 }
             }
             else if (n < 0 && errno == EINTR)
@@ -10494,7 +10494,11 @@ static void collect_tree_rel_files_depth(
     {
         if (!path_fmt_checked(cur_dir, sizeof(cur_dir), "%s", root_dir))
         {
-            diag_fatal(DIAG_BUILD, "path too long while hashing '%s'", root_dir);
+            diag_fatal(
+                DIAG_BUILD,
+                "path too long while hashing '%s'",
+                root_dir
+            );
         }
     }
     else
@@ -10507,7 +10511,11 @@ static void collect_tree_rel_files_depth(
                 rel_prefix
             ))
         {
-            diag_fatal(DIAG_BUILD, "path too long while hashing '%s'", root_dir);
+            diag_fatal(
+                DIAG_BUILD,
+                "path too long while hashing '%s'",
+                root_dir
+            );
         }
     }
 
@@ -10579,7 +10587,13 @@ static void collect_tree_rel_files_depth(
         }
         if (S_ISDIR(st.st_mode))
         {
-            collect_tree_rel_files_depth(arena, root_dir, rel, out_rel, depth + 1);
+            collect_tree_rel_files_depth(
+                arena,
+                root_dir,
+                rel,
+                out_rel,
+                depth + 1
+            );
         }
         else if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))
         {
@@ -10734,7 +10748,8 @@ static bool copy_file_bytes(const char *src_path, const char *dst_path)
         return false;
     }
     ensure_parent_dir(dst_path);
-    int out_fd = open(dst_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644U);
+    int out_fd =
+        open(dst_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0644U);
     if (out_fd < 0)
     {
         (void)fclose(in);
@@ -10882,7 +10897,12 @@ save_lockfile(Arena *arena, const char *lock_path, const TnccLockEntry *pkgs)
     }
     if (count > 1)
     {
-        qsort((void *)arr, count, sizeof(const TnccLockEntry *), cmp_locked_pkg_ptr);
+        qsort(
+            (void *)arr,
+            count,
+            sizeof(const TnccLockEntry *),
+            cmp_locked_pkg_ptr
+        );
     }
 
     StrBuilder sb = sb_init(arena);
@@ -11410,8 +11430,8 @@ static void sync_all_git_deps(
         {
             diag_fatal(
                 DIAG_BUILD,
-                "refusing symlinked package directory '%s' for dependency '"
-                STR_FMT "'",
+                "refusing symlinked package directory '%s' for dependency "
+                "'" STR_FMT "'",
                 pkg_dir,
                 STR_ARG(d->name)
             );
@@ -11476,8 +11496,8 @@ static void sync_all_git_deps(
                 {
                     diag_fatal(
                         DIAG_BUILD,
-                        "refusing symlinked config '%s' for dependency '"
-                        STR_FMT "'",
+                        "refusing symlinked config '%s' for dependency "
+                        "'" STR_FMT "'",
                         dep_cfg_path,
                         STR_ARG(d->name)
                     );
@@ -13072,8 +13092,7 @@ static int run_workspace_command(
         if (have_ws_real)
         {
             char mreal[PATH_MAX] = {};
-            if (realpath(mdir, mreal) != nullptr &&
-                strcmp(mreal, ws_real) == 0)
+            if (realpath(mdir, mreal) != nullptr && strcmp(mreal, ws_real) == 0)
             {
                 diag_fatal(
                     DIAG_BUILD,
@@ -14711,7 +14730,10 @@ static int run_target_command(const BuildPlan *plan)
                 {
                     (void)remove_tree(work_dir);
                     arena_destroy(&arena);
-                    diag_fatal(DIAG_BUILD, "WASI runtime library path too long");
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "WASI runtime library path too long"
+                    );
                 }
                 if (!copy_single_file(rt_found, dst_rt1) ||
                     !copy_single_file(rt_found, dst_rt2))
@@ -14946,7 +14968,10 @@ static int run_target_command(const BuildPlan *plan)
                 {
                     (void)remove_tree(work_dir);
                     arena_destroy(&arena);
-                    diag_fatal(DIAG_BUILD, "musl runtime library path too long");
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "musl runtime library path too long"
+                    );
                 }
                 if (!copy_single_file(rt_found, dst_rt))
                 {
@@ -15253,9 +15278,8 @@ int tinoc_cli_main(int argc, char **argv)
                      plan.project_root[0] != '\0' &&
                      !is_strict_subdir_of(tinoc_dir, plan.project_root)))
                 {
-                    const char *root = plan.project_root != nullptr
-                                           ? plan.project_root
-                                           : ".";
+                    const char *root =
+                        plan.project_root != nullptr ? plan.project_root : ".";
                     diag_fatal(
                         DIAG_BUILD,
                         "refusing to clean '%s': not a subdirectory of "

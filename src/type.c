@@ -80,12 +80,8 @@ static bool ty_memo_lookup(
     return false;
 }
 
-static void ty_memo_store(
-    TyLayoutMemo *memo,
-    const Type   *ty,
-    usize         size,
-    usize         align
-)
+static void
+ty_memo_store(TyLayoutMemo *memo, const Type *ty, usize size, usize align)
 {
     if (memo == nullptr)
     {

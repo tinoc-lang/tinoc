@@ -705,9 +705,7 @@ static FILE *open_atomic_tmp(const char *path, char *tmp_path, size_t tmp_cap)
         int err = errno;
         (void)close(fd);
         (void)unlink(tmp_path);
-        die("failed to open temporary file for '%s': %s",
-            path,
-            strerror(err));
+        die("failed to open temporary file for '%s': %s", path, strerror(err));
     }
     return fp;
 }

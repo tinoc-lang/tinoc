@@ -616,9 +616,8 @@ Token *lexme(Arena *arena, const char *p)
                 Span pending_doc_span = {};
                 if (has_doc)
                 {
-                    pending_doc = sb_to_str(&doc_sb, arena);
-                    pending_doc_span =
-                        span_between(doc_start, doc_end);
+                    pending_doc      = sb_to_str(&doc_sb, arena);
+                    pending_doc_span = span_between(doc_start, doc_end);
                     sb_clear(&doc_sb);
                     has_doc   = false;
                     doc_start = nullptr;
