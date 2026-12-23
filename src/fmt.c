@@ -68,7 +68,11 @@ static bool has_newline_between(const char *a, const char *b)
 
 static bool has_comment_between(const char *a, const char *b)
 {
-    for (const char *p = a; p + 1 < b; p++)
+    if (a == nullptr || b == nullptr || a >= b)
+    {
+        return false;
+    }
+    for (const char *p = a; (usize)(b - p) >= 2; p++)
     {
         if (p[0] == '/' && (p[1] == '/' || p[1] == '*'))
         {
@@ -80,12 +84,16 @@ static bool has_comment_between(const char *a, const char *b)
 
 static bool has_same_line_comment(const char *start, const char *end)
 {
+    if (start == nullptr || end == nullptr || start >= end)
+    {
+        return false;
+    }
     const char *p = start;
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\r'))
     {
         p++;
     }
-    return p + 1 < end && p[0] == '/' && (p[1] == '/' || p[1] == '*');
+    return (usize)(end - p) >= 2 && p[0] == '/' && (p[1] == '/' || p[1] == '*');
 }
 
 static BraceKind current_brace_kind(const Fmt *f)
@@ -899,6 +907,10 @@ Str tinoc_format_source(
     FmtStyle    style
 )
 {
+    if (source == nullptr)
+    {
+        return STR_EMPTY;
+    }
     // 1. Validate syntax via compiler lexer & parser before formatting
     diag_set_source(filename, source);
     Token *tokens = lexme(arena, source);

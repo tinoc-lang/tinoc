@@ -1,17 +1,23 @@
 # Custom Linter Profile: Aegis-Tidy (C23 tuned)
 Checks: >
-  -*,                                                     clang-analyzer-*,
-  -clang-analyzer-osx-*,                                  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,                                          bugprone-*,
+  -*,
+  clang-analyzer-*,
+  -clang-analyzer-osx-*,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling,
+  bugprone-*,
   -bugprone-easily-swappable-parameters,
-  cert-*,                                                 readability-identifier-naming,
-  readability-isolate-declaration,                        readability-non-const-parameter,
+  cert-*,
+  readability-identifier-naming,
+  readability-isolate-declaration,
+  readability-non-const-parameter,
   readability-function-cognitive-complexity,
   readability-misleading-indentation,
   readability-redundant-control-flow,
   misc-header-include-cycle
 
 # Escalate real memory, analyzer, and CERT bugs to hard errors
-WarningsAsErrors: >                                       bugprone-*,
+WarningsAsErrors: >
+  bugprone-*,
   clang-analyzer-*,
   cert-*
 

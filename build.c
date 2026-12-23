@@ -1085,9 +1085,18 @@ static bool is_build_up_to_date(BuildMode mode, const LibTccInfo *tcc)
 
 // === build actions ===
 
-static void rebuild_self(char **argv)
+static void rebuild_self(int argc, char **argv)
 {
+    if (argc < 1 || argv == nullptr || argv[0] == nullptr ||
+        argv[0][0] == '\0' || getenv("TINOC_BUILD_REEXECED") != nullptr)
+    {
+        return;
+    }
     const char *bin_path = argv[0];
+    if (strchr(bin_path, '/') == nullptr)
+    {
+        return;
+    }
     if (!file_exists(bin_path) || !is_newer_than("build.c", bin_path))
     {
         return;
@@ -1103,17 +1112,19 @@ static void rebuild_self(char **argv)
     );
 
     char tmp_bin[MAX_PATH_LEN] = {};
-    int  tmp_n                 = snprintf(
-        tmp_bin,
-        sizeof(tmp_bin),
-        "%s.tmp.%ld",
-        bin_path,
-        (long)getpid()
-    );
+    int  tmp_n = snprintf(tmp_bin, sizeof(tmp_bin), "%s.tmp.XXXXXX", bin_path);
     if (tmp_n < 0 || (size_t)tmp_n >= sizeof(tmp_bin))
     {
         die("temporary binary path too long for '%s'", bin_path);
     }
+    int tmp_fd = mkstemp(tmp_bin);
+    if (tmp_fd < 0)
+    {
+        die("failed to create temporary binary near '%s': %s",
+            bin_path,
+            strerror(errno));
+    }
+    (void)close(tmp_fd);
 
     Cmd cmd = {};
     cmd_push(&cmd, resolve_cc());
@@ -1135,6 +1146,7 @@ static void rebuild_self(char **argv)
         die("failed to replace '%s': %s", bin_path, strerror(errno));
     }
 
+    (void)setenv("TINOC_BUILD_REEXECED", "1", 1);
     execv(bin_path, argv);
     die("failed to restart '%s': %s", bin_path, strerror(errno));
 }
@@ -1480,7 +1492,7 @@ static const Subcommand SUBCOMMANDS[] = {
 
 int main(int argc, char **argv)
 {
-    rebuild_self(argv);
+    rebuild_self(argc, argv);
 
     const char *subcmd = argc > 1 ? argv[1] : "debug";
     size_t      count  = sizeof(SUBCOMMANDS) / sizeof(SUBCOMMANDS[0]);

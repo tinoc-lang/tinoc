@@ -1378,6 +1378,123 @@ u64 tncc_generate_fingerprint(Str pkg_name)
     return z == 0 ? 0x1a2b3c4d5e6f7a8bULL : z;
 }
 
+static bool tncc_has_ctrl_char(Str s)
+{
+    for (usize i = 0; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (c < 0x20U || c == 0x7FU)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool tncc_is_safe_name(Str s, bool allow_dot)
+{
+    if (s.len == 0 || s.ptr == nullptr || s.ptr[0] == '-' ||
+        (s.len == 1 && s.ptr[0] == '.') ||
+        (s.len == 2 && s.ptr[0] == '.' && s.ptr[1] == '.'))
+    {
+        return false;
+    }
+    for (usize i = 0; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        bool          ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+                  (allow_dot && c == '.');
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool tncc_is_safe_rel_path(Str rel, bool reject_dot)
+{
+    if (rel.len == 0 || rel.ptr == nullptr || rel.ptr[0] == '/' ||
+        rel.ptr[0] == '\\')
+    {
+        return false;
+    }
+    if (reject_dot && rel.len == 1 && rel.ptr[0] == '.')
+    {
+        return false;
+    }
+    usize i = 0;
+    while (i < rel.len)
+    {
+        usize start = i;
+        while (i < rel.len && rel.ptr[i] != '/' && rel.ptr[i] != '\\')
+        {
+            unsigned char c = (unsigned char)rel.ptr[i];
+            if (c < 0x20U || c == 0x7FU)
+            {
+                return false;
+            }
+            i++;
+        }
+        usize seg_len = i - start;
+        if (seg_len == 2 && rel.ptr[start] == '.' && rel.ptr[start + 1] == '.')
+        {
+            return false;
+        }
+        if (i < rel.len && rel.ptr[i] == '\\')
+        {
+            return false;
+        }
+        while (i < rel.len && rel.ptr[i] == '/')
+        {
+            i++;
+        }
+    }
+    return true;
+}
+
+static bool tncc_is_safe_pkg_config(Str s)
+{
+    if (s.len == 0 || s.ptr == nullptr || s.ptr[0] == '-')
+    {
+        return false;
+    }
+    for (usize i = 0; i < s.len; i++)
+    {
+        unsigned char c = (unsigned char)s.ptr[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' ||
+              c == '+'))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void tncc_require_safe_rel(const TnccVal *val, const char *field, bool reject_dot)
+{
+    if (!tncc_is_safe_rel_path(val->sval, reject_dot))
+    {
+        char title[128] = {};
+        (void)snprintf(
+            title,
+            sizeof(title),
+            "invalid %s path in tinoc.tncc",
+            field
+        );
+        Diag d = {
+            .stage       = DIAG_BUILD,
+            .title       = title,
+            .primary     = val->span,
+            .primary_msg = "expected a safe relative path without '..' or "
+                           "leading '/'",
+        };
+        diag_emit(&d);
+    }
+}
+
 static void
 tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
@@ -1392,6 +1509,17 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         if (str_eq_cstr(f->key, "name"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "package.name");
+            if (!tncc_is_safe_name(f->val->sval, true))
+            {
+                Diag d = {
+                    .stage       = DIAG_BUILD,
+                    .title       = "invalid 'package.name' in tinoc.tncc",
+                    .primary     = f->val->span,
+                    .primary_msg = "expected [A-Za-z0-9_.-]+ without leading "
+                                   "'-', '.', or '..'",
+                };
+                diag_emit(&d);
+            }
             cfg->name = arena_push_str(arena, f->val->sval);
         }
         else if (str_eq_cstr(f->key, "version"))
@@ -1473,6 +1601,7 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         else if (str_eq_cstr(f->key, "entry"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "package.entry");
+            tncc_require_safe_rel(f->val, "package.entry", true);
             cfg->entry = arena_push_str(arena, f->val->sval);
         }
         else if (str_eq_cstr(f->key, "description"))
@@ -1548,6 +1677,7 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         else if (str_eq_cstr(f->key, "out_dir"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "build.out_dir");
+            tncc_require_safe_rel(f->val, "build.out_dir", true);
             cfg->out_dir = arena_push_str(arena, f->val->sval);
         }
         else if (str_eq_cstr(f->key, "cc"))
@@ -1571,6 +1701,21 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                 "build.c_sources",
                 &cfg->c_sources
             );
+            for (usize i = 0; i < cfg->c_sources.len; i++)
+            {
+                if (!tncc_is_safe_rel_path(cfg->c_sources.items[i], true))
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid 'build.c_sources' path in "
+                                       "tinoc.tncc",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected safe relative paths without "
+                                       "'..' or leading '/'",
+                    };
+                    diag_emit(&d);
+                }
+            }
         }
         else if (str_eq_cstr(f->key, "c_includes"))
         {
@@ -1580,6 +1725,21 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                 "build.c_includes",
                 &cfg->c_includes
             );
+            for (usize i = 0; i < cfg->c_includes.len; i++)
+            {
+                if (!tncc_is_safe_rel_path(cfg->c_includes.items[i], false))
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid 'build.c_includes' path in "
+                                       "tinoc.tncc",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected safe relative paths without "
+                                       "'..' or leading '/'",
+                    };
+                    diag_emit(&d);
+                }
+            }
         }
         else if (str_eq_cstr(f->key, "pkg_config"))
         {
@@ -1589,6 +1749,21 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                 "build.pkg_config",
                 &cfg->pkg_config
             );
+            for (usize i = 0; i < cfg->pkg_config.len; i++)
+            {
+                if (!tncc_is_safe_pkg_config(cfg->pkg_config.items[i]))
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid 'build.pkg_config' name in "
+                                       "tinoc.tncc",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected [A-Za-z0-9._+-]+ without "
+                                       "leading '-'",
+                    };
+                    diag_emit(&d);
+                }
+            }
         }
         else if (str_eq_cstr(f->key, "std_path"))
         {
@@ -1598,6 +1773,7 @@ static void tncc_parse_build(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         else if (str_eq_cstr(f->key, "script"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "build.script");
+            tncc_require_safe_rel(f->val, "build.script", true);
             cfg->build_script = arena_push_str(arena, f->val->sval);
         }
         else
@@ -1669,6 +1845,7 @@ static void tncc_parse_test(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         if (str_eq_cstr(f->key, "dir"))
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "test.dir");
+            tncc_require_safe_rel(f->val, "test.dir", true);
             cfg->test_dir = arena_push_str(arena, f->val->sval);
         }
         else
@@ -2212,6 +2389,24 @@ tncc_parse_workspace(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                 "workspace.members",
                 &cfg->workspace_members
             );
+            for (usize i = 0; i < cfg->workspace_members.len; i++)
+            {
+                if (!tncc_is_safe_rel_path(
+                        cfg->workspace_members.items[i],
+                        true
+                    ))
+                {
+                    Diag d = {
+                        .stage       = DIAG_BUILD,
+                        .title       = "invalid 'workspace.members' path in "
+                                       "tinoc.tncc",
+                        .primary     = f->val->span,
+                        .primary_msg = "expected safe relative paths without "
+                                       "'..', '.', or leading '/'",
+                    };
+                    diag_emit(&d);
+                }
+            }
         }
         else
         {
@@ -2520,13 +2715,13 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
     }
 
     root = tncc_parse_val_depth(&tp, 0);
+    tncc_skip_ws_and_comments(&tp);
     if (pushed)
     {
         diag_recover_pop();
     }
     diag_suppress_end();
 
-    tncc_skip_ws_and_comments(&tp);
     if (root == nullptr || root->kind != TNCC_V_OBJ || tp.p < tp.end)
     {
         diag_fatal(
@@ -2536,14 +2731,34 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
         );
     }
 
-    TnccLockEntry  head = {};
-    TnccLockEntry *tail = &head;
+    TnccLockEntry  head        = {};
+    TnccLockEntry *tail        = &head;
+    bool           saw_version = false;
 
     for (const TnccField *f = root->fields; f != nullptr; f = f->next)
     {
+        if (str_eq_cstr(f->key, "version"))
+        {
+            if (f->val->kind != TNCC_V_INT || f->val->ival != 1)
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "malformed lockfile '%s': unsupported lockfile version "
+                    "(expected 1)",
+                    path
+                );
+            }
+            saw_version = true;
+            continue;
+        }
         if (!str_eq_cstr(f->key, "packages"))
         {
-            continue;
+            diag_fatal(
+                DIAG_BUILD,
+                "malformed lockfile '%s': unknown top-level key '" STR_FMT "'",
+                path,
+                STR_ARG(f->key)
+            );
         }
         if (f->val->kind != TNCC_V_OBJ)
         {
@@ -2555,6 +2770,16 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
         }
         for (const TnccField *pf = f->val->fields; pf != nullptr; pf = pf->next)
         {
+            if (!tncc_is_safe_name(pf->key, false))
+            {
+                diag_fatal(
+                    DIAG_BUILD,
+                    "malformed lockfile '%s': invalid package name '" STR_FMT
+                    "'",
+                    path,
+                    STR_ARG(pf->key)
+                );
+            }
             if (pf->val->kind != TNCC_V_OBJ)
             {
                 diag_fatal(
@@ -2581,6 +2806,17 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
                         STR_ARG(df->key)
                     );
                 }
+                if (tncc_has_ctrl_char(df->val->sval))
+                {
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "malformed lockfile '%s': control character in "
+                        "'" STR_FMT "." STR_FMT "'",
+                        path,
+                        STR_ARG(pf->key),
+                        STR_ARG(df->key)
+                    );
+                }
                 if (str_eq_cstr(df->key, "git"))
                 {
                     lp->git = df->val->sval;
@@ -2599,11 +2835,64 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
                 }
                 else if (str_eq_cstr(df->key, "fingerprint"))
                 {
+                    u64 fprint = 0;
+                    if (df->val->sval.len > 0 &&
+                        !tncc_parse_fingerprint(df->val->sval, &fprint))
+                    {
+                        diag_fatal(
+                            DIAG_BUILD,
+                            "malformed lockfile '%s': invalid fingerprint for "
+                            "'" STR_FMT "'",
+                            path,
+                            STR_ARG(pf->key)
+                        );
+                    }
                     lp->fingerprint = df->val->sval;
                 }
                 else if (str_eq_cstr(df->key, "sha256"))
                 {
+                    if (df->val->sval.len > 0)
+                    {
+                        if (df->val->sval.len != 64)
+                        {
+                            diag_fatal(
+                                DIAG_BUILD,
+                                "malformed lockfile '%s': invalid sha256 "
+                                "length for '" STR_FMT "'",
+                                path,
+                                STR_ARG(pf->key)
+                            );
+                        }
+                        for (usize hi = 0; hi < 64; hi++)
+                        {
+                            unsigned char hc =
+                                (unsigned char)df->val->sval.ptr[hi];
+                            if (!((hc >= '0' && hc <= '9') ||
+                                  (hc >= 'a' && hc <= 'f') ||
+                                  (hc >= 'A' && hc <= 'F')))
+                            {
+                                diag_fatal(
+                                    DIAG_BUILD,
+                                    "malformed lockfile '%s': invalid sha256 "
+                                    "hex for '" STR_FMT "'",
+                                    path,
+                                    STR_ARG(pf->key)
+                                );
+                            }
+                        }
+                    }
                     lp->sha256 = df->val->sval;
+                }
+                else
+                {
+                    diag_fatal(
+                        DIAG_BUILD,
+                        "malformed lockfile '%s': unknown field '" STR_FMT
+                        "." STR_FMT "'",
+                        path,
+                        STR_ARG(pf->key),
+                        STR_ARG(df->key)
+                    );
                 }
             }
             if (lp->git.len == 0 || lp->rev.len == 0)
@@ -2618,6 +2907,15 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
             }
             tail = tail->next = lp;
         }
+    }
+
+    if (!saw_version)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "malformed lockfile '%s': missing required 'version' field",
+            path
+        );
     }
 
     return head.next;

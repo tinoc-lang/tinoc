@@ -124,16 +124,16 @@ resolve_path() {
     fi
 }
 
-case "$TINOC_HOME" in
+HOME_REAL=$(resolve_path "$TINOC_HOME")
+case "$HOME_REAL" in
     "" | "/" | "." | ".." | "/bin" | "/sbin" | "/usr" | "/usr/local" | \
-    "/lib" | "/lib64" | "/etc" | "/var" | "/tmp" | "/opt" | "/home" | \
-    "/root" | "/dev" | "/proc" | "/sys" | "/boot" | "/run" | "$HOME")
-        die "refusing to use unsafe install prefix '$TINOC_HOME'"
+    "/lib" | "/lib64" | "/etc" | "/var" | "/tmp" | "/var/tmp" | "/opt" | \
+    "/home" | "/root" | "/dev" | "/proc" | "/sys" | "/boot" | "/run" | "$HOME")
+        die "refusing to use unsafe install prefix '$TINOC_HOME' (resolves to '$HOME_REAL')"
         ;;
 esac
 
 SCRIPT_REAL=$(resolve_path "$SCRIPT_DIR")
-HOME_REAL=$(resolve_path "$TINOC_HOME")
 if [ "$HOME_REAL" = "$SCRIPT_REAL" ]; then
     die "refusing to use repository directory '$SCRIPT_REAL' as install prefix"
 fi
@@ -167,7 +167,7 @@ make_tmp_file() {
     else
         rand=$(od -An -N4 -tx1 /dev/urandom 2> /dev/null | tr -d ' \n' || printf '%s' "$$")
         tmp_path="${base}.tmp.$$.${rand}"
-        (umask 077 && : > "$tmp_path")
+        (umask 077 && set -C && : > "$tmp_path")
         printf '%s\n' "$tmp_path"
     fi
 }
@@ -175,7 +175,8 @@ make_tmp_file() {
 strip_rc_block() {
     rc_file="$1"
     [ -f "$rc_file" ] || return 0
-    grep -q "# >>> tinoc >>>" "$rc_file" 2> /dev/null || return 0
+    grep -q "^# >>> tinoc >>>$" "$rc_file" 2> /dev/null || return 0
+    grep -q "^# <<< tinoc <<<$" "$rc_file" 2> /dev/null || return 0
     tmp_rc=$(make_tmp_file "${rc_file}.tinoc")
     if ! awk '
         /^# >>> tinoc >>>$/ { skip = 1; next }
@@ -247,7 +248,8 @@ strip_helix_block() {
     hx_file="$1"
     tag="$2"
     [ -f "$hx_file" ] || return 0
-    grep -q "# >>> ${tag} >>>" "$hx_file" 2> /dev/null || return 0
+    grep -Fxq "# >>> ${tag} >>>" "$hx_file" 2> /dev/null || return 0
+    grep -Fxq "# <<< ${tag} <<<" "$hx_file" 2> /dev/null || return 0
     tmp_hx=$(make_tmp_file "${hx_file}.tinoc")
     if ! awk -v s="# >>> ${tag} >>>" -v e="# <<< ${tag} <<<" '
         $0 == s { skip = 1; next }

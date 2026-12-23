@@ -204,7 +204,7 @@ NODISCARD static inline void *vec_grow_impl(
         typeof(v_ptr) vec_ext_v_   = (v_ptr); \
         const void   *vec_ext_src_ = (src_ptr); \
         usize         vec_ext_cnt_ = (usize)(count); \
-        if (vec_ext_cnt_ > 0) \
+        if (vec_ext_cnt_ > 0 && vec_ext_src_ != nullptr) \
         { \
             if (vec_ext_cnt_ > USIZE_MAX_VAL - vec_ext_v_->len) \
             { \
