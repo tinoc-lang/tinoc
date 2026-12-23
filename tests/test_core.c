@@ -113,7 +113,10 @@ static void test_types_and_math(void)
     usize        *field_ptr = &item.payload;
     EmbeddedNode *recovered = CONTAINER_OF(field_ptr, EmbeddedNode, payload);
     TEST_ASSERT(recovered == &item);
-    TEST_ASSERT(recovered->id == 7);
+    TEST_ASSERT(
+        // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
+        recovered->id == 7
+    );
 }
 
 static void test_arena(void)
