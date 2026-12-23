@@ -3453,8 +3453,10 @@ static bool eval_untyped_int_mag(const Node *node, u64 *out_mag, bool *out_neg)
         case ND_SHL:
         case ND_SHR:
             {
-                u64  lmag = 0, rmag = 0;
-                bool lneg = false, rneg = false;
+                u64  lmag = 0;
+                u64  rmag = 0;
+                bool lneg = false;
+                bool rneg = false;
                 if (!eval_untyped_int_mag(node->lhs, &lmag, &lneg) ||
                     !eval_untyped_int_mag(node->rhs, &rmag, &rneg))
                 {
@@ -3545,7 +3547,8 @@ static bool eval_untyped_int_mag(const Node *node, u64 *out_mag, bool *out_neg)
                             return false;
                     }
                 }
-                i64 lv = 0, rv = 0;
+                i64 lv = 0;
+                i64 rv = 0;
                 if (!mag_neg_to_i64(lmag, lneg, &lv) ||
                     !mag_neg_to_i64(rmag, rneg, &rv))
                 {

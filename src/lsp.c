@@ -14821,7 +14821,8 @@ static void lsp_handle_folding_range(Arena *req_arena, LspDoc *doc, Str id_raw)
                 char ch = tok->loc[0];
                 if (ch == '{')
                 {
-                    u32 ln = 0, col = 0;
+                    u32 ln  = 0;
+                    u32 col = 0;
                     doc_offset_to_pos(
                         doc,
                         (usize)(tok->loc - doc->text),
@@ -14845,7 +14846,8 @@ static void lsp_handle_folding_range(Arena *req_arena, LspDoc *doc, Str id_raw)
                 else if (ch == '}' && brace_len > 0)
                 {
                     u32 start_ln = brace_stack[--brace_len];
-                    u32 end_ln = 0, col = 0;
+                    u32 end_ln   = 0;
+                    u32 col      = 0;
                     doc_offset_to_pos(
                         doc,
                         (usize)(tok->loc - doc->text),
@@ -15212,7 +15214,8 @@ static void lsp_handle_selection_range(
         }
         free(stack);
 
-        u32 doc_end_line = 0, doc_end_col = 0;
+        u32 doc_end_line = 0;
+        u32 doc_end_col  = 0;
         doc_offset_to_pos(doc, doc->text_len, &doc_end_line, &doc_end_col);
 
         bool  first_pos = true;
@@ -15475,7 +15478,10 @@ static void lsp_handle_code_lens(Arena *req_arena, LspDoc *doc, Str id_raw)
             Str proc_name = str_from_parts(name_tok->loc, (usize)name_tok->len);
             Str test_name = custom_name.len > 0 ? custom_name : proc_name;
 
-            u32 sl = 0, sc = 0, el = 0, ec = 0;
+            u32 sl = 0;
+            u32 sc = 0;
+            u32 el = 0;
+            u32 ec = 0;
             doc_offset_to_pos(doc, (usize)(tok->loc - doc->text), &sl, &sc);
             doc_offset_to_pos(
                 doc,

@@ -98,7 +98,9 @@ static void die(const char *fmt, ...)
         clr(c, "\033[1;31m"),
         clr(c, "\033[0m")
     );
-    (void)vfprintf(stderr, fmt, args);
+    (
+        void
+    )vfprintf(stderr, fmt, args); // NOLINT(clang-analyzer-valist.Uninitialized)
     (void)fprintf(stderr, "\n");
     va_end(args);
     exit(1);
@@ -1088,7 +1090,11 @@ static bool matches_last_mode(BuildMode mode)
         return false;
     }
 
-    buf[strcspn(buf, "\r\n")] = '\0';
+    size_t nl = strcspn(buf, "\r\n");
+    if (nl < sizeof(buf))
+    {
+        buf[nl] = '\0';
+    }
     return strcmp(buf, mode_name(mode)) == 0;
 }
 

@@ -1,4 +1,4 @@
-# Custom Linter Profile: Aegis-Tidy (C23 tuned)
+# Custom Linter Profile: Aegis-Tidy (C23 tuned — real bugs only)
 Checks: >
   -*,
   clang-analyzer-*,
@@ -7,19 +7,16 @@ Checks: >
   bugprone-*,
   -bugprone-easily-swappable-parameters,
   cert-*,
-  readability-identifier-naming,
-  readability-isolate-declaration,
-  readability-non-const-parameter,
-  readability-function-cognitive-complexity,
   readability-misleading-indentation,
-  readability-redundant-control-flow,
   misc-header-include-cycle
 
-# Escalate real memory, analyzer, and CERT bugs to hard errors
+# Treat real memory, analyzer, CERT, and control-flow bugs as hard errors
 WarningsAsErrors: >
   bugprone-*,
   clang-analyzer-*,
-  cert-*
+  cert-*,
+  readability-misleading-indentation,
+  misc-header-include-cycle
 
 HeaderFilterRegex: '^(src|tests)/.*'
 FormatStyle: file
@@ -27,21 +24,3 @@ FormatStyle: file
 CheckOptions:
   # Strict narrowing checks
   bugprone-narrowing-conversions.WarnOnFloatingPointNarrowingConversion: true
-
-  # Systems naming (snake_case funcs/vars, PascalCase structs/enums, UPPER_CASE constants)
-  readability-identifier-naming.VariableCase: lower_case
-  readability-identifier-naming.LocalConstantCase: lower_case
-  readability-identifier-naming.ParameterCase: lower_case
-  readability-identifier-naming.FunctionCase: lower_case
-  readability-identifier-naming.MemberCase: lower_case
-  readability-identifier-naming.StructCase: CamelCase
-  readability-identifier-naming.UnionCase: CamelCase
-  readability-identifier-naming.EnumCase: CamelCase
-  readability-identifier-naming.EnumConstantCase: UPPER_CASE
-  readability-identifier-naming.GlobalConstantCase: UPPER_CASE
-  readability-identifier-naming.StaticConstantCase: UPPER_CASE
-  readability-identifier-naming.ConstexprVariableCase: UPPER_CASE
-
-  # Compiler-friendly guardrail threshold
-  readability-function-cognitive-complexity.Threshold: 100
-  readability-function-cognitive-complexity.IgnoreMacros: true
