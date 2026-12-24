@@ -1,0 +1,34 @@
+import std.collections : String;
+
+struct Point {
+    x: i32;
+    y: i32;
+}
+
+enum Mode {
+    Fast,
+    Safe,
+}
+
+proc helper(v: i32): i32 {
+    return v + 1;
+}
+
+pub proc use_all(m: Mode, cond: bool): i32 {
+    let _ = m;
+    mut s: String = String.init();
+    defer s.deinit();
+    let p: Point = Point { .x = 1, .y = 2 };
+    mut r: i32 = 0;
+    if cond {
+        r = helper(p.x);
+    } else {
+        r = helper(p.y);
+    }
+    return r;
+}
+
+pub proc main(): i32 {
+    let _ = use_all(Mode.Fast, true);
+    return 0;
+}

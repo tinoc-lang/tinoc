@@ -7086,6 +7086,214 @@ static Str lsp_find_field_type(const LspDoc *doc, Str struct_name, Str fname)
     return STR_EMPTY;
 }
 
+static const LspEntry *lsp_resolve_reexport_rec(
+    const LspDoc *doc,
+    Str           file_path,
+    Str           orig_name,
+    bool          global_only,
+    Arena        *scratch,
+    StrMap       *visited,
+    int           depth
+)
+{
+    if (doc == nullptr || !doc->has_index || depth > 16 ||
+        file_path.len == 0 || orig_name.len == 0)
+    {
+        return nullptr;
+    }
+    if (visited != nullptr)
+    {
+        if (strmap_get_ptr(visited, file_path) != nullptr)
+        {
+            return nullptr;
+        }
+        strmap_put_ptr(visited, arena_push_str(scratch, file_path), (void *)1);
+    }
+    const LspFileIndex *tfi = lsp_index_find_file(&doc->index, file_path);
+    if (tfi != nullptr)
+    {
+        for (usize ti = 0; ti < tfi->count; ti++)
+        {
+            const LspEntry *e = tfi->entries[ti];
+            if (!e->is_def || !str_eq(e->name, orig_name))
+            {
+                continue;
+            }
+            if (global_only && e->kind != LSP_SYM_GLOBAL)
+            {
+                continue;
+            }
+            if (!global_only &&
+                (e->kind == LSP_SYM_FIELD || e->kind == LSP_SYM_ENUM_VARIANT ||
+                 e->is_assoc))
+            {
+                continue;
+            }
+            return e;
+        }
+    }
+    for (const LspImport *imp = doc->index.imports_head; imp != nullptr;
+         imp                  = imp->next)
+    {
+        if (!str_eq(imp->importer_path, file_path) || !imp->is_pub)
+        {
+            continue;
+        }
+        if (imp->kind == IMP_SELECTIVE && str_eq(imp->alias, orig_name))
+        {
+            const LspEntry *found = lsp_resolve_reexport_rec(
+                doc,
+                imp->target_path,
+                imp->orig_name,
+                global_only,
+                scratch,
+                visited,
+                depth + 1
+            );
+            if (found != nullptr)
+            {
+                return found;
+            }
+        }
+        else if (imp->kind == IMP_GLOB && imp->target_path.len > 0)
+        {
+            const LspEntry *found = lsp_resolve_reexport_rec(
+                doc,
+                imp->target_path,
+                orig_name,
+                global_only,
+                scratch,
+                visited,
+                depth + 1
+            );
+            if (found != nullptr)
+            {
+                return found;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void lsp_emit_glob_reexports_rec(
+    StrBuilder   *sb,
+    bool         *first,
+    const LspDoc *doc,
+    Str           doc_path,
+    const char   *workspace_root,
+    Str           file_path,
+    Str           prefix,
+    bool          in_type_pos,
+    Arena        *scratch,
+    StrMap       *seen,
+    StrMap       *visited,
+    int           depth
+)
+{
+    if (doc == nullptr || !doc->has_index || depth > 16 || file_path.len == 0)
+    {
+        return;
+    }
+    if (strmap_get_ptr(visited, file_path) != nullptr)
+    {
+        return;
+    }
+    strmap_put_ptr(visited, arena_push_str(scratch, file_path), (void *)1);
+
+    const LspFileIndex *tfi = lsp_index_find_file(&doc->index, file_path);
+    if (tfi != nullptr)
+    {
+        for (usize ti = 0; ti < tfi->count; ti++)
+        {
+            const LspEntry *e = tfi->entries[ti];
+            if (!e->is_def ||
+                !lsp_is_visible_from(e, doc_path, workspace_root) ||
+                e->kind == LSP_SYM_VAR || e->kind == LSP_SYM_PARAM ||
+                e->kind == LSP_SYM_FIELD || e->kind == LSP_SYM_ENUM_VARIANT ||
+                e->is_assoc)
+            {
+                continue;
+            }
+            if (in_type_pos &&
+                (e->kind == LSP_SYM_GLOBAL || e->kind == LSP_SYM_PROC))
+            {
+                continue;
+            }
+            if (!str_starts_with_ci(e->name, prefix) ||
+                strmap_get_ptr(seen, e->name) != nullptr)
+            {
+                continue;
+            }
+            strmap_put_ptr(seen, e->name, (void *)1);
+            emit_completion_item_doc(
+                sb,
+                first,
+                e->name,
+                lsp_completion_kind(e->kind),
+                e->hover,
+                e->doc
+            );
+        }
+    }
+    for (const LspImport *imp = doc->index.imports_head; imp != nullptr;
+         imp                  = imp->next)
+    {
+        if (!str_eq(imp->importer_path, file_path) || !imp->is_pub)
+        {
+            continue;
+        }
+        if (imp->kind == IMP_SELECTIVE && imp->alias.len > 0)
+        {
+            if (!str_starts_with_ci(imp->alias, prefix) ||
+                strmap_get_ptr(seen, imp->alias) != nullptr)
+            {
+                continue;
+            }
+            StrMap          rvis  = strmap_init(scratch);
+            const LspEntry *found = lsp_resolve_reexport_rec(
+                doc,
+                imp->target_path,
+                imp->orig_name,
+                false,
+                scratch,
+                &rvis,
+                depth + 1
+            );
+            if (found != nullptr &&
+                !(in_type_pos && (found->kind == LSP_SYM_GLOBAL ||
+                                  found->kind == LSP_SYM_PROC)))
+            {
+                strmap_put_ptr(seen, imp->alias, (void *)1);
+                emit_completion_item_doc(
+                    sb,
+                    first,
+                    imp->alias,
+                    lsp_completion_kind(found->kind),
+                    found->hover,
+                    found->doc
+                );
+            }
+        }
+        else if (imp->kind == IMP_GLOB && imp->target_path.len > 0)
+        {
+            lsp_emit_glob_reexports_rec(
+                sb,
+                first,
+                doc,
+                doc_path,
+                workspace_root,
+                imp->target_path,
+                prefix,
+                in_type_pos,
+                scratch,
+                seen,
+                visited,
+                depth + 1
+            );
+        }
+    }
+}
+
 static const LspEntry *
 lsp_find_var_entry(const LspDoc *doc, Str doc_path, Str name, u32 line)
 {
@@ -7161,19 +7369,21 @@ lsp_find_var_entry(const LspDoc *doc, Str doc_path, Str name, u32 line)
         {
             continue;
         }
-        const LspFileIndex *tfi =
-            lsp_index_find_file(&doc->index, imp->target_path);
-        if (tfi != nullptr)
+        Arena           vscratch = arena_create(kb(16));
+        StrMap          vvis     = strmap_init(&vscratch);
+        const LspEntry *te       = lsp_resolve_reexport_rec(
+            doc,
+            imp->target_path,
+            target_name,
+            true,
+            &vscratch,
+            &vvis,
+            0
+        );
+        arena_destroy(&vscratch);
+        if (te != nullptr)
         {
-            for (usize ti = 0; ti < tfi->count; ti++)
-            {
-                const LspEntry *te = tfi->entries[ti];
-                if (te->is_def && te->kind == LSP_SYM_GLOBAL &&
-                    str_eq(te->name, target_name))
-                {
-                    return te;
-                }
-            }
+            return te;
         }
     }
     return nullptr;
@@ -8923,8 +9133,45 @@ static bool lsp_is_type_position(const char *t, usize start)
     }
     if (t[p - 1] == ':')
     {
-        // Make sure it's not `import m: |` (already handled) or ternary
-        return true;
+        // Distinguish real type annotations (`let x: T`, `proc f(a: T)`, `): T`)
+        // from ternary expressions (`cond ? a : |`) or `case` labels.
+        usize q = p - 1;
+        while (q > 0 && (t[q - 1] == ' ' || t[q - 1] == '\t'))
+        {
+            q--;
+        }
+        if (q == 0)
+        {
+            return false;
+        }
+        // Return type: `): |`
+        if (t[q - 1] == ')')
+        {
+            return true;
+        }
+        // Walk backwards across the current line to check for ternary `?` or `case`/`default`
+        usize ls = q;
+        while (ls > 0 && t[ls - 1] != '\n' && t[ls - 1] != ';')
+        {
+            if (t[ls - 1] == '?')
+            {
+                return false;
+            }
+            ls--;
+        }
+        while (ls < q && (t[ls] == ' ' || t[ls] == '\t'))
+        {
+            ls++;
+        }
+        if ((q - ls >= 4 && memcmp(t + ls, "case", 4) == 0 &&
+             (ls + 4 == q || !is_ident_char(t[ls + 4]))) ||
+            (q - ls >= 7 && memcmp(t + ls, "default", 7) == 0 &&
+             (ls + 7 == q || !is_ident_char(t[ls + 7]))))
+        {
+            return false;
+        }
+        // Require an identifier directly before `:` for `name: Type`
+        return is_ident_char(t[q - 1]);
     }
     return false;
 }
@@ -9779,73 +10026,50 @@ static void lsp_handle_completion(
                         {
                             continue;
                         }
-                        const LspFileIndex *tfi =
-                            lsp_index_find_file(&doc->index, imp->target_path);
-                        if (tfi != nullptr)
+                        StrMap          rvis = strmap_init(&scratch);
+                        const LspEntry *e    = lsp_resolve_reexport_rec(
+                            doc,
+                            imp->target_path,
+                            imp->orig_name,
+                            false,
+                            &scratch,
+                            &rvis,
+                            0
+                        );
+                        if (e != nullptr &&
+                            !(in_type_pos && (e->kind == LSP_SYM_VAR ||
+                                              e->kind == LSP_SYM_PARAM ||
+                                              e->kind == LSP_SYM_GLOBAL ||
+                                              e->kind == LSP_SYM_PROC)))
                         {
-                            for (usize ti = 0; ti < tfi->count; ti++)
-                            {
-                                const LspEntry *e = tfi->entries[ti];
-                                if (e->is_def &&
-                                    str_eq(e->name, imp->orig_name))
-                                {
-                                    strmap_put_ptr(
-                                        &seen,
-                                        imp->alias,
-                                        (void *)1
-                                    );
-                                    emit_completion_item_doc(
-                                        &sb,
-                                        &first,
-                                        imp->alias,
-                                        lsp_completion_kind(e->kind),
-                                        e->hover,
-                                        e->doc
-                                    );
-                                    break;
-                                }
-                            }
+                            strmap_put_ptr(&seen, imp->alias, (void *)1);
+                            emit_completion_item_doc(
+                                &sb,
+                                &first,
+                                imp->alias,
+                                lsp_completion_kind(e->kind),
+                                e->hover,
+                                e->doc
+                            );
                         }
                     }
                     else if (imp->kind == IMP_GLOB)
                     {
-                        const LspFileIndex *tfi =
-                            lsp_index_find_file(&doc->index, imp->target_path);
-                        if (tfi != nullptr)
-                        {
-                            for (usize ti = 0; ti < tfi->count; ti++)
-                            {
-                                const LspEntry *e = tfi->entries[ti];
-                                if (!e->is_def ||
-                                    !lsp_is_visible_from(
-                                        e,
-                                        doc_path,
-                                        plan != nullptr ? plan->workspace_root
-                                                        : nullptr
-                                    ) ||
-                                    e->kind == LSP_SYM_VAR ||
-                                    e->kind == LSP_SYM_PARAM ||
-                                    e->kind == LSP_SYM_FIELD ||
-                                    e->kind == LSP_SYM_ENUM_VARIANT)
-                                {
-                                    continue;
-                                }
-                                if (!str_starts_with_ci(e->name, prefix) ||
-                                    strmap_get_ptr(&seen, e->name) != nullptr)
-                                {
-                                    continue;
-                                }
-                                strmap_put_ptr(&seen, e->name, (void *)1);
-                                emit_completion_item_doc(
-                                    &sb,
-                                    &first,
-                                    e->name,
-                                    lsp_completion_kind(e->kind),
-                                    e->hover,
-                                    e->doc
-                                );
-                            }
-                        }
+                        StrMap gvis = strmap_init(&scratch);
+                        lsp_emit_glob_reexports_rec(
+                            &sb,
+                            &first,
+                            doc,
+                            doc_path,
+                            plan != nullptr ? plan->workspace_root : nullptr,
+                            imp->target_path,
+                            prefix,
+                            in_type_pos,
+                            &scratch,
+                            &seen,
+                            &gvis,
+                            0
+                        );
                     }
                 }
             }

@@ -1,0 +1,16 @@
+import std.io;
+
+pub proc log_all(args: ...$Args): void {
+    when for args -> item, idx {
+        when idx > 0 {
+            io.print(", ");
+        }
+        io.print(item);
+    }
+    io.println("");
+}
+
+pub proc main(): i32 {
+    log_all("ok", 42, true);
+    return 0;
+}

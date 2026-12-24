@@ -1,0 +1,12 @@
+import std.io;
+
+union U {
+    a: i32;
+    b: f32;
+}
+
+pub proc main(): i32 {
+    let u: U = U { .a = 1 };
+    io.printlnf("{}", u);
+    return 0;
+}

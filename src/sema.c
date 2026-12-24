@@ -325,6 +325,7 @@ typedef struct
     struct LspStructLayoutRec *lsp_layouts_head;
     struct LspStructLayoutRec *lsp_layouts_tail;
     bool                       in_short_circuited_rhs;
+    Span                       cur_inst_span;
 } SemaCtx;
 
 typedef struct LspStructLayoutRec LspStructLayoutRec;
@@ -4308,9 +4309,14 @@ check_loop_carried_escapes_node(Scope *scope, const Node *node, bool *changed)
             check_loop_carried_escapes_node(scope, node->else_branch, changed);
             return;
 
+        case ND_FOR:
+            check_loop_carried_escapes_node(scope, node->init, changed);
+            check_loop_carried_escapes_node(scope, node->step, changed);
+            check_loop_carried_escapes_node(scope, node->body, changed);
+            return;
+
         case ND_WHILE:
         case ND_LOOP:
-        case ND_FOR:
         case ND_FOR_RANGE:
         case ND_FOR_EACH:
             check_loop_carried_escapes_node(scope, node->body, changed);
@@ -5443,12 +5449,34 @@ static Type *instantiate_generic_type(
         GenEnv  *saved_env = ctx->gen_env;
         ctx->cur_mod       = entry->owner;
         ctx->gen_env       = &new_env;
-        Type *resolved     = resolve_type_expr(
-            ctx,
-            entry->alias_decl->target,
-            "unknown target type in generic alias",
-            allow_void
-        );
+        Type *resolved     = &ty_error;
+        if (diag_is_collecting() || diag_is_suppressed())
+        {
+            jmp_buf renv;
+            bool    pushed = diag_recover_push(&renv);
+            if (!pushed || setjmp(renv) == 0)
+            {
+                resolved = resolve_type_expr(
+                    ctx,
+                    entry->alias_decl->target,
+                    "unknown target type in generic alias",
+                    allow_void
+                );
+                if (pushed)
+                {
+                    diag_recover_pop();
+                }
+            }
+        }
+        else
+        {
+            resolved = resolve_type_expr(
+                ctx,
+                entry->alias_decl->target,
+                "unknown target type in generic alias",
+                allow_void
+            );
+        }
         ctx->cur_mod = saved_mod;
         ctx->gen_env = saved_env;
         ctx->mono_depth--;
@@ -6026,6 +6054,25 @@ static Type *resolve_type_expr(
                         .primary     = te->span,
                         .primary_msg = "expected a type parameter, found const "
                                        "parameter",
+                    };
+                    diag_emit(&d);
+                }
+                if (b->is_pack || b->ty == nullptr)
+                {
+                    char title_buf[128] = {};
+                    (void)snprintf(
+                        title_buf,
+                        sizeof(title_buf),
+                        "variadic pack type parameter '$" STR_FMT
+                        "' cannot be used as a single value type",
+                        STR_ARG(te->name)
+                    );
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .title       = title_buf,
+                        .primary     = te->span,
+                        .primary_msg = "expected a single type, found variadic "
+                                       "pack parameter",
                     };
                     diag_emit(&d);
                 }
@@ -7936,8 +7983,18 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 Diag d = {
                     .stage       = DIAG_SEMA,
                     .title       = title_buf,
-                    .primary     = node->span,
-                    .primary_msg = "triggered here",
+                    .primary     = ctx->cur_inst_span.len > 0
+                                       ? ctx->cur_inst_span
+                                       : node->span,
+                    .primary_msg = ctx->cur_inst_span.len > 0
+                                       ? "triggered by this call"
+                                       : "triggered here",
+                    .secondary     = ctx->cur_inst_span.len > 0
+                                         ? node->span
+                                         : (Span){},
+                    .secondary_msg = ctx->cur_inst_span.len > 0
+                                         ? "@compile_error triggered here"
+                                         : nullptr,
                 };
                 diag_emit(&d);
             }
@@ -8682,6 +8739,14 @@ static void bind_or_check_gen_const(
     }
 }
 
+static TypeExpr *subst_type_expr(
+    Arena              *arena,
+    const TypeExpr     *te,
+    const GenericParam *params,
+    const TypeArg      *args,
+    u32                 depth
+);
+
 static Node *subst_const_node(
     Arena              *arena,
     const Node         *node,
@@ -8727,6 +8792,46 @@ static Node *subst_const_node(
     if (node->rhs != nullptr)
     {
         copy->rhs = subst_const_node(arena, node->rhs, params, args, depth + 1);
+    }
+    if (node->cond != nullptr)
+    {
+        copy->cond = subst_const_node(arena, node->cond, params, args, depth + 1);
+    }
+    if (node->then_branch != nullptr)
+    {
+        copy->then_branch = subst_const_node(arena, node->then_branch, params, args, depth + 1);
+    }
+    if (node->else_branch != nullptr)
+    {
+        copy->else_branch = subst_const_node(arena, node->else_branch, params, args, depth + 1);
+    }
+    if (node->init != nullptr)
+    {
+        copy->init = subst_const_node(arena, node->init, params, args, depth + 1);
+    }
+    if (node->step != nullptr)
+    {
+        copy->step = subst_const_node(arena, node->step, params, args, depth + 1);
+    }
+    if (node->body != nullptr)
+    {
+        copy->body = subst_const_node(arena, node->body, params, args, depth + 1);
+    }
+    if (node->args != nullptr)
+    {
+        Node  ahead = {};
+        Node *acur  = &ahead;
+        for (const Node *a = node->args; a != nullptr; a = a->next)
+        {
+            Node *ac = subst_const_node(arena, a, params, args, depth + 1);
+            ac->next = nullptr;
+            acur = acur->next = ac;
+        }
+        copy->args = ahead.next;
+    }
+    if (node->type_expr != nullptr)
+    {
+        copy->type_expr = subst_type_expr(arena, node->type_expr, params, args, depth + 1);
     }
     return copy;
 }
@@ -9116,16 +9221,41 @@ static void unify_type_expr_impl(
                         pat->type_args,
                         0
                     );
-                    unify_type_expr(
-                        ctx,
-                        tmpl->owner,
-                        env,
-                        expanded,
-                        actual,
-                        arg_node,
-                        arg_span,
-                        param_span
-                    );
+                    if (diag_is_collecting() || diag_is_suppressed())
+                    {
+                        jmp_buf renv;
+                        bool    pushed = diag_recover_push(&renv);
+                        if (!pushed || setjmp(renv) == 0)
+                        {
+                            unify_type_expr(
+                                ctx,
+                                tmpl->owner,
+                                env,
+                                expanded,
+                                actual,
+                                arg_node,
+                                arg_span,
+                                param_span
+                            );
+                            if (pushed)
+                            {
+                                diag_recover_pop();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        unify_type_expr(
+                            ctx,
+                            tmpl->owner,
+                            env,
+                            expanded,
+                            actual,
+                            arg_node,
+                            arg_span,
+                            param_span
+                        );
+                    }
                     ctx->active_gen_depth--;
                     return;
                 }
@@ -9201,6 +9331,42 @@ static void unify_type_expr_impl(
                 }
                 return;
             }
+
+        case TYE_FN:
+            if (actual->kind == TY_FN)
+            {
+                const Param    *pp = pat->params;
+                const TypeList *ap = actual->params;
+                while (pp != nullptr && ap != nullptr)
+                {
+                    unify_type_expr(
+                        ctx,
+                        callee_mod,
+                        env,
+                        pp->type_expr,
+                        ap->ty,
+                        nullptr,
+                        arg_span,
+                        param_span
+                    );
+                    pp = pp->next;
+                    ap = ap->next;
+                }
+                if (pat->inner != nullptr && actual->base != nullptr)
+                {
+                    unify_type_expr(
+                        ctx,
+                        callee_mod,
+                        env,
+                        pat->inner,
+                        actual->base,
+                        nullptr,
+                        arg_span,
+                        param_span
+                    );
+                }
+            }
+            return;
 
         default:
             return;
@@ -9679,6 +9845,12 @@ static Proc *instantiate_generic_proc_call(
         memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
     }
 
+    Span saved_inst_span = ctx->cur_inst_span;
+    if (ctx->cur_inst_span.len == 0 && call_node != nullptr &&
+        call_node->span.len > 0)
+    {
+        ctx->cur_inst_span = call_node->span;
+    }
     g_lsp_index  = nullptr;
     ctx->gen_env = &env;
     ctx->mono_depth++;
@@ -9705,6 +9877,7 @@ static Proc *instantiate_generic_proc_call(
     {
         analyze_proc(ctx, callee_mod, inst);
     }
+    ctx->cur_inst_span    = saved_inst_span;
     ctx->active_gen_depth = saved_active_gen;
     ctx->mono_depth       = saved_mono_depth;
     g_lsp_index           = saved_lsp;
@@ -10578,8 +10751,14 @@ static Proc *instantiate_generic_method_call(
     GenEnv env = { .parent = nullptr, .binds = nullptr };
     bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, call_node->span);
 
-    Node  rt_head = {};
-    Node *rt_cur  = &rt_head;
+    typedef struct MethodRtArgRef MethodRtArgRef;
+    struct MethodRtArgRef
+    {
+        MethodRtArgRef *next;
+        Node           *node;
+    };
+    MethodRtArgRef  rt_head = {};
+    MethodRtArgRef *rt_cur  = &rt_head;
 
     Param *p = tmpl->params;
     Node  *a = call_node->args;
@@ -10738,8 +10917,10 @@ static Proc *instantiate_generic_method_call(
                 );
             }
 
-            a->next = nullptr;
-            rt_cur = rt_cur->next = a;
+            MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
+            ref->next           = nullptr;
+            ref->node           = a;
+            rt_cur = rt_cur->next = ref;
         }
 
         p = p->next;
@@ -10778,9 +10959,11 @@ static Proc *instantiate_generic_method_call(
             pack_tys[pi]  = arg_ty;
             StrBuilder nb = sb_init(ctx->arena);
             sb_append_fmt(&nb, "__tnc_pack_%zu", pi);
-            pack_names[pi] = sb_to_str(&nb, ctx->arena);
-            a->next        = nullptr;
-            rt_cur = rt_cur->next = a;
+            pack_names[pi]      = sb_to_str(&nb, ctx->arena);
+            MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
+            ref->next           = nullptr;
+            ref->node           = a;
+            rt_cur = rt_cur->next = ref;
             a                     = next_a;
             pi++;
         }
@@ -10809,8 +10992,10 @@ static Proc *instantiate_generic_method_call(
     {
         Node *next_a = a->next;
         (void)analyze_expr(ctx, scope, a);
-        a->next = nullptr;
-        rt_cur = rt_cur->next = a;
+        MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
+        ref->next           = nullptr;
+        ref->node           = a;
+        rt_cur = rt_cur->next = ref;
         a                     = next_a;
     }
 
@@ -10843,7 +11028,14 @@ static Proc *instantiate_generic_method_call(
     Proc *inst =
         finish_mono_method(ctx, callee_mod, tmpl, &env, call_node->span);
 
-    call_node->args = rt_head.next;
+    Node  new_args_head = {};
+    Node *new_args_cur  = &new_args_head;
+    for (MethodRtArgRef *r = rt_head.next; r != nullptr; r = r->next)
+    {
+        r->node->next = nullptr;
+        new_args_cur = new_args_cur->next = r->node;
+    }
+    call_node->args = new_args_head.next;
 
     Param *cp_chk = inst->params;
     Node  *ra_chk = call_node->args;
@@ -19809,12 +20001,23 @@ static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
         ctx->cur_mod = mi;
         ctx->gen_env = &env;
 
+        bool has_pack        = false;
         Param phead          = {};
         Param *volatile pcur = &phead;
         for (const Param *volatile p = tmpl->params; p != nullptr; p = p->next)
         {
             if (p->is_type_param || p->is_const_param)
             {
+                continue;
+            }
+            if (p->is_pack)
+            {
+                has_pack  = true;
+                Param *np = arena_push(ctx->arena, Param);
+                *np       = *p;
+                np->next  = nullptr;
+                np->ty    = &ty_error;
+                pcur = pcur->next = np;
                 continue;
             }
             Param *np = arena_push(ctx->arena, Param);
@@ -19887,7 +20090,10 @@ static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
         inst->ret_ty      = ret_ty;
         inst->body        = clone_node(ctx->arena, tmpl->body);
 
-        analyze_proc(ctx, mi, inst);
+        if (!has_pack)
+        {
+            analyze_proc(ctx, mi, inst);
+        }
 
         if (pushed)
         {
