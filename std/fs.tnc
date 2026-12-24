@@ -41,7 +41,6 @@ extern <stdio.h> {
     proc c_ftello(fp: *mut void): i64;
 }
 
-extern <stdlib.h> {}
 
 extern <unistd.h> {
     #cname "access"

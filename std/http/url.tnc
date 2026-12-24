@@ -219,6 +219,13 @@ pub proc (u: &Url) request_target(): String {
 }
 
 /// Formats the URL back into a heap-allocated `String`.
+/// Appends the formatted URL onto `out` for `std.fmt`.
+pub proc (u: Url) format_into(out: &mut String): void {
+    mut s: String = u.to_string();
+    defer s.deinit();
+    out.&.push_str(s.as_str());
+}
+
 pub proc (u: &Url) to_string(): String {
     mut out: String = String.init();
     out.push_str(u.&.scheme);

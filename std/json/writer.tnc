@@ -47,7 +47,7 @@ proc write_f64(dst: &mut String, f: f64): void {
         val = 0.0;
     }
     mut buf: [64]u8 = [0; 64];
-    let n: i32 = c_snprintf_f64(@cast([*]mut u8, &mut buf[0]), 64, "%.15g".ptr, val);
+    let n: i32 = c_snprintf_f64(@cast([*]mut u8, &mut buf[0]), 64, "%.17g".ptr, val);
     if n > 0 {
         mut count: usize = @cast(usize, n);
         if count >= 64 {
@@ -440,7 +440,9 @@ pub proc encode_into(dst: &mut String, val: $T): void {
         }
         dst.&.push_byte(93); // ']'
     } else when @is_struct($T) {
-        when @has_field($T, "has_val") and @has_field($T, "val") {
+        when @has_decl($T, "encode_json_into") {
+            val.encode_json_into(dst);
+        } else when @has_field($T, "has_val") and @has_field($T, "val") {
             let tname: str = @type_name($T);
             if tname.len >= 8 and str_util.starts_with(tname, "Option(") and tname.ptr[tname.len - 1] == 41 {
                 if option_has_val(@field(val, "has_val")) {

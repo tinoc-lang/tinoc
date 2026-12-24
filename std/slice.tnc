@@ -511,6 +511,9 @@ pub proc max_val(s: []$T): Option($T) {
 
 /// Returns the sum of all numeric elements in `s`.
 pub proc sum(s: []$T): $T {
+    when !@is_int($T) and !@is_float($T) {
+        @compile_error("std.slice.sum: requires numeric element type");
+    }
     when @is_float($T) {
         mut acc: $T = @cast($T, 0.0);
         mut i: usize = 0;

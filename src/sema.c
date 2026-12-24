@@ -8163,10 +8163,18 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                                       &tmod->types,
                                       str_from_cstr(t->name)
                                   );
-                        if (te != nullptr &&
-                            strmap_get_ptr(&te->methods, dname) != nullptr)
+                        if (te != nullptr)
                         {
-                            has = true;
+                            const Proc *mp = (const Proc *)strmap_get_ptr(
+                                &te->methods,
+                                dname
+                            );
+                            if (mp != nullptr &&
+                                (mp->vis == VIS_PUB ||
+                                 mp->owner_mod_id == ctx->cur_mod->mod->id))
+                            {
+                                has = true;
+                            }
                         }
                     }
                 }

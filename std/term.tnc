@@ -201,7 +201,11 @@ proc parse_positive_cstr(p: [*]u8): i32 {
         if ch < 48 or ch > 57 {
             return 0;
         }
-        val = val * 10 + @cast(i32, ch - 48);
+        let digit: i32 = @cast(i32, ch - 48);
+        if val > (2147483647 - digit) / 10 {
+            return 0;
+        }
+        val = val * 10 + digit;
         i = i + 1;
     }
     return val;

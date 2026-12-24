@@ -38,6 +38,11 @@ pub enum Method : u8 {
 }
 
 /// Returns the uppercase wire name for this HTTP method, such as `"GET"`.
+/// Appends the HTTP method name (like `"GET"`) onto `out` for `std.fmt`.
+pub proc (m: Method) format_into(out: &mut String): void {
+    out.&.push_str(m.to_str());
+}
+
 pub proc (m: Method) to_str(): str {
     if m == Method.Get {
         return "GET";

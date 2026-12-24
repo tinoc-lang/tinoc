@@ -224,16 +224,21 @@ pub proc Ipv4Addr.parse(s: str): NetErr!Ipv4Addr {
     return .{ .octets = octets };
 }
 
+/// Appends the IPv4 address (like `"127.0.0.1"`) onto `out` for `std.fmt`.
+pub proc (ip: Ipv4Addr) format_into(out: &mut String): void {
+    out.&.push_u64(@cast(u64, ip.octets[0]));
+    out.&.push_byte(46);
+    out.&.push_u64(@cast(u64, ip.octets[1]));
+    out.&.push_byte(46);
+    out.&.push_u64(@cast(u64, ip.octets[2]));
+    out.&.push_byte(46);
+    out.&.push_u64(@cast(u64, ip.octets[3]));
+}
+
 /// Formats the IPv4 address as a heap-allocated `String` like `"127.0.0.1"`.
 pub proc (ip: &Ipv4Addr) to_string(): String {
     mut out: String = String.with_capacity(15);
-    out.push_u64(@cast(u64, ip.&.octets[0]));
-    out.push_byte(46);
-    out.push_u64(@cast(u64, ip.&.octets[1]));
-    out.push_byte(46);
-    out.push_u64(@cast(u64, ip.&.octets[2]));
-    out.push_byte(46);
-    out.push_u64(@cast(u64, ip.&.octets[3]));
+    ip.&.format_into(&mut out);
     return out;
 }
 
@@ -307,11 +312,17 @@ pub proc SocketAddrV4.parse(s: str): NetErr!SocketAddrV4 {
     return SocketAddrV4.new(ip, @cast(u16, port_val));
 }
 
+/// Appends the socket address (like `"127.0.0.1:8080"`) onto `out` for `std.fmt`.
+pub proc (a: SocketAddrV4) format_into(out: &mut String): void {
+    a.ip.format_into(out);
+    out.&.push_byte(58);
+    out.&.push_u64(@cast(u64, a.port));
+}
+
 /// Formats the socket address as a heap-allocated `String` like `"127.0.0.1:8080"`.
 pub proc (a: &SocketAddrV4) to_string(): String {
-    mut out: String = a.&.ip.to_string();
-    out.push_byte(58);
-    out.push_u64(@cast(u64, a.&.port));
+    mut out: String = String.with_capacity(21);
+    a.&.format_into(&mut out);
     return out;
 }
 
@@ -383,22 +394,16 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
     mut cur: *mut CAddrInfo = res;
     while cur != nullptr {
         if cur.*.ai_family == C_AF_INET and cur.*.ai_addrlen >= 16 {
-            let af: u16 = @cast(u16, C_AF_INET);
-            if cur.*.ptr_a != nullptr {
-                let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ptr_a);
-                let fam_ok: bool = sa.*.sin_family == af or ((sa.*.sin_family >> 8) == af and (sa.*.sin_family & 0xFF) == 16);
-                if fam_ok {
-                    let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
-                    return SocketAddrV4.new(ip, port);
-                }
+            mut addr_ptr: *mut void = nullptr;
+            when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+                addr_ptr = cur.*.ptr_b;
+            } else {
+                addr_ptr = cur.*.ptr_a;
             }
-            if cur.*.ptr_b != nullptr {
-                let sa: *SockAddrIn = @cast(*SockAddrIn, cur.*.ptr_b);
-                let fam_ok: bool = sa.*.sin_family == af or ((sa.*.sin_family >> 8) == af and (sa.*.sin_family & 0xFF) == 16);
-                if fam_ok {
-                    let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
-                    return SocketAddrV4.new(ip, port);
-                }
+            if addr_ptr != nullptr {
+                let sa: *SockAddrIn = @cast(*SockAddrIn, addr_ptr);
+                let ip: Ipv4Addr = Ipv4Addr.from_u32(ntohl(sa.*.sin_addr));
+                return SocketAddrV4.new(ip, port);
             }
         }
         cur = cur.*.ai_next;
@@ -635,6 +640,8 @@ proc test_addr_20(): void {
 #test "addr: SockAddrIn conversion round-trip"
 proc test_addr_21(): void {
     @assert_eq(@size_of(SockAddrIn), 16);
+    @assert_eq(@offset_of(SockAddrIn, "sin_port"), 2);
+    @assert_eq(@offset_of(SockAddrIn, "sin_addr"), 4);
     @assert_eq(@size_of(CAddrInfo), 48);
     let orig: SocketAddrV4 = SocketAddrV4.new(Ipv4Addr.new(10, 1, 2, 3), 4433);
     let raw: SockAddrIn = orig.to_sockaddr_in();

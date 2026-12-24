@@ -66,15 +66,15 @@ extern <pthread.h> {
 
     #cname "pthread_create"
     proc c_pthread_create(
-        tid: *mut u64,
+        tid: *mut usize,
         attr: *void,
         start: proc(*mut void): *mut void,
         arg: *mut void,
     ): i32;
     #cname "pthread_join"
-    proc c_pthread_join(tid: u64, retval: *mut *mut void): i32;
+    proc c_pthread_join(tid: usize, retval: *mut *mut void): i32;
     #cname "pthread_detach"
-    proc c_pthread_detach(tid: u64): i32;
+    proc c_pthread_detach(tid: usize): i32;
 }
 
 const PTHREAD_STORAGE_SIZE: usize = 64;
@@ -188,13 +188,19 @@ pub proc (cv: &mut CondVar) wait_timeout_ms(m: &mut Mutex, ms: u64): bool {
     }
     mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
     c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
-    let add_sec: i64 = @cast(i64, ms / 1000);
+    let max_sec: i64 = 9223372036854775806;
+    let raw_sec: u64 = ms / 1000;
     let add_nsec: i64 = @cast(i64, ms % 1000) * NS_PER_MS;
-    ts.tv_sec = ts.tv_sec + add_sec;
-    ts.tv_nsec = ts.tv_nsec + add_nsec;
-    if ts.tv_nsec >= NS_PER_SEC {
-        ts.tv_sec = ts.tv_sec + 1;
-        ts.tv_nsec = ts.tv_nsec - NS_PER_SEC;
+    if raw_sec >= @cast(u64, max_sec) or ts.tv_sec > max_sec - @cast(i64, raw_sec) {
+        ts.tv_sec = max_sec;
+        ts.tv_nsec = 0;
+    } else {
+        ts.tv_sec = ts.tv_sec + @cast(i64, raw_sec);
+        ts.tv_nsec = ts.tv_nsec + add_nsec;
+        if ts.tv_nsec >= NS_PER_SEC {
+            ts.tv_sec = ts.tv_sec + 1;
+            ts.tv_nsec = ts.tv_nsec - NS_PER_SEC;
+        }
     }
     let rc: i32 = c_cond_timedwait(cv.&.raw, m.&.raw, &raw ts);
     return rc == 0;
@@ -323,13 +329,13 @@ pub proc (wg: &mut WaitGroup) deinit(): void {
 /// Always either `join()` or `detach()` a spawned thread so its OS resources
 /// are cleaned up properly.
 pub struct Thread {
-    tid: u64;
+    tid: usize;
     active: bool;
 }
 
 /// Starts a new OS thread running `entry(arg)`.
 pub proc Thread.spawn(entry: proc(*mut void): *mut void, arg: *mut void): SyncErr!Thread {
-    mut tid: u64 = 0;
+    mut tid: usize = 0;
     if c_pthread_create(&raw mut tid, nullptr, entry, arg) != 0 {
         return SyncErr.SpawnFailed;
     }

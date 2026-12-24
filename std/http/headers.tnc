@@ -178,14 +178,28 @@ pub proc (h: &mut Headers) remove(name: str): bool {
     return removed_any;
 }
 
+proc push_no_crlf(dst: &mut String, s: str): void {
+    for 0..s.len -> i {
+        let b: u8 = s[i];
+        if b != 13 and b != 10 {
+            dst.&.push_byte(b);
+        }
+    }
+}
+
 /// Writes all headers to `dst` as `Name: Value\r\n` lines.
+/// Appends all headers onto `out` for `std.fmt`.
+pub proc (h: Headers) format_into(out: &mut String): void {
+    h.write_to(out);
+}
+
 pub proc (h: &Headers) write_to(dst: &mut String): void {
     let slice: []Header = h.&.items.as_slice();
     mut i: usize = 0;
     while i < slice.len {
-        dst.&.push_str(slice[i].name.as_str());
+        push_no_crlf(dst, slice[i].name.as_str());
         dst.&.push_str(": ");
-        dst.&.push_str(slice[i].value.as_str());
+        push_no_crlf(dst, slice[i].value.as_str());
         dst.&.push_str("\r\n");
         i = i + 1;
     }

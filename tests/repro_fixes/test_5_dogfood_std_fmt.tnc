@@ -1,0 +1,37 @@
+import std.io;
+import std.collections.string : String;
+
+struct Rgb {
+    pub r: u8;
+    pub g: u8;
+    pub b: u8;
+}
+
+pub proc (c: Rgb) format_into(out: &mut String): void {
+    out.&.push_str("rgb(");
+    out.&.push_u64(@cast(u64, c.r));
+    out.&.push_str(", ");
+    out.&.push_u64(@cast(u64, c.g));
+    out.&.push_str(", ");
+    out.&.push_u64(@cast(u64, c.b));
+    out.&.push_byte(41); // ')'
+}
+
+struct Plain {
+    pub x: i32;
+    pub y: i32;
+}
+
+proc sample_fn(n: i32): i32 {
+    return n + 1;
+}
+
+pub proc main(): i32 {
+    let cb: proc(i32): i32 = sample_fn;
+    let c: Rgb = Rgb { .r = 255, .g = 128, .b = 0 };
+    let p: Plain = Plain { .x = 3, .y = 4 };
+    io.printlnf("cb={}", cb);
+    io.printlnf("color={}", c);
+    io.printlnf("plain={}", p);
+    return 0;
+}

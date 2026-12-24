@@ -121,7 +121,19 @@ pub proc (o: Option($T)) eq(other: Option($T)): bool {
     if !o.has_val {
         return true;
     }
-    return o.val == other.val;
+    when $T == str {
+        if o.val.len != other.val.len {
+            return false;
+        }
+        for 0..o.val.len -> i {
+            if o.val.ptr[i] != other.val.ptr[i] {
+                return false;
+            }
+        }
+        return true;
+    } else {
+        return o.val == other.val;
+    }
 }
 
 // --- Built-in tests (32 tests) ---

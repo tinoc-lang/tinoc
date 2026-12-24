@@ -119,6 +119,14 @@ pub proc hash_value(val: $T): u64 {
         return splitmix64(@cast(u64, @cast(usize, val)));
     } else when @is_enum($T) {
         return splitmix64(@cast(u64, @cast(i64, val)));
+    } else when @has_decl($T, "hash") {
+        return val.hash();
+    } else when @is_struct($T) {
+        mut h: u64 = FNV_OFFSET_64;
+        when for @fields_of($T) -> f {
+            h = combine(h, hash_value(@field(val, f.name)));
+        }
+        return h;
     } else {
         @compile_error("std.hash.hash_value: unsupported key type");
     }
@@ -132,6 +140,15 @@ pub proc key_eq(a: $T, b: $T): bool {
         }
         for 0..a.len -> i {
             if a.ptr[i] != b.ptr[i] {
+                return false;
+            }
+        }
+        return true;
+    } else when @has_decl($T, "eq") {
+        return a.eq(b);
+    } else when @is_struct($T) {
+        when for @fields_of($T) -> f {
+            if !key_eq(@field(a, f.name), @field(b, f.name)) {
                 return false;
             }
         }

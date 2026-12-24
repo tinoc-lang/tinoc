@@ -20,7 +20,6 @@ extern <time.h> {
 }
 
 #cname "uname"
-extern proc c_uname(buf: *mut void): i32;
 
 extern <errno.h> {
     #cname "errno"
@@ -44,41 +43,18 @@ pub const NS_PER_SEC: i64 = 1000000000;
 const MAX_I64_U64: u64 = 9223372036854775807;
 const CLOCK_REALTIME: i32 = 0;
 
-mut cached_monotonic_clock: i32 = -1;
-
-proc sysname_starts_with(buf: [*]u8, prefix: str): bool {
-    mut i: usize = 0;
-    while i < prefix.len {
-        if buf[i] != prefix.ptr[i] {
-            return false;
-        }
-        i = i + 1;
-    }
-    return true;
-}
-
-/// Resolves the OS-specific `CLOCK_MONOTONIC` constant once via POSIX `uname`:
-/// Linux = 1, macOS (Darwin) = 6, FreeBSD = 4, OpenBSD/NetBSD = 3.
+/// Returns the OS-specific `CLOCK_MONOTONIC` constant selected at compile time:
+/// Linux/Android = 1, macOS = 6, FreeBSD = 4, OpenBSD/NetBSD = 3.
 proc monotonic_clock_id(): i32 {
-    if cached_monotonic_clock >= 0 {
-        return cached_monotonic_clock;
+    when @target_os() == "macos" {
+        return 6;
+    } else when @target_os() == "freebsd" {
+        return 4;
+    } else when @target_os() == "openbsd" or @target_os() == "netbsd" {
+        return 3;
+    } else {
+        return 1;
     }
-    mut buf: [2048]u8 = [0; 2048];
-    mut clk: i32 = 1;
-    if c_uname(@cast(*mut void, &mut buf[0])) == 0 {
-        let p: [*]u8 = @cast([*]u8, &buf[0]);
-        if sysname_starts_with(p, "Darwin") {
-            clk = 6;
-        } else if sysname_starts_with(p, "FreeBSD") {
-            clk = 4;
-        } else if sysname_starts_with(p, "OpenBSD") or sysname_starts_with(p, "NetBSD") {
-            clk = 3;
-        } else {
-            clk = 1;
-        }
-    }
-    cached_monotonic_clock = clk;
-    return clk;
 }
 
 /// A signed span of time stored in nanoseconds.
