@@ -193,7 +193,13 @@ typedef enum
     BLT_IS_STRUCT,        // @is_struct(T) -> bool
     BLT_IS_UNION,         // @is_union(T) -> bool
     BLT_IS_ENUM,          // @is_enum(T) -> bool
+    BLT_IS_FN,            // @is_fn(T) -> bool
+    BLT_IS_VOID,          // @is_void(T) -> bool
     BLT_HAS_FIELD,        // @has_field(T, "field") -> bool
+    BLT_HAS_DECL,         // @has_decl(T, "name") -> bool
+    BLT_OFFSET_OF,        // @offset_of(T, "field") -> usize
+    BLT_TYPE_OF,          // @type_of(expr) -> str
+    BLT_COMPILE_WARN,     // @compile_warn("msg") -> void
     BLT_TYPE_NAME,        // @type_name(T) -> str
     BLT_FIELDS_OF,        // @fields_of(T) (compile-time struct field list)
     BLT_FIELD,            // @field(expr, name) (compile-time field access)

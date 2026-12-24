@@ -1147,6 +1147,12 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 return;
             }
         case BLT_COMPILE_ERROR:
+        case BLT_COMPILE_WARN:
+        case BLT_IS_FN:
+        case BLT_IS_VOID:
+        case BLT_HAS_DECL:
+        case BLT_OFFSET_OF:
+        case BLT_TYPE_OF:
         case BLT_IS_INT:
         case BLT_IS_FLOAT:
         case BLT_IS_SIGNED:
@@ -2849,6 +2855,7 @@ gen_expr_raw_impl(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 }
                 sb_append_char(sb, '(');
                 bool need_va_anchor = false;
+                bool va0_fn_ptr     = false;
                 if (node->callee != nullptr)
                 {
                     need_va_anchor = node->callee->is_variadic &&
@@ -2859,10 +2866,18 @@ gen_expr_raw_impl(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 else if (node->lhs != nullptr && node->lhs->ty != nullptr &&
                          node->lhs->ty->kind == TY_FN)
                 {
-                    need_va_anchor = node->lhs->ty->is_variadic &&
-                                     node->lhs->ty->params == nullptr;
+                    va0_fn_ptr = node->lhs->ty->is_variadic &&
+                                 node->lhs->ty->params == nullptr;
                 }
-                if (need_va_anchor)
+                if (va0_fn_ptr)
+                {
+                    sb_append_cstr(
+                        sb,
+                        node->args != nullptr ? "TNC_VA0_ARG_COMMA "
+                                              : "TNC_VA0_ARG"
+                    );
+                }
+                else if (need_va_anchor)
                 {
                     sb_append_cstr(sb, "0");
                 }
@@ -6654,6 +6669,15 @@ static void emit_program_preamble(
         "#else\n"
         "#define TNC_UNUSED\n"
         "#endif\n"
+        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
+        "#define TNC_VA0_PARAM ...\n"
+        "#define TNC_VA0_ARG\n"
+        "#define TNC_VA0_ARG_COMMA\n"
+        "#else\n"
+        "#define TNC_VA0_PARAM int, ...\n"
+        "#define TNC_VA0_ARG 0\n"
+        "#define TNC_VA0_ARG_COMMA 0,\n"
+        "#endif\n"
         "#if defined(_WIN32)\n"
         "#define TNC_EXPORT __declspec(dllexport)\n"
         "#elif defined(__GNUC__) || defined(__clang__)\n"
@@ -7076,13 +7100,12 @@ static void emit_program_preamble(
             {
                 if (t->params != nullptr)
                 {
-                    sb_append_cstr(&sb, ", ");
+                    sb_append_cstr(&sb, ", ...");
                 }
                 else
                 {
-                    sb_append_cstr(&sb, "int, ");
+                    sb_append_cstr(&sb, "TNC_VA0_PARAM");
                 }
-                sb_append_cstr(&sb, "...");
             }
         }
         sb_append_cstr(&sb, ");\n");
@@ -7706,13 +7729,12 @@ static void header_emit_fn_typedef(
         {
             if (ty->params != nullptr)
             {
-                sb_append_cstr(sb, ", ");
+                sb_append_cstr(sb, ", ...");
             }
             else
             {
-                sb_append_cstr(sb, "int, ");
+                sb_append_cstr(sb, "TNC_VA0_PARAM");
             }
-            sb_append_cstr(sb, "...");
         }
     }
     sb_append_cstr(sb, ");\n");

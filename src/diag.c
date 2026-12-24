@@ -69,8 +69,22 @@ void diag_list_clear(DiagList *list)
     list->truncated = false;
 }
 
+#define MAX_STDERR_DEDUP 128
+
+typedef struct StderrDedupEntry
+{
+    u32  line;
+    u32  col;
+    char path[256];
+    char message[256];
+} StderrDedupEntry;
+
+static StderrDedupEntry diag_stderr_dedup[MAX_STDERR_DEDUP];
+static usize            diag_stderr_dedup_count = 0;
+
 void diag_reset_files(void)
 {
+    diag_stderr_dedup_count = 0;
     for (usize i = 0; i < diag_file_count; i++)
     {
         free(diag_files[i].line_starts);
@@ -1694,6 +1708,42 @@ NORETURN void diag_emit(const Diag *diag)
         diag_trap_out      = nullptr;
         diag_recover_depth = 0;
         longjmp(*env, 1);
+    }
+
+    {
+        DiagCapture cap = {};
+        diag_fill_capture(diag, &cap);
+        for (usize di = 0; di < diag_stderr_dedup_count; di++)
+        {
+            const StderrDedupEntry *prev = &diag_stderr_dedup[di];
+            if (prev->line == cap.line && prev->col == cap.col &&
+                strncmp(prev->path, cap.path, sizeof(prev->path) - 1) == 0 &&
+                strncmp(prev->message, cap.message, sizeof(prev->message) - 1) == 0)
+            {
+                if (diag_recover_depth > 0)
+                {
+                    DiagRecoverFrame frame =
+                        diag_recover_stack[--diag_recover_depth];
+                    diag_suppress_depth = frame.suppress_depth;
+                    longjmp(*frame.env, 1);
+                }
+                exit(1);
+            }
+        }
+        if (diag_stderr_dedup_count < MAX_STDERR_DEDUP)
+        {
+            StderrDedupEntry *slot =
+                &diag_stderr_dedup[diag_stderr_dedup_count++];
+            slot->line = cap.line;
+            slot->col  = cap.col;
+            (void)snprintf(slot->path, sizeof(slot->path), "%s", cap.path);
+            (void)snprintf(
+                slot->message,
+                sizeof(slot->message),
+                "%s",
+                cap.message
+            );
+        }
     }
 
     bool        c      = term_has_color(STDERR_FILENO);

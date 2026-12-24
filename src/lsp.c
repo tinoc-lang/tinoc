@@ -3251,6 +3251,24 @@ static const char *lsp_lookup_builtin_or_prim_hover(Str word, bool is_at)
             { "type_name",
               "```tinoc\n@type_name(T): str\n```\n\nReturns the canonical name "
               "of type `T` at compile time." },
+            { "is_fn",
+              "```tinoc\n@is_fn(T): bool\n```\n\nReturns `true` if `T` is a "
+              "function pointer type." },
+            { "is_void",
+              "```tinoc\n@is_void(T): bool\n```\n\nReturns `true` if `T` is "
+              "`void`." },
+            { "has_decl",
+              "```tinoc\n@has_decl(T, name): bool\n```\n\nCompile-time check "
+              "whether type `T` defines a method named `name`." },
+            { "offset_of",
+              "```tinoc\n@offset_of(T, field_name): usize\n```\n\nReturns the "
+              "byte offset of `field_name` within struct or union `T`." },
+            { "type_of",
+              "```tinoc\n@type_of(expr): str\n```\n\nReturns the canonical "
+              "type name string of `expr`." },
+            { "compile_warn",
+              "```tinoc\n@compile_warn(msg): void\n```\n\nEmits a "
+              "non-fatal compile-time warning." },
             { "has_field",
               "```tinoc\n@has_field(T, field_name): bool\n```\n\nCompile-time "
               "predicate checking if struct/union `T` has a field." },
@@ -9253,7 +9271,13 @@ static void lsp_handle_completion(
                 { "is_struct", "@is_struct(T): bool" },
                 { "is_union", "@is_union(T): bool" },
                 { "is_enum", "@is_enum(T): bool" },
+                { "is_fn", "@is_fn(T): bool" },
+                { "is_void", "@is_void(T): bool" },
                 { "has_field", "@has_field(T, field_name): bool" },
+                { "has_decl", "@has_decl(T, name): bool" },
+                { "offset_of", "@offset_of(T, field_name): usize" },
+                { "type_of", "@type_of(expr): str" },
+                { "compile_warn", "@compile_warn(msg): void" },
                 { "fields_of", "@fields_of(T)" },
                 { "field", "@field(expr, name)" },
                 { "type_name", "@type_name(T): str" },
@@ -12547,7 +12571,13 @@ static void lsp_handle_signature_help(
             { "is_struct", "@is_struct(T): bool" },
             { "is_union", "@is_union(T): bool" },
             { "is_enum", "@is_enum(T): bool" },
+            { "is_fn", "@is_fn(T): bool" },
+            { "is_void", "@is_void(T): bool" },
             { "has_field", "@has_field(T, field_name): bool" },
+            { "has_decl", "@has_decl(T, name): bool" },
+            { "offset_of", "@offset_of(T, field_name): usize" },
+            { "type_of", "@type_of(expr): str" },
+            { "compile_warn", "@compile_warn(msg): void" },
             { "fields_of", "@fields_of(T)" },
             { "field", "@field(expr, name)" },
             { "type_name", "@type_name(T): str" },

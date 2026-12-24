@@ -3944,8 +3944,13 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 case BLT_IS_STRUCT:
                 case BLT_IS_UNION:
                 case BLT_IS_ENUM:
+                case BLT_IS_FN:
+                case BLT_IS_VOID:
                 case BLT_HAS_FIELD:
+                case BLT_HAS_DECL:
+                case BLT_OFFSET_OF:
                 case BLT_TYPE_NAME:
+                case BLT_TYPE_OF:
                 case BLT_HAS_FEATURE:
                 case BLT_TARGET_OS:
                 case BLT_TARGET_ARCH:
@@ -3962,6 +3967,7 @@ static bool is_const_expr(Scope *scope, const Node *node)
                 case BLT_VA_END:
                 case BLT_VA_COPY:
                 case BLT_COMPILE_ERROR:
+                case BLT_COMPILE_WARN:
                 case BLT_FIELDS_OF:
                 case BLT_FIELD:
                 case BLT_ENUM_NAME:
@@ -8011,6 +8017,8 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
         case BLT_IS_STRUCT:
         case BLT_IS_UNION:
         case BLT_IS_ENUM:
+        case BLT_IS_FN:
+        case BLT_IS_VOID:
             {
                 Type *t = resolve_type_expr(
                     ctx,
@@ -8056,6 +8064,12 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                         break;
                     case BLT_IS_ENUM:
                         res = t->kind == TY_ENUM;
+                        break;
+                    case BLT_IS_FN:
+                        res = t->kind == TY_FN;
+                        break;
+                    case BLT_IS_VOID:
+                        res = t->kind == TY_VOID;
                         break;
                     default:
                         break;
@@ -8107,6 +8121,204 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 node->kind     = ND_BOOL;
                 node->bool_val = has;
                 node->ty       = &ty_bool;
+                return node->ty;
+            }
+
+        case BLT_HAS_DECL:
+            {
+                if (node->args == nullptr)
+                {
+                    return &ty_bool;
+                }
+                Type *t = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown type in @has_decl",
+                    true
+                );
+                Type *dty   = analyze_expr(ctx, scope, node->args);
+                Str   dname = STR_EMPTY;
+                if (dty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &dname))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@has_decl name must be a "
+                                       "compile-time string",
+                    };
+                    diag_emit(&d);
+                }
+                bool has = false;
+                if (t->kind == TY_STRUCT || t->kind == TY_UNION ||
+                    t->kind == TY_ENUM)
+                {
+                    ModInfo *tmod = find_mod_by_id(ctx, t->owner_mod_id);
+                    if (tmod != nullptr)
+                    {
+                        const TypeEntry *te =
+                            t->gen_origin != nullptr
+                                ? (const TypeEntry *)t->gen_origin
+                                : (const TypeEntry *)strmap_get_ptr(
+                                      &tmod->types,
+                                      str_from_cstr(t->name)
+                                  );
+                        if (te != nullptr &&
+                            strmap_get_ptr(&te->methods, dname) != nullptr)
+                        {
+                            has = true;
+                        }
+                    }
+                }
+                node->kind     = ND_BOOL;
+                node->bool_val = has;
+                node->ty       = &ty_bool;
+                return node->ty;
+            }
+
+        case BLT_OFFSET_OF:
+            {
+                if (node->args == nullptr)
+                {
+                    return &ty_usize;
+                }
+                Type *t = resolve_type_expr(
+                    ctx,
+                    node->type_expr,
+                    "unknown type in @offset_of",
+                    false
+                );
+                Type *fty   = analyze_expr(ctx, scope, node->args);
+                Str   fname = STR_EMPTY;
+                if (fty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &fname))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@offset_of field name must be a "
+                                       "compile-time string",
+                    };
+                    diag_emit(&d);
+                }
+                if (t->kind != TY_STRUCT && t->kind != TY_UNION)
+                {
+                    Diag d = {
+                        .stage       = DIAG_TYPE,
+                        .primary     = node->span,
+                        .primary_msg = "@offset_of requires a struct or union "
+                                       "type",
+                        .found       = ty_name(t),
+                    };
+                    diag_emit(&d);
+                }
+                ensure_type_layout_resolved(ctx, t);
+                usize off   = 0;
+                bool  found = false;
+                for (const StructField *sf = t->fields; sf != nullptr;
+                     sf                    = sf->next)
+                {
+                    usize al = ty_align(sf->ty);
+                    if (al == 0)
+                    {
+                        al = 1;
+                    }
+                    if (t->kind == TY_STRUCT)
+                    {
+                        off = (off + al - 1) & ~(al - 1);
+                    }
+                    if (str_eq(sf->name, fname))
+                    {
+                        found = true;
+                        break;
+                    }
+                    if (t->kind == TY_STRUCT)
+                    {
+                        off += ty_size(sf->ty);
+                    }
+                }
+                if (!found)
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "field not found in type for @offset_of",
+                    };
+                    diag_emit(&d);
+                }
+                node->kind = ND_NUM;
+                node->val  = (i64)off;
+                node->ty   = &ty_usize;
+                return node->ty;
+            }
+
+        case BLT_TYPE_OF:
+            {
+                if (node->args == nullptr)
+                {
+                    return &ty_str;
+                }
+                Type       *ety = analyze_expr(ctx, scope, node->args);
+                const char *nm  = ty_name(ety);
+                node->kind      = ND_STR;
+                node->str       = arena_push_str(ctx->arena, str_from_cstr(nm));
+                node->ty        = &ty_str;
+                return node->ty;
+            }
+
+        case BLT_COMPILE_WARN:
+            {
+                if (node->args == nullptr)
+                {
+                    node->ty = &ty_void;
+                    return node->ty;
+                }
+                Type *mty = analyze_expr(ctx, scope, node->args);
+                Str   msg = STR_EMPTY;
+                if (mty->kind != TY_STR ||
+                    !eval_const_str(ctx->arena, scope, node->args, &msg))
+                {
+                    Diag d = {
+                        .stage       = DIAG_SEMA,
+                        .primary     = node->args->span,
+                        .primary_msg = "@compile_warn expects a compile-time "
+                                       "string literal",
+                    };
+                    diag_emit(&d);
+                }
+                char title_buf[256] = {};
+                (void)snprintf(
+                    title_buf,
+                    sizeof(title_buf),
+                    "compile warning: " STR_FMT,
+                    STR_ARG(msg)
+                );
+                Diag d = {
+                    .stage         = DIAG_SEMA,
+                    .severity      = DIAG_SEV_WARN,
+                    .title         = title_buf,
+                    .primary       = ctx->cur_inst_span.len > 0
+                                         ? ctx->cur_inst_span
+                                         : node->span,
+                    .primary_msg   = ctx->cur_inst_span.len > 0
+                                         ? "triggered by this call"
+                                         : "triggered here",
+                    .secondary     = ctx->cur_inst_span.len > 0
+                                         ? node->span
+                                         : (Span){},
+                    .secondary_msg = ctx->cur_inst_span.len > 0
+                                         ? "@compile_warn triggered here"
+                                         : nullptr,
+                };
+                if (diag_is_collecting())
+                {
+                    diag_emit_soft(&d);
+                }
+                else if (!diag_is_suppressed())
+                {
+                    fprintf(stderr, "warning[SEMA]: %s\n", title_buf);
+                }
+                node->ty = &ty_void;
                 return node->ty;
             }
 
@@ -10577,6 +10789,11 @@ static Proc *finish_mono_method(
         memcpy(saved_loops, ctx->loop_stack, saved_loop * sizeof(LoopInfo));
     }
 
+    Span saved_inst_span = ctx->cur_inst_span;
+    if (ctx->cur_inst_span.len == 0 && use_span.len > 0)
+    {
+        ctx->cur_inst_span = use_span;
+    }
     g_lsp_index  = nullptr;
     ctx->gen_env = env;
     ctx->mono_depth++;
@@ -10603,6 +10820,7 @@ static Proc *finish_mono_method(
     {
         analyze_proc(ctx, callee_mod, inst);
     }
+    ctx->cur_inst_span    = saved_inst_span;
     ctx->active_gen_depth = saved_active_gen;
     ctx->mono_depth       = saved_mono_depth;
     g_lsp_index           = saved_lsp;
