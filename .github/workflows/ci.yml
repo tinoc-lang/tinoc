@@ -22,31 +22,43 @@ jobs:
           - name: Linux x86_64 (Clang)
             os: ubuntu-latest
             cc: clang
+            install_clang19: false
             brew_llvm: false
           - name: Linux x86_64 (GCC)
             os: ubuntu-latest
             cc: gcc
+            install_clang19: false
             brew_llvm: false
-          - name: Linux aarch64 (Clang)
+          - name: Linux aarch64 (Clang 19)
             os: ubuntu-24.04-arm
-            cc: clang
+            cc: clang-19
+            install_clang19: true
             brew_llvm: false
           - name: macOS aarch64 (Apple Clang)
             os: macos-15
             cc: clang
+            install_clang19: false
             brew_llvm: false
           - name: macOS aarch64 (Homebrew LLVM Clang)
             os: macos-15
             cc: llvm-clang
+            install_clang19: false
             brew_llvm: true
           - name: macOS x86_64 (Apple Clang)
             os: macos-15-intel
             cc: clang
+            install_clang19: false
             brew_llvm: false
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Install Clang 19 (C23 constexpr support on Ubuntu ARM)
+        if: matrix.install_clang19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19
 
       - name: Install Homebrew LLVM (macOS latest Clang)
         if: matrix.brew_llvm
@@ -74,9 +86,9 @@ jobs:
         run: ./test.sh
 
   windows:
-    name: Windows x86_64 (MSYS2 UCRT64 Clang)
+    name: Windows x86_64 (MSYS2 POSIX GCC)
     runs-on: windows-latest
-    # Keep non-blocking until full Windows POSIX shim parity is complete
+    # Native Win32 (MinGW/MSVC) requires a Windows process/pipe backend; MSYS provides POSIX headers today
     continue-on-error: true
     defaults:
       run:
@@ -86,19 +98,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 UCRT64 Clang
+      - name: Setup MSYS2 POSIX GCC
         uses: msys2/setup-msys2@v2
         with:
-          msystem: UCRT64
+          msystem: MSYS
           update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-clang
-            mingw-w64-ucrt-x86_64-lld
+          install: gcc
 
       - name: Build and verify
         run: |
-          export CC=clang
-          clang --version
+          export CC=gcc
+          gcc --version
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
+          ./build.sh test

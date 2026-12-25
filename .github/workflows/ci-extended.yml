@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   freebsd:
-    name: FreeBSD x86_64 (Clang)
+    name: FreeBSD x86_64 (Clang 19)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -25,15 +25,17 @@ jobs:
         uses: vmactions/freebsd-vm@v1
         with:
           usesh: true
+          prepare: |
+            pkg install -y llvm19
           run: |
-            cc --version
-            CC=cc ./build.sh bootstrap
-            CC=cc ./build.sh release
+            clang19 --version
+            CC=clang19 ./build.sh bootstrap
+            CC=clang19 ./build.sh release
             ./out/tinoc --version
-            CC=cc ./build.sh test
+            CC=clang19 ./build.sh test
 
   openbsd:
-    name: OpenBSD x86_64 (Clang)
+    name: OpenBSD x86_64 (GCC / egcc)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -44,12 +46,14 @@ jobs:
         uses: vmactions/openbsd-vm@v1
         with:
           usesh: true
+          prepare: |
+            pkg_add gcc
           run: |
-            cc --version
-            CC=cc ./build.sh bootstrap
-            CC=cc ./build.sh release
+            egcc --version
+            CC=egcc ./build.sh bootstrap
+            CC=egcc ./build.sh release
             ./out/tinoc --version
-            CC=cc ./build.sh test
+            CC=egcc ./build.sh test
 
   riscv64:
     name: Linux RISC-V 64 (Cross-compile + QEMU)
