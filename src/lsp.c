@@ -7114,8 +7114,8 @@ static const LspEntry *lsp_resolve_reexport_rec(
     int           depth
 )
 {
-    if (doc == nullptr || !doc->has_index || depth > 16 ||
-        file_path.len == 0 || orig_name.len == 0)
+    if (doc == nullptr || !doc->has_index || depth > 16 || file_path.len == 0 ||
+        orig_name.len == 0)
     {
         return nullptr;
     }
@@ -9151,8 +9151,8 @@ static bool lsp_is_type_position(const char *t, usize start)
     }
     if (t[p - 1] == ':')
     {
-        // Distinguish real type annotations (`let x: T`, `proc f(a: T)`, `): T`)
-        // from ternary expressions (`cond ? a : |`) or `case` labels.
+        // Distinguish real type annotations (`let x: T`, `proc f(a: T)`, `):
+        // T`) from ternary expressions (`cond ? a : |`) or `case` labels.
         usize q = p - 1;
         while (q > 0 && (t[q - 1] == ' ' || t[q - 1] == '\t'))
         {
@@ -9167,7 +9167,8 @@ static bool lsp_is_type_position(const char *t, usize start)
         {
             return true;
         }
-        // Walk backwards across the current line to check for ternary `?` or `case`/`default`
+        // Walk backwards across the current line to check for ternary `?` or
+        // `case`/`default`
         usize ls = q;
         while (ls > 0 && t[ls - 1] != '\n' && t[ls - 1] != ';')
         {
@@ -11478,7 +11479,8 @@ static void ws_scan_file(LspState *st, const char *filepath)
         return;
     }
 
-#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && \
+    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     i64 mtime_sec  = (i64)stbuf.st_mtimespec.tv_sec;
     i64 mtime_nsec = (i64)stbuf.st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
@@ -11488,7 +11490,7 @@ static void ws_scan_file(LspState *st, const char *filepath)
     i64 mtime_sec  = (i64)stbuf.st_mtim.tv_sec;
     i64 mtime_nsec = (i64)stbuf.st_mtim.tv_nsec;
 #endif
-    u64 file_size  = (u64)stbuf.st_size;
+    u64 file_size = (u64)stbuf.st_size;
 
     u64  existing_idx = 0;
     bool has_existing = strmap_get(

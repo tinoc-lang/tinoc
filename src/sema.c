@@ -7987,17 +7987,15 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     STR_ARG(msg)
                 );
                 Diag d = {
-                    .stage       = DIAG_SEMA,
-                    .title       = title_buf,
-                    .primary     = ctx->cur_inst_span.len > 0
-                                       ? ctx->cur_inst_span
-                                       : node->span,
+                    .stage   = DIAG_SEMA,
+                    .title   = title_buf,
+                    .primary = ctx->cur_inst_span.len > 0 ? ctx->cur_inst_span
+                                                          : node->span,
                     .primary_msg = ctx->cur_inst_span.len > 0
                                        ? "triggered by this call"
                                        : "triggered here",
-                    .secondary     = ctx->cur_inst_span.len > 0
-                                         ? node->span
-                                         : (Span){},
+                    .secondary =
+                        ctx->cur_inst_span.len > 0 ? node->span : (Span){},
                     .secondary_msg = ctx->cur_inst_span.len > 0
                                          ? "@compile_error triggered here"
                                          : nullptr,
@@ -8165,10 +8163,8 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                                   );
                         if (te != nullptr)
                         {
-                            const Proc *mp = (const Proc *)strmap_get_ptr(
-                                &te->methods,
-                                dname
-                            );
+                            const Proc *mp = (const Proc *)
+                                strmap_get_ptr(&te->methods, dname);
                             if (mp != nullptr &&
                                 (mp->vis == VIS_PUB ||
                                  mp->owner_mod_id == ctx->cur_mod->mod->id))
@@ -8302,18 +8298,16 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     STR_ARG(msg)
                 );
                 Diag d = {
-                    .stage         = DIAG_SEMA,
-                    .severity      = DIAG_SEV_WARN,
-                    .title         = title_buf,
-                    .primary       = ctx->cur_inst_span.len > 0
-                                         ? ctx->cur_inst_span
-                                         : node->span,
-                    .primary_msg   = ctx->cur_inst_span.len > 0
-                                         ? "triggered by this call"
-                                         : "triggered here",
-                    .secondary     = ctx->cur_inst_span.len > 0
-                                         ? node->span
-                                         : (Span){},
+                    .stage    = DIAG_SEMA,
+                    .severity = DIAG_SEV_WARN,
+                    .title    = title_buf,
+                    .primary  = ctx->cur_inst_span.len > 0 ? ctx->cur_inst_span
+                                                           : node->span,
+                    .primary_msg = ctx->cur_inst_span.len > 0
+                                       ? "triggered by this call"
+                                       : "triggered here",
+                    .secondary =
+                        ctx->cur_inst_span.len > 0 ? node->span : (Span){},
                     .secondary_msg = ctx->cur_inst_span.len > 0
                                          ? "@compile_warn triggered here"
                                          : nullptr,
@@ -9015,27 +9009,33 @@ static Node *subst_const_node(
     }
     if (node->cond != nullptr)
     {
-        copy->cond = subst_const_node(arena, node->cond, params, args, depth + 1);
+        copy->cond =
+            subst_const_node(arena, node->cond, params, args, depth + 1);
     }
     if (node->then_branch != nullptr)
     {
-        copy->then_branch = subst_const_node(arena, node->then_branch, params, args, depth + 1);
+        copy->then_branch =
+            subst_const_node(arena, node->then_branch, params, args, depth + 1);
     }
     if (node->else_branch != nullptr)
     {
-        copy->else_branch = subst_const_node(arena, node->else_branch, params, args, depth + 1);
+        copy->else_branch =
+            subst_const_node(arena, node->else_branch, params, args, depth + 1);
     }
     if (node->init != nullptr)
     {
-        copy->init = subst_const_node(arena, node->init, params, args, depth + 1);
+        copy->init =
+            subst_const_node(arena, node->init, params, args, depth + 1);
     }
     if (node->step != nullptr)
     {
-        copy->step = subst_const_node(arena, node->step, params, args, depth + 1);
+        copy->step =
+            subst_const_node(arena, node->step, params, args, depth + 1);
     }
     if (node->body != nullptr)
     {
-        copy->body = subst_const_node(arena, node->body, params, args, depth + 1);
+        copy->body =
+            subst_const_node(arena, node->body, params, args, depth + 1);
     }
     if (node->args != nullptr)
     {
@@ -9051,7 +9051,8 @@ static Node *subst_const_node(
     }
     if (node->type_expr != nullptr)
     {
-        copy->type_expr = subst_type_expr(arena, node->type_expr, params, args, depth + 1);
+        copy->type_expr =
+            subst_type_expr(arena, node->type_expr, params, args, depth + 1);
     }
     return copy;
 }
@@ -10878,7 +10879,8 @@ static bool node_all_gen_bound(const Node *n, const GenEnv *env)
         return false;
     }
     if (!node_all_gen_bound(n->lhs, env) || !node_all_gen_bound(n->rhs, env) ||
-        !node_all_gen_bound(n->cond, env) || !node_all_gen_bound(n->init, env) ||
+        !node_all_gen_bound(n->cond, env) ||
+        !node_all_gen_bound(n->init, env) ||
         !node_all_gen_bound(n->then_branch, env) ||
         !node_all_gen_bound(n->else_branch, env) ||
         !node_all_gen_bound(n->step, env) || !node_all_gen_bound(n->body, env))
@@ -10978,11 +10980,13 @@ static Proc *instantiate_generic_method_call(
     bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, call_node->span);
 
     typedef struct MethodRtArgRef MethodRtArgRef;
+
     struct MethodRtArgRef
     {
         MethodRtArgRef *next;
         Node           *node;
     };
+
     MethodRtArgRef  rt_head = {};
     MethodRtArgRef *rt_cur  = &rt_head;
 
@@ -20227,7 +20231,7 @@ static void lsp_index_generic_proc(SemaCtx *ctx, ModInfo *mi, Proc *tmpl)
         ctx->cur_mod = mi;
         ctx->gen_env = &env;
 
-        bool has_pack        = false;
+        bool  has_pack       = false;
         Param phead          = {};
         Param *volatile pcur = &phead;
         for (const Param *volatile p = tmpl->params; p != nullptr; p = p->next)

@@ -1718,7 +1718,11 @@ NORETURN void diag_emit(const Diag *diag)
             const StderrDedupEntry *prev = &diag_stderr_dedup[di];
             if (prev->line == cap.line && prev->col == cap.col &&
                 strncmp(prev->path, cap.path, sizeof(prev->path) - 1) == 0 &&
-                strncmp(prev->message, cap.message, sizeof(prev->message) - 1) == 0)
+                strncmp(
+                    prev->message,
+                    cap.message,
+                    sizeof(prev->message) - 1
+                ) == 0)
             {
                 if (diag_recover_depth > 0)
                 {
@@ -1737,12 +1741,9 @@ NORETURN void diag_emit(const Diag *diag)
             slot->line = cap.line;
             slot->col  = cap.col;
             (void)snprintf(slot->path, sizeof(slot->path), "%s", cap.path);
-            (void)snprintf(
-                slot->message,
-                sizeof(slot->message),
-                "%s",
-                cap.message
-            );
+            (
+                void
+            )snprintf(slot->message, sizeof(slot->message), "%s", cap.message);
         }
     }
 

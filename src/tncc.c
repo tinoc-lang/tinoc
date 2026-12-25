@@ -2472,9 +2472,9 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                     if (!tncc_is_safe_rel_path(tc->c_sources.items[i], true))
                     {
                         Diag d = {
-                            .stage       = DIAG_BUILD,
-                            .title       = "invalid path in 'target.*.c_sources'",
-                            .primary     = f->val->span,
+                            .stage   = DIAG_BUILD,
+                            .title   = "invalid path in 'target.*.c_sources'",
+                            .primary = f->val->span,
                             .primary_msg = "expected a safe relative path",
                         };
                         diag_emit(&d);
@@ -2494,9 +2494,9 @@ tncc_parse_target_cfgs(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
                     if (!tncc_is_safe_rel_path(tc->c_includes.items[i], false))
                     {
                         Diag d = {
-                            .stage       = DIAG_BUILD,
-                            .title       = "invalid path in 'target.*.c_includes'",
-                            .primary     = f->val->span,
+                            .stage   = DIAG_BUILD,
+                            .title   = "invalid path in 'target.*.c_includes'",
+                            .primary = f->val->span,
                             .primary_msg = "expected a safe relative path",
                         };
                         diag_emit(&d);

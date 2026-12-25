@@ -212,7 +212,8 @@ static bool is_newer_than(const char *src_path, const char *dst_path)
         return true;
     }
 
-#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && \
+    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     time_t src_sec  = src_st.st_mtimespec.tv_sec;
     long   src_nsec = src_st.st_mtimespec.tv_nsec;
     time_t dst_sec  = dst_st.st_mtimespec.tv_sec;

@@ -6106,8 +6106,9 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             "        double t0 = tnc_test_now_ms();\n"
         );
 
-        bool is_eu = ty_is_err_union(fn->ret_ty);
-        bool eu_void = is_eu && (fn->ret_ty->base == nullptr || fn->ret_ty->base->kind == TY_VOID);
+        bool is_eu   = ty_is_err_union(fn->ret_ty);
+        bool eu_void = is_eu && (fn->ret_ty->base == nullptr ||
+                                 fn->ret_ty->base->kind == TY_VOID);
         if (is_eu)
         {
             sb_append_fmt(sb, "        %s err_%zu = ", fn->ret_ty->c_name, idx);
@@ -6134,7 +6135,8 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
                 sb,
                 eu_void
                     ? "        if (g_tnc_test_fail == NULL && err_%zu == 0)\n"
-                    : "        if (g_tnc_test_fail == NULL && !err_%zu.is_err)\n",
+                    : "        if (g_tnc_test_fail == NULL && "
+                      "!err_%zu.is_err)\n",
                 idx
             );
         }
@@ -6210,7 +6212,8 @@ emit_test_harness(StrBuilder *sb, const Program *prog, CodegenOpts opts)
                       "                (void)fprintf(stderr, \"  "
                     : "            else if (err_%zu.is_err)\n"
                       "            {\n"
-                      "                str_t en = tinoc_err_name_%s(err_%zu.err);\n"
+                      "                str_t en = "
+                      "tinoc_err_name_%s(err_%zu.err);\n"
                       "                (void)fprintf(stderr, \"  ",
                 idx,
                 cname,
