@@ -566,6 +566,9 @@ static void cmd_push_tcc_link_flags(Cmd *cmd, const LibTccInfo *tcc)
 #if defined(__linux__)
     cmd_push(cmd, "-ldl");
 #endif
+#if defined(__OpenBSD__) || defined(__FreeBSD__) || defined(__NetBSD__)
+    cmd_push(cmd, "-lpthread");
+#endif
 }
 
 static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)

@@ -160,7 +160,7 @@ jobs:
         run: ./test.sh --no-build
 
   windows:
-    name: Windows x86_64 (MSYS2 POSIX GCC + libtcc)
+    name: Windows x86_64 (MSYS2 POSIX GCC)
     runs-on: windows-latest
     continue-on-error: true
     defaults:
@@ -177,33 +177,12 @@ jobs:
           msystem: MSYS
           update: true
           cache: true
-          install: gcc make git
-
-      - name: Cache static libtcc (Windows MSYS2)
-        id: cache-tinycc-win
-        uses: actions/cache@v4
-        with:
-          path: third_party/tinycc
-          key: tinycc-mob-windows-msys2-v1
-
-      - name: Build static libtcc (best-effort on MSYS2)
-        if: steps.cache-tinycc-win.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc || true
-          if [ -d third_party/tinycc ]; then
-            (cd third_party/tinycc && ./configure --cc=gcc --enable-static && make -j4 libtcc.a libtcc1.a) || rm -rf third_party/tinycc
-          fi
+          install: gcc
 
       - name: Build and verify
         run: |
           export CC=gcc
           gcc --version
-          ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
-          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc.exe 2>/dev/null; then
-            echo "libtcc: ENABLED"
-          else
-            echo "libtcc: disabled (fallback)"
-          fi
           ./build.sh test

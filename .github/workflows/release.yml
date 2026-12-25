@@ -251,36 +251,15 @@ jobs:
           msystem: MSYS
           update: true
           cache: true
-          install: gcc make git zip
-
-      - name: Cache static libtcc (Windows MSYS2)
-        id: cache-tinycc-win
-        uses: actions/cache@v4
-        with:
-          path: third_party/tinycc
-          key: tinycc-mob-windows-msys2-v1
-
-      - name: Build static libtcc (best-effort on MSYS2)
-        if: steps.cache-tinycc-win.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc || true
-          if [ -d third_party/tinycc ]; then
-            (cd third_party/tinycc && ./configure --cc=gcc --enable-static && make -j4 libtcc.a libtcc1.a) || rm -rf third_party/tinycc
-          fi
+          install: gcc zip
 
       - name: Build release and package zip
         run: |
           export CC=gcc
-          ./build.sh bootstrap
           ./build.sh release
           BIN_VER=$(./out/tinoc.exe --version | head -n 1)
           echo "Built Windows: ${BIN_VER}"
-          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc.exe 2>/dev/null; then
-            LIBTCC_STATE="enabled"
-          else
-            LIBTCC_STATE="disabled"
-          fi
-          echo "libtcc: ${LIBTCC_STATE}"
+          LIBTCC_STATE="disabled"
           ./build.sh test
 
           TAG="${{ needs.prepare.outputs.tag }}"
