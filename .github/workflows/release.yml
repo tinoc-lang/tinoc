@@ -79,13 +79,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-llvm21-tcc-${{ matrix.os }}
+          key: apt-${{ matrix.os }}-llvm21-true-tcc-true-v1
+          restore-keys: |
+            apt-${{ matrix.os }}-llvm21-true-
 
       - name: Install full LLVM/Clang 21 toolchain & libtcc (Ubuntu)
         if: matrix.install_llvm21
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
           sudo apt-get update
           sudo apt-get install -y lsb-release wget software-properties-common gnupg
           wget -q https://apt.llvm.org/llvm.sh
@@ -101,7 +104,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/tinycc
-          key: tinycc-mob-${{ matrix.target }}
+          key: tinycc-mob-${{ matrix.os }}-${{ matrix.cc }}-v1
 
       - name: Build static libtcc (macOS)
         if: matrix.build_tinycc && steps.cache-tinycc.outputs.cache-hit != 'true'
@@ -166,8 +169,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache apt packages (RISC-V + QEMU)
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-riscv64-qemu-ubuntu-v1
+
       - name: Install RISC-V toolchain & QEMU
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
           sudo apt-get update
           sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
 
@@ -233,14 +245,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 POSIX GCC
+      - name: Setup MSYS2 POSIX GCC (cached)
         uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
           update: true
+          cache: true
           install: gcc make git zip
 
+      - name: Cache static libtcc (Windows MSYS2)
+        id: cache-tinycc-win
+        uses: actions/cache@v4
+        with:
+          path: third_party/tinycc
+          key: tinycc-mob-windows-msys2-v1
+
       - name: Build static libtcc (best-effort on MSYS2)
+        if: steps.cache-tinycc-win.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc || true
           if [ -d third_party/tinycc ]; then

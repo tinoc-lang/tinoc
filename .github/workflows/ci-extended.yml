@@ -70,8 +70,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache apt packages (RISC-V + QEMU)
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-riscv64-qemu-ubuntu-v1
+
       - name: Install RISC-V toolchain and QEMU
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
           sudo apt-get update
           sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
 
