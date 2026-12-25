@@ -19,71 +19,115 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86_64 (Clang)
+          - name: Linux x86_64 (Clang 21 + libtcc)
             os: ubuntu-latest
             cc: clang
-            install_clang19: false
+            install_llvm21: true
+            install_apt_tcc: true
             brew_llvm: false
-          - name: Linux x86_64 (GCC)
+            build_tinycc: false
+          - name: Linux x86_64 (GCC + libtcc)
             os: ubuntu-latest
             cc: gcc
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: true
             brew_llvm: false
-          - name: Linux aarch64 (Clang 19)
+            build_tinycc: false
+          - name: Linux aarch64 (Clang 21 + libtcc)
             os: ubuntu-24.04-arm
-            cc: clang-19
-            install_clang19: true
+            cc: clang
+            install_llvm21: true
+            install_apt_tcc: true
             brew_llvm: false
-          - name: macOS aarch64 (Apple Clang)
+            build_tinycc: false
+          - name: macOS aarch64 (Apple Clang + libtcc)
             os: macos-15
             cc: clang
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: false
             brew_llvm: false
-          - name: macOS aarch64 (Homebrew LLVM Clang)
+            build_tinycc: true
+          - name: macOS aarch64 (Homebrew LLVM + libtcc)
             os: macos-15
             cc: llvm-clang
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: false
             brew_llvm: true
-          - name: macOS x86_64 (Apple Clang)
+            build_tinycc: true
+          - name: macOS x86_64 (Apple Clang + libtcc)
             os: macos-15-intel
             cc: clang
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: false
             brew_llvm: false
+            build_tinycc: true
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Clang 19 (C23 constexpr support on Ubuntu ARM)
-        if: matrix.install_clang19
+      - name: Install full LLVM/Clang 21 toolchain (Ubuntu)
+        if: matrix.install_llvm21
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y clang-format-21 clang-tidy-21 clang-tools-21 clangd-21 lld-21 llvm-21
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          rm -f llvm.sh
 
-      - name: Install Homebrew LLVM (macOS latest Clang)
+      - name: Install libtcc (Ubuntu)
+        if: matrix.install_apt_tcc
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tcc libtcc-dev
+
+      - name: Install Homebrew LLVM (macOS latest Clang toolchain)
         if: matrix.brew_llvm
         run: |
           brew install llvm
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
 
-      - name: Print compiler version
+      - name: Build static libtcc (macOS)
+        if: matrix.build_tinycc
+        run: |
+          CC_BIN="${{ matrix.cc }}"
+          if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
+          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc
+          (cd third_party/tinycc && ./configure --cc="$CC_BIN" --enable-static && make -j4 libtcc.a libtcc1.a)
+
+      - name: Print toolchain versions
         run: |
           CC_BIN="${{ matrix.cc }}"
           if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
           echo "CC=$CC_BIN" >> "$GITHUB_ENV"
           "$CC_BIN" --version
+          if command -v clang-format >/dev/null 2>&1; then clang-format --version; fi
+          if command -v clang-tidy >/dev/null 2>&1; then clang-tidy --version | head -n 2; fi
 
-      - name: Bootstrap and build (release)
+      - name: Bootstrap and build (release with libtcc)
         run: |
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
+          if grep -a -q "libtcc=1;" ./out/tinoc; then
+            echo "libtcc: ENABLED"
+          else
+            echo "::error::libtcc was NOT linked into out/tinoc!"
+            exit 1
+          fi
 
       - name: Run Tinoc compiler test suite (against release binary)
         run: ./test.sh --no-build
 
   windows:
-    name: Windows x86_64 (MSYS2 POSIX GCC)
+    name: Windows x86_64 (MSYS2 POSIX GCC + libtcc)
     runs-on: windows-latest
     continue-on-error: true
     defaults:
@@ -99,7 +143,14 @@ jobs:
         with:
           msystem: MSYS
           update: true
-          install: gcc
+          install: gcc make git
+
+      - name: Build static libtcc (best-effort on MSYS2)
+        run: |
+          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc || true
+          if [ -d third_party/tinycc ]; then
+            (cd third_party/tinycc && ./configure --cc=gcc --enable-static && make -j4 libtcc.a libtcc1.a) || rm -rf third_party/tinycc
+          fi
 
       - name: Build and verify
         run: |
@@ -108,4 +159,9 @@ jobs:
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
+          if grep -a -q "libtcc=1;" ./out/tinoc.exe 2>/dev/null; then
+            echo "libtcc: ENABLED"
+          else
+            echo "libtcc: disabled (fallback)"
+          fi
           ./build.sh test

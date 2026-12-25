@@ -48,45 +48,83 @@ jobs:
           - target: linux-x86_64
             os: ubuntu-latest
             cc: clang
-            install_clang19: false
+            install_llvm21: true
+            install_apt_tcc: true
+            build_tinycc: false
           - target: linux-aarch64
             os: ubuntu-24.04-arm
-            cc: clang-19
-            install_clang19: true
+            cc: clang
+            install_llvm21: true
+            install_apt_tcc: true
+            build_tinycc: false
           - target: macos-aarch64
             os: macos-15
             cc: clang
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: false
+            build_tinycc: true
           - target: macos-x86_64
             os: macos-15-intel
             cc: clang
-            install_clang19: false
+            install_llvm21: false
+            install_apt_tcc: false
+            build_tinycc: true
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Cache apt packages (Ubuntu ARM)
-        if: matrix.install_clang19
+      - name: Cache apt packages (Ubuntu)
+        if: matrix.install_llvm21
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-clang19-${{ matrix.os }}
+          key: apt-llvm21-tcc-${{ matrix.os }}
 
-      - name: Install Clang 19 (Ubuntu ARM)
-        if: matrix.install_clang19
+      - name: Install full LLVM/Clang 21 toolchain & libtcc (Ubuntu)
+        if: matrix.install_llvm21
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang-19
+          sudo apt-get install -y lsb-release wget software-properties-common gnupg
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          sudo apt-get install -y clang-format-21 clang-tidy-21 clang-tools-21 clangd-21 lld-21 llvm-21 tcc libtcc-dev
+          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          rm -f llvm.sh
 
-      - name: Build release and verify
+      - name: Cache static libtcc (macOS)
+        if: matrix.build_tinycc
+        id: cache-tinycc
+        uses: actions/cache@v4
+        with:
+          path: third_party/tinycc
+          key: tinycc-mob-${{ matrix.target }}
+
+      - name: Build static libtcc (macOS)
+        if: matrix.build_tinycc && steps.cache-tinycc.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc
+          (cd third_party/tinycc && ./configure --cc="${{ matrix.cc }}" --enable-static && make -j4 libtcc.a libtcc1.a)
+
+      - name: Build release (with libtcc) and verify
         run: |
           export CC="${{ matrix.cc }}"
+          "$CC" --version
           ./build.sh bootstrap
           ./build.sh release
           BIN_VER=$(./out/tinoc --version | head -n 1)
           echo "Built: ${BIN_VER}"
           echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
+          if grep -a -q "libtcc=1;" ./out/tinoc; then
+            echo "libtcc: ENABLED"
+            echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
+          else
+            echo "::error::libtcc was NOT linked into out/tinoc!"
+            exit 1
+          fi
           ./test.sh --no-build
 
       - name: Package install.sh-ready archive
@@ -108,6 +146,7 @@ jobs:
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=%s\n' "${TARGET}"
+            printf 'libtcc=%s\n' "${LIBTCC_STATE}"
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
@@ -199,7 +238,14 @@ jobs:
         with:
           msystem: MSYS
           update: true
-          install: gcc zip
+          install: gcc make git zip
+
+      - name: Build static libtcc (best-effort on MSYS2)
+        run: |
+          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc || true
+          if [ -d third_party/tinycc ]; then
+            (cd third_party/tinycc && ./configure --cc=gcc --enable-static && make -j4 libtcc.a libtcc1.a) || rm -rf third_party/tinycc
+          fi
 
       - name: Build release and package zip
         run: |
@@ -208,6 +254,12 @@ jobs:
           ./build.sh release
           BIN_VER=$(./out/tinoc.exe --version | head -n 1)
           echo "Built Windows: ${BIN_VER}"
+          if grep -a -q "libtcc=1;" ./out/tinoc.exe 2>/dev/null; then
+            LIBTCC_STATE="enabled"
+          else
+            LIBTCC_STATE="disabled"
+          fi
+          echo "libtcc: ${LIBTCC_STATE}"
           ./build.sh test
 
           TAG="${{ needs.prepare.outputs.tag }}"
@@ -224,6 +276,7 @@ jobs:
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=windows-x86_64\n'
+            printf 'libtcc=%s\n' "${LIBTCC_STATE}"
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
           (cd dist && zip -rq "${PKG}.zip" "${PKG}")

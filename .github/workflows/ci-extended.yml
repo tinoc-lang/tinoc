@@ -3,7 +3,7 @@ name: CI Extended (Tier 2 — FreeBSD, OpenBSD, RISC-V, Android/Termux)
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "beta-v*"]
   schedule:
     - cron: "0 4 * * 1" # Weekly Monday 04:00 UTC
   workflow_dispatch:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   freebsd:
-    name: FreeBSD x86_64 (Clang 19)
+    name: FreeBSD x86_64 (Clang 21 + libtcc)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -26,17 +26,20 @@ jobs:
         with:
           usesh: true
           prepare: |
-            pkg install -y llvm19
+            pkg install -y llvm21
+            pkg install -y tcc || true
           run: |
-            export PATH="/usr/local/bin:$PATH"
-            clang19 --version
-            CC=clang19 ./build.sh bootstrap
-            CC=clang19 ./build.sh release
+            export PATH="/usr/local/llvm21/bin:/usr/local/bin:$PATH"
+            clang --version
+            if command -v clang-format >/dev/null 2>&1; then clang-format --version; fi
+            CC=clang ./build.sh bootstrap
+            CC=clang ./build.sh release
             ./out/tinoc --version
-            CC=clang19 ./build.sh test
+            if grep -a -q "libtcc=1;" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
+            CC=clang ./build.sh test
 
   openbsd:
-    name: OpenBSD x86_64 (GCC / egcc)
+    name: OpenBSD x86_64 (GCC / egcc + libtcc)
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -49,12 +52,14 @@ jobs:
           usesh: true
           prepare: |
             pkg_add gcc
+            pkg_add tcc || true
           run: |
             export PATH="/usr/local/bin:$PATH"
             egcc --version
             CC=egcc ./build.sh bootstrap
             CC=egcc ./build.sh release
             ./out/tinoc --version
+            if grep -a -q "libtcc=1;" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
             CC=egcc ./build.sh test
 
   riscv64:
