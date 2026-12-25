@@ -4,6 +4,8 @@ param(
     [switch]$NoBuild,
     [switch]$NoPath,
     [switch]$Helix,
+    [switch]$Force,
+    [switch]$Check,
     [switch]$Uninstall,
     [switch]$Help
 )
@@ -32,6 +34,8 @@ function Show-Help {
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoBuild${C_RESET}        skip build, install existing .\out\tinoc.exe"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoPath${C_RESET}         do not modify User PATH / TINOC_STD"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Helix${C_RESET}          configure Helix for tinoc lsp, fmt & .tncc"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Force${C_RESET}          reinstall even if version is already current"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Check${C_RESET}          check installed version against GitHub releases"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, syntax, and env vars"
     Write-Host "  ${C_DIM}╰─${C_RESET} ${C_YELLOW}.\install.ps1 -Help${C_RESET}           show this help"
     Write-Host ""
@@ -148,17 +152,19 @@ if ($Help) {
 $BinDir    = Join-Path $Prefix "bin"
 $StdDir    = Join-Path $Prefix "std"
 $SyntaxDir = Join-Path $Prefix "syntax"
-$BinDest   = Join-Path $BinDir "tinoc.exe"
-$BinOld    = Join-Path $BinDir "tinoc.exe.old"
+$BinDest     = Join-Path $BinDir "tinoc.exe"
+$BinOld      = Join-Path $BinDir "tinoc.exe.old"
+$VersionFile = Join-Path $Prefix "VERSION"
 
 Push-Location $PSScriptRoot
 try {
     # === uninstall ===
     if ($Uninstall) {
-        if (Test-Path $BinDest)   { Remove-Item -Force $BinDest }
-        if (Test-Path $BinOld)    { Remove-Item -Force $BinOld }
-        if (Test-Path $StdDir)    { Remove-Item -Recurse -Force $StdDir }
-        if (Test-Path $SyntaxDir) { Remove-Item -Recurse -Force $SyntaxDir }
+        if (Test-Path $BinDest)     { Remove-Item -Force $BinDest }
+        if (Test-Path $BinOld)      { Remove-Item -Force $BinOld }
+        if (Test-Path $StdDir)      { Remove-Item -Recurse -Force $StdDir }
+        if (Test-Path $SyntaxDir)   { Remove-Item -Recurse -Force $SyntaxDir }
+        if (Test-Path $VersionFile) { Remove-Item -Force $VersionFile }
 
         if ((Test-Path $BinDir) -and ((Get-ChildItem -Force $BinDir | Measure-Object).Count -eq 0)) {
             Remove-Item -Force $BinDir
@@ -186,12 +192,49 @@ try {
         exit 0
     }
 
+    $Repo = if ($env:TINOC_REPO) { $env:TINOC_REPO } else { "tinoc-lang/tinoc" }
+
+    # === version check mode (-Check) ===
+    if ($Check) {
+        $CurVer = if (Test-Path $BinDest) { (& $BinDest --version 2>$null | Select-Object -First 1) } else { "not installed" }
+        $LatestTag = ""
+        try {
+            $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 5
+            $LatestTag = $Rel.tag_name
+        } catch {}
+        Write-Host "${C_BOLD}${C_CYAN}tinoc[CHECK]${C_RESET}"
+        Write-Host "  ${C_DIM}├─${C_RESET} installed  ${C_CYAN}$CurVer${C_RESET}"
+        if (-not [string]::IsNullOrEmpty($LatestTag)) {
+            Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_GREEN}$LatestTag${C_RESET} (https://github.com/$Repo/releases)"
+        } else {
+            Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_YELLOW}unable to reach GitHub API${C_RESET}"
+        }
+        exit 0
+    }
+
+    # === auto-detect pre-built release archive ===
+    if ((-not $NoBuild) -and (-not (Test-Path ".\build.ps1")) -and (Test-Path ".\out\tinoc.exe")) {
+        $NoBuild = $true
+    }
+
+    # === skip reinstall when archive VERSION matches installed VERSION ===
+    if ((-not $Force) -and (Test-Path ".\VERSION") -and (Test-Path $VersionFile) -and (Test-Path $BinDest)) {
+        $SrcStamp = (Get-Content -Path ".\VERSION" -Raw).Trim()
+        $DstStamp = (Get-Content -Path $VersionFile -Raw).Trim()
+        if ($SrcStamp -eq $DstStamp) {
+            $CurVer = (& $BinDest --version 2>$null | Select-Object -First 1)
+            Write-Host "${C_BOLD}${C_CYAN}tinoc[INSTALL]${C_RESET}${C_BOLD}: $Prefix${C_RESET}"
+            Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}     already up to date ($CurVer — pass -Force to reinstall)"
+            exit 0
+        }
+    }
+
     # === build ===
     if (-not $NoBuild) {
         if (-not (Test-Path ".\build.ps1")) {
-            Fail-Install "build.ps1 not found in '$PSScriptRoot'"
+            Fail-Install "build.ps1 not found in '$PSScriptRoot' (and no pre-built .\out\tinoc.exe found)"
         }
-        & .\build.ps1
+        & .\build.ps1 release
         if ($LASTEXITCODE -ne 0) {
             Fail-Install "build.ps1 failed with exit code $LASTEXITCODE"
         }
@@ -241,6 +284,11 @@ try {
     $InstalledVer = (& $BinDest --version 2>$null | Select-Object -First 1)
     if ([string]::IsNullOrEmpty($InstalledVer)) {
         $InstalledVer = "tinoc"
+    }
+    if (Test-Path ".\VERSION") {
+        Copy-Item -Force ".\VERSION" $VersionFile
+    } else {
+        Set-Content -Path $VersionFile -Value "version=$InstalledVer" -Encoding UTF8
     }
 
     # === configure User PATH (and TINOC_STD only for non-default prefix) ===

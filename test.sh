@@ -4,6 +4,24 @@ set -eu
 CC="${CC:-clang}"
 TINOC="${TINOC:-./out/tinoc}"
 TMP_DIR="./out/test_tmp"
+BUILD_MODE=""
+SKIP_BUILD=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --release) BUILD_MODE="release" ;;
+        --debug)   BUILD_MODE="" ;;
+        --no-build) SKIP_BUILD=1 ;;
+        -h|--help)
+            printf "usage: ./test.sh [--release | --debug | --no-build]\n"
+            exit 0
+            ;;
+        *)
+            printf "error: unknown option '%s' (expected --release, --debug, or --no-build)\n" "$arg" >&2
+            exit 1
+            ;;
+    esac
+done
 
 passed=0
 failed=0
@@ -36,8 +54,14 @@ trap cleanup EXIT
 
 mkdir -p "$TMP_DIR"
 
-printf "%s[test]%s %s▸%s building compiler...\n" "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
-./build.sh
+if [ "$SKIP_BUILD" -eq 0 ]; then
+    printf "%s[test]%s %s▸%s building compiler...\n" "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
+    if [ -n "$BUILD_MODE" ]; then
+        ./build.sh "$BUILD_MODE"
+    else
+        ./build.sh
+    fi
+fi
 
 printf "%s[test]%s %s▸%s running core C unit tests...\n" "$C_CYAN" "$C_RESET" "$C_YELLOW" "$C_RESET"
 ./build.sh test

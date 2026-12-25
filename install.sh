@@ -30,6 +30,9 @@ DO_BUILD=1
 DO_PATH=1
 DO_HELIX=0
 DO_UNINSTALL=0
+DO_FORCE=0
+DO_CHECK=0
+TINOC_REPO="${TINOC_REPO:-tinoc-lang/tinoc}"
 
 print_help() {
     printf "%s%stinoc%s %sinstaller%s\n" "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_DIM" "$C_RESET" >&2
@@ -39,6 +42,8 @@ print_help() {
     printf "  %s├─%s %s./install.sh --no-build%s      skip build, install existing ./out/tinoc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-path%s       do not modify shell PATH config\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --helix%s         configure Helix for tinoc lsp, fmt & .tncc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --force%s         reinstall even if version is already current\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --check%s         check installed version against GitHub releases\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc, std, syntax, and PATH\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s╰─%s %s./install.sh --help%s          show this help\n\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %sdefault dir:%s %s\n" "$C_DIM" "$C_RESET" "$DEFAULT_HOME" >&2
@@ -71,6 +76,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --helix)
             DO_HELIX=1
+            shift
+            ;;
+        --force)
+            DO_FORCE=1
+            shift
+            ;;
+        --check)
+            DO_CHECK=1
             shift
             ;;
         --uninstall)
@@ -142,6 +155,7 @@ BIN_DIR="$TINOC_HOME/bin"
 STD_DIR="$TINOC_HOME/std"
 SYNTAX_DIR="$TINOC_HOME/syntax"
 BIN_DEST="$BIN_DIR/tinoc"
+VERSION_FILE="$TINOC_HOME/VERSION"
 
 # === shell config helpers ===
 
@@ -359,7 +373,7 @@ configure_helix() {
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_DEST"
-    rm -rf "$STD_DIR" "$SYNTAX_DIR"
+    rm -rf "$STD_DIR" "$SYNTAX_DIR" "$VERSION_FILE"
     rmdir "$BIN_DIR" 2> /dev/null || true
     rmdir "$TINOC_HOME" 2> /dev/null || true
     cleanup_shell_env
@@ -375,8 +389,55 @@ fi
 
 # === build ===
 
+# === version check mode (--check) ===
+
+if [ "$DO_CHECK" -eq 1 ]; then
+    CUR_VER="not installed"
+    if [ -x "$BIN_DEST" ]; then
+        CUR_VER=$("$BIN_DEST" --version 2> /dev/null | head -n 1 || printf "tinoc")
+    fi
+    CUR_STAMP=""
+    if [ -f "$VERSION_FILE" ]; then
+        CUR_STAMP=$(tr '\n' ' ' < "$VERSION_FILE" | sed 's/  */ /g; s/ $//')
+    fi
+    LATEST_TAG=""
+    if command -v curl > /dev/null 2>&1; then
+        LATEST_TAG=$(curl -fsSL --max-time 5 "https://api.github.com/repos/${TINOC_REPO}/releases/latest" 2> /dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+    elif command -v wget > /dev/null 2>&1; then
+        LATEST_TAG=$(wget -qO- --timeout=5 "https://api.github.com/repos/${TINOC_REPO}/releases/latest" 2> /dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+    fi
+    printf "%s%stinoc[CHECK]%s\n" "$C_BOLD" "$C_CYAN" "$C_RESET" >&2
+    printf "  %s├─%s installed  %s%s%s\n" "$C_DIM" "$C_RESET" "$C_CYAN" "$CUR_VER" "$C_RESET" >&2
+    if [ -n "$CUR_STAMP" ]; then
+        printf "  %s├─%s stamp      %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$CUR_STAMP" "$C_RESET" >&2
+    fi
+    if [ -n "$LATEST_TAG" ]; then
+        printf "  %s╰─%s latest     %s%s%s (https://github.com/%s/releases)\n" "$C_DIM" "$C_RESET" "$C_GREEN" "$LATEST_TAG" "$C_RESET" "$TINOC_REPO" >&2
+    else
+        printf "  %s╰─%s latest     %sunable to reach GitHub API%s\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    fi
+    exit 0
+fi
+
+# === auto-detect pre-built release archive ===
+
+if [ "$DO_BUILD" -eq 1 ] && [ ! -f "./build.sh" ] && [ -x "./out/tinoc" ]; then
+    DO_BUILD=0
+fi
+
+# === skip reinstall when archive VERSION already matches installed VERSION ===
+
+if [ "$DO_FORCE" -eq 0 ] && [ -f "./VERSION" ] && [ -f "$VERSION_FILE" ] && [ -x "$BIN_DEST" ]; then
+    if cmp -s "./VERSION" "$VERSION_FILE"; then
+        INSTALLED_VER=$("$BIN_DEST" --version 2> /dev/null | head -n 1 || printf "tinoc")
+        printf "%s%stinoc[INSTALL]%s%s: %s%s\n" "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TINOC_HOME" "$C_RESET" >&2
+        printf "  %s╰─%s %s%sok%s     already up to date (%s — pass --force to reinstall)\n"             "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" "$INSTALLED_VER" >&2
+        exit 0
+    fi
+fi
+
 if [ "$DO_BUILD" -eq 1 ]; then
-    [ -f "./build.sh" ] || die "build.sh not found in '$SCRIPT_DIR'"
+    [ -f "./build.sh" ] || die "build.sh not found in '$SCRIPT_DIR' (and no pre-built ./out/tinoc found)"
     sh ./build.sh release
 fi
 
@@ -416,6 +477,13 @@ fi
 
 INSTALLED_VER=$("$BIN_DEST" --version 2> /dev/null | head -n 1 || true)
 [ -n "$INSTALLED_VER" ] || INSTALLED_VER="tinoc"
+
+if [ -f "./VERSION" ]; then
+    cp "./VERSION" "$VERSION_FILE"
+else
+    GIT_SHA=$(git rev-parse --short HEAD 2> /dev/null || printf "local")
+    printf 'version=%s\ncommit=%s\n' "$INSTALLED_VER" "$GIT_SHA" > "$VERSION_FILE"
+fi
 
 # === configure shell PATH & optional Helix LSP ===
 

@@ -1,0 +1,264 @@
+name: Release (Tag + Rolling)
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+      - "beta-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      is_rolling: ${{ steps.meta.outputs.is_rolling }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Compute tag and mode
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-8)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "is_rolling=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=rolling" >> "$GITHUB_OUTPUT"
+            echo "is_rolling=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+  build-unix:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            cc: clang
+            install_clang19: false
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            cc: clang-19
+            install_clang19: true
+          - target: macos-aarch64
+            os: macos-15
+            cc: clang
+            install_clang19: false
+          - target: macos-x86_64
+            os: macos-15-intel
+            cc: clang
+            install_clang19: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache apt packages (Ubuntu ARM)
+        if: matrix.install_clang19
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-clang19-${{ matrix.os }}
+
+      - name: Install Clang 19 (Ubuntu ARM)
+        if: matrix.install_clang19
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19
+
+      - name: Build release and verify
+        run: |
+          export CC="${{ matrix.cc }}"
+          ./build.sh bootstrap
+          ./build.sh release
+          BIN_VER=$(./out/tinoc --version | head -n 1)
+          echo "Built: ${BIN_VER}"
+          echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
+          ./test.sh --no-build
+
+      - name: Package install.sh-ready archive
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHA="${{ needs.prepare.outputs.short_sha }}"
+          TARGET="${{ matrix.target }}"
+          PKG="tinoc-${TAG}-${TARGET}"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/out"
+          cp out/tinoc "${STAGE}/out/tinoc"
+          chmod 755 "${STAGE}/out/tinoc"
+          cp -R std "${STAGE}/std"
+          cp -R syntax "${STAGE}/syntax"
+          cp install.sh LICENSE README.md "${STAGE}/"
+          chmod 755 "${STAGE}/install.sh"
+          {
+            printf 'version=%s\n' "${BIN_VER}"
+            printf 'tag=%s\n' "${TAG}"
+            printf 'commit=%s\n' "${SHA}"
+            printf 'target=%s\n' "${TARGET}"
+            printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${STAGE}/VERSION"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  build-cross:
+    name: Cross-build linux-riscv64 & android-aarch64
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install RISC-V toolchain & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
+
+      - name: Build and package linux-riscv64
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHA="${{ needs.prepare.outputs.short_sha }}"
+          PKG="tinoc-${TAG}-linux-riscv64"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/out"
+          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          BIN_VER=$(qemu-riscv64 -L /usr/riscv64-linux-gnu "${STAGE}/out/tinoc" --version | head -n 1)
+          echo "Built riscv64: ${BIN_VER}"
+          cp -R std "${STAGE}/std"
+          cp -R syntax "${STAGE}/syntax"
+          cp install.sh LICENSE README.md "${STAGE}/"
+          chmod 755 "${STAGE}/install.sh" "${STAGE}/out/tinoc"
+          {
+            printf 'version=%s\n' "${BIN_VER}"
+            printf 'tag=%s\n' "${TAG}"
+            printf 'commit=%s\n' "${SHA}"
+            printf 'target=linux-riscv64\n'
+            printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${STAGE}/VERSION"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Build and package android-aarch64 (Termux)
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHA="${{ needs.prepare.outputs.short_sha }}"
+          PKG="tinoc-${TAG}-android-aarch64"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/out"
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "${NDK_BIN}/aarch64-linux-android28-clang" -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          cp -R std "${STAGE}/std"
+          cp -R syntax "${STAGE}/syntax"
+          cp install.sh LICENSE README.md "${STAGE}/"
+          chmod 755 "${STAGE}/install.sh" "${STAGE}/out/tinoc"
+          {
+            printf 'version=tinoc\n'
+            printf 'tag=%s\n' "${TAG}"
+            printf 'commit=%s\n' "${SHA}"
+            printf 'target=android-aarch64\n'
+            printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${STAGE}/VERSION"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+
+      - name: Upload cross archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cross
+          path: dist/*.tar.gz
+
+  build-windows:
+    name: Build windows-x86_64
+    needs: prepare
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 POSIX GCC
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: gcc zip
+
+      - name: Build release and package zip
+        run: |
+          export CC=gcc
+          ./build.sh bootstrap
+          ./build.sh release
+          BIN_VER=$(./out/tinoc.exe --version | head -n 1)
+          echo "Built Windows: ${BIN_VER}"
+          ./build.sh test
+
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHA="${{ needs.prepare.outputs.short_sha }}"
+          PKG="tinoc-${TAG}-windows-x86_64"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/out"
+          cp out/tinoc.exe "${STAGE}/out/tinoc.exe"
+          cp -R std "${STAGE}/std"
+          cp -R syntax "${STAGE}/syntax"
+          cp install.ps1 install.sh LICENSE README.md "${STAGE}/"
+          {
+            printf 'version=%s\n' "${BIN_VER}"
+            printf 'tag=%s\n' "${TAG}"
+            printf 'commit=%s\n' "${SHA}"
+            printf 'target=windows-x86_64\n'
+            printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${STAGE}/VERSION"
+          (cd dist && zip -rq "${PKG}.zip" "${PKG}")
+          ls -lh "dist/${PKG}.zip"
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-unix, build-cross, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Tinoc Rolling ({0})', needs.prepare.outputs.short_sha) || format('Tinoc {0}', needs.prepare.outputs.tag) }}
+          prerelease: ${{ needs.prepare.outputs.is_rolling == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_rolling == 'false' && 'true' || 'false' }}
+          generate_release_notes: ${{ needs.prepare.outputs.is_rolling == 'false' }}
+          body: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Rolling build from `main` commit `{0}`. Extract any archive and run `./install.sh` (or `.\install.ps1` on Windows).', needs.prepare.outputs.short_sha) || '' }}
+          files: release-assets/*

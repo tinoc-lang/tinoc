@@ -79,16 +79,12 @@ jobs:
           ./build.sh release
           ./out/tinoc --version
 
-      - name: Run C core unit tests
-        run: ./build.sh test
-
-      - name: Run Tinoc compiler test suite
-        run: ./test.sh
+      - name: Run Tinoc compiler test suite (against release binary)
+        run: ./test.sh --no-build
 
   windows:
     name: Windows x86_64 (MSYS2 POSIX GCC)
     runs-on: windows-latest
-    # Native Win32 (MinGW/MSVC) requires a Windows process/pipe backend; MSYS provides POSIX headers today
     continue-on-error: true
     defaults:
       run:
