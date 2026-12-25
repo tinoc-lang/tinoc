@@ -121,7 +121,7 @@ jobs:
           BIN_VER=$(./out/tinoc --version | head -n 1)
           echo "Built: ${BIN_VER}"
           echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
-          if grep -a -q "libtcc=1;" ./out/tinoc; then
+          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
             echo "libtcc: ENABLED"
             echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
           else
@@ -275,7 +275,7 @@ jobs:
           ./build.sh release
           BIN_VER=$(./out/tinoc.exe --version | head -n 1)
           echo "Built Windows: ${BIN_VER}"
-          if grep -a -q "libtcc=1;" ./out/tinoc.exe 2>/dev/null; then
+          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc.exe 2>/dev/null; then
             LIBTCC_STATE="enabled"
           else
             LIBTCC_STATE="disabled"

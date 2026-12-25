@@ -149,7 +149,7 @@ jobs:
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
-          if grep -a -q "libtcc=1;" ./out/tinoc; then
+          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
             echo "libtcc: ENABLED"
           else
             echo "::error::libtcc was NOT linked into out/tinoc!"
@@ -201,7 +201,7 @@ jobs:
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
-          if grep -a -q "libtcc=1;" ./out/tinoc.exe 2>/dev/null; then
+          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc.exe 2>/dev/null; then
             echo "libtcc: ENABLED"
           else
             echo "libtcc: disabled (fallback)"

@@ -35,7 +35,7 @@ jobs:
             CC=clang ./build.sh bootstrap
             CC=clang ./build.sh release
             ./out/tinoc --version
-            if grep -a -q "libtcc=1;" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
+            if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
             CC=clang ./build.sh test
 
   openbsd:
@@ -59,7 +59,7 @@ jobs:
             CC=egcc ./build.sh bootstrap
             CC=egcc ./build.sh release
             ./out/tinoc --version
-            if grep -a -q "libtcc=1;" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
+            if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then echo "libtcc: ENABLED"; else echo "libtcc: disabled"; fi
             CC=egcc ./build.sh test
 
   riscv64:
