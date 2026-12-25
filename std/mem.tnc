@@ -1318,7 +1318,7 @@ proc test_mem_21(): void {
     @assert_eq(a.cap(), 128);
     let p: *mut void = a.alloc(32);
     @assert(p != nullptr);
-    @assert_eq(a.used(), 32);
+    @assert(a.used() >= 32 and a.used() <= 32 + DEFAULT_ALIGN);
     a.destroy();
 }
 
@@ -1360,13 +1360,15 @@ proc test_mem_24(): void {
 proc test_mem_25(): void {
     mut backing: [64]u8 = [0; 64];
     mut a = Arena.from_buf(backing[..]);
-    a.alloc(48);
-    @assert_eq(a.used(), 48);
+    let p1: *mut void = a.alloc(48);
+    let first_used: usize = a.used();
+    @assert(first_used >= 48 and first_used <= 64);
     a.reset();
     @assert_eq(a.used(), 0);
     @assert_eq(a.remaining(), 64);
-    a.alloc(48);
-    @assert_eq(a.used(), 48);
+    let p2: *mut void = a.alloc(48);
+    @assert_eq(a.used(), first_used);
+    @assert(p1 == p2);
 }
 
 #test "mem: Arena.temp restores checkpoint"

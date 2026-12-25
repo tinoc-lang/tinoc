@@ -297,6 +297,9 @@ static void cmd_push_common_flags(Cmd *cmd)
 #ifdef __APPLE__
     cmd_push(cmd, "-D_DARWIN_C_SOURCE");
 #endif
+#ifdef __FreeBSD__
+    cmd_push(cmd, "-D__BSD_VISIBLE=1");
+#endif
     cmd_push(cmd, "-Isrc");
 
     const char *prefix = getenv("PREFIX");
