@@ -28,6 +28,7 @@ jobs:
           prepare: |
             pkg install -y llvm19
           run: |
+            export PATH="/usr/local/bin:$PATH"
             clang19 --version
             CC=clang19 ./build.sh bootstrap
             CC=clang19 ./build.sh release
@@ -49,6 +50,7 @@ jobs:
           prepare: |
             pkg_add gcc
           run: |
+            export PATH="/usr/local/bin:$PATH"
             egcc --version
             CC=egcc ./build.sh bootstrap
             CC=egcc ./build.sh release

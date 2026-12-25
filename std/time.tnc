@@ -17,9 +17,11 @@ extern <time.h> {
         tv_sec: i64;
         tv_nsec: i64;
     }
+    #cname "clock_gettime"
+    proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
+    #cname "nanosleep"
+    proc c_nanosleep(req: *timespec, rem: *mut timespec): i32;
 }
-
-#cname "uname"
 
 extern <errno.h> {
     #cname "errno"
@@ -27,11 +29,6 @@ extern <errno.h> {
     #cname "EINTR"
     const C_EINTR: i32;
 }
-
-#cname "clock_gettime"
-extern proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
-#cname "nanosleep"
-extern proc c_nanosleep(req: *timespec, rem: *mut timespec): i32;
 
 /// Nanoseconds in one microsecond.
 pub const NS_PER_US: i64 = 1000;

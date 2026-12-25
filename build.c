@@ -212,8 +212,7 @@ static bool is_newer_than(const char *src_path, const char *dst_path)
         return true;
     }
 
-#if defined(__APPLE__) && \
-    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     time_t src_sec  = src_st.st_mtimespec.tv_sec;
     long   src_nsec = src_st.st_mtimespec.tv_nsec;
     time_t dst_sec  = dst_st.st_mtimespec.tv_sec;
@@ -574,7 +573,9 @@ static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
             {
                 cmd_push(cmd, "-O0");
                 cmd_push(cmd, "-g3");
+#if !defined(__CYGWIN__) && !defined(_WIN32) && !defined(__OpenBSD__)
                 cmd_push(cmd, "-fsanitize=address,undefined");
+#endif
                 cmd_push(cmd, "-fno-omit-frame-pointer");
                 break;
             }

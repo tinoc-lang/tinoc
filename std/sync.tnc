@@ -66,15 +66,19 @@ extern <pthread.h> {
 
     #cname "pthread_create"
     proc c_pthread_create(
-        tid: *mut usize,
+        tid: *mut void,
         attr: *void,
         start: proc(*mut void): *mut void,
         arg: *mut void,
     ): i32;
     #cname "pthread_join"
     proc c_pthread_join(tid: usize, retval: *mut *mut void): i32;
+    #cname "pthread_join"
+    proc c_pthread_join_ptr(tid: *mut void, retval: *mut *mut void): i32;
     #cname "pthread_detach"
     proc c_pthread_detach(tid: usize): i32;
+    #cname "pthread_detach"
+    proc c_pthread_detach_ptr(tid: *mut void): i32;
 }
 
 const PTHREAD_STORAGE_SIZE: usize = 64;
@@ -336,7 +340,7 @@ pub struct Thread {
 /// Starts a new OS thread running `entry(arg)`.
 pub proc Thread.spawn(entry: proc(*mut void): *mut void, arg: *mut void): SyncErr!Thread {
     mut tid: usize = 0;
-    if c_pthread_create(&raw mut tid, nullptr, entry, arg) != 0 {
+    if c_pthread_create(@cast(*mut void, &raw mut tid), nullptr, entry, arg) != 0 {
         return SyncErr.SpawnFailed;
     }
     return .{ .tid = tid, .active = true };
@@ -348,7 +352,13 @@ pub proc (t: &mut Thread) join(): SyncErr!*mut void {
         return SyncErr.JoinFailed;
     }
     mut ret: *mut void = nullptr;
-    if c_pthread_join(t.&.tid, &raw mut ret) != 0 {
+    mut rc: i32 = 0;
+    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+        rc = c_pthread_join_ptr(@cast(*mut void, t.&.tid), &raw mut ret);
+    } else {
+        rc = c_pthread_join(t.&.tid, &raw mut ret);
+    }
+    if rc != 0 {
         return SyncErr.JoinFailed;
     }
     t.&.active = false;
@@ -360,7 +370,13 @@ pub proc (t: &mut Thread) detach(): SyncErr!void {
     if !t.&.active {
         return SyncErr.JoinFailed;
     }
-    if c_pthread_detach(t.&.tid) != 0 {
+    mut rc: i32 = 0;
+    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+        rc = c_pthread_detach_ptr(@cast(*mut void, t.&.tid));
+    } else {
+        rc = c_pthread_detach(t.&.tid);
+    }
+    if rc != 0 {
         return SyncErr.JoinFailed;
     }
     t.&.active = false;
