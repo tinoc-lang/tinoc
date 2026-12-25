@@ -3628,9 +3628,12 @@ static Token *load_or_lex_module_tokens(
                     st.st_size >= 0 && (u64)st.st_size <= MAX_READ_FILE_BYTES &&
                     (usize)st.st_size <= (USIZE_MAX_VAL - kb(16)) / 4)
                 {
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
                     time_t mtime_sec  = st.st_mtimespec.tv_sec;
                     long   mtime_nsec = st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+                    time_t mtime_sec  = st.st_mtime;
+                    long   mtime_nsec = 0;
 #else
                     time_t mtime_sec  = st.st_mtim.tv_sec;
                     long   mtime_nsec = st.st_mtim.tv_nsec;
@@ -4818,8 +4821,10 @@ static u64 hash_stat_meta(u64 h, const char *path, const struct stat *st)
     u64 sz     = (u64)st->st_size;
     u64 mt_sec = (u64)st->st_mtime;
     u64 mt_ns  = 0;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     mt_ns = (u64)st->st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    mt_ns = 0;
 #else
     mt_ns = (u64)st->st_mtim.tv_nsec;
 #endif

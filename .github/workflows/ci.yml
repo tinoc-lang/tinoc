@@ -1,0 +1,104 @@
+name: CI (Tier 1 — Linux, macOS, Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (Clang)
+            os: ubuntu-latest
+            cc: clang
+            brew_llvm: false
+          - name: Linux x86_64 (GCC)
+            os: ubuntu-latest
+            cc: gcc
+            brew_llvm: false
+          - name: Linux aarch64 (Clang)
+            os: ubuntu-24.04-arm
+            cc: clang
+            brew_llvm: false
+          - name: macOS aarch64 (Apple Clang)
+            os: macos-15
+            cc: clang
+            brew_llvm: false
+          - name: macOS aarch64 (Homebrew LLVM Clang)
+            os: macos-15
+            cc: llvm-clang
+            brew_llvm: true
+          - name: macOS x86_64 (Apple Clang)
+            os: macos-15-intel
+            cc: clang
+            brew_llvm: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Homebrew LLVM (macOS latest Clang)
+        if: matrix.brew_llvm
+        run: |
+          brew install llvm
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Print compiler version
+        run: |
+          CC_BIN="${{ matrix.cc }}"
+          if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
+          echo "CC=$CC_BIN" >> "$GITHUB_ENV"
+          "$CC_BIN" --version
+
+      - name: Bootstrap and build (release)
+        run: |
+          ./build.sh bootstrap
+          ./build.sh release
+          ./out/tinoc --version
+
+      - name: Run C core unit tests
+        run: ./build.sh test
+
+      - name: Run Tinoc compiler test suite
+        run: ./test.sh
+
+  windows:
+    name: Windows x86_64 (MSYS2 UCRT64 Clang)
+    runs-on: windows-latest
+    # Keep non-blocking until full Windows POSIX shim parity is complete
+    continue-on-error: true
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 Clang
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+
+      - name: Build and verify
+        run: |
+          export CC=clang
+          clang --version
+          ./build.sh bootstrap
+          ./build.sh release
+          ./out/tinoc --version

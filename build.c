@@ -1,6 +1,10 @@
 // build.c — Self-contained C build tool for Tinoc (compiles the compiler,
 // runs unit tests, formats C files, and manages debug/release builds).
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -208,11 +212,16 @@ static bool is_newer_than(const char *src_path, const char *dst_path)
         return true;
     }
 
-#ifdef __APPLE__
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     time_t src_sec  = src_st.st_mtimespec.tv_sec;
     long   src_nsec = src_st.st_mtimespec.tv_nsec;
     time_t dst_sec  = dst_st.st_mtimespec.tv_sec;
     long   dst_nsec = dst_st.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    time_t src_sec  = src_st.st_mtime;
+    long   src_nsec = 0;
+    time_t dst_sec  = dst_st.st_mtime;
+    long   dst_nsec = 0;
 #else
     time_t src_sec  = src_st.st_mtim.tv_sec;
     long   src_nsec = src_st.st_mtim.tv_nsec;
@@ -285,6 +294,9 @@ static void cmd_push_common_flags(Cmd *cmd)
 {
     cmd_push(cmd, "-std=c23");
     cmd_push(cmd, "-D_XOPEN_SOURCE=700");
+#ifdef __APPLE__
+    cmd_push(cmd, "-D_DARWIN_C_SOURCE");
+#endif
     cmd_push(cmd, "-Isrc");
 
     const char *prefix = getenv("PREFIX");

@@ -1,0 +1,92 @@
+name: CI Extended (Tier 2 — FreeBSD, OpenBSD, RISC-V, Android/Termux)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    - cron: "0 4 * * 1" # Weekly Monday 04:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: ci-extended-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  freebsd:
+    name: FreeBSD x86_64 (Clang)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and test in FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            cc --version
+            CC=cc ./build.sh bootstrap
+            CC=cc ./build.sh release
+            ./out/tinoc --version
+            CC=cc ./build.sh test
+
+  openbsd:
+    name: OpenBSD x86_64 (Clang)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and test in OpenBSD VM
+        uses: vmactions/openbsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            cc --version
+            CC=cc ./build.sh bootstrap
+            CC=cc ./build.sh release
+            ./out/tinoc --version
+            CC=cc ./build.sh test
+
+  riscv64:
+    name: Linux RISC-V 64 (Cross-compile + QEMU)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install RISC-V toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
+
+      - name: Cross-compile tinoc for riscv64
+        run: |
+          riscv64-linux-gnu-gcc --version
+          mkdir -p out
+          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O2 -Wall -Wextra src/unity.c -o out/tinoc-riscv64 -lm
+
+      - name: Smoke-test riscv64 binary under QEMU
+        run: |
+          qemu-riscv64 -L /usr/riscv64-linux-gnu ./out/tinoc-riscv64 --version
+
+  android-termux:
+    name: Android / Termux aarch64 (NDK Cross-compile)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cross-compile tinoc for aarch64-linux-android
+        run: |
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_ANDROID="${NDK_BIN}/aarch64-linux-android28-clang"
+          "$CC_ANDROID" --version
+          mkdir -p out
+          "$CC_ANDROID" -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O2 -Wall -Wextra src/unity.c -o out/tinoc-android-arm64 -lm
+          file out/tinoc-android-arm64

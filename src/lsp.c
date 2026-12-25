@@ -11478,8 +11478,16 @@ static void ws_scan_file(LspState *st, const char *filepath)
         return;
     }
 
+#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+    i64 mtime_sec  = (i64)stbuf.st_mtimespec.tv_sec;
+    i64 mtime_nsec = (i64)stbuf.st_mtimespec.tv_nsec;
+#elif defined(_WIN32)
+    i64 mtime_sec  = (i64)stbuf.st_mtime;
+    i64 mtime_nsec = 0;
+#else
     i64 mtime_sec  = (i64)stbuf.st_mtim.tv_sec;
     i64 mtime_nsec = (i64)stbuf.st_mtim.tv_nsec;
+#endif
     u64 file_size  = (u64)stbuf.st_size;
 
     u64  existing_idx = 0;
