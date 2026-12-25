@@ -395,7 +395,7 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
     while cur != nullptr {
         if cur.*.ai_family == C_AF_INET and cur.*.ai_addrlen >= 16 {
             mut addr_ptr: *mut void = nullptr;
-            when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+            when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "android" {
                 addr_ptr = cur.*.ptr_b;
             } else {
                 addr_ptr = cur.*.ptr_a;
