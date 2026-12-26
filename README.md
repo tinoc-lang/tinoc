@@ -23,20 +23,64 @@ Meaningful. Accurate. Small. Performance.
 
 ## Install
 
+### Quick Install (No Git Clone)
+
+Download and install the latest pre-built release directly into `~/.tinoc` (auto-detects OS/arch, verifies SHA-256, and adds `tinoc` to your `PATH`).
+
+**Linux, macOS, or Termux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh
+```
+
+With options (rolling build, specific version, Helix setup, or update check):
+
+```sh
+# Install the latest rolling build from main
+curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh -s -- --rolling
+
+# Install a specific release tag and configure Helix (LSP, format, .tncc)
+curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh -s -- --version beta-v1.0-p1 --helix
+
+# Check installed version vs latest release, or uninstall
+curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh -s -- --check
+curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh -s -- --uninstall
+```
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.ps1 | iex
+```
+
+With options (set env vars before piping, or download `install.ps1` and pass switches directly):
+
+```powershell
+# Install the latest rolling build and configure Helix
+$env:TINOC_ROLLING=1; $env:TINOC_HELIX=1; irm https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.ps1 | iex
+
+# Or from an extracted release archive / cloned repo:
+.\install.ps1 -Rolling -Helix
+.\install.ps1 -Check
+.\install.ps1 -Uninstall
+```
+
+### Build from Source
+
 On Linux, macOS, or Termux:
 
 ```sh
-git clone https://github.com/tinoc-lang/tinoc_compiler.git
-cd tinoc_compiler
-./install.sh          # builds and installs to ~/.tinoc
+git clone https://github.com/tinoc-lang/tinoc.git
+cd tinoc
+./install.sh          # builds release binary and installs to ~/.tinoc
 ./install.sh --helix  # optional: sets up Helix (LSP, format, .tncc)
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-git clone https://github.com/tinoc-lang/tinoc_compiler.git
-cd tinoc_compiler
+git clone https://github.com/tinoc-lang/tinoc.git
+cd tinoc
 .\install.ps1 -Helix
 ```
 

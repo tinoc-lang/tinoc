@@ -1,8 +1,12 @@
 #!/usr/bin/env sh
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-cd "$SCRIPT_DIR"
+if [ -f "$0" ]; then
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    cd "$SCRIPT_DIR"
+else
+    SCRIPT_DIR=$(pwd)
+fi
 
 # === theme (synced with src/cli.c + src/term.h) ===
 
@@ -32,6 +36,8 @@ DO_HELIX=0
 DO_UNINSTALL=0
 DO_FORCE=0
 DO_CHECK=0
+DO_ROLLING=0
+REQ_VERSION=""
 TINOC_REPO="${TINOC_REPO:-tinoc-lang/tinoc}"
 
 print_help() {
@@ -42,6 +48,8 @@ print_help() {
     printf "  %s├─%s %s./install.sh --no-build%s      skip build, install existing ./out/tinoc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --no-path%s       do not modify shell PATH config\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --helix%s         configure Helix for tinoc lsp, fmt & .tncc\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --version <tag>%s download & install a specific GitHub release\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+    printf "  %s├─%s %s./install.sh --rolling%s       download & install the latest rolling build\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --force%s         reinstall even if version is already current\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --check%s         check installed version against GitHub releases\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     printf "  %s├─%s %s./install.sh --uninstall%s     remove installed tinoc, std, syntax, and PATH\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
@@ -80,6 +88,19 @@ while [ "$#" -gt 0 ]; do
             ;;
         --force)
             DO_FORCE=1
+            shift
+            ;;
+        --version)
+            [ "$#" -ge 2 ] || die "expected release tag after '--version'"
+            REQ_VERSION="$2"
+            shift 2
+            ;;
+        --version=*)
+            REQ_VERSION="${1#--version=}"
+            shift
+            ;;
+        --rolling)
+            DO_ROLLING=1
             shift
             ;;
         --check)
@@ -417,6 +438,143 @@ if [ "$DO_CHECK" -eq 1 ]; then
         printf "  %s╰─%s latest     %sunable to reach GitHub API%s\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     fi
     exit 0
+fi
+
+# === remote download mode (curl | sh, --rolling, or --version) ===
+
+REMOTE_TMP=""
+cleanup_remote_tmp() {
+    if [ -n "$REMOTE_TMP" ] && [ -d "$REMOTE_TMP" ]; then
+        rm -rf "$REMOTE_TMP"
+    fi
+}
+
+http_get_text() {
+    url="$1"
+    if command -v curl > /dev/null 2>&1; then
+        curl -fsSL --max-time 15 "$url"
+    elif command -v wget > /dev/null 2>&1; then
+        wget -qO- --timeout=15 "$url"
+    else
+        die "either 'curl' or 'wget' is required for remote installation"
+    fi
+}
+
+http_download_file() {
+    url="$1"
+    dst="$2"
+    if command -v curl > /dev/null 2>&1; then
+        curl -fsSL "$url" -o "$dst"
+    elif command -v wget > /dev/null 2>&1; then
+        wget -qO "$dst" "$url"
+    else
+        die "either 'curl' or 'wget' is required for remote installation"
+    fi
+}
+
+detect_release_target() {
+    os_name=$(uname -s 2> /dev/null || printf "unknown")
+    arch_name=$(uname -m 2> /dev/null || printf "unknown")
+    case "$os_name" in
+        Linux)
+            is_android=0
+            if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2> /dev/null || true)" = "Android" ]; then
+                is_android=1
+            fi
+            case "$arch_name" in
+                x86_64 | amd64)
+                    printf "linux-x86_64
+"
+                    ;;
+                aarch64 | arm64)
+                    if [ "$is_android" -eq 1 ]; then
+                        printf "android-aarch64
+"
+                    else
+                        printf "linux-aarch64
+"
+                    fi
+                    ;;
+                riscv64)
+                    printf "linux-riscv64
+"
+                    ;;
+                *)
+                    die "unsupported Linux architecture '$arch_name' for pre-built release"
+                    ;;
+            esac
+            ;;
+        Darwin)
+            case "$arch_name" in
+                arm64 | aarch64)
+                    printf "macos-aarch64
+"
+                    ;;
+                x86_64)
+                    printf "macos-x86_64
+"
+                    ;;
+                *)
+                    die "unsupported macOS architecture '$arch_name' for pre-built release"
+                    ;;
+            esac
+            ;;
+        *)
+            die "no pre-built archive for OS '$os_name' — clone https://github.com/${TINOC_REPO} and run ./install.sh to build from source"
+            ;;
+    esac
+}
+
+NEED_REMOTE=0
+if [ -n "$REQ_VERSION" ] || [ "$DO_ROLLING" -eq 1 ]; then
+    NEED_REMOTE=1
+elif [ ! -f "./build.sh" ] && [ ! -x "./out/tinoc" ]; then
+    NEED_REMOTE=1
+fi
+
+if [ "$NEED_REMOTE" -eq 1 ]; then
+    command -v tar > /dev/null 2>&1 || die "'tar' is required to extract release archives"
+    TARGET=$(detect_release_target)
+    if [ -n "$REQ_VERSION" ]; then
+        TAG="$REQ_VERSION"
+    elif [ "$DO_ROLLING" -eq 1 ]; then
+        TAG="rolling"
+    else
+        TAG=$(http_get_text "https://api.github.com/repos/${TINOC_REPO}/releases/latest" 2> /dev/null | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)
+        if [ -z "$TAG" ]; then
+            TAG="rolling"
+        fi
+    fi
+
+    PKG="tinoc-${TAG}-${TARGET}"
+    TARBALL="${PKG}.tar.gz"
+    BASE_URL="https://github.com/${TINOC_REPO}/releases/download/${TAG}"
+    REMOTE_TMP=$(mktemp -d 2> /dev/null || mktemp -d -t tinoc_install)
+    trap cleanup_remote_tmp EXIT INT TERM
+
+    printf "%s%stinoc[FETCH]%s %s%s%s (%s)\n"         "$C_BOLD" "$C_CYAN" "$C_RESET" "$C_BOLD" "$TAG" "$C_RESET" "$TARGET" >&2
+    http_download_file "${BASE_URL}/${TARBALL}" "${REMOTE_TMP}/${TARBALL}"         || die "failed to download ${BASE_URL}/${TARBALL}"
+
+    # Verify SHA-256 checksum when SHA256SUMS.txt and a sha256 tool are available
+    if http_download_file "${BASE_URL}/SHA256SUMS.txt" "${REMOTE_TMP}/SHA256SUMS.txt" 2> /dev/null; then
+        EXPECTED_SHA=$(awk -v f="$TARBALL" '$2 == f || $2 == "*" f { print $1; exit }' "${REMOTE_TMP}/SHA256SUMS.txt")
+        if [ -n "$EXPECTED_SHA" ]; then
+            ACTUAL_SHA=""
+            if command -v sha256sum > /dev/null 2>&1; then
+                ACTUAL_SHA=$(sha256sum "${REMOTE_TMP}/${TARBALL}" | awk '{ print $1 }')
+            elif command -v shasum > /dev/null 2>&1; then
+                ACTUAL_SHA=$(shasum -a 256 "${REMOTE_TMP}/${TARBALL}" | awk '{ print $1 }')
+            fi
+            if [ -n "$ACTUAL_SHA" ] && [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+                die "SHA-256 checksum mismatch for ${TARBALL} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
+            fi
+        fi
+    fi
+
+    tar -xzf "${REMOTE_TMP}/${TARBALL}" -C "$REMOTE_TMP"
+    [ -d "${REMOTE_TMP}/${PKG}" ] || die "unexpected archive layout (missing '${PKG}')"
+    cd "${REMOTE_TMP}/${PKG}"
+    DO_BUILD=0
 fi
 
 # === auto-detect pre-built release archive ===

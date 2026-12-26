@@ -1,6 +1,8 @@
 [CmdletBinding()]
 param(
-    [string]$Prefix = (Join-Path $env:USERPROFILE ".tinoc"),
+    [string]$Prefix = $(if ($env:TINOC_PREFIX) { $env:TINOC_PREFIX } else { Join-Path $env:USERPROFILE ".tinoc" }),
+    [string]$Version = $(if ($env:TINOC_VERSION) { $env:TINOC_VERSION } else { "" }),
+    [switch]$Rolling,
     [switch]$NoBuild,
     [switch]$NoPath,
     [switch]$Helix,
@@ -9,6 +11,10 @@ param(
     [switch]$Uninstall,
     [switch]$Help
 )
+
+if ($env:TINOC_ROLLING -in @("1", "true", "TRUE")) { $Rolling = $true }
+if ($env:TINOC_HELIX   -in @("1", "true", "TRUE")) { $Helix   = $true }
+if ($env:TINOC_FORCE   -in @("1", "true", "TRUE")) { $Force   = $true }
 
 $ErrorActionPreference = "Stop"
 
@@ -34,6 +40,8 @@ function Show-Help {
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoBuild${C_RESET}        skip build, install existing .\out\tinoc.exe"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -NoPath${C_RESET}         do not modify User PATH / TINOC_STD"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Helix${C_RESET}          configure Helix for tinoc lsp, fmt & .tncc"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Version <tag>${C_RESET}  download & install a specific GitHub release"
+    Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Rolling${C_RESET}        download & install the latest rolling build"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Force${C_RESET}          reinstall even if version is already current"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Check${C_RESET}          check installed version against GitHub releases"
     Write-Host "  ${C_DIM}├─${C_RESET} ${C_YELLOW}.\install.ps1 -Uninstall${C_RESET}      remove installed tinoc, std, syntax, and env vars"
@@ -156,7 +164,9 @@ $BinDest     = Join-Path $BinDir "tinoc.exe"
 $BinOld      = Join-Path $BinDir "tinoc.exe.old"
 $VersionFile = Join-Path $Prefix "VERSION"
 
-Push-Location $PSScriptRoot
+$WorkDir = if ([string]::IsNullOrEmpty($PSScriptRoot)) { (Get-Location).Path } else { $PSScriptRoot }
+$RemoteTmp = ""
+Push-Location $WorkDir
 try {
     # === uninstall ===
     if ($Uninstall) {
@@ -210,6 +220,61 @@ try {
             Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_YELLOW}unable to reach GitHub API${C_RESET}"
         }
         exit 0
+    }
+
+    # === remote download mode (irm ... | iex, -Rolling, or -Version) ===
+    $NeedRemote = (-not [string]::IsNullOrEmpty($Version)) -or $Rolling -or ((-not (Test-Path ".\build.ps1")) -and (-not (Test-Path ".\out\tinoc.exe")))
+    if ($NeedRemote) {
+        $Tag = $Version
+        if ([string]::IsNullOrEmpty($Tag)) {
+            if ($Rolling) {
+                $Tag = "rolling"
+            } else {
+                try {
+                    $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 10
+                    $Tag = $Rel.tag_name
+                } catch {}
+                if ([string]::IsNullOrEmpty($Tag)) {
+                    $Tag = "rolling"
+                }
+            }
+        }
+
+        $Pkg = "tinoc-$Tag-windows-x86_64"
+        $ZipName = "$Pkg.zip"
+        $BaseUrl = "https://github.com/$Repo/releases/download/$Tag"
+        $RemoteTmp = Join-Path $env:TEMP ("tinoc_install_" + [Guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Force -Path $RemoteTmp | Out-Null
+
+        Write-Host "${C_BOLD}${C_CYAN}tinoc[FETCH]${C_RESET} ${C_BOLD}$Tag${C_RESET} (windows-x86_64)"
+        $ZipPath = Join-Path $RemoteTmp $ZipName
+        try {
+            Invoke-WebRequest -Uri "$BaseUrl/$ZipName" -OutFile $ZipPath -UseBasicParsing
+        } catch {
+            Fail-Install "failed to download $BaseUrl/$ZipName"
+        }
+
+        # Verify SHA-256 checksum when SHA256SUMS.txt is available
+        $SumsPath = Join-Path $RemoteTmp "SHA256SUMS.txt"
+        try {
+            Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+            $MatchLine = Get-Content -Path $SumsPath | Where-Object { $_ -match "\s\*?$([regex]::Escape($ZipName))$" } | Select-Object -First 1
+            if (-not [string]::IsNullOrEmpty($MatchLine)) {
+                $ExpectedSha = ($MatchLine -split "\s+")[0].ToLowerInvariant()
+                $ActualSha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualSha -ne $ExpectedSha) {
+                    Fail-Install "SHA-256 checksum mismatch for $ZipName (expected $ExpectedSha, got $ActualSha)"
+                }
+            }
+        } catch {}
+
+        Expand-Archive -Path $ZipPath -DestinationPath $RemoteTmp -Force
+        $ExtractedDir = Join-Path $RemoteTmp $Pkg
+        if (-not (Test-Path $ExtractedDir)) {
+            Fail-Install "unexpected archive layout (missing '$Pkg')"
+        }
+        Set-Location $ExtractedDir
+        $NoBuild = $true
     }
 
     # === auto-detect pre-built release archive ===
@@ -335,4 +400,7 @@ try {
 }
 finally {
     Pop-Location
+    if ((-not [string]::IsNullOrEmpty($RemoteTmp)) -and (Test-Path $RemoteTmp)) {
+        Remove-Item -Recurse -Force $RemoteTmp -ErrorAction SilentlyContinue
+    }
 }
