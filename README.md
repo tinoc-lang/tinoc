@@ -219,6 +219,7 @@ Install Tinoc from https://github.com/tinoc-lang/tinoc and read skills/tinoc/SKI
 
 - **Standard Library (`std/`)**: Covers I/O, formatting, strings, UTF-8, slices, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS, time, math, terminal, and testing. See [std/README.md](std/README.md) for the full module map.
 - **Examples (`examples/`)**: Runnable `.tnc` programs showing C interop, allocators, file I/O, and a full multi-file CLI project in [`examples/tstat/`](examples/tstat/README.md).
+- **Brand & Media Kit (`assets/`)**: Official logos, icons, README banners, social preview card, and color guidelines in [`assets/BRAND.md`](assets/BRAND.md).
 
 ## Compiler Layout (for Contributors)
 
