@@ -205,6 +205,16 @@ python3 tests/test_lsp.py --bin ./out/tinoc
 python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 ```
 
+## AI Coding Agents
+
+This repository ships a verified Agent Skill at [`skills/tinoc/SKILL.md`](skills/tinoc/SKILL.md) (with full language, standard library, and tooling references in `skills/tinoc/references/`) for Claude Code, Cursor, OpenCode, Codex, and Gemini.
+
+Paste this into your coding agent to get started:
+
+```text
+Install Tinoc from https://github.com/tinoc-lang/tinoc and read skills/tinoc/SKILL.md before writing any Tinoc code.
+```
+
 ## Standard Library & Docs
 
 - **Standard Library (`std/`)**: Covers I/O, formatting, strings, UTF-8, slices, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS, time, math, terminal, and testing. See [std/README.md](std/README.md) for the full module map.
