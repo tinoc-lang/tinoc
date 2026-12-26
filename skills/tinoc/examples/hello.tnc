@@ -1,0 +1,19 @@
+//! Minimal Tinoc program with an inline `#test` procedure.
+//! Run:  tinoc run skills/tinoc/examples/hello.tnc
+//! Test: tinoc test skills/tinoc/examples/hello.tnc
+
+import std.io;
+
+proc add(a: i32, b: i32): i32 {
+    return a + b;
+}
+
+#test "hello: basic arithmetic"
+proc test_add(): void {
+    @assert_eq(add(2, 3), 5);
+}
+
+proc main(): c_int {
+    io.printlnf("hello from Tinoc! 2 + 3 = {}", add(2, 3));
+    return 0;
+}

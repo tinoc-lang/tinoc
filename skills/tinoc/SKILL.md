@@ -1,183 +1,164 @@
 ---
 name: tinoc
-description: Write, build, test, format, link C libraries, and develop tools in the Tinoc programming language (beta-v1.0-p1). Use whenever creating or editing .tnc files, tinoc.tncc manifests, build.tnc scripts, C interop bindings, tinoc pkg dependencies, tinoc lsp/fmt setups, or tree-sitter-tinoc integrations.
+description: Write, test, format, build, link C libraries, and develop tools in the Tinoc programming language (beta-v1.0-p1). Use whenever creating or editing .tnc files, tinoc.tncc manifests, build.tnc scripts, C interop bindings, tinoc pkg dependencies, tinoc lsp/fmt setups, or tree-sitter-tinoc integrations.
 ---
 
-# Tinoc Programming Language (`beta-v1.0-p1`)
+# Tinoc (`beta-v1.0-p1`)
 
-Tinoc is a data-driven procedural systems language compiled to C11 (optional C23) with a built-in `libtcc` JIT backend for fast debug runs. One binary (`tinoc`) provides the compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), package manager (`tinoc pkg`), and cross-compilation sysroot manager (`tinoc target`).
+Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (optional C23) with a built-in `libtcc` JIT backend for fast debug runs. One binary (`tinoc`) ships the compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), package manager (`tinoc pkg`), and cross-compilation sysroot manager (`tinoc target`).
 
-## Progressive Reference Map
+- **Inner loop (while editing):** edit -> `tinoc test` (or `tinoc check` for parse+typecheck only; `tinoc run` uses built-in `libtcc` JIT automatically in debug mode).
+- **Finish gate (once before stopping):** `tinoc fmt --check` + `tinoc test --all` + `tinoc build --release` (for binaries).
+- **Working on the Tinoc compiler repo itself?** Read `AGENTS.md` and `CONTRIBUTING.md`.
 
-Read the focused reference file before writing complex code in that domain:
-
-- **`references/language.md`** — Complete syntax, 28 keywords, 6 `#` tags, all 45 `@` builtins, types, generics/comptime, error unions, and C interop.
-- **`references/stdlib.md`** — Complete standard library module map, allocators, collections, I/O, FS, OS, sync, log, encoding, crypto, JSON, net, HTTP, and verified caveats.
-- **`references/tooling.md`** — All 14 CLI subcommands, `tinoc.tncc` schema (12 sections), `build.tnc` JIT build scripts, `tinoc pkg`, cross-compilation, `tinoc lsp`, `tinoc fmt`, `tree-sitter-tinoc`, and editor configs.
-
----
-
-## Critical Rules (Avoid AI Hallucinations)
-
-These are the exact mistakes coding agents make when writing Tinoc from Rust/Zig/C habits:
-
-1. **No `fn`, `func`, `var`, `let mut`, `alias`, `orelse`, `&&`, `||`, or `<T>` generics.**
-   - Functions use `proc`. Immutable locals use `let x: T = ...;`, mutable locals use `mut x: T = ...;` (never `let mut`).
-   - Logical operators are `and` and `or` (never `&&` / `||` in expressions).
-   - Generics use parentheses `Vec($T)` and `$N: usize` (never `Vec<T>`).
-2. **Explicit dereferencing — `.&` vs `.*` (never swapped, never implicit on `&T` methods).**
-   - References (`&T`, `&mut T`) are **non-null** and dereference with **`.&`**.
-   - Raw pointers (`*T`, `*mut T`, `[*]T`, `[*]mut T`) are **nullable (`nullptr`)** and dereference with **`.*`**.
-   - Calling a method on `r: &T` or `r: &mut T` does **not** auto-deref: write **`r.&.method()`**, not `r.method()`.
-   - Pointer-receiver methods `(self: *T)` cannot use dot syntax: call via UFCS `Type.method(p, ...)`.
-3. **No language-level `?T` optional or `null`/`none` keyword.**
-   - Use `std.option.Option($T)` (`Option(T).some(v)` / `Option(T).none()`) for optional values, or `*T` with `nullptr` for nullable pointers.
-   - `Option($T)` has `unwrap()`, `unwrap_or()`, `is_some()`, `is_none()`, `map()`, `and_then()`, `or_else()`, `filter()`, `take()`, `replace()`. **There is NO `.expect()` method.**
-4. **Error unions require an explicit error enum (`E!T` or `E!void`, never `!T`).**
-   - Declare `enum MyErr : error { NotFound, BadInput }` (variants start at 1; 0 is ok).
-   - `try expr` only works inside a proc returning the **same** error enum `E`, and is forbidden inside `defer`/`errdefer`.
-   - `catch` binds the error with `-> e` (never `|e|`): `expr catch -> e { return e; }` or `expr catch fallback`.
-5. **Captures use `->`, never `|...|`.**
-   - Loops: `for items -> item { ... }`, `for items -> item, i { ... }`, `for &mut items -> item { ... }`.
-   - Errors: `catch -> e { ... }`, `errdefer -> e { ... }`.
-   - Comptime: `when for args -> arg, idx { ... }`, `when for @fields_of($T) -> f { ... }`.
-6. **Statements vs expressions & casts.**
-   - `if`, `switch`, and assignment are **statements**, not expressions. `switch` arms use `=>` and `else =>`.
-   - No implicit narrowing or signed/unsigned mixing (even in `@min`, `@max`, `@clamp`, `@assert_eq`). Use `@cast(T, x)` or `@bit_cast(T, x)`.
-   - No numeric type suffixes (`10u32`, `1.0f32` are invalid). Type the binding or use `@cast`.
-7. **`defer` is block-scoped LIFO** (not function-scoped like Go).
-8. **Cleanup method names differ by type.**
-   - `Arena` is created with **`mem.Arena.create(cap)`** / `try_create(cap)` / `from_buf(buf)` (NOT `Arena.init()`) and freed with **`arena.destroy()`** (NOT `deinit()`).
-   - `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`, `JsonWriter`, `Headers`, `Request`, `Response`, `Mutex`, `CondVar`, `Once`, `WaitGroup`, `AtomicI64`, `AtomicBool`, `CmdResult` use **`.deinit()`**.
-   - `File`, `TcpStream`, `TcpListener`, `UdpSocket` use **`.close()`** (and `File` also has `.try_close(): FsErr!void`).
-   - Only `Vec`, `String`, and `JsonWriter` accept a custom `Allocator` via `init_in(alloc)`. `HashMap`, `HashSet`, `Deque`, `BitSet` use the default heap allocator.
-9. **`str` vs `c_str` in C interop.**
-   - `str` is a non-null-terminated `{ ptr: *u8, len: usize }` view. `c_str` is `const char *`.
-   - String literals coerce to `c_str` only when the expected type is `c_str`. In variadic C calls (`printf("%s", x)`), bind `let s: c_str = "hi";` first, or print `str` slices with `%.*s`, `@cast(c_int, s.len)`, `@cast(c_str, s.ptr)`.
-10. **Manifest & CLI names that are often guessed wrong.**
-    - There is **no `tinoc doc`** subcommand and **no standalone `-l`** CLI flag.
-    - In `tinoc.tncc`, include directories use **`build.c_includes`** (NOT `build.include_dirs`), and library search paths go in **`build.c_flags: ["-L..."]`** or **`build.pkg_config`** (there is NO `build.lib_dirs`).
-    - Exact pointer-width builtin is **`@target_pointer_width()`** (NOT `@target_ptr_width()`).
+> **Status & Honest Boundaries (`beta-v1.0-p1`):**
+> - **Paradigm & Roadmap:** `p1` (current C compiler) and `p2` (planned self-hosted compiler) are **Procedural Programming (PP)**. **Data-Driven Procedural Programming (DDPP)** is planned for **`p3`**. Do not describe `p1`/`p2` as DDPP.
+> - **Platform scope:** Portable core (`mem`, `option`, `slice`, `string`, `utf8`, `fmt`, `hash`, `math`, `rand`, `collections`, `encoding`, `crypto.{sha1,sha256,hmac}`, `json`, `testing`). OS/I/O modules (`io`, `fs`, `path`, `os`, `time`, `term`, `sync`, `crypto.random`, `net`, `http`) currently target **POSIX**.
+> - **Network & Crypto caveats:** `std.http.client` is **HTTP/1.1 only** (`https://` returns `HttpErr.UnsupportedScheme`; no TLS). `std.net` is **IPv4-only**. `std.sync.AtomicI64`/`AtomicBool` are **mutex-backed**, not lock-free. `std.crypto` is **unaudited beta code** — do not use it for production security-critical cryptography.
 
 ---
 
-## Standard Agent Workflow
+## Write This, Not That
 
-When building or editing a Tinoc project:
-
-```sh
-# 1. Scaffold (or init existing folder)
-tinoc new my_tool          # binary project (use --lib for a library)
-
-# 2. Fast check (parse + typecheck, no codegen)
-tinoc check
-
-# 3. Run (uses built-in libtcc JIT automatically in debug mode)
-tinoc run -- --flag value
-
-# 4. Run tests (#test procs)
-tinoc test                 # current entry module
-tinoc test --all           # include imported non-std modules
-tinoc test --filter parse  # substring filter
-
-# 5. Format before finishing (always run this!)
-tinoc fmt
-tinoc fmt --check          # CI verification
-
-# 6. Optimized native build
-tinoc build --release      # or --fast / --profile <name>
-```
+| Write (Tinoc) | Not (Rust / Zig / C / Go habit) |
+|---|---|
+| `proc add(a: i32, b: i32): i32` | `fn add(a: i32, b: i32) -> i32` / `func` |
+| `let x: i32 = 1;` / `mut y: i32 = 2;` | `let mut y = 2;` / `var y = 2;` |
+| `a and b`, `a or b`, `!a` | `a && b`, `a \|\| b` |
+| `r.&` (deref `&T` / `&mut T`) | `*r` / `r.*` |
+| `p.*` (deref `*T` / `*mut T` / `[*]T`) | `*p` / `p.&` |
+| `r.&.method()` (call method on `&T`) | `r.method()` (no auto-deref on `&T`) |
+| `Type.method(p, ...)` (for `(self: *T)`) | `p.method(...)` (dot syntax rejected on `*T`) |
+| `Vec($T)`, `Option($T)` | `Vec<T>`, `Option<T>`, `?T` |
+| `Option(i32).some(1)` / `.none()` | `Some(1)` / `null` / `none` |
+| `opt.unwrap()` / `opt.unwrap_or(0)` | `opt.expect("msg")` (does not exist) |
+| `E!T` / `E!void` with `enum E : error` | `!T` (inferred error union does not exist) |
+| `expr catch -> e { return e; }` | `expr catch \|e\| { ... }` / `orelse` |
+| `for 0..xs.len -> i { ... }` / `for xs -> x { ... }` | `for (items) \|item, i\| { ... }` |
+| `switch x { 1 => ..., else => ... }` | `match x { ... }` / `switch` as expression |
+| `@cast(u64, x)` / `@bit_cast(u32, f)` | `x as u64` / `10u32` / `1.0f32` |
+| `mut buf: [64]u8 = [];` | `mut buf: [64]u8 = .{};` (arrays use `[]`) |
+| `let p: Point = .{ .x = 1, .y = 2 };` | `Point { x: 1, y: 2 }` |
+| `mut a = mem.Arena.create(mem.kb(64));` | `mem.Arena.init()` (does not exist) |
+| `defer a.destroy();` (for `Arena`) | `defer a.deinit();` (`Arena` uses `destroy`) |
+| `proc main(argc: c_int, argv: [*]c_str): c_int` | `proc main(argc: c_int, argv: [*][*]u8)` |
+| `os.args(@cast(i32, argc), @cast([*][*]u8, argv))` | `os.args(argc, argv)` |
+| `let s: c_str = "hi"; printf("%s\n", s);` | `printf("%s\n", "hi")` (variadic passes `str_t`) |
+| `build: { c_includes: ["inc"], c_flags: ["-Llib"] }` | `include_dirs` / `lib_dirs` (don't exist) |
+| `@target_pointer_width()` | `@target_ptr_width()` |
 
 ---
 
-## Minimal Verified Examples
-
-### Idiomatic CLI Tool with `std` & Tests
+## Everyday `std` Signatures
 
 ```tinoc
-import std {
-    io;
-    fs;
-    os;
-    mem;
-    json;
-    testing;
-}
-
-enum AppErr : error {
-    IoError,
-    ParseError,
-}
-
-proc read_name(a: &mut mem.Arena, path: str): AppErr!str {
-    let raw: str = fs.read_file(a, path) catch {
-        return AppErr.IoError;
-    };
-    let root: json.JsonValue = json.parse(a, raw) catch {
-        return AppErr.ParseError;
-    };
-    let name_opt = root.get_str("name");
-    if name_opt.is_none() {
-        return AppErr.ParseError;
-    }
-    return name_opt.unwrap();
-}
-
-#test "json field extraction"
-proc test_json_extract(): void {
-    mut arena: mem.Arena = mem.Arena.create(mem.kb(64));
-    defer arena.destroy();
-
-    let v: json.JsonValue = json.parse(&mut arena, "{\"name\":\"tinoc\"}") catch {
-        @assert(false);
-        return;
-    };
-    testing.expect_str_eq(v.get_str("name").unwrap(), "tinoc");
-}
-
+// CLI & args
 proc main(argc: c_int, argv: [*]c_str): c_int {
     mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
     defer args.deinit();
-
-    io.printlnf("tinoc tool: {} args", args.len());
+    io.printlnf("prog={} count={}", args.at(0), args.len());
     return 0;
 }
+
+// Memory & Arena (Arena -> destroy(); collections -> deinit())
+mut arena = mem.Arena.create(mem.kb(64));   // or try_create(cap), from_buf(buf)
+defer arena.destroy();
+let mark = arena.temp(); defer mark.end();  // scoped scratch
+
+// Collections (only Vec, String, JsonWriter take custom Allocator via init_in)
+mut v = Vec(i32).init();           defer v.deinit();    // v.push(x), v.pop(), v.at(i), v.len(), v.as_slice()
+mut s = String.from_str("hello");  defer s.deinit();    // s.push_str("..."), s.as_str(), s.as_cstr()
+mut m = HashMap(str, i32).init();  defer m.deinit();    // m.put(k, v), m.get(k): Option(i32), m.get_ptr(k): *mut i32
+
+// Files, JSON & Tests
+mut txt = fs.read_to_string("a.txt") catch { return 1; }; defer txt.deinit();
+let raw: str = fs.read_file(&mut arena, "a.json") catch { return 1; };
+let doc = json.parse(&mut arena, raw) catch { return 1; }; // doc.get_str("k"), doc.get("arr").unwrap().as_array()
+let out: String = json.encode(my_struct); defer out.deinit();
 ```
-
-### Linking Native C Libraries
-
-Three ways to link native C code/libraries (combine as needed):
-
-1. **Inline `#link` tag in `.tnc`** (best for self-contained bindings; put `#link` on the `extern` block so dead-code pruning never drops it):
-   ```tinoc
-   #link "m"
-   extern <math.h> {
-       proc sin(x: f64): f64;
-   }
-   ```
-2. **Static declaration in `tinoc.tncc`**:
-   ```jsonc
-   {
-       package: { name: "app", version: "0.1.0", kind: "bin", entry: "src/main.tnc" },
-       build: {
-           c_std: "c11",
-           links: ["sqlite3", "pthread"],
-           c_sources: ["csrc/helper.c"],
-           c_includes: ["csrc/include"],
-           c_flags: ["-L/usr/local/lib"],
-           pkg_config: ["libcurl"],
-       },
-   }
-   ```
-3. **Dynamic build script (`build.tnc`)**: Auto-executed via JIT before `build`/`run`/`test` (skip with `--no-build-script`). Emit `tinoc:link-lib=...`, `tinoc:link-search=...`, `tinoc:c-flag=...`, `tinoc:c-include=...`, `tinoc:c-source=...`, `tinoc:pkg-config=...`, `tinoc:feature=...` to stdout. See `references/tooling.md`.
-
-**Backend note:** `tinoc run` / `tinoc build` uses the built-in `libtcc` JIT automatically for debug binaries with no `c_sources`, no custom profile, no `--target`, and no `--keep-c`. Whenever `c_sources`, `--release`, `--target`, or custom profile flags are active, Tinoc automatically invokes `$TINOC_CC` / `$CC` / `clang`. Force a C compiler explicitly with `--cc clang` or `--cc gcc`.
 
 ---
 
-## Built-in LSP, Formatter & Tree-sitter
+## Already Exists (`std` Anti-Reinvention Index)
 
-- **Language Server (`tinoc lsp`)**: Speaks LSP over stdio (`tinoc-lsp`, UTF-16, incremental sync) with diagnostics, hover, completion (triggers `. @ # $`) + resolve, go-to-definition, type definition, references, rename + prepareRename, document/workspace symbols, signature help, inlay hints, code actions (`quickfix`, `source.organizeImports`), formatting + range formatting, folding/selection ranges, code lens, call/type hierarchy, and semantic tokens (full/delta/range).
-- **Formatter (`tinoc fmt`)**: Supports `--style=modern` (default, K&R) and `--style=classic` (Allman), `--check`, and `--stdin`. Configured via `fmt: { style: "modern", ignore: ["gen"] }` in `tinoc.tncc` (`ignore` matches exact directory basenames).
-- **Tree-sitter (`tinoc-lang/tree-sitter-tinoc`)**: Provides ABI 15 grammars for both `tinoc` (`.tnc`) and `tncc` (`.tncc`, `tinoc.lock`) plus 8 query files (`highlights`, `indents`, `folds`, `injections`, `locals`, `rainbows`, `tags`, `textobjects`).
-- **Quick Helix setup**: `install.sh --helix` (Linux/macOS/Termux) or `install.ps1 -Helix` (Windows) wires `tinoc lsp` and `tinoc fmt --stdin` automatically. See `references/tooling.md` for Neovim, VS Code, and Zed configs.
+Check `std` before hand-rolling utilities (full signatures in `references/stdlib.md`):
+
+- **Memory & Core:** `std.mem` (`Allocator`, `heap_allocator`, `Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), `std.option` (`Option($T)`), `std.slice`, `std.string` (`SplitIter`, `LineIter`, `ParseErr`), `std.utf8`, `std.fmt`, `std.hash`, `std.math`, `std.rand`.
+- **Collections:** `std.collections` (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`).
+- **I/O, OS & CLI:** `std.io` (`print`/`println`/`printlnf`/`eprintlnf`, `BufReader`), `std.fs` (`File`, `read_to_string`, `read_file`, `write_file`, `mkdir`), `std.path` (`join`, `dirname`, `basename`, `extension`, `normalize`), `std.os` (`args`, `env`, `cwd`, `exec_argv`, `run_capture`), `std.time` (`Duration`, `Instant`, `Stopwatch`, `sleep_ms`), `std.term` (`Color`, `supports_color`, `term_size`).
+- **Concurrency & Logging:** `std.sync` (`Mutex`, `CondVar`, `Once`, `WaitGroup`, `Thread`, `AtomicI64`, `AtomicBool` — add `links: ["pthread"]` where needed), `std.log` (`Level`, `Logger`, global `info`/`warn`/`err` + `*f`).
+- **Data, Crypto & Net:** `std.encoding.{base64,hex,url}`, `std.crypto.{sha256,sha1,hmac,random}` (pure Tinoc + `/dev/urandom`), `std.json.{value,parser,writer}` (DOM + streaming `JsonWriter` + reflection `encode`), `std.net.{addr,tcp,udp}` (IPv4), `std.http.{url,headers,message,client}` (HTTP/1.1), `std.testing`.
+
+---
+
+## A Project & Linking Native C Libraries
+
+```sh
+tinoc new my_tool && cd my_tool && tinoc test && tinoc run
+```
+
+Link native C code/libraries in three ways (combine as needed; details in `references/language.md` and `references/tooling.md`):
+1. **Inline `#link` on `extern` blocks** (always place `#link` on the `extern` block so dead-code pruning never drops it):
+   ```tinoc
+   #link "m"
+   extern <math.h> { proc sin(x: f64): f64; }
+   ```
+2. **Manifest (`tinoc.tncc`)**: `build: { links: ["sqlite3"], c_sources: ["csrc/glue.c"], c_includes: ["csrc/inc"], c_flags: ["-L/usr/local/lib"], pkg_config: ["libcurl"] }` (supports per-target `target: { unix: { ... }, windows: { ... } }`).
+3. **JIT Build Script (`build.tnc`)**: Runs automatically before `build`/`run`/`test` (skip with `--no-build-script`). Print `tinoc:link-lib=`, `tinoc:link-search=`, `tinoc:c-flag=`, `tinoc:c-include=`, `tinoc:c-source=`, `tinoc:pkg-config=`, `tinoc:feature=`, `tinoc:warning=`, `tinoc:error=` to stdout.
+
+**Backend rule:** Debug bin builds with no `c_sources`, no `--target`, no custom profile, and no `--keep-c` run on the built-in **`libtcc` JIT**. Everything else automatically uses `$TINOC_CC` / `$CC` / `clang` (override with `--cc clang` or `--cc gcc`).
+
+---
+
+## Ownership & Memory
+
+- Plain structs and `[N]T` arrays have **value semantics**. Slices (`[]T`, `str`) are non-owning `{ ptr, len }` views.
+- Returning or storing a reference (`&T`) or slice pointing to a local stack variable is a compile error.
+- `defer` is **block-scoped LIFO** (not function-scoped like Go). `errdefer [-> e]` runs only on error return from a fallible proc.
+- Verify zero leaks in `#test` blocks using `mem.TrackingAllocator` (`@assert(!tracker.has_leaks())`).
+
+---
+
+## Pitfalls (Full Catalog in `references/traps.md`)
+
+- **No auto-deref on `&T` methods** (`r.&.foo()`), and **no dot syntax on `*T` receivers** (`Type.foo(p)`).
+- **`str` is not NUL-terminated**; print slices via `%.*s` with `@cast(c_int, s.len), @cast(c_str, s.ptr)`.
+- **`json.parse` zero-copy strings** borrow directly from input `src` — `src` must outlive `JsonValue`, and `arena.destroy()` frees escaped strings/arrays/objects.
+- **No `tinoc doc` subcommand** and **no standalone `-l` CLI flag**.
+- **Doc-vs-code mismatches in `std/README.md`:** `Option.expect`, `JsonValue.get_array`/`get_object`, and `UdpSocket.connect` do **not** exist in `std/`.
+
+---
+
+## The CLI (All 14 Subcommands)
+
+| Question / Task | Command |
+|---|---|
+| Create or init project | `tinoc new <name> [--bin\|--lib]` / `tinoc init [--bin\|--lib]` |
+| Fast syntax + type check | `tinoc check [file]` |
+| Run `#test` procs | `tinoc test [--all] [--include-std] [--only-fail] [--filter <s>]` |
+| Build or JIT-run | `tinoc run [file] [-- args]` / `tinoc build [--release\|--fast\|--cc clang]` |
+| Inspect generated C11/C23 | `tinoc emit [file] [-o out.c]` |
+| Format / verify formatting | `tinoc fmt [paths] [--style=modern\|classic]` / `tinoc fmt --check` / `--stdin` |
+| Manage dependencies | `tinoc pkg <add\|remove\|update\|sync\|list\|tree\|vendor>` |
+| Cross-compile sysroots | `tinoc target <list\|add\|remove\|dir>` + `tinoc build --release --target <triple>` |
+| Start Language Server (stdio) | `tinoc lsp [--style=modern\|classic]` (20+ LSP features; `install.sh --helix`) |
+| Clean build artifacts | `tinoc clean [--all]` |
+
+---
+
+## Install
+
+- **Linux / macOS / Termux:** `curl -fsSL https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.sh | sh` (options: `--rolling`, `--version <tag>`, `--helix`, `--check`, `--uninstall`).
+- **Windows (PowerShell):** `irm https://raw.githubusercontent.com/tinoc-lang/tinoc/main/install.ps1 | iex` (options: `$env:TINOC_ROLLING=1`, `$env:TINOC_HELIX=1`).
+
+---
+
+## Where to Read Next
+
+| Need | Read |
+|---|---|
+| Complete syntax, 28 keywords, 6 `#` tags, all 45 `@` builtins, generics, C interop | `references/language.md` |
+| Complete `std.*` module signatures, allocators, JSON, net, HTTP, sync | `references/stdlib.md` |
+| `tinoc.tncc` 12-section schema, `build.tnc`, `tinoc pkg`, LSP, fmt, `tree-sitter-tinoc`, editor configs | `references/tooling.md` |
+| Verbatim compiler errors -> exact fixes, runtime/ownership/C-interop traps | `references/traps.md` |
+| Working, compiler-verified `.tnc` recipes with `#test` blocks | `examples/` (`hello.tnc`, `tour.tnc`, `errors_defer.tnc`, `allocators.tnc`, `cli_json.tnc`, `c_interop.tnc`, `build_script_demo/`) |

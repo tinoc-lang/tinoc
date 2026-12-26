@@ -9666,7 +9666,7 @@ static int scaffold_project(
                 "    proc printf(fmt: c_str, ...): c_int;\n"
                 "}\n"
                 "\n"
-                "// Data-Driven Procedural Programming (DDPP):\n"
+                "// Procedural Programming (PP):\n"
                 "// Structs hold pure data; procedures operate on values or "
                 "explicit references.\n"
                 "struct Vec2 {\n"

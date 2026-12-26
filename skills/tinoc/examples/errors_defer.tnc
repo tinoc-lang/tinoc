@@ -1,0 +1,67 @@
+//! Error unions (`E!T`), `try`, `catch` forms, block-scoped LIFO `defer`,
+//! and `errdefer -> e`.
+
+import std.io;
+
+enum MathErr : error {
+    DivByZero,
+    Negative,
+}
+
+proc safe_div(a: i32, b: i32): MathErr!i32 {
+    if b == 0 {
+        return MathErr.DivByZero;
+    }
+    if a < 0 or b < 0 {
+        return MathErr.Negative;
+    }
+    return a / b;
+}
+
+proc compute(a: i32, b: i32, rolled_back: &mut bool): MathErr!i32 {
+    errdefer -> e {
+        if e == MathErr.DivByZero {
+            rolled_back.& = true;
+        }
+    }
+    let q: i32 = try safe_div(a, b);
+    return q * 10;
+}
+
+#test "errors: try, catch, defer, errdefer"
+proc test_errors_and_defer(): void {
+    let ok_val: i32 = safe_div(20, 4) catch 0;
+    @assert_eq(ok_val, 5);
+
+    let fallback_val: i32 = safe_div(20, 0) catch -1;
+    @assert_eq(fallback_val, -1);
+
+    mut rolled_back: bool = false;
+    let res: i32 = compute(10, 0, &mut rolled_back) catch -> e {
+        @assert(@error_name(e) == "DivByZero");
+        @assert(rolled_back);
+        return;
+    };
+    @assert_eq(res, 0);
+}
+
+#test "defer: block-scoped LIFO order"
+proc test_defer_lifo(): void {
+    mut trace: i32 = 0;
+    {
+        defer {
+            trace = trace * 10 + 1;
+        }
+        defer {
+            trace = trace * 10 + 2;
+        }
+    }
+    // Inner block defers ran before leaving `{ ... }`: 2 then 1 -> 21.
+    @assert_eq(trace, 21);
+}
+
+proc main(): c_int {
+    let v: i32 = safe_div(42, 6) catch 0;
+    io.printlnf("42 / 6 = {}", v);
+    return 0;
+}

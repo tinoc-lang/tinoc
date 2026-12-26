@@ -33,7 +33,7 @@ Source-verified against `src/lexer.c`, `src/parser.c`, `src/type.c`, `src/sema.c
 - Postfix deref: `r.&` (references `&T`, `&mut T`) and `p.*` (raw pointers `*T`, `*mut T`, `[*]T`, `[*]mut T`)
 - Comptime string concat: `++`
 - Ranges: `a..b` (exclusive), `a..=b` (inclusive)
-- Capture arrow: `->` (`for xs -> x, i`, `catch -> e`, `errdefer -> e`, `when for args -> arg`)
+- Capture arrow: `->` (`for 0..n -> i`, `for xs -> x`, `catch -> e`, `errdefer -> e`, `when for args -> arg, idx`)
 - Switch arm: `=>` with `else =>` default
 - Struct literals: `Type { .x = 1, .y = 2 }`, inferred `.{ .x = 1, .y = 2 }`, zero-init `.{}`
 - Array repeat: `[0; 64]`

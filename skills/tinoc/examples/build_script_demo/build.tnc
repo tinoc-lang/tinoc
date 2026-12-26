@@ -1,0 +1,17 @@
+//! Example `build.tnc` JIT build script.
+//! Tinoc runs `build.tnc` automatically on `build`, `run`, and `test`
+//! (skip with `--no-build-script`) and parses `tinoc:*` lines from stdout.
+
+import std.io;
+import std.os;
+
+proc main(): i32 {
+    let profile: str = os.env_or("TINOC_PROFILE", "debug");
+    let target_os: str = os.env_or("TINOC_TARGET_OS", "unknown");
+
+    // Emit build directives parsed by the Tinoc driver:
+    io.println("tinoc:c-flag=-DAPP_FROM_BUILD_SCRIPT=1");
+    io.println("tinoc:feature=generated_config");
+    io.println("tinoc:warning=build.tnc configured ", profile, "/", target_os);
+    return 0;
+}

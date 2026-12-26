@@ -1,0 +1,58 @@
+//! Allocators in Tinoc: `Arena.create`/`temp`/`destroy`, `FixedBufferAllocator`,
+//! `TrackingAllocator` leak checking, and `Vec.init_in(alloc)`.
+
+import std {
+    io;
+    mem;
+    collections : Vec;
+}
+
+#test "allocators: Arena temp checkpoint and destroy"
+proc test_arena_temp(): void {
+    mut arena = mem.Arena.create(mem.kb(16));
+    defer arena.destroy();
+
+    let base_used: usize = arena.used();
+    {
+        let tmp = arena.temp();
+        defer tmp.end();
+
+        let scratch: []mut u8 = arena.alloc_slice(u8, 256);
+        scratch[0] = 7;
+        @assert(arena.used() >= base_used + 256);
+    }
+    @assert_eq(arena.used(), base_used);
+}
+
+#test "allocators: FixedBufferAllocator + TrackingAllocator zero-leak"
+proc test_tracking_vec(): void {
+    mut tracker = mem.TrackingAllocator.init(mem.heap_allocator());
+    let alloc = tracker.allocator();
+
+    {
+        mut nums = Vec(i32).init_in(alloc);
+        defer nums.deinit();
+
+        nums.push(10);
+        nums.push(20);
+        nums.push(30);
+        @assert_eq(nums.len(), 3);
+        @assert_eq(nums.at(2), 30);
+    }
+    @assert(!tracker.has_leaks());
+    @assert_eq(tracker.leaked_bytes(), 0);
+
+    mut buf: [512]u8 = [];
+    mut fba = mem.FixedBufferAllocator.init(buf[..]);
+    let fba_alloc = fba.allocator();
+    mut local_vec = Vec(u8).init_in(fba_alloc);
+    local_vec.push(1);
+    local_vec.push(2);
+    @assert_eq(local_vec.len(), 2);
+    fba.reset();
+}
+
+proc main(): c_int {
+    io.println("allocators ok");
+    return 0;
+}

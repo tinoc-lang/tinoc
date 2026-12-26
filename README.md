@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/svg/tinoc-banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/svg/tinoc-banner-light.svg">
-    <img alt="Tinoc — Data-Driven Systems Language" src="assets/svg/tinoc-banner-dark.svg" width="100%">
+    <img alt="Tinoc — Procedural Systems Language" src="assets/svg/tinoc-banner-dark.svg" width="100%">
   </picture>
 </p>
 
@@ -17,7 +17,7 @@ This is the `p1` compiler for Tinoc, written in C with zero external dependencie
 Meaningful. Accurate. Small. Performance.
 
 - **Explicit code**: Nothing happens behind your back. Mutable borrows use `&mut`, reference dereferencing uses `.&`, and raw pointer dereferencing uses `.*`.
-- **Data-driven**: `struct` holds plain data, and standalone `proc` functions work on that data.
+- **Procedural**: `struct` holds plain data, and standalone `proc` functions work on that data (`p1` and `p2` are Procedural Programming; Data-Driven Procedural Programming arrives in `p3`).
 - **Direct C interop**: You can call C functions directly using `extern <header>` blocks.
 - **One binary**: The compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), and package manager (`tinoc pkg`) are all in one tool.
 
@@ -207,7 +207,7 @@ python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 
 ## AI Coding Agents
 
-This repository ships a verified Agent Skill at [`skills/tinoc/SKILL.md`](skills/tinoc/SKILL.md) (with full language, standard library, and tooling references in `skills/tinoc/references/`) for Claude Code, Cursor, OpenCode, Codex, and Gemini.
+This repository ships a verified Agent Skill at [`skills/tinoc/SKILL.md`](skills/tinoc/SKILL.md) (plus `skills/tinoc/references/`, runnable `skills/tinoc/examples/`, and repo-level `AGENTS.md` / `CLAUDE.md`) for Claude Code, Cursor, OpenCode, Codex, and Gemini.
 
 Paste this into your coding agent to get started:
 

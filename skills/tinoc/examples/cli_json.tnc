@@ -1,0 +1,46 @@
+//! CLI args + JSON parse/encode with Arena ownership and `std.testing`.
+
+import std {
+    io;
+    os;
+    mem;
+    json;
+    testing;
+    collections : String;
+}
+
+struct Item {
+    pub name: str;
+    pub count: i32;
+}
+
+#test "json: parse with Arena and reflection encode"
+proc test_json_roundtrip(): void {
+    mut arena = mem.Arena.create(mem.kb(64));
+    defer arena.destroy();
+
+    let src: str = "{\"name\":\"tinoc\",\"tags\":[\"pp\",\"c11\"]}";
+    let root = json.parse(&mut arena, src) catch {
+        @assert(false);
+        return;
+    };
+    testing.expect_str_eq(root.get_str("name").unwrap(), "tinoc");
+
+    // Note: JsonValue has no get_array(); use get(key).unwrap().as_array().
+    let tags = root.get("tags").unwrap().as_array().unwrap();
+    @assert_eq(tags.len, 2);
+    testing.expect_str_eq(tags[0].as_str().unwrap(), "pp");
+
+    let item: Item = .{ .name = "widget", .count = 3 };
+    mut encoded: String = json.encode(item);
+    defer encoded.deinit();
+    testing.expect_str_eq(encoded.as_str(), "{\"name\":\"widget\",\"count\":3}");
+}
+
+proc main(argc: c_int, argv: [*]c_str): c_int {
+    mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    defer args.deinit();
+
+    io.printlnf("cli_json: {} arg(s)", args.len());
+    return 0;
+}

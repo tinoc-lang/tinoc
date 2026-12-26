@@ -1,0 +1,35 @@
+//! C interop: `#link` on `extern <header>`, `extern import c`, `c_str` in
+//! variadic calls, and safe `%.*s` printing of non-NUL-terminated `str` slices.
+
+#link "c"
+extern <stdio.h> {
+    proc printf(fmt: c_str, ...): c_int;
+}
+
+#link "m"
+extern <math.h> {
+    proc sqrt(x: f64): f64;
+}
+
+extern import c {
+    <stdlib.h>;
+}
+
+#test "c_interop: math.h sqrt and libc malloc/free"
+proc test_c_interop(): void {
+    let r: f64 = sqrt(81.0);
+    @assert(r > 8.99 and r < 9.01);
+
+    let mem_ptr: *mut void = c.malloc(32);
+    @assert(mem_ptr != nullptr);
+    c.free(mem_ptr);
+}
+
+proc main(): c_int {
+    // Bind c_str explicitly before passing to variadic printf("%s").
+    let label: c_str = "slice";
+    let greeting: str = "hello tinoc";
+    let word: str = greeting[0..5];
+    printf("%s = %.*s\n", label, @cast(c_int, word.len), @cast(c_str, word.ptr));
+    return 0;
+}
