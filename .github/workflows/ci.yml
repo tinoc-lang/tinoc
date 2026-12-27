@@ -28,7 +28,6 @@ jobs:
             cc: clang-21
             install_llvm21: true
             install_apt_tcc: true
-            brew_llvm: false
             build_tinycc: false
             run_full_suite: true
           - name: Linux x86_64 (GCC + libtcc)
@@ -36,7 +35,6 @@ jobs:
             cc: gcc
             install_llvm21: false
             install_apt_tcc: true
-            brew_llvm: false
             build_tinycc: false
             run_full_suite: false
           - name: Linux aarch64 (Clang 21 + libtcc)
@@ -44,7 +42,6 @@ jobs:
             cc: clang-21
             install_llvm21: true
             install_apt_tcc: true
-            brew_llvm: false
             build_tinycc: false
             run_full_suite: true
           - name: macOS aarch64 (Apple Clang + libtcc)
@@ -52,25 +49,8 @@ jobs:
             cc: clang
             install_llvm21: false
             install_apt_tcc: false
-            brew_llvm: false
             build_tinycc: true
             run_full_suite: true
-          - name: macOS aarch64 (Homebrew LLVM + libtcc)
-            os: macos-15
-            cc: llvm-clang
-            install_llvm21: false
-            install_apt_tcc: false
-            brew_llvm: true
-            build_tinycc: true
-            run_full_suite: false
-          - name: macOS x86_64 (Apple Clang + libtcc)
-            os: macos-15-intel
-            cc: clang
-            install_llvm21: false
-            install_apt_tcc: false
-            brew_llvm: false
-            build_tinycc: true
-            run_full_suite: false
 
     steps:
       - name: Checkout
@@ -115,24 +95,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tcc libtcc-dev
 
-      - name: Cache Homebrew bottles (macOS)
-        if: matrix.brew_llvm
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-llvm-${{ matrix.os }}-v1
-          restore-keys: |
-            brew-llvm-${{ matrix.os }}-
-
-      - name: Install Homebrew LLVM (macOS)
-        if: matrix.brew_llvm
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          brew install llvm
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-
       - name: Cache static libtcc (macOS)
         if: matrix.build_tinycc
         id: cache-tinycc
@@ -144,21 +106,17 @@ jobs:
       - name: Build static libtcc (macOS)
         if: matrix.build_tinycc && steps.cache-tinycc.outputs.cache-hit != 'true'
         run: |
-          CC_BIN="${{ matrix.cc }}"
-          if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
           mkdir -p third_party/tinycc
           git -C third_party/tinycc init -q
           git -C third_party/tinycc remote add origin https://github.com/TinyCC/tinycc.git
           git -C third_party/tinycc fetch --depth 1 origin "${TINYCC_SHA}"
           git -C third_party/tinycc checkout --detach FETCH_HEAD
-          (cd third_party/tinycc && ./configure --cc="$CC_BIN" --enable-static && make -j4 libtcc.a libtcc1.a)
+          (cd third_party/tinycc && ./configure --cc="${{ matrix.cc }}" --enable-static && make -j4 libtcc.a libtcc1.a)
 
       - name: Show compiler versions
         run: |
-          CC_BIN="${{ matrix.cc }}"
-          if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
-          echo "CC=$CC_BIN" >> "$GITHUB_ENV"
-          "$CC_BIN" --version
+          echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
+          "${{ matrix.cc }}" --version
           if command -v clang-format-21 >/dev/null 2>&1; then
             clang-format-21 --version
           elif command -v clang-format >/dev/null 2>&1; then

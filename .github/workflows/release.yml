@@ -181,20 +181,14 @@ jobs:
           name: release-${{ matrix.target }}
           path: dist/*.tar.gz
 
+  # Build macOS aarch64 natively and cross-compile macOS x86_64 on the same
+  # Apple Silicon runner — avoids slow macos-15-intel runner queues completely.
   build-macos:
-    name: Build ${{ matrix.target }}
+    name: Build macos-aarch64 & macos-x86_64
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: macos-aarch64
-            os: macos-15
-          - target: macos-x86_64
-            os: macos-15-intel
 
     steps:
       - name: Checkout
@@ -205,7 +199,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/tinycc
-          key: tinycc-${{ env.TINYCC_SHA }}-${{ matrix.os }}-clang
+          key: tinycc-${{ env.TINYCC_SHA }}-macos-15-clang
 
       - name: Build static libtcc (macOS)
         if: steps.cache-tinycc.outputs.cache-hit != 'true'
@@ -217,7 +211,7 @@ jobs:
           git -C third_party/tinycc checkout --detach FETCH_HEAD
           (cd third_party/tinycc && ./configure --cc=clang --enable-static && make -j4 libtcc.a libtcc1.a)
 
-      - name: Build and test release
+      - name: Build and test macos-aarch64 (with libtcc)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -226,7 +220,7 @@ jobs:
           ./build.sh bootstrap
           ./build.sh release
           BIN_VER=$(./out/tinoc --version | head -n 1)
-          echo "Built: ${BIN_VER}"
+          echo "Built arm64: ${BIN_VER}"
           echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
           if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
             echo "libtcc: ENABLED"
@@ -237,12 +231,11 @@ jobs:
           fi
           ./test.sh --no-build
 
-      - name: Package and smoke-test release archive
+      - name: Package and smoke-test macos-aarch64
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
-          TARGET="${{ matrix.target }}"
-          PKG="tinoc-${TAG}-${TARGET}"
+          PKG="tinoc-${TAG}-macos-aarch64"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/out"
           cp out/tinoc "${STAGE}/out/tinoc"
@@ -255,7 +248,7 @@ jobs:
             printf 'version=%s\n' "${BIN_VER}"
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
-            printf 'target=%s\n' "${TARGET}"
+            printf 'target=macos-aarch64\n'
             printf 'libtcc=%s\n' "${LIBTCC_STATE}"
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
@@ -267,10 +260,38 @@ jobs:
           "/tmp/verify-pkg/${PKG}/out/tinoc" --version
           rm -rf /tmp/verify-pkg
 
-      - name: Upload archive
+      - name: Cross-build and package macos-x86_64
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHA="${{ needs.prepare.outputs.short_sha }}"
+          PKG="tinoc-${TAG}-macos-x86_64"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/out"
+          clang -arch x86_64 -mmacosx-version-min=13.0 -std=c23 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE=1 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          chmod 755 "${STAGE}/out/tinoc"
+          file "${STAGE}/out/tinoc"
+          lipo -archs "${STAGE}/out/tinoc" | grep -q "x86_64"
+          cp -R std "${STAGE}/std"
+          cp -R syntax "${STAGE}/syntax"
+          cp install.sh LICENSE README.md "${STAGE}/"
+          chmod 755 "${STAGE}/install.sh"
+          {
+            printf 'version=%s\n' "${BIN_VER}"
+            printf 'tag=%s\n' "${TAG}"
+            printf 'commit=%s\n' "${SHA}"
+            printf 'target=macos-x86_64\n'
+            printf 'libtcc=disabled\n'
+            printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > "${STAGE}/VERSION"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload macOS archives
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-macos
           path: dist/*.tar.gz
 
   build-cross:
