@@ -232,7 +232,7 @@ jobs:
           path: |
             third_party/tinycc
             third_party/tinycc-x86_64
-          key: tinycc-${{ env.TINYCC_SHA }}-macos-15-both-v2
+          key: tinycc-${{ env.TINYCC_SHA }}-macos-15-both-v3
 
       - name: Build static libtcc (macOS arm64 & x86_64)
         if: steps.cache-tinycc.outputs.cache-hit != 'true'
@@ -250,7 +250,7 @@ jobs:
           git -C third_party/tinycc-x86_64 remote add origin https://github.com/TinyCC/tinycc.git
           git -C third_party/tinycc-x86_64 fetch --depth 1 origin "${TINYCC_SHA}"
           git -C third_party/tinycc-x86_64 checkout --detach FETCH_HEAD
-          (cd third_party/tinycc-x86_64 && ./configure --cpu=x86_64 --cc=clang --enable-static --config-backtrace=no --config-bcheck=no --sysincludepaths="{B}/include:${SDK}/usr/include" && make -j4 libtcc.a)
+          (cd third_party/tinycc-x86_64 && ./configure --cpu=x86_64 --cc=clang --enable-static --config-backtrace=no --config-bcheck=no --sysincludepaths="{B}/include:${SDK}/usr/include" && clang -DC2STR conftest.c -o c2str.exe && ./c2str.exe include/tccdefs.h tccdefs_.h && make -j4 libtcc.a)
 
       - name: Build and test macos-aarch64 (with libtcc)
         env:
@@ -375,7 +375,7 @@ jobs:
           path: |
             third_party/tinycc-riscv64
             third_party/tinycc-android-arm64
-          key: tinycc-${{ env.TINYCC_SHA }}-cross-riscv64-android-v1
+          key: tinycc-${{ env.TINYCC_SHA }}-cross-riscv64-android-v2
 
       - name: Cross-build static libtcc (riscv64 & android-aarch64)
         if: steps.cache-tinycc-cross.outputs.cache-hit != 'true'
@@ -389,6 +389,8 @@ jobs:
             ./configure --cpu=riscv64 --cross-prefix=riscv64-linux-gnu- --cc=gcc --ar=ar \
               --enable-static --config-backtrace=no --config-bcheck=no --disable-rpath \
               --sysroot=/usr/riscv64-linux-gnu && \
+            gcc -DC2STR conftest.c -o c2str.exe && \
+            ./c2str.exe include/tccdefs.h tccdefs_.h && \
             make -j"$(nproc)" libtcc.a)
 
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -402,6 +404,8 @@ jobs:
               --cc="${NDK_BIN}/aarch64-linux-android28-clang" --ar="${NDK_BIN}/llvm-ar" \
               --enable-static --config-backtrace=no --config-bcheck=no --disable-rpath \
               --extra-cflags="-O2 -fPIC" && \
+            gcc -DC2STR conftest.c -o c2str.exe && \
+            ./c2str.exe include/tccdefs.h tccdefs_.h && \
             make -j"$(nproc)" libtcc.a)
 
       - name: Build, verify, and package linux-riscv64 (with libtcc)
