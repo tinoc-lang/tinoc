@@ -24,15 +24,15 @@ jobs:
       matrix:
         include:
           - name: Linux x86_64 (Clang 21 + libtcc)
-            os: ubuntu-22.04
-            cc: clang
+            os: ubuntu-latest
+            cc: clang-21
             install_llvm21: true
             install_apt_tcc: true
             brew_llvm: false
             build_tinycc: false
             run_full_suite: true
           - name: Linux x86_64 (GCC + libtcc)
-            os: ubuntu-24.04
+            os: ubuntu-latest
             cc: gcc
             install_llvm21: false
             install_apt_tcc: true
@@ -40,8 +40,8 @@ jobs:
             build_tinycc: false
             run_full_suite: false
           - name: Linux aarch64 (Clang 21 + libtcc)
-            os: ubuntu-22.04-arm
-            cc: clang
+            os: ubuntu-24.04-arm
+            cc: clang-21
             install_llvm21: true
             install_apt_tcc: true
             brew_llvm: false
@@ -81,24 +81,30 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-${{ matrix.os }}-llvm21-${{ matrix.install_llvm21 }}-tcc-${{ matrix.install_apt_tcc }}-v2
+          key: apt-${{ matrix.os }}-llvm21-${{ matrix.install_llvm21 }}-tcc-${{ matrix.install_apt_tcc }}-v3
           restore-keys: |
             apt-${{ matrix.os }}-llvm21-${{ matrix.install_llvm21 }}-
 
-      - name: Install Clang 21 and clang-format (Ubuntu)
+      - name: Setup Clang 21 and clang-format (Ubuntu)
         if: matrix.install_llvm21
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo rm -f /etc/apt/apt.conf.d/docker-clean
-          sudo apt-get update
-          sudo apt-get install -y lsb-release wget software-properties-common gnupg
-          wget -q https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh 21
-          sudo apt-get install -y clang-format-21
-          echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
-          rm -f llvm.sh
+          if command -v clang-21 >/dev/null 2>&1 && command -v clang-format-21 >/dev/null 2>&1; then
+            echo "Using preinstalled Clang 21 and clang-format-21"
+          else
+            sudo rm -f /etc/apt/apt.conf.d/docker-clean
+            sudo apt-get update
+            sudo apt-get install -y lsb-release wget software-properties-common gnupg
+            wget -q https://apt.llvm.org/llvm.sh
+            chmod +x llvm.sh
+            sudo ./llvm.sh 21
+            sudo apt-get install -y clang-format-21
+            rm -f llvm.sh
+          fi
+          if [ -d /usr/lib/llvm-21/bin ]; then
+            echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
+          fi
 
       - name: Install libtcc (Ubuntu)
         if: matrix.install_apt_tcc
@@ -106,9 +112,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo rm -f /etc/apt/apt.conf.d/docker-clean
-          if [ "${{ matrix.install_llvm21 }}" != "true" ]; then
-            sudo apt-get update
-          fi
+          sudo apt-get update
           sudo apt-get install -y tcc libtcc-dev
 
       - name: Cache Homebrew bottles (macOS)
@@ -155,7 +159,11 @@ jobs:
           if [ "$CC_BIN" = "llvm-clang" ]; then CC_BIN="clang"; fi
           echo "CC=$CC_BIN" >> "$GITHUB_ENV"
           "$CC_BIN" --version
-          if command -v clang-format >/dev/null 2>&1; then clang-format --version; fi
+          if command -v clang-format-21 >/dev/null 2>&1; then
+            clang-format-21 --version
+          elif command -v clang-format >/dev/null 2>&1; then
+            clang-format --version
+          fi
 
       - name: Build release with libtcc
         run: |
@@ -204,6 +212,7 @@ jobs:
         run: |
           export CC=gcc
           gcc --version
+          ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
           ./build.sh test
