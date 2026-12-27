@@ -172,6 +172,11 @@ try {
     if ($Uninstall) {
         if (Test-Path $BinDest)     { Remove-Item -Force $BinDest }
         if (Test-Path $BinOld)      { Remove-Item -Force $BinOld }
+        if (Test-Path $BinDir) {
+            Get-ChildItem -Path $BinDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+                Remove-Item -Force $_.FullName -ErrorAction SilentlyContinue
+            }
+        }
         if (Test-Path $StdDir)      { Remove-Item -Recurse -Force $StdDir }
         if (Test-Path $SyntaxDir)   { Remove-Item -Recurse -Force $SyntaxDir }
         if (Test-Path $VersionFile) { Remove-Item -Force $VersionFile }
@@ -212,12 +217,19 @@ try {
             $Rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 5
             $LatestTag = $Rel.tag_name
         } catch {}
+        $CurStamp = ""
+        if (Test-Path $VersionFile) {
+            $CurStamp = ((Get-Content -Path $VersionFile -Raw) -replace "`r?`n", " ").Trim()
+        }
         Write-Host "${C_BOLD}${C_CYAN}tinoc[CHECK]${C_RESET}"
         Write-Host "  ${C_DIM}├─${C_RESET} installed  ${C_CYAN}$CurVer${C_RESET}"
+        if (-not [string]::IsNullOrEmpty($CurStamp)) {
+            Write-Host "  ${C_DIM}├─${C_RESET} stamp      ${C_DIM}$CurStamp${C_RESET}"
+        }
         if (-not [string]::IsNullOrEmpty($LatestTag)) {
             Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_GREEN}$LatestTag${C_RESET} (https://github.com/$Repo/releases)"
         } else {
-            Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_YELLOW}unable to reach GitHub API${C_RESET}"
+            Write-Host "  ${C_DIM}╰─${C_RESET} latest     ${C_YELLOW}rolling (no stable release or GitHub API unreachable)${C_RESET}"
         }
         exit 0
     }
@@ -256,8 +268,14 @@ try {
 
         # Verify SHA-256 checksum when SHA256SUMS.txt is available
         $SumsPath = Join-Path $RemoteTmp "SHA256SUMS.txt"
+        $HasSums = $false
         try {
             Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath -UseBasicParsing
+            $HasSums = $true
+        } catch {
+            Write-Host "${C_BOLD}${C_YELLOW}tinoc[FETCH]${C_RESET} ${C_BOLD}warning:${C_RESET} SHA256SUMS.txt unavailable; skipping checksum verification"
+        }
+        if ($HasSums) {
             $MatchLine = Get-Content -Path $SumsPath | Where-Object { $_ -match "\s\*?$([regex]::Escape($ZipName))$" } | Select-Object -First 1
             if (-not [string]::IsNullOrEmpty($MatchLine)) {
                 $ExpectedSha = ($MatchLine -split "\s+")[0].ToLowerInvariant()
@@ -266,7 +284,7 @@ try {
                     Fail-Install "SHA-256 checksum mismatch for $ZipName (expected $ExpectedSha, got $ActualSha)"
                 }
             }
-        } catch {}
+        }
 
         Expand-Archive -Path $ZipPath -DestinationPath $RemoteTmp -Force
         $ExtractedDir = Join-Path $RemoteTmp $Pkg
@@ -370,7 +388,9 @@ try {
             $env:Path = "$BinDir;$env:Path"
         }
 
-        if (($Prefix -ne $DefaultPrefix) -and (Test-Path $StdDir)) {
+        $NormPrefix = $Prefix.TrimEnd('\', '/').ToLowerInvariant()
+        $NormDefault = $DefaultPrefix.TrimEnd('\', '/').ToLowerInvariant()
+        if (($NormPrefix -ne $NormDefault) -and (Test-Path $StdDir)) {
             [Environment]::SetEnvironmentVariable("TINOC_STD", $StdDir, "User")
             $env:TINOC_STD = $StdDir
         }

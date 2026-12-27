@@ -34,7 +34,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 20
 
       - name: Check tag or rolling build
         id: meta
@@ -50,13 +50,22 @@ jobs:
           else
             echo "tag=rolling" >> "$GITHUB_OUTPUT"
             echo "is_rolling=true" >> "$GITHUB_OUTPUT"
-            # Skip rolling rebuilds for docs-only or brand-asset-only commits on main.
-            if [ "${GITHUB_EVENT_NAME}" = "push" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-              CHANGED=$(git diff --name-only HEAD~1 HEAD)
-              CODE_CHANGED=$(printf '%s\n' "${CHANGED}" | grep -Ev '^(README\.md|CONTRIBUTING\.md|AGENTS\.md|CLAUDE\.md|LICENSE.*|assets/.*|skills/.*)$' || true)
-              if [ -z "${CODE_CHANGED}" ]; then
-                echo "Docs/assets-only commit on main — skipping rolling release."
-                SHOULD_RELEASE="false"
+            # Skip rolling rebuilds for docs-only or brand-asset-only pushes on main.
+            if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+              BEFORE="${{ github.event.before }}"
+              BASE=""
+              if [ -n "${BEFORE}" ] && [ "${BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+                BASE="${BEFORE}"
+              elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+                BASE="HEAD~1"
+              fi
+              if [ -n "${BASE}" ]; then
+                CHANGED=$(git diff --name-only "${BASE}" "${GITHUB_SHA}")
+                CODE_CHANGED=$(printf '%s\n' "${CHANGED}" | grep -Ev '^(README\.md|CONTRIBUTING\.md|AGENTS\.md|CLAUDE\.md|LICENSE.*|assets/.*|skills/.*)$' || true)
+                if [ -z "${CODE_CHANGED}" ]; then
+                  echo "Docs/assets-only push on main — skipping rolling release."
+                  SHOULD_RELEASE="false"
+                fi
               fi
             fi
           fi
@@ -64,11 +73,10 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "tinoc_version=tinoc ${TINOC_VER}" >> "$GITHUB_OUTPUT"
 
-  # Linux releases build inside ubuntu:22.04 container (GLIBC 2.35) so binaries
-  # work on Debian 12, Ubuntu 22.04+, and newer distros without relying on the
-  # retiring ubuntu-22.04 hosted runner.
+  # Linux releases build inside ubuntu:22.04 container (GLIBC 2.35) with pinned
+  # static libtcc from TINYCC_SHA and bundled lib/tcc runtime files.
   build-linux:
-    name: Build ${{ matrix.target }} (GLIBC 2.35)
+    name: Build ${{ matrix.target }} (GLIBC 2.35 + libtcc)
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
@@ -81,8 +89,10 @@ jobs:
         include:
           - target: linux-x86_64
             os: ubuntu-latest
+            elf_machine: "Advanced Micro Devices X86-64"
           - target: linux-aarch64
             os: ubuntu-24.04-arm
+            elf_machine: "AArch64"
 
     steps:
       - name: Checkout
@@ -92,17 +102,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-container-jammy-${{ matrix.target }}-llvm21-fmt-tcc-v1
+          key: apt-container-jammy-${{ matrix.target }}-llvm21-fmt-v2
           restore-keys: |
             apt-container-jammy-${{ matrix.target }}-
 
-      - name: Install Clang 21, clang-format, and libtcc (GLIBC 2.35)
+      - name: Install Clang 21, clang-format, and build tools (GLIBC 2.35)
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           rm -f /etc/apt/apt.conf.d/docker-clean
           apt-get update
-          apt-get install -y ca-certificates curl wget gnupg lsb-release software-properties-common binutils git tar gzip tcc libtcc-dev
+          apt-get install -y ca-certificates curl wget gnupg lsb-release software-properties-common binutils file make git tar gzip
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           ./llvm.sh 21
@@ -110,7 +120,25 @@ jobs:
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
           rm -f llvm.sh
 
-      - name: Build, verify GLIBC floor, and test
+      - name: Cache static libtcc (${{ matrix.target }})
+        id: cache-tinycc
+        uses: actions/cache@v4
+        with:
+          path: third_party/tinycc
+          key: tinycc-${{ env.TINYCC_SHA }}-jammy-${{ matrix.target }}-clang21-v1
+
+      - name: Build static libtcc (${{ matrix.target }})
+        if: steps.cache-tinycc.outputs.cache-hit != 'true'
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir -p third_party/tinycc
+          git -C third_party/tinycc init -q
+          git -C third_party/tinycc remote add origin https://github.com/TinyCC/tinycc.git
+          git -C third_party/tinycc fetch --depth 1 origin "${TINYCC_SHA}"
+          git -C third_party/tinycc checkout --detach FETCH_HEAD
+          (cd third_party/tinycc && ./configure --cc=clang-21 --enable-static --config-backtrace=no --config-bcheck=no --disable-rpath && make -j"$(nproc)" libtcc.a libtcc1.a)
+
+      - name: Build, verify GLIBC floor & arch, and test
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           export CC=clang-21
@@ -123,17 +151,14 @@ jobs:
           BIN_VER=$(./out/tinoc --version | head -n 1)
           echo "Built: ${BIN_VER}"
           echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
+          echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
 
-          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
-            echo "libtcc: ENABLED"
-            echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
-          else
-            echo "::error::libtcc was NOT linked into out/tinoc!"
-            exit 1
-          fi
+          # Verify ELF architecture and stripped release binary.
+          readelf -h ./out/tinoc | grep -q "${{ matrix.elf_machine }}"
+          file ./out/tinoc
 
           # Verify maximum required GLIBC symbol version does not exceed 2.35.
-          MAX_SYM=$(objdump -T ./out/tinoc | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)
+          MAX_SYM=$(objdump -T ./out/tinoc | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1)
           echo "Max required GLIBC symbol: ${MAX_SYM}"
           HIGHEST=$(printf '%s\n%s\n' "${MAX_LINUX_GLIBC}" "${MAX_SYM}" | sort -V | tail -n 1)
           if [ "${HIGHEST}" != "${MAX_LINUX_GLIBC}" ]; then
@@ -143,16 +168,18 @@ jobs:
 
           ./test.sh --no-build
 
-      - name: Package and smoke-test release archive
+      - name: Package and smoke-test release archive (incl. libtcc JIT)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
           TARGET="${{ matrix.target }}"
           PKG="tinoc-${TAG}-${TARGET}"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}/out"
+          mkdir -p "${STAGE}/out" "${STAGE}/lib/tcc"
           cp out/tinoc "${STAGE}/out/tinoc"
           chmod 755 "${STAGE}/out/tinoc"
+          cp third_party/tinycc/libtcc1.a "${STAGE}/lib/tcc/libtcc1.a"
+          cp -R third_party/tinycc/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.sh LICENSE README.md "${STAGE}/"
@@ -169,11 +196,15 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -lh "dist/${PKG}.tar.gz"
 
-          # Verify unpacked archive preserves executable bit and runs cleanly.
+          # Verify unpacked archive installs cleanly and runs built-in libtcc JIT from installed layout.
+          rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
           mkdir -p /tmp/verify-pkg
           tar -C /tmp/verify-pkg -xzf "dist/${PKG}.tar.gz"
-          "/tmp/verify-pkg/${PKG}/out/tinoc" --version
-          rm -rf /tmp/verify-pkg
+          (cd "/tmp/verify-pkg/${PKG}" && sh ./install.sh --prefix /tmp/verify-prefix --no-path --no-build --force)
+          /tmp/verify-prefix/bin/tinoc --version
+          printf 'proc main(): c_int { return 0; }\n' > /tmp/smoke.tnc
+          (cd /tmp && /tmp/verify-prefix/bin/tinoc run --cc builtin /tmp/smoke.tnc)
+          rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
@@ -182,9 +213,9 @@ jobs:
           path: dist/*.tar.gz
 
   # Build macOS aarch64 natively and cross-compile macOS x86_64 on the same
-  # Apple Silicon runner — avoids slow macos-15-intel runner queues completely.
+  # Apple Silicon runner, both with pinned static libtcc and bundled lib/tcc.
   build-macos:
-    name: Build macos-aarch64 & macos-x86_64
+    name: Build macos-aarch64 & macos-x86_64 (libtcc)
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: macos-15
@@ -194,22 +225,32 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Cache static libtcc (macOS)
+      - name: Cache static libtcc (macOS arm64 & x86_64)
         id: cache-tinycc
         uses: actions/cache@v4
         with:
-          path: third_party/tinycc
-          key: tinycc-${{ env.TINYCC_SHA }}-macos-15-clang
+          path: |
+            third_party/tinycc
+            third_party/tinycc-x86_64
+          key: tinycc-${{ env.TINYCC_SHA }}-macos-15-both-v2
 
-      - name: Build static libtcc (macOS)
+      - name: Build static libtcc (macOS arm64 & x86_64)
         if: steps.cache-tinycc.outputs.cache-hit != 'true'
         run: |
+          SDK=$(xcrun --show-sdk-path)
           mkdir -p third_party/tinycc
           git -C third_party/tinycc init -q
           git -C third_party/tinycc remote add origin https://github.com/TinyCC/tinycc.git
           git -C third_party/tinycc fetch --depth 1 origin "${TINYCC_SHA}"
           git -C third_party/tinycc checkout --detach FETCH_HEAD
-          (cd third_party/tinycc && ./configure --cc=clang --enable-static && make -j4 libtcc.a libtcc1.a)
+          (cd third_party/tinycc && ./configure --cc=clang --enable-static --config-backtrace=no --config-bcheck=no && make -j4 libtcc.a libtcc1.a)
+
+          mkdir -p third_party/tinycc-x86_64
+          git -C third_party/tinycc-x86_64 init -q
+          git -C third_party/tinycc-x86_64 remote add origin https://github.com/TinyCC/tinycc.git
+          git -C third_party/tinycc-x86_64 fetch --depth 1 origin "${TINYCC_SHA}"
+          git -C third_party/tinycc-x86_64 checkout --detach FETCH_HEAD
+          (cd third_party/tinycc-x86_64 && ./configure --cpu=x86_64 --cc=clang --enable-static --config-backtrace=no --config-bcheck=no --sysincludepaths="{B}/include:${SDK}/usr/include" && make -j4 libtcc.a)
 
       - name: Build and test macos-aarch64 (with libtcc)
         env:
@@ -219,27 +260,25 @@ jobs:
           "$CC" --version
           ./build.sh bootstrap
           ./build.sh release
+          strip -x ./out/tinoc
+          lipo -archs ./out/tinoc | grep -q "arm64"
           BIN_VER=$(./out/tinoc --version | head -n 1)
           echo "Built arm64: ${BIN_VER}"
           echo "BIN_VER=${BIN_VER}" >> "$GITHUB_ENV"
-          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
-            echo "libtcc: ENABLED"
-            echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
-          else
-            echo "::error::libtcc was NOT linked into out/tinoc!"
-            exit 1
-          fi
+          echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
           ./test.sh --no-build
 
-      - name: Package and smoke-test macos-aarch64
+      - name: Package and smoke-test macos-aarch64 (incl. libtcc JIT)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
           PKG="tinoc-${TAG}-macos-aarch64"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}/out"
+          mkdir -p "${STAGE}/out" "${STAGE}/lib/tcc"
           cp out/tinoc "${STAGE}/out/tinoc"
           chmod 755 "${STAGE}/out/tinoc"
+          cp third_party/tinycc/libtcc1.a "${STAGE}/lib/tcc/libtcc1.a"
+          cp -R third_party/tinycc/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.sh LICENSE README.md "${STAGE}/"
@@ -255,12 +294,16 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -lh "dist/${PKG}.tar.gz"
 
+          rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
           mkdir -p /tmp/verify-pkg
           tar -C /tmp/verify-pkg -xzf "dist/${PKG}.tar.gz"
-          "/tmp/verify-pkg/${PKG}/out/tinoc" --version
-          rm -rf /tmp/verify-pkg
+          (cd "/tmp/verify-pkg/${PKG}" && sh ./install.sh --prefix /tmp/verify-prefix --no-path --no-build --force)
+          /tmp/verify-prefix/bin/tinoc --version
+          printf 'proc main(): c_int { return 0; }\n' > /tmp/smoke.tnc
+          (cd /tmp && /tmp/verify-prefix/bin/tinoc run --cc builtin /tmp/smoke.tnc)
+          rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
 
-      - name: Cross-build and package macos-x86_64
+      - name: Cross-build and package macos-x86_64 (with libtcc)
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
@@ -268,11 +311,18 @@ jobs:
           SHA="${{ needs.prepare.outputs.short_sha }}"
           PKG="tinoc-${TAG}-macos-x86_64"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}/out"
-          clang -arch x86_64 -mmacosx-version-min=13.0 -std=c23 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE=1 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          mkdir -p "${STAGE}/out" "${STAGE}/lib/tcc"
+          clang -arch x86_64 -mmacosx-version-min=13.0 \
+            -std=c23 -D_XOPEN_SOURCE=700 -D_DARWIN_C_SOURCE=1 \
+            -Isrc -isystem third_party/tinycc-x86_64 -DTINOC_HAS_LIBTCC \
+            -O3 -DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" \
+            third_party/tinycc-x86_64/libtcc.a -lm -Wl,-dead_strip
+          strip -x "${STAGE}/out/tinoc"
           chmod 755 "${STAGE}/out/tinoc"
           file "${STAGE}/out/tinoc"
           lipo -archs "${STAGE}/out/tinoc" | grep -q "x86_64"
+          cp -R third_party/tinycc-x86_64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.sh LICENSE README.md "${STAGE}/"
@@ -282,7 +332,7 @@ jobs:
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=macos-x86_64\n'
-            printf 'libtcc=disabled\n'
+            printf 'libtcc=enabled\n'
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
@@ -295,11 +345,11 @@ jobs:
           path: dist/*.tar.gz
 
   build-cross:
-    name: Cross-build riscv64 and Android
+    name: Cross-build riscv64 & Android Termux (with libtcc)
     needs: prepare
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -316,53 +366,110 @@ jobs:
         run: |
           sudo rm -f /etc/apt/apt.conf.d/docker-clean
           sudo apt-get update
-          sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
+          sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user binutils
 
-      - name: Build and package linux-riscv64
+      - name: Cache cross static libtcc (riscv64 & android-aarch64)
+        id: cache-tinycc-cross
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/tinycc-riscv64
+            third_party/tinycc-android-arm64
+          key: tinycc-${{ env.TINYCC_SHA }}-cross-riscv64-android-v1
+
+      - name: Cross-build static libtcc (riscv64 & android-aarch64)
+        if: steps.cache-tinycc-cross.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p third_party/tinycc-riscv64
+          git -C third_party/tinycc-riscv64 init -q
+          git -C third_party/tinycc-riscv64 remote add origin https://github.com/TinyCC/tinycc.git
+          git -C third_party/tinycc-riscv64 fetch --depth 1 origin "${TINYCC_SHA}"
+          git -C third_party/tinycc-riscv64 checkout --detach FETCH_HEAD
+          (cd third_party/tinycc-riscv64 && \
+            ./configure --cpu=riscv64 --cross-prefix=riscv64-linux-gnu- --cc=gcc --ar=ar \
+              --enable-static --config-backtrace=no --config-bcheck=no --disable-rpath \
+              --sysroot=/usr/riscv64-linux-gnu && \
+            make -j"$(nproc)" libtcc.a)
+
+          NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p third_party/tinycc-android-arm64
+          git -C third_party/tinycc-android-arm64 init -q
+          git -C third_party/tinycc-android-arm64 remote add origin https://github.com/TinyCC/tinycc.git
+          git -C third_party/tinycc-android-arm64 fetch --depth 1 origin "${TINYCC_SHA}"
+          git -C third_party/tinycc-android-arm64 checkout --detach FETCH_HEAD
+          (cd third_party/tinycc-android-arm64 && \
+            ./configure --cpu=arm64 --targetos=Termux \
+              --cc="${NDK_BIN}/aarch64-linux-android28-clang" --ar="${NDK_BIN}/llvm-ar" \
+              --enable-static --config-backtrace=no --config-bcheck=no --disable-rpath \
+              --extra-cflags="-O2 -fPIC" && \
+            make -j"$(nproc)" libtcc.a)
+
+      - name: Build, verify, and package linux-riscv64 (with libtcc)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
           PKG="tinoc-${TAG}-linux-riscv64"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}/out"
-          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          mkdir -p "${STAGE}/out" "${STAGE}/lib/tcc"
+          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 \
+            -Isrc -isystem third_party/tinycc-riscv64 -DTINOC_HAS_LIBTCC \
+            -O3 -DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" \
+            third_party/tinycc-riscv64/libtcc.a -lm -ldl -Wl,--gc-sections -Wl,-s
+          chmod 755 "${STAGE}/out/tinoc"
+          readelf -h "${STAGE}/out/tinoc" | grep -q "RISC-V"
           BIN_VER=$(qemu-riscv64 -L /usr/riscv64-linux-gnu "${STAGE}/out/tinoc" --version | head -n 1)
           echo "Built riscv64: ${BIN_VER}"
+          cp -R third_party/tinycc-riscv64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.sh LICENSE README.md "${STAGE}/"
-          chmod 755 "${STAGE}/install.sh" "${STAGE}/out/tinoc"
+          chmod 755 "${STAGE}/install.sh"
           {
             printf 'version=%s\n' "${BIN_VER}"
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=linux-riscv64\n'
+            printf 'libtcc=enabled\n'
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
 
-      - name: Build and package android-aarch64 (Termux)
+      - name: Build, verify, and package android-aarch64 (Termux with libtcc)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
           BIN_VER="${{ needs.prepare.outputs.tinoc_version }}"
           PKG="tinoc-${TAG}-android-aarch64"
           STAGE="dist/${PKG}"
-          mkdir -p "${STAGE}/out"
+          mkdir -p "${STAGE}/out" "${STAGE}/lib/tcc"
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "${NDK_BIN}/aarch64-linux-android28-clang" -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O3 -DNDEBUG -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" -lm
+          "${NDK_BIN}/aarch64-linux-android28-clang" -std=c23 -D_XOPEN_SOURCE=700 \
+            -Isrc -isystem third_party/tinycc-android-arm64 -DTINOC_HAS_LIBTCC \
+            -O3 -DNDEBUG -fPIE -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Wall -Wextra src/unity.c -o "${STAGE}/out/tinoc" \
+            -pie third_party/tinycc-android-arm64/libtcc.a -lm -ldl -Wl,--gc-sections -Wl,-s
+          chmod 755 "${STAGE}/out/tinoc"
+          readelf -h "${STAGE}/out/tinoc" | grep -q "AArch64"
+          readelf -h "${STAGE}/out/tinoc" | grep -q "DYN"
+          grep -a -q "failed to initialize built-in libtcc backend" "${STAGE}/out/tinoc"
+          file "${STAGE}/out/tinoc"
+          cp -R third_party/tinycc-android-arm64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.sh LICENSE README.md "${STAGE}/"
-          chmod 755 "${STAGE}/install.sh" "${STAGE}/out/tinoc"
+          chmod 755 "${STAGE}/install.sh"
           {
             printf 'version=%s\n' "${BIN_VER}"
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=android-aarch64\n'
+            printf 'libtcc=enabled\n'
             printf 'built_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > "${STAGE}/VERSION"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
 
       - name: Upload cross archives
         uses: actions/upload-artifact@v4
@@ -425,29 +532,43 @@ jobs:
           (cd dist && zip -rq "${PKG}.zip" "${PKG}")
           ls -lh "dist/${PKG}.zip"
 
+      - name: Smoke-test unpacked Windows zip outside MSYS2
+        shell: pwsh
+        run: |
+          $Tag = "${{ needs.prepare.outputs.tag }}"
+          $Pkg = "tinoc-$Tag-windows-x86_64"
+          $VerifyDir = Join-Path $env:TEMP "tinoc_win_verify"
+          if (Test-Path $VerifyDir) { Remove-Item -Recurse -Force $VerifyDir }
+          Expand-Archive -Path "dist\$Pkg.zip" -DestinationPath $VerifyDir -Force
+          $Exe = Join-Path $VerifyDir "$Pkg\out\tinoc.exe"
+          $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+          & $Exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $VerifyDir
+
       - name: Upload Windows archive
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows-x86_64
+          name: release-windows
           path: dist/*.zip
 
   publish:
-    name: Publish release
+    name: Publish GitHub Release
     needs: [prepare, build-linux, build-macos, build-cross, build-windows]
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Download release archives
+      - name: Download all release archives
         uses: actions/download-artifact@v4
         with:
-          path: release-assets
+          path: artifacts
           merge-multiple: true
 
-      - name: Create SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt
         run: |
-          cd release-assets
-          sha256sum * > SHA256SUMS.txt
+          cd artifacts
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish release
@@ -456,7 +577,9 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Tinoc Rolling ({0})', needs.prepare.outputs.short_sha) || format('Tinoc {0}', needs.prepare.outputs.tag) }}
           prerelease: ${{ needs.prepare.outputs.is_rolling == 'true' }}
-          make_latest: ${{ needs.prepare.outputs.is_rolling == 'false' && 'true' || 'false' }}
-          generate_release_notes: ${{ needs.prepare.outputs.is_rolling == 'false' }}
-          body: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Rolling build from `main` commit `{0}`. Extract the archive and run `./install.sh` (or `.\install.ps1` on Windows).', needs.prepare.outputs.short_sha) || '' }}
-          files: release-assets/*
+          make_latest: ${{ needs.prepare.outputs.is_rolling == 'true' && 'false' || 'true' }}
+          generate_release_notes: ${{ needs.prepare.outputs.is_rolling != 'true' }}
+          files: |
+            artifacts/*.tar.gz
+            artifacts/*.zip
+            artifacts/SHA256SUMS.txt

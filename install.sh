@@ -173,6 +173,8 @@ if [ "$HOME_REAL" = "$SCRIPT_REAL" ]; then
 fi
 
 BIN_DIR="$TINOC_HOME/bin"
+LIB_DIR="$TINOC_HOME/lib"
+TCC_DIR="$LIB_DIR/tcc"
 STD_DIR="$TINOC_HOME/std"
 SYNTAX_DIR="$TINOC_HOME/syntax"
 BIN_DEST="$BIN_DIR/tinoc"
@@ -394,7 +396,8 @@ configure_helix() {
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_DEST"
-    rm -rf "$STD_DIR" "$SYNTAX_DIR" "$VERSION_FILE"
+    rm -rf "$TCC_DIR" "$STD_DIR" "$SYNTAX_DIR" "$VERSION_FILE"
+    rmdir "$LIB_DIR" 2> /dev/null || true
     rmdir "$BIN_DIR" 2> /dev/null || true
     rmdir "$TINOC_HOME" 2> /dev/null || true
     cleanup_shell_env
@@ -435,7 +438,7 @@ if [ "$DO_CHECK" -eq 1 ]; then
     if [ -n "$LATEST_TAG" ]; then
         printf "  %s╰─%s latest     %s%s%s (https://github.com/%s/releases)\n" "$C_DIM" "$C_RESET" "$C_GREEN" "$LATEST_TAG" "$C_RESET" "$TINOC_REPO" >&2
     else
-        printf "  %s╰─%s latest     %sunable to reach GitHub API%s\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
+        printf "  %s╰─%s latest     %srolling (no stable release or GitHub API unreachable)%s\n" "$C_DIM" "$C_RESET" "$C_YELLOW" "$C_RESET" >&2
     fi
     exit 0
 fi
@@ -483,21 +486,17 @@ detect_release_target() {
             fi
             case "$arch_name" in
                 x86_64 | amd64)
-                    printf "linux-x86_64
-"
+                    printf "linux-x86_64\n"
                     ;;
                 aarch64 | arm64)
                     if [ "$is_android" -eq 1 ]; then
-                        printf "android-aarch64
-"
+                        printf "android-aarch64\n"
                     else
-                        printf "linux-aarch64
-"
+                        printf "linux-aarch64\n"
                     fi
                     ;;
                 riscv64)
-                    printf "linux-riscv64
-"
+                    printf "linux-riscv64\n"
                     ;;
                 *)
                     die "unsupported Linux architecture '$arch_name' for pre-built release"
@@ -507,12 +506,10 @@ detect_release_target() {
         Darwin)
             case "$arch_name" in
                 arm64 | aarch64)
-                    printf "macos-aarch64
-"
+                    printf "macos-aarch64\n"
                     ;;
                 x86_64)
-                    printf "macos-x86_64
-"
+                    printf "macos-x86_64\n"
                     ;;
                 *)
                     die "unsupported macOS architecture '$arch_name' for pre-built release"
@@ -569,6 +566,8 @@ if [ "$NEED_REMOTE" -eq 1 ]; then
                 die "SHA-256 checksum mismatch for ${TARBALL} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})"
             fi
         fi
+    else
+        printf "%s%stinoc[FETCH]%s %swarning:%s SHA256SUMS.txt unavailable; skipping checksum verification\n" "$C_BOLD" "$C_YELLOW" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
     fi
 
     tar -xzf "${REMOTE_TMP}/${TARBALL}" -C "$REMOTE_TMP"
@@ -608,6 +607,16 @@ BIN_TMP=$(make_tmp_file "$BIN_DEST")
 cp "./out/tinoc" "$BIN_TMP"
 chmod 755 "$BIN_TMP"
 mv -f "$BIN_TMP" "$BIN_DEST"
+
+if [ -d "./lib/tcc" ]; then
+    SRC_TCC_REAL=$(resolve_path "./lib/tcc")
+    DST_TCC_REAL=$(resolve_path "$TCC_DIR")
+    if [ "$SRC_TCC_REAL" != "$DST_TCC_REAL" ]; then
+        rm -rf "$TCC_DIR"
+        mkdir -p "$TCC_DIR"
+        cp -R "./lib/tcc/." "$TCC_DIR/"
+    fi
+fi
 
 if [ -d "./std" ]; then
     SRC_STD_REAL=$(resolve_path "./std")

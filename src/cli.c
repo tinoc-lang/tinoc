@@ -34,6 +34,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 #ifdef TINOC_HAS_LIBTCC
 #include <libtcc.h>
@@ -4483,6 +4486,89 @@ static void apply_libtcc_link_libs(
     }
 }
 
+static const char *resolve_tcc_runtime_dir(Arena *arena)
+{
+    const char *env_dir = getenv("TINOC_TCC_DIR");
+    if (env_dir != nullptr && env_dir[0] != '\0')
+    {
+        return env_dir;
+    }
+
+    // Check bundled lib/tcc relative to the tinoc executable (<prefix>/bin/tinoc -> <prefix>/lib/tcc)
+    char exe_buf[PATH_MAX] = {};
+    bool has_exe           = false;
+#if defined(__linux__)
+    ssize_t exe_len = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (exe_len > 0)
+    {
+        exe_buf[exe_len] = '\0';
+        has_exe          = true;
+    }
+#elif defined(__APPLE__)
+    uint32_t exe_sz = (uint32_t)sizeof(exe_buf);
+    if (_NSGetExecutablePath(exe_buf, &exe_sz) == 0)
+    {
+        has_exe = true;
+    }
+#endif
+    if (has_exe)
+    {
+        char exe_dir[PATH_MAX] = {};
+        dir_of_path(exe_buf, exe_dir, sizeof(exe_dir));
+
+        StrBuilder b1 = sb_init(arena);
+        sb_append_fmt(&b1, "%s/../lib/tcc", exe_dir);
+        const char *c1 = sb_to_cstr(&b1, arena);
+        if (dir_exists(c1))
+        {
+            return c1;
+        }
+    }
+
+    const char *tinoc_home = getenv("TINOC_HOME");
+    if (tinoc_home != nullptr && tinoc_home[0] != '\0')
+    {
+        StrBuilder hb = sb_init(arena);
+        sb_append_fmt(&hb, "%s/lib/tcc", tinoc_home);
+        const char *cand = sb_to_cstr(&hb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home != nullptr && home[0] != '\0')
+    {
+        StrBuilder hb = sb_init(arena);
+        sb_append_fmt(&hb, "%s/.tinoc/lib/tcc", home);
+        const char *cand = sb_to_cstr(&hb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    const char *prefix = getenv("PREFIX");
+    if (prefix != nullptr && prefix[0] != '\0')
+    {
+        StrBuilder pb = sb_init(arena);
+        sb_append_fmt(&pb, "%s/lib/tcc", prefix);
+        const char *cand = sb_to_cstr(&pb, arena);
+        if (dir_exists(cand))
+        {
+            return cand;
+        }
+    }
+
+    if (dir_exists("third_party/tinycc"))
+    {
+        return "third_party/tinycc";
+    }
+
+    return nullptr;
+}
+
 static void build_with_libtcc(
     Arena           *arena,
     const BuildPlan *plan,
@@ -4503,26 +4589,7 @@ static void build_with_libtcc(
     TccErrBuf err_buf = {};
     tcc_set_error_func(tcc, &err_buf, tcc_error_cb);
 
-    const char *tcc_dir = getenv("TINOC_TCC_DIR");
-    if (tcc_dir == nullptr || tcc_dir[0] == '\0')
-    {
-        const char *prefix = getenv("PREFIX");
-        if (prefix != nullptr && prefix[0] != '\0')
-        {
-            StrBuilder pb = sb_init(arena);
-            sb_append_fmt(&pb, "%s/lib/tcc", prefix);
-            const char *cand = sb_to_cstr(&pb, arena);
-            if (dir_exists(cand))
-            {
-                tcc_dir = cand;
-            }
-        }
-    }
-    if ((tcc_dir == nullptr || tcc_dir[0] == '\0') &&
-        dir_exists("third_party/tinycc"))
-    {
-        tcc_dir = "third_party/tinycc";
-    }
+    const char *tcc_dir = resolve_tcc_runtime_dir(arena);
     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
     {
         tcc_set_lib_path(tcc, tcc_dir);
@@ -4681,26 +4748,7 @@ static bool run_with_libtcc_jit(
     TccErrBuf err_buf = {};
     tcc_set_error_func(tcc, &err_buf, tcc_error_cb);
 
-    const char *tcc_dir = getenv("TINOC_TCC_DIR");
-    if (tcc_dir == nullptr || tcc_dir[0] == '\0')
-    {
-        const char *prefix = getenv("PREFIX");
-        if (prefix != nullptr && prefix[0] != '\0')
-        {
-            StrBuilder pb = sb_init(arena);
-            sb_append_fmt(&pb, "%s/lib/tcc", prefix);
-            const char *cand = sb_to_cstr(&pb, arena);
-            if (dir_exists(cand))
-            {
-                tcc_dir = cand;
-            }
-        }
-    }
-    if ((tcc_dir == nullptr || tcc_dir[0] == '\0') &&
-        dir_exists("third_party/tinycc"))
-    {
-        tcc_dir = "third_party/tinycc";
-    }
+    const char *tcc_dir = resolve_tcc_runtime_dir(arena);
     if (tcc_dir != nullptr && tcc_dir[0] != '\0')
     {
         tcc_set_lib_path(tcc, tcc_dir);
@@ -15738,6 +15786,11 @@ int tinoc_cli_main(int argc, char **argv)
             arena_destroy(&arena);
             arena_destroy(&cfg_arena);
             return jit_exit;
+        }
+        if (plan.cc == nullptr || plan.cc[0] == '\0')
+        {
+            const char *env_cc = getenv("CC");
+            plan.cc = (env_cc != nullptr && env_cc[0] != '\0') ? env_cc : "clang";
         }
     }
 #endif

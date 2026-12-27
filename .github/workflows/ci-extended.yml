@@ -91,7 +91,9 @@ jobs:
         run: |
           riscv64-linux-gnu-gcc --version
           mkdir -p out
-          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O2 -Wall -Wextra src/unity.c -o out/tinoc-riscv64 -lm
+          riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc \
+            -O3 -DNDEBUG -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Wall -Wextra src/unity.c -o out/tinoc-riscv64 -lm -Wl,--gc-sections -Wl,-s
 
       - name: Test riscv64 binary with QEMU
         run: |
@@ -112,5 +114,7 @@ jobs:
           CC_ANDROID="${NDK_BIN}/aarch64-linux-android28-clang"
           "$CC_ANDROID" --version
           mkdir -p out
-          "$CC_ANDROID" -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O2 -Wall -Wextra src/unity.c -o out/tinoc-android-arm64 -lm
+          "$CC_ANDROID" -std=c23 -D_XOPEN_SOURCE=700 -Isrc \
+            -O3 -DNDEBUG -fPIE -ffunction-sections -fdata-sections -fvisibility=hidden \
+            -Wall -Wextra src/unity.c -o out/tinoc-android-arm64 -pie -lm -Wl,--gc-sections -Wl,-s
           file out/tinoc-android-arm64

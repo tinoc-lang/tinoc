@@ -595,6 +595,8 @@ static void cmd_push_mode_flags(Cmd *cmd, BuildMode mode)
             {
                 cmd_push(cmd, "-O3");
                 cmd_push(cmd, "-DNDEBUG");
+                cmd_push(cmd, "-ffunction-sections");
+                cmd_push(cmd, "-fdata-sections");
                 break;
             }
     }
@@ -1374,6 +1376,20 @@ static bool build_unity(BuildMode mode, bool force)
     cmd_push(&cmd, OUT_BIN);
     cmd_push_link_flags(&cmd);
     cmd_push_tcc_link_flags(&cmd, &tcc);
+    if (mode == MODE_RELEASE)
+    {
+#if defined(__APPLE__)
+        cmd_push(&cmd, "-Wl,-dead_strip");
+#else
+        cmd_push(&cmd, "-Wl,--gc-sections");
+        const char *no_strip = getenv("TINOC_NO_STRIP");
+        if (no_strip == nullptr || no_strip[0] == '\0' ||
+            strcmp(no_strip, "0") == 0)
+        {
+            cmd_push(&cmd, "-Wl,-s");
+        }
+#endif
+    }
 
     if (!cmd_run(&cmd))
     {

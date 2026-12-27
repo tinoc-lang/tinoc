@@ -30,6 +30,7 @@ jobs:
             install_apt_tcc: true
             build_tinycc: false
             run_full_suite: true
+            run_asan_smoke: true
           - name: Linux x86_64 (GCC + libtcc)
             os: ubuntu-latest
             cc: gcc
@@ -37,6 +38,7 @@ jobs:
             install_apt_tcc: true
             build_tinycc: false
             run_full_suite: false
+            run_asan_smoke: false
           - name: Linux aarch64 (Clang 21 + libtcc)
             os: ubuntu-24.04-arm
             cc: clang-21
@@ -44,6 +46,7 @@ jobs:
             install_apt_tcc: true
             build_tinycc: false
             run_full_suite: true
+            run_asan_smoke: false
           - name: macOS aarch64 (Apple Clang + libtcc)
             os: macos-15
             cc: clang
@@ -51,6 +54,7 @@ jobs:
             install_apt_tcc: false
             build_tinycc: true
             run_full_suite: true
+            run_asan_smoke: false
 
     steps:
       - name: Checkout
@@ -101,7 +105,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/tinycc
-          key: tinycc-${{ env.TINYCC_SHA }}-${{ matrix.os }}-${{ matrix.cc }}
+          key: tinycc-${{ env.TINYCC_SHA }}-${{ matrix.os }}-${{ matrix.cc }}-v2
 
       - name: Build static libtcc (macOS)
         if: matrix.build_tinycc && steps.cache-tinycc.outputs.cache-hit != 'true'
@@ -111,7 +115,7 @@ jobs:
           git -C third_party/tinycc remote add origin https://github.com/TinyCC/tinycc.git
           git -C third_party/tinycc fetch --depth 1 origin "${TINYCC_SHA}"
           git -C third_party/tinycc checkout --detach FETCH_HEAD
-          (cd third_party/tinycc && ./configure --cc="${{ matrix.cc }}" --enable-static && make -j4 libtcc.a libtcc1.a)
+          (cd third_party/tinycc && ./configure --cc="${{ matrix.cc }}" --enable-static --config-backtrace=no --config-bcheck=no && make -j4 libtcc.a libtcc1.a)
 
       - name: Show compiler versions
         run: |
@@ -123,17 +127,14 @@ jobs:
             clang-format --version
           fi
 
-      - name: Build release with libtcc
+      - name: Build release and smoke-test built-in libtcc JIT
         run: |
           ./build.sh bootstrap
           ./build.sh release
           ./out/tinoc --version
-          if grep -a -q "failed to initialize built-in libtcc backend" ./out/tinoc; then
-            echo "libtcc: ENABLED"
-          else
-            echo "::error::libtcc was NOT linked into out/tinoc!"
-            exit 1
-          fi
+          printf 'proc main(): c_int { return 0; }\n' > /tmp/ci_jit_smoke.tnc
+          ./out/tinoc run --cc builtin /tmp/ci_jit_smoke.tnc
+          rm -f /tmp/ci_jit_smoke.tnc
 
       - name: Run compiler tests
         run: ./test.sh --no-build
@@ -147,6 +148,13 @@ jobs:
           fi
           python3 tests/test_lsp.py --bin ./out/tinoc
           python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
+
+      - name: Run ASan/UBSan smoke check on debug compiler
+        if: matrix.run_asan_smoke
+        run: |
+          ./build.sh debug
+          ./out/tinoc --version
+          ./out/tinoc check std/mod.tnc
 
   windows:
     name: Windows x86_64 (MSYS2 GCC)
