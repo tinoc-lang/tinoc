@@ -1,4 +1,4 @@
-name: CI Extended (Tier 2 — FreeBSD, OpenBSD, RISC-V, Android/Termux)
+name: CI - Extra Platforms
 
 on:
   push:
@@ -15,7 +15,8 @@ concurrency:
 jobs:
   freebsd:
     name: FreeBSD x86_64 (Clang 21 + libtcc)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     continue-on-error: true
     steps:
       - name: Checkout
@@ -40,7 +41,8 @@ jobs:
 
   openbsd:
     name: OpenBSD x86_64 (GCC / egcc + libtcc)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
     continue-on-error: true
     steps:
       - name: Checkout
@@ -63,8 +65,9 @@ jobs:
             CC=egcc ./build.sh test
 
   riscv64:
-    name: Linux RISC-V 64 (Cross-compile + QEMU)
-    runs-on: ubuntu-latest
+    name: Linux riscv64 (Cross-build + QEMU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     continue-on-error: true
     steps:
       - name: Checkout
@@ -74,7 +77,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-riscv64-qemu-ubuntu-v1
+          key: apt-riscv64-qemu-ubuntu24-v1
 
       - name: Install RISC-V toolchain and QEMU
         env:
@@ -84,25 +87,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-riscv64-linux-gnu qemu-user
 
-      - name: Cross-compile tinoc for riscv64
+      - name: Build tinoc for riscv64
         run: |
           riscv64-linux-gnu-gcc --version
           mkdir -p out
           riscv64-linux-gnu-gcc -std=c23 -D_XOPEN_SOURCE=700 -Isrc -O2 -Wall -Wextra src/unity.c -o out/tinoc-riscv64 -lm
 
-      - name: Smoke-test riscv64 binary under QEMU
+      - name: Test riscv64 binary with QEMU
         run: |
           qemu-riscv64 -L /usr/riscv64-linux-gnu ./out/tinoc-riscv64 --version
 
   android-termux:
-    name: Android / Termux aarch64 (NDK Cross-compile)
-    runs-on: ubuntu-latest
+    name: Android Termux aarch64 (NDK Cross-build)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     continue-on-error: true
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Cross-compile tinoc for aarch64-linux-android
+      - name: Build tinoc for Android aarch64
         run: |
           NDK_BIN="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CC_ANDROID="${NDK_BIN}/aarch64-linux-android28-clang"

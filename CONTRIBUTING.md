@@ -61,3 +61,11 @@ python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 - Make sure `./build.sh` and `./build.sh release` compile with zero warnings.
 - Add a test case for every bug fix or new feature so it stays fixed.
 - Keep pull requests small and focused on one change, because smaller diffs are much easier to review and merge.
+
+## CI and Releases
+
+We use three GitHub Actions workflows in `.github/workflows/`:
+
+- `ci.yml` (`CI - Main Platforms`) — runs on pushes and pull requests to `main`. It builds and tests Tinoc on Linux (x86_64 and aarch64), macOS (x86_64 and aarch64), and Windows (MSYS2).
+- `ci-extended.yml` (`CI - Extra Platforms`) — runs on `main`, release tags, and every Monday. It checks FreeBSD, OpenBSD, Linux riscv64 (with QEMU), and Android Termux aarch64.
+- `release.yml` (`Release`) — runs on pushes to `main` (updates the `rolling` prerelease) and on `v*` / `beta-v*` tags (creates a full release with archives and `SHA256SUMS.txt`).

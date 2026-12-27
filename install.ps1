@@ -325,6 +325,9 @@ try {
         }
     }
     Copy-Item -Force $BuiltBin $BinDest
+    Get-ChildItem -Path ".\out" -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Force $_.FullName (Join-Path $BinDir $_.Name)
+    }
     if (Test-Path $BinOld) {
         Remove-Item -Force $BinOld -ErrorAction SilentlyContinue
     }

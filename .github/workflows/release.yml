@@ -1,4 +1,4 @@
-name: Release (Tag + Rolling)
+name: Release
 
 on:
   push:
@@ -15,44 +15,72 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
+env:
+  TINYCC_SHA: "99bb05f00fa6494edb695c2e4df8140ef85e9c0a"
+
 jobs:
   prepare:
-    name: Resolve release metadata
-    runs-on: ubuntu-latest
+    name: Set release info
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       is_rolling: ${{ steps.meta.outputs.is_rolling }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tinoc_version: ${{ steps.meta.outputs.tinoc_version }}
     steps:
-      - name: Compute tag and mode
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Check tag or rolling build
         id: meta
         run: |
           SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-8)
+          TINOC_VER=$(sed -n 's/^#define TINOC_VERSION "\(.*\)"/\1/p' src/types.h)
+          if [ -z "${TINOC_VER}" ]; then TINOC_VER="unknown"; fi
+
+          SHOULD_RELEASE="true"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "is_rolling=false" >> "$GITHUB_OUTPUT"
           else
             echo "tag=rolling" >> "$GITHUB_OUTPUT"
             echo "is_rolling=true" >> "$GITHUB_OUTPUT"
+            # Skip rolling rebuilds for docs-only or brand-asset-only commits on main.
+            if [ "${GITHUB_EVENT_NAME}" = "push" ] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              CHANGED=$(git diff --name-only HEAD~1 HEAD)
+              CODE_CHANGED=$(printf '%s\n' "${CHANGED}" | grep -Ev '^(README\.md|CONTRIBUTING\.md|AGENTS\.md|CLAUDE\.md|LICENSE.*|assets/.*|skills/.*)$' || true)
+              if [ -z "${CODE_CHANGED}" ]; then
+                echo "Docs/assets-only commit on main — skipping rolling release."
+                SHOULD_RELEASE="false"
+              fi
+            fi
           fi
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "tinoc_version=tinoc ${TINOC_VER}" >> "$GITHUB_OUTPUT"
 
   build-unix:
     name: Build ${{ matrix.target }}
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-22.04
             cc: clang
             install_llvm21: true
             install_apt_tcc: true
             build_tinycc: false
           - target: linux-aarch64
-            os: ubuntu-24.04-arm
+            os: ubuntu-22.04-arm
             cc: clang
             install_llvm21: true
             install_apt_tcc: true
@@ -79,11 +107,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-${{ matrix.os }}-llvm21-true-tcc-true-v1
+          key: apt-${{ matrix.os }}-llvm21-fmt-tcc-v2
           restore-keys: |
-            apt-${{ matrix.os }}-llvm21-true-
+            apt-${{ matrix.os }}-llvm21-
 
-      - name: Install full LLVM/Clang 21 toolchain & libtcc (Ubuntu)
+      - name: Install Clang 21, clang-format, and libtcc (Ubuntu)
         if: matrix.install_llvm21
         env:
           DEBIAN_FRONTEND: noninteractive
@@ -94,7 +122,7 @@ jobs:
           wget -q https://apt.llvm.org/llvm.sh
           chmod +x llvm.sh
           sudo ./llvm.sh 21
-          sudo apt-get install -y clang-format-21 clang-tidy-21 clang-tools-21 clangd-21 lld-21 llvm-21 tcc libtcc-dev
+          sudo apt-get install -y clang-format-21 tcc libtcc-dev
           echo "/usr/lib/llvm-21/bin" >> "$GITHUB_PATH"
           rm -f llvm.sh
 
@@ -104,18 +132,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/tinycc
-          key: tinycc-mob-${{ matrix.os }}-${{ matrix.cc }}-v1
+          key: tinycc-${{ env.TINYCC_SHA }}-${{ matrix.os }}-${{ matrix.cc }}
 
       - name: Build static libtcc (macOS)
         if: matrix.build_tinycc && steps.cache-tinycc.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch mob https://github.com/TinyCC/tinycc.git third_party/tinycc
+          mkdir -p third_party/tinycc
+          git -C third_party/tinycc init -q
+          git -C third_party/tinycc remote add origin https://github.com/TinyCC/tinycc.git
+          git -C third_party/tinycc fetch --depth 1 origin "${TINYCC_SHA}"
+          git -C third_party/tinycc checkout --detach FETCH_HEAD
           (cd third_party/tinycc && ./configure --cc="${{ matrix.cc }}" --enable-static && make -j4 libtcc.a libtcc1.a)
 
-      - name: Build release (with libtcc) and verify
+      - name: Build and test release
         run: |
           export CC="${{ matrix.cc }}"
           "$CC" --version
+          if command -v clang-format >/dev/null 2>&1; then clang-format --version; fi
           ./build.sh bootstrap
           ./build.sh release
           BIN_VER=$(./out/tinoc --version | head -n 1)
@@ -130,7 +163,7 @@ jobs:
           fi
           ./test.sh --no-build
 
-      - name: Package install.sh-ready archive
+      - name: Package release archive
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
@@ -162,9 +195,11 @@ jobs:
           path: dist/*.tar.gz
 
   build-cross:
-    name: Cross-build linux-riscv64 & android-aarch64
+    name: Cross-build riscv64 and Android
     needs: prepare
-    runs-on: ubuntu-latest
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -173,7 +208,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: apt-riscv64-qemu-ubuntu-v1
+          key: apt-riscv64-qemu-ubuntu24-v1
 
       - name: Install RISC-V toolchain & QEMU
         env:
@@ -210,6 +245,7 @@ jobs:
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
           SHA="${{ needs.prepare.outputs.short_sha }}"
+          BIN_VER="${{ needs.prepare.outputs.tinoc_version }}"
           PKG="tinoc-${TAG}-android-aarch64"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/out"
@@ -220,7 +256,7 @@ jobs:
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh" "${STAGE}/out/tinoc"
           {
-            printf 'version=tinoc\n'
+            printf 'version=%s\n' "${BIN_VER}"
             printf 'tag=%s\n' "${TAG}"
             printf 'commit=%s\n' "${SHA}"
             printf 'target=android-aarch64\n'
@@ -237,7 +273,9 @@ jobs:
   build-windows:
     name: Build windows-x86_64
     needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: msys2 {0}
@@ -245,7 +283,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup MSYS2 POSIX GCC (cached)
+      - name: Setup MSYS2 GCC
         uses: msys2/setup-msys2@v2
         with:
           msystem: MSYS
@@ -253,7 +291,7 @@ jobs:
           cache: true
           install: gcc zip
 
-      - name: Build release and package zip
+      - name: Build and package Windows zip
         run: |
           export CC=gcc
           ./build.sh release
@@ -268,6 +306,10 @@ jobs:
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/out"
           cp out/tinoc.exe "${STAGE}/out/tinoc.exe"
+          # Bundle required MSYS2 runtime DLLs so tinoc.exe runs outside MSYS2.
+          for dll in $(ldd out/tinoc.exe | awk '/\/usr\/bin\/.*\.dll/ {print $3}'); do
+            cp "$dll" "${STAGE}/out/"
+          done
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
           cp install.ps1 install.sh LICENSE README.md "${STAGE}/"
@@ -289,23 +331,25 @@ jobs:
           path: dist/*.zip
 
   publish:
-    name: Publish GitHub Release
+    name: Publish release
     needs: [prepare, build-unix, build-cross, build-windows]
-    runs-on: ubuntu-latest
+    if: needs.prepare.outputs.should_release == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
     steps:
-      - name: Download all release archives
+      - name: Download release archives
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Create SHA256SUMS.txt
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish Release
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
@@ -313,5 +357,5 @@ jobs:
           prerelease: ${{ needs.prepare.outputs.is_rolling == 'true' }}
           make_latest: ${{ needs.prepare.outputs.is_rolling == 'false' && 'true' || 'false' }}
           generate_release_notes: ${{ needs.prepare.outputs.is_rolling == 'false' }}
-          body: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Rolling build from `main` commit `{0}`. Extract any archive and run `./install.sh` (or `.\install.ps1` on Windows).', needs.prepare.outputs.short_sha) || '' }}
+          body: ${{ needs.prepare.outputs.is_rolling == 'true' && format('Rolling build from `main` commit `{0}`. Extract the archive and run `./install.sh` (or `.\install.ps1` on Windows).', needs.prepare.outputs.short_sha) || '' }}
           files: release-assets/*
