@@ -12,6 +12,7 @@ fi
 
 export NO_COLOR=1
 BASE_TMP="${TMPDIR:-/tmp}"
+BASE_TMP="${BASE_TMP%/}"
 WORK_DIR="$BASE_TMP/tinoc_suite_pkg_$$"
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
@@ -19,6 +20,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 
 PASS=0
 FAIL=0
+
+sed_inplace() {
+    sed "$1" "$2" > "$2.tmp" && mv "$2.tmp" "$2"
+}
 
 pass() {
     PASS=$((PASS + 1))
@@ -1554,7 +1559,7 @@ else
 fi
 
 # 2. Edit ONLY src/main.tnc -> native c_sources (.o) stay cached in v2!
-sed -i 's/c_add_mul(3, 4)/c_add_mul(5, 6)/g' "$WORK_DIR/p4_proj/src/main.tnc"
+sed_inplace 's/c_add_mul(3, 4)/c_add_mul(5, 6)/g' "$WORK_DIR/p4_proj/src/main.tnc"
 if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" build --timings -std="$REPO_ROOT/std") > "$WORK_DIR/p4_build2.log" 2>&1; then
     pass "Phase 4 incremental rebuild after .tnc edit succeeds"
 else
@@ -1568,7 +1573,7 @@ else
 fi
 
 # 3. Edit ONLY csrc/include/math_ext.h -> header change invalidates c_sources cache!
-sed -i 's/MATH_BIAS 10/MATH_BIAS 100/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
+sed_inplace 's/MATH_BIAS 10/MATH_BIAS 100/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
 if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" run -std="$REPO_ROOT/std") > "$WORK_DIR/p4_run3.log" 2>&1; then
     pass "Phase 4 rebuild after c_includes header edit succeeds"
 else
@@ -1577,8 +1582,8 @@ fi
 assert_contains "$WORK_DIR/p4_run3.log" "ADDMUL:122" "c_includes header change invalidated cache ((5+6)*2+100 = 122)"
 
 # 4. Restore header + main.tnc for tinoc test (exercises v1 build_native_binary path!)
-sed -i 's/MATH_BIAS 100/MATH_BIAS 10/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
-sed -i 's/c_add_mul(5, 6)/c_add_mul(3, 4)/g' "$WORK_DIR/p4_proj/src/main.tnc"
+sed_inplace 's/MATH_BIAS 100/MATH_BIAS 10/' "$WORK_DIR/p4_proj/csrc/include/math_ext.h"
+sed_inplace 's/c_add_mul(5, 6)/c_add_mul(3, 4)/g' "$WORK_DIR/p4_proj/src/main.tnc"
 if (cd "$WORK_DIR/p4_proj" && PKG_CONFIG="$WORK_DIR/p4_mock_pkg_config.sh" "$BIN" test src/main.tnc -std="$REPO_ROOT/std") > "$WORK_DIR/p4_test.log" 2>&1; then
     pass "Phase 4 tinoc test with c_sources + target + pkg_config passes"
 else

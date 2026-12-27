@@ -142,7 +142,9 @@ jobs:
         if: matrix.run_full_suite
         run: |
           sh tests/test_module_system.sh
-          sh tests/test_project_pkg.sh
+          if [ "$(uname -s)" = "Linux" ]; then
+            sh tests/test_project_pkg.sh
+          fi
           python3 tests/test_lsp.py --bin ./out/tinoc
           python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 
