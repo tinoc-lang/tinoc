@@ -1874,11 +1874,20 @@ cat > "$WORK_DIR/p6_cross/tinoc.tncc" << 'TNCC_EOF'
         "linux-x86_64": {
             c_flags: ["-DP6_TARGET_LINUX_X64=1"],
         },
+        "linux-aarch64": {
+            c_flags: ["-DP6_TARGET_LINUX_ARM64=1"],
+        },
         windows: {
             c_flags: ["-DP6_TARGET_WINDOWS=1"],
         },
         macos: {
             c_flags: ["-DP6_TARGET_MACOS=1"],
+        },
+        "macos-aarch64": {
+            c_flags: ["-DP6_TARGET_MACOS_ARM64=1"],
+        },
+        "macos-x86_64": {
+            c_flags: ["-DP6_TARGET_MACOS_X64=1"],
         },
     },
 }
@@ -1957,21 +1966,48 @@ else
     fail "Phase 6 emit --target aarch64-linux-android failed: $(cat "$WORK_DIR/p6_android.log")"
 fi
 
-# 1d. Native host triple via --target: verifies output path tinoc-out/<triple>/debug/<app>, --target= flag passed to clang, and binary runs
-if (cd "$WORK_DIR/p6_cross" && "$BIN" build --target x86_64-linux-gnu -v -std="$REPO_ROOT/std") > "$WORK_DIR/p6_x64_build.log" 2>&1; then
-    pass "Phase 6 build --target x86_64-linux-gnu succeeds"
+# 1d. Native host triple via --target: verifies output path tinoc-out/<triple>/debug/<app>, --target= flag passed to cc, and binary runs
+HOST_UNAME_S="$(uname -s)"
+HOST_UNAME_M="$(uname -m)"
+case "$HOST_UNAME_M" in
+    aarch64|arm64) HOST_ARCH="aarch64" ;;
+    *)             HOST_ARCH="x86_64" ;;
+esac
+case "$HOST_UNAME_S" in
+    Darwin)
+        HOST_OS="macos"
+        HOST_TRIPLE="${HOST_ARCH}-apple-darwin"
+        if [ "$HOST_ARCH" = "aarch64" ]; then
+            HOST_CFLAG="-DP6_TARGET_MACOS_ARM64=1"
+        else
+            HOST_CFLAG="-DP6_TARGET_MACOS_X64=1"
+        fi
+        ;;
+    *)
+        HOST_OS="linux"
+        HOST_TRIPLE="${HOST_ARCH}-linux-gnu"
+        if [ "$HOST_ARCH" = "aarch64" ]; then
+            HOST_CFLAG="-DP6_TARGET_LINUX_ARM64=1"
+        else
+            HOST_CFLAG="-DP6_TARGET_LINUX_X64=1"
+        fi
+        ;;
+esac
+
+if (cd "$WORK_DIR/p6_cross" && "$BIN" build --target "$HOST_TRIPLE" -v -std="$REPO_ROOT/std") > "$WORK_DIR/p6_host_build.log" 2>&1; then
+    pass "Phase 6 build --target $HOST_TRIPLE succeeds"
 else
-    fail "Phase 6 build --target x86_64-linux-gnu failed: $(cat "$WORK_DIR/p6_x64_build.log")"
+    fail "Phase 6 build --target $HOST_TRIPLE failed: $(cat "$WORK_DIR/p6_host_build.log")"
 fi
-assert_file_exists "$WORK_DIR/p6_cross/tinoc-out/x86_64-linux-gnu/debug/p6cross" "cross build output placed under tinoc-out/<triple>/debug/"
-assert_contains "$WORK_DIR/p6_x64_build.log" "--target=x86_64-linux-gnu" "cc invoked with --target=x86_64-linux-gnu"
-assert_contains "$WORK_DIR/p6_x64_build.log" "-DP6_TARGET_LINUX_X64=1" "target.linux-x86_64 c_flags applied for cross target"
-if "$WORK_DIR/p6_cross/tinoc-out/x86_64-linux-gnu/debug/p6cross" > "$WORK_DIR/p6_x64_run.log" 2>&1; then
-    assert_contains "$WORK_DIR/p6_x64_run.log" "OS:linux" "built binary reports OS:linux"
-    assert_contains "$WORK_DIR/p6_x64_run.log" "ARCH:x86_64" "built binary reports ARCH:x86_64"
-    assert_contains "$WORK_DIR/p6_x64_run.log" "PTR:64" "built binary reports PTR:64"
+assert_file_exists "$WORK_DIR/p6_cross/tinoc-out/$HOST_TRIPLE/debug/p6cross" "cross build output placed under tinoc-out/<triple>/debug/"
+assert_contains "$WORK_DIR/p6_host_build.log" "--target=$HOST_TRIPLE" "cc invoked with --target=$HOST_TRIPLE"
+assert_contains "$WORK_DIR/p6_host_build.log" "$HOST_CFLAG" "target.${HOST_OS}-${HOST_ARCH} c_flags applied for cross target"
+if "$WORK_DIR/p6_cross/tinoc-out/$HOST_TRIPLE/debug/p6cross" > "$WORK_DIR/p6_host_run.log" 2>&1; then
+    assert_contains "$WORK_DIR/p6_host_run.log" "OS:$HOST_OS" "built binary reports OS:$HOST_OS"
+    assert_contains "$WORK_DIR/p6_host_run.log" "ARCH:$HOST_ARCH" "built binary reports ARCH:$HOST_ARCH"
+    assert_contains "$WORK_DIR/p6_host_run.log" "PTR:64" "built binary reports PTR:64"
 else
-    fail "Phase 6 --target x86_64-linux-gnu binary failed to run"
+    fail "Phase 6 --target $HOST_TRIPLE binary failed to run"
 fi
 
 # 1e. Invalid --target triple rejected cleanly
@@ -2156,10 +2192,17 @@ else
     assert_contains "$WORK_DIR/sr_miss_wasi.log" "tinoc target add wasm32-wasi" "missing wasm32-wasi diagnostic suggests tinoc target add"
 fi
 
-if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" build --target aarch64-linux-gnu -std="$REPO_ROOT/std") > "$WORK_DIR/sr_miss_gnu.log" 2>&1; then
-    fail "expected missing aarch64-linux-gnu sysroot to fail build"
+if [ "$HOST_ARCH" = "aarch64" ]; then
+    CROSS_GNU_TRIPLE="x86_64-linux-gnu"
+    CROSS_MUSL_HINT="x86_64-linux-musl"
 else
-    assert_contains "$WORK_DIR/sr_miss_gnu.log" "aarch64-linux-musl" "missing linux-gnu sysroot suggests static musl target"
+    CROSS_GNU_TRIPLE="aarch64-linux-gnu"
+    CROSS_MUSL_HINT="aarch64-linux-musl"
+fi
+if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" build --target "$CROSS_GNU_TRIPLE" -std="$REPO_ROOT/std") > "$WORK_DIR/sr_miss_gnu.log" 2>&1; then
+    fail "expected missing $CROSS_GNU_TRIPLE sysroot to fail build"
+else
+    assert_contains "$WORK_DIR/sr_miss_gnu.log" "$CROSS_MUSL_HINT" "missing linux-gnu sysroot suggests static musl target"
 fi
 
 if (cd "$WORK_DIR/sr_proj" && TINOC_SYSROOT_DIR="$SR_DIR" "$BIN" check --target wasm32-wasi -std="$REPO_ROOT/std") > "$WORK_DIR/sr_chk_wasi.log" 2>&1; then

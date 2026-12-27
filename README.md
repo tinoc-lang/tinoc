@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/tinoc-banner-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/svg/tinoc-banner-light.svg">
-    <img alt="Tinoc — Procedural Systems Language" src="assets/svg/tinoc-banner-dark.svg" width="100%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/png/tinoc-logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/png/tinoc-logo.png">
+    <img alt="Tinoc — Procedural Systems Language" src="assets/png/tinoc-logo.png" width="360">
   </picture>
 </p>
 
