@@ -1314,6 +1314,369 @@ else
     passed=$((passed + 1))
 fi
 
+# 5c. P1 Audit Regression Suite (Compiler & Tooling P1-1 .. P1-13)
+printf "\n%stinoc%s %s▸%s P1 audit regression suite (compiler & tooling)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+# P1-1: UMMM escape through regular proc returning *T, []T, struct-with-ptr (+ positive clone)
+run_fail_test "p1_1_ummm_proc_ptr_escape" 'proc id(p: *i32): *i32 { return p; } proc bad(): *i32 { let x: i32 = 42; return id(&x); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_1_ummm_proc_slice_escape" 'proc id_s(s: []i32): []i32 { return s; } proc bad(): []i32 { let arr: [2]i32 = [1, 2]; return id_s(arr[0..2]); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_1_ummm_proc_holder_escape" 'struct H { p: *i32; } proc wrap(p: *i32): H { return .{ .p = p }; } proc bad(): H { let x: i32 = 5; return wrap(&x); } proc main(): c_int { let _ = bad(); return 0; }'
+
+cat > "$TMP_DIR/p1_1_clone_ok.tnc" << 'TNC_EOF'
+import std.mem : Arena;
+import std.string as str_util;
+proc make_copy(a: &mut Arena): str {
+    let local: [2]u8 = [65, 66];
+    let view: str = @cast(str, local[0..2]);
+    return str_util.clone(a, view);
+}
+proc main(): c_int {
+    mut buf: [64]u8 = [0; 64];
+    mut arena: Arena = Arena.from_buf(buf[0..64]);
+    let s: str = make_copy(&mut arena);
+    if s.len == 2 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p1_1_clone_ok.tnc" 0 -std=std
+
+# P1-2: UMMM escape through indirect function pointer (+ positive non-ptr return)
+run_fail_test "p1_2_ummm_fnptr_ptr_escape" 'proc id(p: *i32): *i32 { return p; } proc bad(f: proc(*i32): *i32): *i32 { let x: i32 = 1; return f(&x); } proc main(): c_int { let _ = bad(id); return 0; }'
+run_fail_test "p1_2_ummm_fnptr_ref_escape" 'proc idr(r: &i32): &i32 { return r; } proc bad(f: proc(&i32): &i32): &i32 { let x: i32 = 1; return f(&x); } proc main(): c_int { let _ = bad(idr); return 0; }'
+cat > "$TMP_DIR/p1_2_fnptr_val_ok.tnc" << 'TNC_EOF'
+proc read_val(p: *i32): i32 { return p.*; }
+proc ok(f: proc(*i32): i32): i32 {
+    let x: i32 = 7;
+    return f(@cast(*i32, &x));
+}
+proc main(): c_int {
+    if ok(read_val) == 7 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p1_2_fnptr_val_ok.tnc" 0
+
+# P1-3: UMMM escape via integer/pointer arithmetic
+run_fail_test "p1_3_ummm_ptr_arith_add" 'proc bad(): *i32 { let x: i32 = 1; return @cast(*i32, @cast(usize, &x) + 0); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_3_ummm_ptr_arith_sub" 'proc bad(): *i32 { let x: i32 = 1; return @cast(*i32, @cast(usize, &x) - 0); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_3_ummm_ptr_arith_bitor" 'proc bad(): *i32 { let x: i32 = 1; return @cast(*i32, @cast(usize, &x) | 0); } proc main(): c_int { let _ = bad(); return 0; }'
+
+# P1-4: Nested pointer mutability @cast soundness
+run_fail_test "p1_4_cast_nested_ptr_mut" 'proc bad(p: **i32): **mut i32 { return @cast(**mut i32, p); } proc main(): c_int { return 0; }'
+run_fail_test "p1_4_cast_ptr_to_mut_slice" 'proc bad(p: *[]i32): *[]mut i32 { return @cast(*[]mut i32, p); } proc main(): c_int { return 0; }'
+cat > "$TMP_DIR/p1_4_cast_const_ok.tnc" << 'TNC_EOF'
+proc ok(p: **mut i32): **i32 { return @cast(**i32, p); }
+proc main(): c_int {
+    mut x: i32 = 9;
+    mut px: *mut i32 = @cast(*mut i32, &mut x);
+    let ppx: **i32 = ok(@cast(**mut i32, &px));
+    if ppx.*.* == 9 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p1_4_cast_const_ok.tnc" 0
+
+# P1-5: Wildcard pub import re-export ambiguity (+ explicit shadow allowed)
+mkdir -p "$TMP_DIR/p1_5_glob"
+cat > "$TMP_DIR/p1_5_glob/a.tnc" << 'TNC_EOF'
+pub proc dup(): i32 { return 1; }
+TNC_EOF
+cat > "$TMP_DIR/p1_5_glob/b.tnc" << 'TNC_EOF'
+pub proc dup(): i32 { return 2; }
+TNC_EOF
+cat > "$TMP_DIR/p1_5_glob/hub_bad.tnc" << 'TNC_EOF'
+pub import .a.*;
+pub import .b.*;
+TNC_EOF
+cat > "$TMP_DIR/p1_5_glob/use_bad.tnc" << 'TNC_EOF'
+import .hub_bad;
+proc main(): c_int { return hub_bad.dup(); }
+TNC_EOF
+run_fail_file_test "p1_5_glob_reexport_conflict" "$TMP_DIR/p1_5_glob/use_bad.tnc"
+
+cat > "$TMP_DIR/p1_5_glob/hub_shadow.tnc" << 'TNC_EOF'
+pub import .a.*;
+pub import .b : dup;
+TNC_EOF
+cat > "$TMP_DIR/p1_5_glob/use_shadow.tnc" << 'TNC_EOF'
+import .hub_shadow;
+proc main(): c_int {
+    if hub_shadow.dup() == 2 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p1_5_glob/use_shadow.tnc" 0
+
+# P1-6: TY_CHAR maps to C `char` (pedantic -Wpointer-sign clean + high-byte char literal)
+cat > "$TMP_DIR/p1_6_char_c11.tnc" << 'TNC_EOF'
+extern <string.h> {
+    #cname "strlen"
+    proc c_strlen(s: [*]char): usize;
+}
+proc main(): c_int {
+    let hi: char = '\xff';
+    if hi != '\xff' { return 1; }
+    let buf: [4]char = ['a', 'b', 'c', '\0'];
+    if c_strlen(@cast([*]char, &buf[0])) != 3 { return 2; }
+    return 0;
+}
+TNC_EOF
+run_c11_pedantic_test "$TMP_DIR/p1_6_char_c11.tnc"
+run_pass_test "$TMP_DIR/p1_6_char_c11.tnc" 0
+
+# P1-7: Zero-param variadic extern / #export compiles under strict C11 -pedantic
+cat > "$TMP_DIR/p1_7_va0_c11.tnc" << 'TNC_EOF'
+extern proc ext_va0(...): i32;
+#export
+proc my_va0(...): i32 {
+    return 0;
+}
+proc main(): c_int {
+    return my_va0();
+}
+TNC_EOF
+run_c11_pedantic_test "$TMP_DIR/p1_7_va0_c11.tnc"
+run_pass_test "$TMP_DIR/p1_7_va0_c11.tnc" 0
+
+# P1-8: --lib --emit-header omits main and compiles with C host defining int main
+mkdir -p "$TMP_DIR/p1_8_lib"
+cat > "$TMP_DIR/p1_8_lib/mylib.tnc" << 'TNC_EOF'
+#export
+pub proc add_two(a: i32, b: i32): i32 { return a + b; }
+proc main(): c_int { return 0; }
+TNC_EOF
+if "$TINOC" build --lib --emit-header -o "$TMP_DIR/p1_8_lib/libmylib.a" "$TMP_DIR/p1_8_lib/mylib.tnc" > /dev/null 2>&1 \
+   && [ -f "$TMP_DIR/p1_8_lib/mylib.h" ] \
+   && ! grep -q "int main(" "$TMP_DIR/p1_8_lib/mylib.h"; then
+    printf "  %s✓%s %-34s %sno main in header%s\n" "$C_GREEN" "$C_RESET" "p1_8_emit_header_no_main" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(header missing or contains main)%s\n" "$C_RED" "$C_RESET" "p1_8_emit_header_no_main" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+cat > "$TMP_DIR/p1_8_lib/host.c" << 'C_EOF'
+#include "mylib.h"
+int main(int argc, char **argv) {
+    (void)argc; (void)argv;
+    return add_two(20, 22) == 42 ? 0 : 1;
+}
+C_EOF
+if "$CC" -std=c11 -Wall -Wextra -Werror -I"$TMP_DIR/p1_8_lib" "$TMP_DIR/p1_8_lib/host.c" "$TMP_DIR/p1_8_lib/libmylib.a" -o "$TMP_DIR/p1_8_lib/host" > /dev/null 2>&1 \
+   && "$TMP_DIR/p1_8_lib/host"; then
+    printf "  %s✓%s %-34s %sC host compiled & ran%s\n" "$C_GREEN" "$C_RESET" "p1_8_emit_header_c_host" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(C host link/run failed)%s\n" "$C_RED" "$C_RESET" "p1_8_emit_header_c_host" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P1-9: JIT test crash isolation via fork() continues running remaining suites
+mkdir -p "$TMP_DIR/p1_9_jit"
+cat > "$TMP_DIR/p1_9_jit/01_crash.tnc" << 'TNC_EOF'
+extern <stdlib.h> {
+    #cname "abort"
+    proc c_abort(): void;
+}
+#test "crashing suite"
+proc test_crash(): void {
+    c_abort();
+}
+TNC_EOF
+cat > "$TMP_DIR/p1_9_jit/02_pass.tnc" << 'TNC_EOF'
+#test "surviving suite"
+proc test_ok(): void {
+    @assert_eq(2 + 2, 4);
+}
+TNC_EOF
+p1_9_out="$TMP_DIR/p1_9_jit/out.txt"
+p1_9_rc=0
+"$TINOC" test --cc builtin "$TMP_DIR/p1_9_jit" > "$p1_9_out" 2>&1 || p1_9_rc=$?
+if [ "$p1_9_rc" -ne 0 ] && grep -q "crashed (signal" "$p1_9_out" && grep -q "surviving suite" "$p1_9_out"; then
+    printf "  %s✓%s %-34s %sisolated crash + ran next%s\n" "$C_GREEN" "$C_RESET" "p1_9_jit_crash_isolation" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc=%d, isolation failed)%s\n" "$C_RED" "$C_RESET" "p1_9_jit_crash_isolation" "$C_DIM" "$p1_9_rc" "$C_RESET"
+    cat "$p1_9_out" >&2
+    failed=$((failed + 1))
+fi
+run_cli_expect "p1_9_jit_normal_pass" 0 "1/1 passed" test --cc builtin "$TMP_DIR/p1_9_jit/02_pass.tnc"
+
+# P1-10: Build cache invalidates when header in profile -I / -iquote changes
+mkdir -p "$TMP_DIR/p1_10_proj/src" "$TMP_DIR/p1_10_proj/inc"
+cat > "$TMP_DIR/p1_10_proj/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p1_10_app",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    profiles: {
+        debug: {
+            c_flags: ["-Iinc"],
+        },
+    },
+}
+TNCC_EOF
+cat > "$TMP_DIR/p1_10_proj/inc/val.h" << 'H_EOF'
+static inline int get_magic(void) { return 11; }
+H_EOF
+cat > "$TMP_DIR/p1_10_proj/src/main.tnc" << 'TNC_EOF'
+extern "val.h" {
+    proc get_magic(): i32;
+}
+proc main(): c_int {
+    return get_magic();
+}
+TNC_EOF
+(TINOC_ABS="$(pwd)/$TINOC"; cd "$TMP_DIR/p1_10_proj" && "$TINOC_ABS" build --cc "$CC" > /dev/null 2>&1)
+rc1=0; "$TMP_DIR/p1_10_proj/tinoc-out/debug/p1_10_app" || rc1=$?
+sleep 1
+cat > "$TMP_DIR/p1_10_proj/inc/val.h" << 'H_EOF'
+static inline int get_magic(void) { return 22; }
+H_EOF
+(TINOC_ABS="$(pwd)/$TINOC"; cd "$TMP_DIR/p1_10_proj" && "$TINOC_ABS" build --cc "$CC" > /dev/null 2>&1)
+rc2=0; "$TMP_DIR/p1_10_proj/tinoc-out/debug/p1_10_app" || rc2=$?
+if [ "$rc1" -eq 11 ] && [ "$rc2" -eq 22 ]; then
+    printf "  %s✓%s %-34s %scache invalidated (11->22)%s\n" "$C_GREEN" "$C_RESET" "p1_10_cache_profile_I" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc1=%d rc2=%d)%s\n" "$C_RED" "$C_RESET" "p1_10_cache_profile_I" "$C_DIM" "$rc1" "$rc2" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+cat > "$TMP_DIR/p1_10_proj/tinoc.tncc" << 'TNCC_EOF'
+{
+    package: {
+        name: "p1_10_app",
+        version: "0.1.0",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+    profiles: {
+        debug: {
+            c_flags: ["-iquote", "inc"],
+        },
+    },
+}
+TNCC_EOF
+cat > "$TMP_DIR/p1_10_proj/inc/val.h" << 'H_EOF'
+static inline int get_magic(void) { return 33; }
+H_EOF
+(TINOC_ABS="$(pwd)/$TINOC"; cd "$TMP_DIR/p1_10_proj" && "$TINOC_ABS" build --cc "$CC" > /dev/null 2>&1)
+rc3=0; "$TMP_DIR/p1_10_proj/tinoc-out/debug/p1_10_app" || rc3=$?
+sleep 1
+cat > "$TMP_DIR/p1_10_proj/inc/val.h" << 'H_EOF'
+static inline int get_magic(void) { return 44; }
+H_EOF
+(TINOC_ABS="$(pwd)/$TINOC"; cd "$TMP_DIR/p1_10_proj" && "$TINOC_ABS" build --cc "$CC" > /dev/null 2>&1)
+rc4=0; "$TMP_DIR/p1_10_proj/tinoc-out/debug/p1_10_app" || rc4=$?
+if [ "$rc3" -eq 33 ] && [ "$rc4" -eq 44 ]; then
+    printf "  %s✓%s %-34s %scache invalidated (33->44)%s\n" "$C_GREEN" "$C_RESET" "p1_10_cache_profile_iquote" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc3=%d rc4=%d)%s\n" "$C_RED" "$C_RESET" "p1_10_cache_profile_iquote" "$C_DIM" "$rc3" "$rc4" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P1-11: build.c compiles cleanly with -Wall -Wextra -Werror and carries Win32 shims
+if "$CC" -std=c23 -D_XOPEN_SOURCE=700 -fsyntax-only -Wall -Wextra -Werror build.c > /dev/null 2>&1 \
+   && grep -q "_WIN32" build.c && grep -q "tinoc_mkstemp" build.c; then
+    printf "  %s✓%s %-34s %sclean + Win32 shims%s\n" "$C_GREEN" "$C_RESET" "p1_11_build_c_portability" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(build.c check failed)%s\n" "$C_RED" "$C_RESET" "p1_11_build_c_portability" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P1-12 & P1-13: Formatter spacing for `a * -1`, `**T`, and `extern import <h>;` + comparisons
+cat > "$TMP_DIR/p1_12_fmt.tnc" << 'TNC_EOF'
+proc calc(a: i32, b: i32, p: **i32, s: []*i32): i32 {
+    let x: i32 = a * -1;
+    let y: i32 = a * +b;
+    let arr: [1]i32 = [-1];
+    let _ = p;
+    let _ = s;
+    return x + y + arr[0];
+}
+proc main(): c_int { return 0; }
+TNC_EOF
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_12_fmt.tnc" > "$TMP_DIR/p1_12_out1.tnc" 2>/dev/null
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_12_out1.tnc" > "$TMP_DIR/p1_12_out2.tnc" 2>/dev/null
+if grep -q 'a \* -1' "$TMP_DIR/p1_12_out1.tnc" \
+   && grep -q 'a \* +b' "$TMP_DIR/p1_12_out1.tnc" \
+   && grep -q '\*\*i32' "$TMP_DIR/p1_12_out1.tnc" \
+   && diff -q "$TMP_DIR/p1_12_out1.tnc" "$TMP_DIR/p1_12_out2.tnc" > /dev/null; then
+    printf "  %s✓%s %-34s %spreserved + idempotent%s\n" "$C_GREEN" "$C_RESET" "p1_12_fmt_mul_unary_spacing" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(fmt spacing mismatch)%s\n" "$C_RED" "$C_RESET" "p1_12_fmt_mul_unary_spacing" "$C_DIM" "$C_RESET"
+    cat "$TMP_DIR/p1_12_out1.tnc" >&2
+    failed=$((failed + 1))
+fi
+
+cat > "$TMP_DIR/p1_13_fmt.tnc" << 'TNC_EOF'
+extern import <stdio.h>;
+
+proc cmp(a: i32, b: i32): bool {
+    return a < b and b > 0;
+}
+proc main(): c_int { return 0; }
+TNC_EOF
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_13_fmt.tnc" > "$TMP_DIR/p1_13_out1.tnc" 2>/dev/null
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_13_out1.tnc" > "$TMP_DIR/p1_13_out2.tnc" 2>/dev/null
+if grep -q 'extern import <stdio.h>;' "$TMP_DIR/p1_13_out1.tnc" \
+   && grep -q 'a < b and b > 0' "$TMP_DIR/p1_13_out1.tnc" \
+   && diff -q "$TMP_DIR/p1_13_out1.tnc" "$TMP_DIR/p1_13_out2.tnc" > /dev/null; then
+    printf "  %s✓%s %-34s %sextern import + cmp ok%s\n" "$C_GREEN" "$C_RESET" "p1_13_fmt_extern_import" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(extern import fmt mismatch)%s\n" "$C_RED" "$C_RESET" "p1_13_fmt_extern_import" "$C_DIM" "$C_RESET"
+    cat "$TMP_DIR/p1_13_out1.tnc" >&2
+    failed=$((failed + 1))
+fi
+
+# Reviewer adversarial edge-case regressions (R1-1..R1-7, R2-1)
+run_fail_test "p1_r1_ummm_local_alias" 'proc alias(p: *i32): *i32 { let q = p; return q; } proc bad(): *i32 { let x: i32 = 1; return alias(@cast(*i32, &x)); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_r1_ummm_transitive_call" 'proc inner(p: *i32): *i32 { return p; } proc outer(p: *i32): *i32 { return inner(p); } proc bad(): *i32 { let x: i32 = 1; return outer(@cast(*i32, &x)); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_r1_ummm_shift_arith" 'proc bad(): *i32 { let x: i32 = 1; let a: usize = @cast(usize, &x); let b: usize = (a << 1) >> 1; return @cast(*i32, b); } proc main(): c_int { let _ = bad(); return 0; }'
+run_fail_test "p1_r1_ummm_fnptr_struct" 'struct W { p: *i32; } proc mk(p: *i32): W { return .{ .p = p }; } proc bad(f: proc(*i32): W): W { let x: i32 = 1; return f(@cast(*i32, &x)); } proc main(): c_int { let _ = bad(mk); return 0; }'
+
+cat > "$TMP_DIR/p1_5_glob/hub_shadow_first.tnc" << 'TNC_EOF'
+pub import .a.*;
+pub import .b.*;
+pub import .a : dup;
+TNC_EOF
+cat > "$TMP_DIR/p1_5_glob/use_shadow_first.tnc" << 'TNC_EOF'
+import .hub_shadow_first;
+proc main(): c_int {
+    if hub_shadow_first.dup() == 1 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p1_5_glob/use_shadow_first.tnc" 0
+
+cat > "$TMP_DIR/p1_r2_fmt_bin_unary.tnc" << 'TNC_EOF'
+proc f(a: i32, b: i32, p: *i32): i32 {
+    let x: i32 = a * p.*;
+    let y: i32 = a * -b;
+    return x + y;
+}
+proc main(): c_int { return 0; }
+TNC_EOF
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_r2_fmt_bin_unary.tnc" > "$TMP_DIR/p1_r2_out1.tnc" 2>/dev/null
+"$TINOC" fmt --stdin < "$TMP_DIR/p1_r2_out1.tnc" > "$TMP_DIR/p1_r2_out2.tnc" 2>/dev/null
+if grep -q 'a \* -b' "$TMP_DIR/p1_r2_out1.tnc" \
+   && diff -q "$TMP_DIR/p1_r2_out1.tnc" "$TMP_DIR/p1_r2_out2.tnc" > /dev/null; then
+    printf "  %s✓%s %-34s %sreviewer fmt edge ok%s\n" "$C_GREEN" "$C_RESET" "p1_r2_fmt_bin_unary" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(fmt mismatch)%s\n" "$C_RED" "$C_RESET" "p1_r2_fmt_bin_unary" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
 # 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"

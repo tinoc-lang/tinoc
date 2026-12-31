@@ -332,9 +332,14 @@ pub proc (a: &SocketAddrV4) eq(other: SocketAddrV4): bool {
 }
 
 /// Converts this socket address into a raw POSIX `SockAddrIn`.
+/// On macOS/BSD, packs `sin_len = 16` in the low byte and `AF_INET` in the high byte.
 pub proc (a: &SocketAddrV4) to_sockaddr_in(): SockAddrIn {
+    mut fam: u16 = @cast(u16, C_AF_INET);
+    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+        fam = (@cast(u16, C_AF_INET) << 8) | 16;
+    }
     return .{
-        .sin_family = @cast(u16, C_AF_INET),
+        .sin_family = fam,
         .sin_port = htons(a.&.port),
         .sin_addr = htonl(a.&.ip.to_u32()),
         .sin_zero = [0, 0, 0, 0, 0, 0, 0, 0],
@@ -671,4 +676,24 @@ proc test_addr_23(): void {
 #test "addr: resolve_ipv4 rejects empty host"
 proc test_addr_24(): void {
     expect_resolve_failed("", 80);
+}
+
+#test "addr: to_sockaddr_in round-trips through from_sockaddr_in"
+proc test_addr_p1_24_roundtrip(): void {
+    let orig: SocketAddrV4 = SocketAddrV4 { .ip = Ipv4Addr { .octets = [192, 168, 1, 42] }, .port = 8443 };
+    let sa: SockAddrIn = orig.to_sockaddr_in();
+    let back: SocketAddrV4 = SocketAddrV4.from_sockaddr_in(sa);
+    @assert(orig.eq(back));
+}
+
+#test "addr: to_sockaddr_in encodes OS-correct sin_family and big-endian port"
+proc test_addr_p1_24_family_and_port(): void {
+    let orig: SocketAddrV4 = SocketAddrV4 { .ip = Ipv4Addr.localhost(), .port = 0x1234 };
+    let sa: SockAddrIn = orig.to_sockaddr_in();
+    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+        @assert_eq(sa.sin_family, (@cast(u16, 2) << 8) | 16);
+    } else {
+        @assert_eq(sa.sin_family, 2);
+    }
+    @assert_eq(sa.sin_port, 0x3412);
 }

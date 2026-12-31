@@ -81,7 +81,7 @@ extern <pthread.h> {
     proc c_pthread_detach_ptr(tid: *mut void): i32;
 }
 
-const PTHREAD_STORAGE_SIZE: usize = 64;
+const PTHREAD_STORAGE_SIZE: usize = 128;
 const CLOCK_REALTIME: i32 = 0;
 const NS_PER_MS: i64 = 1000000;
 const NS_PER_SEC: i64 = 1000000000;
@@ -1838,4 +1838,31 @@ proc test_sync_60(): void {
     a.deinit();
     a.deinit();
     @assert(a.load());
+}
+
+#test "sync: pthread storage size constant is at least 128 bytes"
+proc test_sync_p1_19_storage_size(): void {
+    @assert(PTHREAD_STORAGE_SIZE >= 128);
+    @assert_eq(PTHREAD_STORAGE_SIZE, 128);
+}
+
+#test "sync: Mutex and CondVar repeated init/lock/signal/deinit cycles succeed"
+proc test_sync_p1_19_mutex_cond_cycles(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    mut i: i32 = 0;
+    while i < 8 {
+        m.lock();
+        cv.signal();
+        m.unlock();
+        i = i + 1;
+    }
 }

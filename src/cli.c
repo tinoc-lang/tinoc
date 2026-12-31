@@ -4934,50 +4934,75 @@ static bool resolve_local_header(
     }
     if (plan != nullptr)
     {
-        for (usize i = 0; i < plan->config_c_flags.len; i++)
+        const StrVec *flag_lists[2] = {
+            &plan->config_c_flags,
+            &plan->eff_profile_c_flags,
+        };
+        for (usize li = 0; li < 2; li++)
         {
-            Str fl = plan->config_c_flags.items[i];
-            if (fl.len < 2 || fl.ptr[0] != '-' || fl.ptr[1] != 'I')
+            const StrVec *flist = flag_lists[li];
+            for (usize i = 0; i < flist->len; i++)
             {
-                continue;
-            }
-            Str dir = STR_EMPTY;
-            if (fl.len > 2)
-            {
-                dir = str_from_parts(fl.ptr + 2, fl.len - 2);
-            }
-            else if (i + 1 < plan->config_c_flags.len)
-            {
-                dir = plan->config_c_flags.items[++i];
-            }
-            if (dir.len == 0)
-            {
-                continue;
-            }
-            if (path_fmt_checked(
-                    out_path,
-                    out_cap,
-                    STR_FMT "/%s",
-                    STR_ARG(dir),
-                    inc_name
-                ) &&
-                file_exists(out_path))
-            {
-                return true;
-            }
-            if (dir.ptr[0] != '/' && plan->project_root != nullptr &&
-                plan->project_root[0] != '\0' &&
-                path_fmt_checked(
-                    out_path,
-                    out_cap,
-                    "%s/" STR_FMT "/%s",
-                    plan->project_root,
-                    STR_ARG(dir),
-                    inc_name
-                ) &&
-                file_exists(out_path))
-            {
-                return true;
+                Str fl  = flist->items[i];
+                Str dir = STR_EMPTY;
+                if (fl.len >= 2 && fl.ptr[0] == '-' && fl.ptr[1] == 'I')
+                {
+                    if (fl.len > 2)
+                    {
+                        dir = str_from_parts(fl.ptr + 2, fl.len - 2);
+                    }
+                    else if (i + 1 < flist->len)
+                    {
+                        dir = flist->items[++i];
+                    }
+                }
+                else if ((str_eq_cstr(fl, "-isystem") ||
+                          str_eq_cstr(fl, "-iquote")) &&
+                         i + 1 < flist->len)
+                {
+                    dir = flist->items[++i];
+                }
+                else if (fl.len > 8 && memcmp(fl.ptr, "-isystem", 8) == 0)
+                {
+                    dir = str_from_parts(fl.ptr + 8, fl.len - 8);
+                }
+                else if (fl.len > 7 && memcmp(fl.ptr, "-iquote", 7) == 0)
+                {
+                    dir = str_from_parts(fl.ptr + 7, fl.len - 7);
+                }
+                else
+                {
+                    continue;
+                }
+                if (dir.len == 0)
+                {
+                    continue;
+                }
+                if (path_fmt_checked(
+                        out_path,
+                        out_cap,
+                        STR_FMT "/%s",
+                        STR_ARG(dir),
+                        inc_name
+                    ) &&
+                    file_exists(out_path))
+                {
+                    return true;
+                }
+                if (dir.ptr[0] != '/' && plan->project_root != nullptr &&
+                    plan->project_root[0] != '\0' &&
+                    path_fmt_checked(
+                        out_path,
+                        out_cap,
+                        "%s/" STR_FMT "/%s",
+                        plan->project_root,
+                        STR_ARG(dir),
+                        inc_name
+                    ) &&
+                    file_exists(out_path))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -8377,8 +8402,14 @@ static int run_single_test_file(
         }
         jit_argv[jit_argc] = nullptr;
 
-        int jit_rc = 0;
-        if (run_with_libtcc_jit(
+#ifndef _WIN32
+        (void)fflush(stdout);
+        (void)fflush(stderr);
+        pid_t jit_pid = fork();
+        if (jit_pid == 0)
+        {
+            int  jit_rc = 0;
+            bool jit_ok = run_with_libtcc_jit(
                 &arena,
                 plan,
                 file_path,
@@ -8388,10 +8419,63 @@ static int run_single_test_file(
                 jit_argv,
                 &times,
                 &jit_rc
-            ))
+            );
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+            _exit(jit_ok ? (jit_rc & 0xFF) : 126);
+        }
+        if (jit_pid > 0)
         {
-            arena_destroy(&arena);
-            return jit_rc;
+            int   wstatus = 0;
+            pid_t wrc     = -1;
+            while ((wrc = waitpid(jit_pid, &wstatus, 0)) < 0)
+            {
+                if (errno != EINTR)
+                {
+                    break;
+                }
+            }
+            if (wrc == jit_pid && WIFEXITED(wstatus))
+            {
+                int code = WEXITSTATUS(wstatus);
+                if (code != 126)
+                {
+                    arena_destroy(&arena);
+                    return code;
+                }
+            }
+            else if (wrc == jit_pid && WIFSIGNALED(wstatus))
+            {
+                int sig = WTERMSIG(wstatus);
+                (void)fprintf(
+                    stderr,
+                    "error: test suite '%s' crashed (signal %d)\n",
+                    file_path,
+                    sig
+                );
+                arena_destroy(&arena);
+                return 128 + sig;
+            }
+        }
+        else
+#endif
+        {
+            int jit_rc = 0;
+            if (run_with_libtcc_jit(
+                    &arena,
+                    plan,
+                    file_path,
+                    c_src,
+                    &link_libs,
+                    jit_argc,
+                    jit_argv,
+                    &times,
+                    &jit_rc
+                ))
+            {
+                arena_destroy(&arena);
+                return jit_rc;
+            }
         }
     }
 #endif

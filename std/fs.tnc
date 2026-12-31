@@ -49,12 +49,20 @@ extern <unistd.h> {
     proc c_rmdir(path: [*]u8): i32;
 }
 
-#cname "mkdir"
-extern proc c_mkdir(path: c_str, mode: u32): i32;
-#cname "opendir"
-extern proc c_opendir(path: c_str): *mut void;
-#cname "closedir"
-extern proc c_closedir(dirp: *mut void): i32;
+extern <sys/stat.h> {
+    #c_struct
+    struct stat {
+        st_mode: u32;
+    }
+    #cname "stat"
+    proc c_stat(path: c_str, buf: *mut stat): c_int;
+    #cname "mkdir"
+    proc c_mkdir(path: c_str, mode: u32): c_int;
+}
+
+const S_IFMT_MASK: u32 = 0xF000;
+const S_IFDIR_VAL: u32 = 0x4000;
+const S_IFREG_VAL: u32 = 0x8000;
 
 const SEEK_SET: i32 = 0;
 const SEEK_END: i32 = 2;
@@ -278,21 +286,26 @@ pub proc exists(path: str): bool {
     return c_access(p.as_cstr(), F_OK) == 0;
 }
 
-/// Returns true when `path` exists and can be opened as a directory.
+/// Returns true when `path` exists and is a directory (via `stat`).
 pub proc is_dir(path: str): bool {
     mut p: String = String.from_str(path);
     defer p.deinit();
-    let d: *mut void = c_opendir(@cast(c_str, p.as_cstr()));
-    if d == nullptr {
+    mut st: stat = .{};
+    if c_stat(@cast(c_str, p.as_cstr()), &raw mut st) != 0 {
         return false;
     }
-    c_closedir(d);
-    return true;
+    return (st.st_mode & S_IFMT_MASK) == S_IFDIR_VAL;
 }
 
-/// Returns true when `path` exists and is not a directory.
+/// Returns true when `path` exists and is a regular file (via `stat`).
 pub proc is_file(path: str): bool {
-    return exists(path) and !is_dir(path);
+    mut p: String = String.from_str(path);
+    defer p.deinit();
+    mut st: stat = .{};
+    if c_stat(@cast(c_str, p.as_cstr()), &raw mut st) != 0 {
+        return false;
+    }
+    return (st.st_mode & S_IFMT_MASK) == S_IFREG_VAL;
 }
 
 /// Returns the size of `path` in bytes.
@@ -913,4 +926,30 @@ proc test_fs_ferror_and_try_close(): void {
         @assert(false);
     };
     @assert(!f.is_open());
+}
+
+#test "fs: is_dir and is_file distinguish directories from regular files"
+proc test_fs_p1_18_dir_vs_file(): void {
+    @assert(is_dir("/tmp"));
+    @assert(!is_file("/tmp"));
+    @assert(!is_dir("/tmp/tinoc_nonexistent_p1_18_path_xyz"));
+    @assert(!is_file("/tmp/tinoc_nonexistent_p1_18_path_xyz"));
+}
+
+#test "fs: is_file returns false on char device /dev/null"
+proc test_fs_p1_18_char_dev(): void {
+    @assert(!is_file("/dev/null"));
+    @assert(!is_dir("/dev/null"));
+}
+
+#test "fs: is_file returns true on regular file"
+proc test_fs_p1_18_regular_file(): void {
+    let p: str = "/tmp/tinoc_p1_18_reg_file.txt";
+    write_file(p, "hello") catch {
+        @assert(false);
+        return;
+    };
+    @assert(is_file(p));
+    @assert(!is_dir(p));
+    remove(p) catch {};
 }

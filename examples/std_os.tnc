@@ -16,7 +16,7 @@ proc main(argc: c_int, argv: [*]c_str): c_int {
     let start = time.Instant.now();
 
     // 2. Reading command-line arguments
-    mut argv_list = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    mut argv_list = os.args(argc, argv);
     defer argv_list.deinit();
     @assert(argv_list.len() >= 1);
 

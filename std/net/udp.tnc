@@ -26,6 +26,8 @@ extern <sys/socket.h> {
     const C_SO_RCVTIMEO: i32;
     #cname "MSG_NOSIGNAL"
     const C_MSG_NOSIGNAL: i32;
+    #cname "SO_NOSIGPIPE"
+    const C_SO_NOSIGPIPE: i32;
 
     #cname "socket"
     proc c_socket(domain: i32, sock_type: i32, protocol: i32): i32;
@@ -91,6 +93,21 @@ pub struct UdpSocket {
     pub fd: i32;
 }
 
+proc udp_send_flags(): i32 {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        return 0;
+    } else {
+        return C_MSG_NOSIGNAL;
+    }
+}
+
+proc udp_disable_sigpipe(fd: i32): void {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        let one: i32 = 1;
+        let _ = c_setsockopt(fd, C_SOL_SOCKET, C_SO_NOSIGPIPE, @cast(*void, &one), 4);
+    }
+}
+
 /// Creates a UDP socket and binds it to a host name (or IPv4 string) and port.
 pub proc UdpSocket.bind(host: str, port: u16): NetErr!UdpSocket {
     let addr: SocketAddrV4 = try resolve_ipv4(host, port);
@@ -103,6 +120,7 @@ pub proc UdpSocket.bind_addr(addr: SocketAddrV4): NetErr!UdpSocket {
     if fd < 0 {
         return NetErr.SocketFailed;
     }
+    udp_disable_sigpipe(fd);
     let sa: SockAddrIn = addr.to_sockaddr_in();
     if c_bind(fd, @cast(*void, &sa), 16) < 0 {
         c_close(fd);
@@ -151,7 +169,7 @@ pub proc (u: &mut UdpSocket) send_to(data: []u8, dst: SocketAddrV4): NetErr!usiz
             u.&.fd,
             ptr,
             data.len,
-            C_MSG_NOSIGNAL,
+            udp_send_flags(),
             @cast(*void, &sa),
             16
         );
@@ -601,4 +619,35 @@ proc test_udp_14(): void {
         return;
     };
     @assert(false);
+}
+
+#test "udp: udp_send_flags matches target OS"
+proc test_udp_p1_25_send_flags(): void {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        @assert_eq(udp_send_flags(), 0);
+    } else {
+        @assert_eq(udp_send_flags(), C_MSG_NOSIGNAL);
+    }
+}
+
+#test "udp: loopback send_to and recv_from with portable sigpipe handling"
+proc test_udp_p1_25_loopback_send(): void {
+    mut sock: UdpSocket = UdpSocket.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer sock.close();
+    let me: SocketAddrV4 = sock.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    let payload: str = "pong";
+    let sent: usize = sock.send_to(payload.ptr[0..payload.len], me) catch 0;
+    @assert_eq(sent, 4);
+    mut buf: [8]u8 = [0; 8];
+    let r: UdpRecv = sock.recv_from(buf[0..8]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(r.n, 4);
 }

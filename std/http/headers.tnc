@@ -24,7 +24,7 @@ proc has_crlf(s: str): bool {
     mut i: usize = 0;
     while i < s.len {
         let b: u8 = s.ptr[i];
-        if b == 13 or b == 10 {
+        if b == 13 or b == 10 or b == 0 {
             return true;
         }
         i = i + 1;
@@ -181,7 +181,7 @@ pub proc (h: &mut Headers) remove(name: str): bool {
 proc push_no_crlf(dst: &mut String, s: str): void {
     for 0..s.len -> i {
         let b: u8 = s[i];
-        if b != 13 and b != 10 {
+        if b != 13 and b != 10 and b != 0 {
             dst.&.push_byte(b);
         }
     }

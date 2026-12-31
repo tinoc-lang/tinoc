@@ -15,7 +15,7 @@
 
 import std.collections.string : String;
 import std.collections.vec : Vec;
-import std.http.headers : Headers;
+import std.http.headers : Header, Headers;
 import std.http.url : HttpErr;
 import std.option : Option;
 import std.string as str_util;
@@ -242,12 +242,114 @@ proc contains_ignore_ascii_case(haystack: str, needle: str): bool {
     return false;
 }
 
-proc is_chunked_headers(headers: &Headers): bool {
-    let te_opt: Option(str) = headers.&.get("Transfer-Encoding");
-    if te_opt.is_none() {
-        return false;
+proc push_no_crlf(out: &mut String, s: str): void {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b != 13 and b != 10 and b != 0 {
+            out.&.push_byte(b);
+        }
+        i = i + 1;
     }
-    return contains_ignore_ascii_case(te_opt.unwrap(), "chunked");
+}
+
+proc push_no_crlf_bytes(out: &mut Vec(u8), s: str): void {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b != 13 and b != 10 and b != 0 {
+            out.&.push(b);
+        }
+        i = i + 1;
+    }
+}
+
+proc push_quoted_param_bytes(out: &mut Vec(u8), s: str): void {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b == 13 or b == 10 or b == 0 {
+            i = i + 1;
+            continue;
+        }
+        if b == 34 or b == 92 {
+            out.&.push(92);
+        }
+        out.&.push(b);
+        i = i + 1;
+    }
+}
+
+proc has_ctl_bytes(s: str): bool {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b < 32 or b == 127 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+proc is_chunked_headers(headers: &Headers): bool {
+    let slice: []Header = headers.&.items.as_slice();
+    mut found_any: bool = false;
+    mut last_is_chunked: bool = false;
+    mut chunked_count: usize = 0;
+    mut i: usize = 0;
+    while i < slice.len {
+        if str_util.eq_ignore_ascii_case(slice[i].name.as_str(), "Transfer-Encoding") {
+            let val: str = slice[i].value.as_str();
+            mut pos: usize = 0;
+            while pos <= val.len {
+                mut end: usize = pos;
+                while end < val.len and val.ptr[end] != 44 {
+                    end = end + 1;
+                }
+                let tok: str = str_util.trim(val[pos..end]);
+                if tok.len > 0 {
+                    found_any = true;
+                    let is_ch: bool = str_util.eq_ignore_ascii_case(tok, "chunked");
+                    if is_ch {
+                        chunked_count = chunked_count + 1;
+                    }
+                    last_is_chunked = is_ch;
+                }
+                if end >= val.len {
+                    break;
+                }
+                pos = end + 1;
+            }
+        }
+        i = i + 1;
+    }
+    return found_any and last_is_chunked and chunked_count == 1;
+}
+
+proc parse_checked_content_length(headers: &Headers, is_request: bool): HttpErr!Option(usize) {
+    let slice: []Header = headers.&.items.as_slice();
+    mut found: bool = false;
+    mut expected: usize = 0;
+    mut i: usize = 0;
+    while i < slice.len {
+        if str_util.eq_ignore_ascii_case(slice[i].name.as_str(), "Content-Length") {
+            let cl: usize = try parse_content_length(slice[i].value.as_str());
+            if found and cl != expected {
+                if is_request {
+                    return HttpErr.InvalidRequest;
+                }
+                return HttpErr.InvalidResponse;
+            }
+            expected = cl;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if found {
+        return Option(usize).some(expected);
+    }
+    return Option(usize).none();
 }
 
 proc parse_content_length(s: str): HttpErr!usize {
@@ -372,13 +474,13 @@ pub proc (r: &Request) format_http1(host: str): String {
     if r.&.target.is_empty() {
         out.push_byte(47);
     } else {
-        out.push_str(r.&.target.as_str());
+        push_no_crlf(&mut out, r.&.target.as_str());
     }
     out.push_str(" HTTP/1.1\r\n");
 
     if !r.&.headers.has("Host") and host.len > 0 {
         out.push_str("Host: ");
-        out.push_str(host);
+        push_no_crlf(&mut out, host);
         out.push_str("\r\n");
     }
 
@@ -460,7 +562,7 @@ pub proc (r: &Response) format_http1(): String {
     out.push_str("HTTP/1.1 ");
     out.push_u64(@cast(u64, r.&.status));
     out.push_byte(32);
-    out.push_str(r.&.reason.as_str());
+    push_no_crlf(&mut out, r.&.reason.as_str());
     out.push_str("\r\n");
 
     r.&.headers.write_to(&mut out);
@@ -577,7 +679,7 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
     let sp2: usize = sp2_opt.unwrap();
     let target_str: str = after_sp1[0..sp2];
     let version_str: str = after_sp1[(sp2 + 1)..after_sp1.len];
-    if target_str.len == 0 or (!str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0")) {
+    if target_str.len == 0 or has_ctl_bytes(target_str) or (!str_util.eq(version_str, "HTTP/1.1") and !str_util.eq(version_str, "HTTP/1.0")) {
         return HttpErr.InvalidRequest;
     }
 
@@ -608,17 +710,17 @@ pub proc parse_request(raw: []u8): HttpErr!Request {
     if is_chunked_headers(&req.headers) {
         req.body.deinit();
         req.body = try decode_chunked(body_bytes);
+    } else if req.headers.has("Transfer-Encoding") {
+        return HttpErr.InvalidRequest;
     } else if req.headers.has("Content-Length") {
-        let cl: usize = try parse_content_length(req.headers.get("Content-Length").unwrap());
-        if body_bytes.len < cl {
+        let cl_opt: Option(usize) = try parse_checked_content_length(&req.headers, true);
+        let cl: usize = cl_opt.unwrap();
+        if body_bytes.len != cl {
             return HttpErr.InvalidRequest;
         }
         req.body.append_slice(body_bytes[0..cl]);
     } else if body_bytes.len > 0 {
-        if body_bytes.len > MAX_BODY_SIZE {
-            return HttpErr.BodyTooLarge;
-        }
-        req.body.append_slice(body_bytes);
+        return HttpErr.InvalidRequest;
     }
 
     return req;
@@ -663,6 +765,9 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
     }
 
     let status_code: u16 = try parse_status_code(code_str);
+    if has_ctl_bytes(reason_str) {
+        return HttpErr.InvalidResponse;
+    }
     mut resp: Response = .{
         .status = status_code,
         .reason = String.from_str(reason_str),
@@ -695,9 +800,12 @@ pub proc parse_response(raw: []u8): HttpErr!Response {
     if is_chunked_headers(&resp.headers) {
         resp.body.deinit();
         resp.body = try decode_chunked(body_bytes);
+    } else if resp.headers.has("Transfer-Encoding") {
+        return HttpErr.InvalidResponse;
     } else if resp.headers.has("Content-Length") {
-        let cl: usize = try parse_content_length(resp.headers.get("Content-Length").unwrap());
-        if body_bytes.len < cl {
+        let cl_opt: Option(usize) = try parse_checked_content_length(&resp.headers, false);
+        let cl: usize = cl_opt.unwrap();
+        if body_bytes.len != cl {
             return HttpErr.InvalidResponse;
         }
         resp.body.append_slice(body_bytes[0..cl]);
@@ -722,8 +830,10 @@ pub struct MultipartBuilder {
 
 /// Creates a new `MultipartBuilder` using `boundary` to separate parts.
 pub proc MultipartBuilder.init(boundary: str): MultipartBuilder {
+    mut clean_b: String = String.init();
+    push_no_crlf(&mut clean_b, boundary);
     return .{
-        .boundary = String.from_str(boundary),
+        .boundary = clean_b,
         .buf = Vec(u8).init(),
         .finished = false,
     };
@@ -732,16 +842,16 @@ pub proc MultipartBuilder.init(boundary: str): MultipartBuilder {
 /// Returns the `Content-Type` header value including the boundary parameter.
 pub proc (b: &MultipartBuilder) content_type(): String {
     mut out: String = String.from_str("multipart/form-data; boundary=");
-    out.push_str(b.&.boundary.as_str());
+    push_no_crlf(&mut out, b.&.boundary.as_str());
     return out;
 }
 
 /// Appends a plain text form field to the multipart body.
 pub proc (b: &mut MultipartBuilder) add_field(name: str, value: str): void {
     push_str_bytes(&mut b.&.buf, "--");
-    push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+    push_no_crlf_bytes(&mut b.&.buf, b.&.boundary.as_str());
     push_str_bytes(&mut b.&.buf, "\r\nContent-Disposition: form-data; name=\"");
-    push_str_bytes(&mut b.&.buf, name);
+    push_quoted_param_bytes(&mut b.&.buf, name);
     push_str_bytes(&mut b.&.buf, "\"\r\n\r\n");
     push_str_bytes(&mut b.&.buf, value);
     push_str_bytes(&mut b.&.buf, "\r\n");
@@ -750,13 +860,13 @@ pub proc (b: &mut MultipartBuilder) add_field(name: str, value: str): void {
 /// Appends a file part with its filename, content type, and raw bytes.
 pub proc (b: &mut MultipartBuilder) add_file(name: str, filename: str, content_type: str, data: []u8): void {
     push_str_bytes(&mut b.&.buf, "--");
-    push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+    push_no_crlf_bytes(&mut b.&.buf, b.&.boundary.as_str());
     push_str_bytes(&mut b.&.buf, "\r\nContent-Disposition: form-data; name=\"");
-    push_str_bytes(&mut b.&.buf, name);
+    push_quoted_param_bytes(&mut b.&.buf, name);
     push_str_bytes(&mut b.&.buf, "\"; filename=\"");
-    push_str_bytes(&mut b.&.buf, filename);
+    push_quoted_param_bytes(&mut b.&.buf, filename);
     push_str_bytes(&mut b.&.buf, "\"\r\nContent-Type: ");
-    push_str_bytes(&mut b.&.buf, content_type);
+    push_no_crlf_bytes(&mut b.&.buf, content_type);
     push_str_bytes(&mut b.&.buf, "\r\n\r\n");
     b.&.buf.append_slice(data);
     push_str_bytes(&mut b.&.buf, "\r\n");
@@ -766,7 +876,7 @@ pub proc (b: &mut MultipartBuilder) add_file(name: str, filename: str, content_t
 pub proc (b: &mut MultipartBuilder) finish(): Vec(u8) {
     if !b.&.finished {
         push_str_bytes(&mut b.&.buf, "--");
-        push_str_bytes(&mut b.&.buf, b.&.boundary.as_str());
+        push_no_crlf_bytes(&mut b.&.buf, b.&.boundary.as_str());
         push_str_bytes(&mut b.&.buf, "--\r\n");
         b.&.finished = true;
     }
@@ -1175,4 +1285,164 @@ proc test_msg_28(): void {
         return;
     };
     @assert(false);
+}
+
+#test "http/message: Request.format_http1 strips CR/LF injection"
+proc test_msg_p1_20_req_crlf(): void {
+    mut req: Request = Request.init(Method.Get, "/ok\r\nX-Injected: evil");
+    defer req.deinit();
+    req.set_header("X-Test", "val\r\nX-Evil: 1");
+    mut wire: String = req.format_http1("example.com\r\nX-Host: bad");
+    defer wire.deinit();
+    @assert(!wire.contains("\r\nX-Injected:"));
+    @assert(!wire.contains("\r\nX-Evil:"));
+    @assert(!wire.contains("\r\nX-Host:"));
+}
+
+#test "http/message: Response.format_http1 strips CR/LF injection"
+proc test_msg_p1_20_resp_crlf(): void {
+    mut resp: Response = Response.init(200);
+    defer resp.deinit();
+    resp.headers.set("X-Val", "ok\r\nSet-Cookie: bad=1");
+    mut wire: String = resp.format_http1();
+    defer wire.deinit();
+    @assert(!wire.contains("\r\nSet-Cookie:"));
+}
+
+#test "http/message: MultipartBuilder sanitizes CR/LF and quotes in parameters"
+proc test_msg_p1_20_multipart_sanitize(): void {
+    mut mp: MultipartBuilder = MultipartBuilder.init("BOUND");
+    defer mp.deinit();
+    mp.add_field("a\"\r\nX-Bad: 1", "body");
+    mut built: Vec(u8) = mp.finish();
+    defer built.deinit();
+    let view: str = @cast(str, built.as_slice());
+    @assert(!str_util.contains(view, "\r\nX-Bad:"));
+    @assert(str_util.contains(view, "name=\"a\\\"X-Bad: 1\""));
+}
+
+#test "http/message: Transfer-Encoding only treats final chunked token as chunked"
+proc test_msg_p1_21_te_chain(): void {
+    let raw1: str = "POST /up HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    mut r1: Request = parse_request(raw1.ptr[0..raw1.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer r1.deinit();
+    @assert(str_util.eq(@cast(str, r1.body.as_slice()), "hello"));
+
+    let raw2: str = "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\nabcd";
+    mut rej2: bool = false;
+    let _ = parse_request(raw2.ptr[0..raw2.len]) catch -> err {
+        if err == HttpErr.InvalidRequest {
+            rej2 = true;
+        }
+        @assert(rej2);
+        let raw3: str = "POST /up HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n4\r\nabcd\r\n0\r\n\r\n";
+        mut rej3: bool = false;
+        let _3 = parse_request(raw3.ptr[0..raw3.len]) catch -> err3 {
+            if err3 == HttpErr.InvalidRequest {
+                rej3 = true;
+            }
+            @assert(rej3);
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "http/message: duplicate identical Content-Length succeeds, conflicting rejects"
+proc test_msg_p1_22_dup_cl(): void {
+    let ok_raw: str = "POST /ok HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
+    mut ok_req: Request = parse_request(ok_raw.ptr[0..ok_raw.len]) catch {
+        @assert(false);
+        return;
+    };
+    defer ok_req.deinit();
+    @assert(str_util.eq(@cast(str, ok_req.body.as_slice()), "hello"));
+
+    let bad_raw: str = "POST /bad HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!";
+    mut rejected: bool = false;
+    let _ = parse_request(bad_raw.ptr[0..bad_raw.len]) catch -> err {
+        if err == HttpErr.InvalidRequest {
+            rejected = true;
+        }
+        @assert(rejected);
+        return;
+    };
+    @assert(false);
+}
+
+#test "http/message: rejects control bytes in request target and response version"
+proc test_msg_p1_23_ctl_bytes(): void {
+    let bad_req: str = "GET /a\x01b HTTP/1.1\r\nHost: x\r\n\r\n";
+    mut req_rej: bool = false;
+    let _ = parse_request(bad_req.ptr[0..bad_req.len]) catch -> err {
+        if err == HttpErr.InvalidRequest {
+            req_rej = true;
+        }
+        @assert(req_rej);
+        let bad_resp: str = "HTTP/1.1\x7f 200 OK\r\nContent-Length: 0\r\n\r\n";
+        mut resp_rej: bool = false;
+        let _2 = parse_response(bad_resp.ptr[0..bad_resp.len]) catch -> err2 {
+            if err2 == HttpErr.InvalidResponse {
+                resp_rej = true;
+            }
+            @assert(resp_rej);
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "http/message: parse_response rejects non-chunked and duplicate Transfer-Encoding"
+proc test_msg_p1_21_resp_te_reject(): void {
+    let bad1: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\nabcd";
+    mut rej1: bool = false;
+    let _1 = parse_response(bad1.ptr[0..bad1.len]) catch -> err {
+        if err == HttpErr.InvalidResponse {
+            rej1 = true;
+        }
+        @assert(rej1);
+        let bad2: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        mut rej2: bool = false;
+        let _2 = parse_response(bad2.ptr[0..bad2.len]) catch -> err2 {
+            if err2 == HttpErr.InvalidResponse {
+                rej2 = true;
+            }
+            @assert(rej2);
+            return;
+        };
+        @assert(false);
+        return;
+    };
+    @assert(false);
+}
+
+#test "http/message: parse_response rejects control bytes in reason phrase"
+proc test_msg_p1_23_resp_reason_ctl(): void {
+    let bad: str = "HTTP/1.1 200 OK\x01\x7f\r\nContent-Length: 0\r\n\r\n";
+    mut rej: bool = false;
+    let _ = parse_response(bad.ptr[0..bad.len]) catch -> err {
+        if err == HttpErr.InvalidResponse {
+            rej = true;
+        }
+        @assert(rej);
+        return;
+    };
+    @assert(false);
+}
+
+#test "http/message: Headers.write_to strips NUL bytes from header values"
+proc test_msg_p1_20_nul_strip(): void {
+    mut req: Request = Request.init(Method.Get, "/");
+    defer req.deinit();
+    req.set_header("X-Nul", "a\x00b");
+    mut wire: String = req.format_http1("example.com");
+    defer wire.deinit();
+    @assert(wire.contains("X-Nul: ab\r\n"));
 }

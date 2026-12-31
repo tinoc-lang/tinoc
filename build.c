@@ -5,7 +5,6 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -16,8 +15,107 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#define isatty _isatty
+#define unlink _unlink
+#define getcwd _getcwd
+#define close _close
+struct dirent
+{
+    char d_name[MAX_PATH];
+};
+typedef struct TinocWinDir
+{
+    HANDLE           handle;
+    WIN32_FIND_DATAA data;
+    bool             first;
+    struct dirent    ent;
+} DIR;
+static DIR *opendir(const char *path)
+{
+    char pat[MAX_PATH] = {};
+    int  n             = snprintf(pat, sizeof(pat), "%s\\*", path);
+    if (n < 0 || (size_t)n >= sizeof(pat))
+    {
+        return nullptr;
+    }
+    DIR *d = (DIR *)calloc(1, sizeof(DIR));
+    if (d == nullptr)
+    {
+        return nullptr;
+    }
+    d->handle = FindFirstFileA(pat, &d->data);
+    if (d->handle == INVALID_HANDLE_VALUE)
+    {
+        free(d);
+        return nullptr;
+    }
+    d->first = true;
+    return d;
+}
+static struct dirent *readdir(DIR *d)
+{
+    if (d == nullptr)
+    {
+        return nullptr;
+    }
+    if (!d->first)
+    {
+        if (!FindNextFileA(d->handle, &d->data))
+        {
+            return nullptr;
+        }
+    }
+    d->first = false;
+    (void)snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", d->data.cFileName);
+    return &d->ent;
+}
+static int closedir(DIR *d)
+{
+    if (d != nullptr)
+    {
+        FindClose(d->handle);
+        free(d);
+    }
+    return 0;
+}
+static int tinoc_mkstemp(char *tmpl)
+{
+    size_t len = strlen(tmpl);
+    if (len < 6)
+    {
+        return -1;
+    }
+    unsigned long pid = (unsigned long)GetCurrentProcessId();
+    for (unsigned int i = 0; i < 1000; i++)
+    {
+        (void)snprintf(tmpl + len - 6, 7, "%04lx%02x", pid & 0xFFFFUL, i & 0xFFU);
+        int fd = _open(tmpl, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd >= 0)
+        {
+            return fd;
+        }
+    }
+    return -1;
+}
+#define mkstemp tinoc_mkstemp
+static int tinoc_mkdir(const char *p, unsigned int mode)
+{
+    (void)mode;
+    return _mkdir(p);
+}
+#define mkdir tinoc_mkdir
+#else
+#include <dirent.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 // === constants & types ===
 
@@ -655,6 +753,20 @@ static bool cmd_run(const Cmd *cmd)
     (void)printf("%s\n", clr(c, "\033[0m"));
     (void)fflush(stdout);
 
+#ifdef _WIN32
+    intptr_t rc = _spawnvp(_P_WAIT, cmd->items[0], (const char *const *)cmd->items);
+    if (rc < 0)
+    {
+        (void)fprintf(
+            stderr,
+            "[build] _spawnvp failed for '%s': %s\n",
+            cmd->items[0],
+            strerror(errno)
+        );
+        return false;
+    }
+    return rc == 0;
+#else
     pid_t pid = fork();
     if (pid < 0)
     {
@@ -695,6 +807,7 @@ static bool cmd_run(const Cmd *cmd)
     }
 
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+#endif
 }
 
 // === atomic file writes & heap FileList ===
@@ -1288,6 +1401,11 @@ static void rebuild_self(int argc, char **argv)
         clr(c, "\033[0m")
     );
 
+#ifdef _WIN32
+    (void)bin_path;
+    (void)argv;
+    return;
+#else
     char tmp_bin[MAX_PATH_LEN] = {};
     int  tmp_n = snprintf(tmp_bin, sizeof(tmp_bin), "%s.tmp.XXXXXX", bin_path);
     if (tmp_n < 0 || (size_t)tmp_n >= sizeof(tmp_bin))
@@ -1332,6 +1450,7 @@ static void rebuild_self(int argc, char **argv)
     (void)setenv("TINOC_BUILD_REEXECED", "1", 1);
     execv(bin_path, argv);
     die("failed to restart '%s': %s", bin_path, strerror(errno));
+#endif
 }
 
 static bool build_unity(BuildMode mode, bool force)

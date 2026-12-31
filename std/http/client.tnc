@@ -29,30 +29,41 @@ proc format_host_header(url: &Url): String {
     return out;
 }
 
+proc push_client_no_crlf(out: &mut String, s: str): void {
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        if b != 13 and b != 10 and b != 0 {
+            out.&.push_byte(b);
+        }
+        i = i + 1;
+    }
+}
+
 proc build_wire_request(client: &Client, url: &Url, req: &Request): String {
     mut out: String = String.init();
     out.push_str(req.&.method.to_str());
     out.push_byte(32);
     if req.&.target.is_empty() {
         mut target: String = url.&.request_target();
-        out.push_str(target.as_str());
+        push_client_no_crlf(&mut out, target.as_str());
         target.deinit();
     } else {
-        out.push_str(req.&.target.as_str());
+        push_client_no_crlf(&mut out, req.&.target.as_str());
     }
     out.push_str(" HTTP/1.1\r\n");
 
     if !req.&.headers.has("Host") {
         mut host_hdr: String = format_host_header(url);
         out.push_str("Host: ");
-        out.push_str(host_hdr.as_str());
+        push_client_no_crlf(&mut out, host_hdr.as_str());
         out.push_str("\r\n");
         host_hdr.deinit();
     }
 
     if !req.&.headers.has("User-Agent") and client.&.user_agent.len > 0 {
         out.push_str("User-Agent: ");
-        out.push_str(client.&.user_agent);
+        push_client_no_crlf(&mut out, client.&.user_agent);
         out.push_str("\r\n");
     }
 
@@ -319,4 +330,33 @@ proc test_client_11(): void {
     @assert(wire.contains("User-Agent: my-app/2.0\r\n"));
     @assert(wire.contains("Content-Length: 3\r\n"));
     @assert(wire.ends_with("\r\n\r\nabc"));
+}
+
+#test "http/client: build_wire_request strips CR/LF from headers"
+proc test_client_p1_20_header_crlf(): void {
+    mut c: Client = Client.init();
+    mut u: Url = Url.parse("http://example.com/test") catch {
+        @assert(false);
+        return;
+    };
+    mut req: Request = Request.init(Method.Get, "/test");
+    defer req.deinit();
+    req.set_header("X-Custom", "safe\r\nX-Smuggled: yes");
+    mut wire: String = build_wire_request(&c, &u, &req);
+    defer wire.deinit();
+    @assert(!wire.contains("\r\nX-Smuggled:"));
+}
+
+#test "http/client: build_wire_request strips CR/LF from target"
+proc test_client_p1_20_target_crlf(): void {
+    mut c: Client = Client.init();
+    mut u: Url = Url.parse("http://example.com/ok") catch {
+        @assert(false);
+        return;
+    };
+    mut req: Request = Request.init(Method.Get, "/ok\r\nX-Evil: 1");
+    defer req.deinit();
+    mut wire: String = build_wire_request(&c, &u, &req);
+    defer wire.deinit();
+    @assert(!wire.contains("\r\nX-Evil:"));
 }

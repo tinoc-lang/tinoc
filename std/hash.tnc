@@ -122,7 +122,7 @@ pub proc hash_value(val: $T): u64 {
     } else when @has_decl($T, "hash") {
         return val.hash();
     } else when @is_struct($T) {
-        mut h: u64 = FNV_OFFSET_64;
+        mut h: u64 = FNV_OFFSET_BASIS;
         when for @fields_of($T) -> f {
             h = combine(h, hash_value(@field(val, f.name)));
         }
@@ -359,4 +359,21 @@ proc test_hash_31(): void {
 proc test_hash_32(): void {
     @assert(key_eq(Color.Red, Color.Red));
     @assert(!key_eq(Color.Red, Color.Green));
+}
+
+#test "hash: fnv1a_str empty string matches canonical FNV offset basis"
+proc test_hash_p1_14_empty(): void {
+    @assert_eq(fnv1a_str(""), 0xcbf29ce484222325);
+}
+
+#test "hash: fnv1a_str matches official IETF test vectors"
+proc test_hash_p1_14_vectors(): void {
+    @assert_eq(fnv1a_str("a"), 0xaf63dc4c8601ec8c);
+    @assert_eq(fnv1a_str("foobar"), 0x85944171f73967e8);
+}
+
+#test "hash: fnv1a_bytes agrees with fnv1a_str"
+proc test_hash_p1_14_bytes(): void {
+    let s: str = "foobar";
+    @assert_eq(fnv1a_bytes(s.ptr[0..s.len]), 0x85944171f73967e8);
 }

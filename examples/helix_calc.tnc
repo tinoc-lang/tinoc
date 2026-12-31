@@ -965,7 +965,7 @@ proc run_self_tests(): c_int {
 // === Entry Point ===
 
 proc main(argc: c_int, argv: [*]c_str): c_int {
-    mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    mut args = os.args(argc, argv);
     defer args.deinit();
     if args.len() >= 2 and args.at(1) == "--test" {
         return run_self_tests();

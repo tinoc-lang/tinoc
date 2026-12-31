@@ -792,6 +792,9 @@ proc fba_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
     if !is_power_of_two(align) {
         return nullptr;
     }
+    if size == 0 {
+        return @cast(*mut void, align);
+    }
     let mask: usize = align - 1;
     let base_addr: usize = @cast(usize, f.*.buf.ptr);
     if f.*.offset > USIZE_MAX - base_addr {
@@ -1714,4 +1717,36 @@ proc test_mem_50(): void {
     // 4096-byte alignment cannot be satisfied by a small 512-byte stack buffer
     let p: *mut void = a.try_alloc(16, 4096) catch nullptr;
     @assert(p == nullptr);
+}
+
+#test "mem: FixedBufferAllocator zero-size alloc on full buffer does not panic"
+proc test_mem_p1_15_full_zst(): void {
+    mut buf: [16]u8 = [0; 16];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..16]);
+    let a: Allocator = fba.allocator();
+    let p1: *mut void = a.try_alloc(16, 1) catch nullptr;
+    @assert(p1 != nullptr);
+    let z: *mut void = a.try_alloc(0, 1) catch nullptr;
+    @assert(z != nullptr);
+}
+
+#test "mem: FixedBufferAllocator zero-size alloc on empty buffer succeeds"
+proc test_mem_p1_15_empty_zst(): void {
+    mut dummy: [1]u8 = [0; 1];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(dummy[0..0]);
+    let a: Allocator = fba.allocator();
+    let z: *mut void = a.try_alloc(0, 8) catch nullptr;
+    @assert(z != nullptr);
+}
+
+#test "mem: FixedBufferAllocator zero-size alloc does not advance offset"
+proc test_mem_p1_15_offset_unchanged(): void {
+    mut buf: [32]u8 = [0; 32];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..32]);
+    let a: Allocator = fba.allocator();
+    let _p = a.try_alloc(8, 1) catch nullptr;
+    let before: usize = fba.offset;
+    let z: *mut void = a.try_alloc(0, 16) catch nullptr;
+    @assert(z != nullptr);
+    @assert_eq(fba.offset, before);
 }

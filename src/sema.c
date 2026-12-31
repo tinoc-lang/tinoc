@@ -217,6 +217,8 @@ typedef struct
     Visibility vis;
     ModInfo   *source_mod; // Module that exported/re-exported this binding
     Span       span;
+    bool       is_glob_export;
+    bool       is_ambiguous;
 
     union
     {
@@ -2740,6 +2742,25 @@ static ExportEntry *lookup_mod_export(
 )
 {
     ExportEntry *exp = (ExportEntry *)strmap_get_ptr(&target->exports, name);
+    if (exp != nullptr && exp->is_ambiguous)
+    {
+        char title_buf[512] = {};
+        (void)snprintf(
+            title_buf,
+            sizeof(title_buf),
+            "ambiguous glob-imported symbol '" STR_FMT "' in module '" STR_FMT "'",
+            STR_ARG(name),
+            STR_ARG(target->mod->path)
+        );
+        Diag d = {
+            .stage       = DIAG_SEMA,
+            .title       = title_buf,
+            .primary     = use_span,
+            .primary_msg = "multiple wildcard re-exports provide this symbol",
+            .help        = "re-export or import the desired symbol explicitly",
+        };
+        diag_emit(&d);
+    }
     if (exp == nullptr)
     {
         if (strmap_get_ptr(&target->namespaces, name) != nullptr)
@@ -4061,6 +4082,225 @@ static bool lvalue_is_local_storage(Scope *scope, const Node *n)
     }
 }
 
+static bool ty_contains_ptr_or_slice(const Type *t, u32 depth)
+{
+    if (t == nullptr || depth > 16)
+    {
+        return false;
+    }
+    if (ty_is_any_ptr(t) || t->kind == TY_REF || t->kind == TY_SLICE ||
+        t->kind == TY_STR)
+    {
+        return true;
+    }
+    if (t->kind == TY_ARRAY || t->kind == TY_ERR_UNION)
+    {
+        return ty_contains_ptr_or_slice(t->base, depth + 1);
+    }
+    if (t->kind == TY_STRUCT)
+    {
+        for (const StructField *f = t->fields; f != nullptr; f = f->next)
+        {
+            if (ty_contains_ptr_or_slice(f->ty, depth + 1))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+typedef struct
+{
+    Str   names[16];
+    usize count;
+} TaintSet;
+
+static bool taint_has(const TaintSet *ts, Str name)
+{
+    for (usize i = 0; i < ts->count; i++)
+    {
+        if (str_eq(ts->names[i], name))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void taint_add(TaintSet *ts, Str name)
+{
+    if (name.len == 0 || taint_has(ts, name) || ts->count >= 16)
+    {
+        return;
+    }
+    ts->names[ts->count++] = name;
+}
+
+static bool stmt_returns_tainted(const Node *n, TaintSet *ts, u32 depth);
+
+static bool node_refs_tainted(const Node *n, const TaintSet *ts, u32 depth)
+{
+    if (n == nullptr || depth > 32)
+    {
+        return false;
+    }
+    switch (n->kind)
+    {
+        case ND_IDENT:
+            return taint_has(ts, n->name);
+        case ND_ADDR:
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+        case ND_SLICE:
+        case ND_FIELD:
+        case ND_INDEX:
+        case ND_TRY:
+        case ND_NEG:
+        case ND_BITNOT:
+            return node_refs_tainted(n->lhs, ts, depth + 1);
+        case ND_CATCH:
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_SHL:
+        case ND_SHR:
+        case ND_BITOR:
+        case ND_BITAND:
+        case ND_BITXOR:
+            return node_refs_tainted(n->lhs, ts, depth + 1) ||
+                   node_refs_tainted(n->rhs, ts, depth + 1);
+        case ND_BUILTIN:
+            if (n->builtin == BLT_CAST || n->builtin == BLT_BIT_CAST)
+            {
+                return node_refs_tainted(n->args, ts, depth + 1);
+            }
+            return false;
+        case ND_STRUCT_LIT:
+            for (const Node *fi = n->args; fi != nullptr; fi = fi->next)
+            {
+                if (node_refs_tainted(fi->lhs, ts, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        case ND_ARRAY_LIT:
+            for (const Node *el = n->args; el != nullptr; el = el->next)
+            {
+                if (node_refs_tainted(el, ts, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        case ND_CALL:
+            if (n->args != nullptr && n->ty != nullptr &&
+                ty_contains_ptr_or_slice(n->ty, 0))
+            {
+                if (n->callee == nullptr)
+                {
+                    for (const Node *a = n->args; a != nullptr; a = a->next)
+                    {
+                        if (node_refs_tainted(a, ts, depth + 1))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                if (!n->callee->is_extern && n->callee->body != nullptr &&
+                    depth < 16)
+                {
+                    const Param *pm = n->callee->params;
+                    const Node  *a  = n->args;
+                    while (pm != nullptr && a != nullptr)
+                    {
+                        if (node_refs_tainted(a, ts, depth + 1))
+                        {
+                            TaintSet sub = { .count = 0 };
+                            taint_add(&sub, pm->name);
+                            if (stmt_returns_tainted(
+                                    n->callee->body, &sub, depth + 1
+                                ))
+                            {
+                                return true;
+                            }
+                        }
+                        pm = pm->next;
+                        a  = a->next;
+                    }
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool stmt_returns_tainted(const Node *n, TaintSet *ts, u32 depth)
+{
+    if (n == nullptr || depth > 64)
+    {
+        return false;
+    }
+    switch (n->kind)
+    {
+        case ND_VAR_DECL:
+            if (node_refs_tainted(n->init, ts, 0))
+            {
+                taint_add(ts, n->name);
+            }
+            return false;
+        case ND_ASSIGN:
+            if (n->lhs != nullptr && n->lhs->kind == ND_IDENT &&
+                node_refs_tainted(n->rhs, ts, 0))
+            {
+                taint_add(ts, n->lhs->name);
+            }
+            return false;
+        case ND_RETURN:
+            return node_refs_tainted(n->lhs, ts, 0);
+        case ND_BLOCK:
+            for (const Node *s = n->body; s != nullptr; s = s->next)
+            {
+                if (stmt_returns_tainted(s, ts, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        case ND_IF:
+            return stmt_returns_tainted(n->body, ts, depth + 1) ||
+                   stmt_returns_tainted(n->else_branch, ts, depth + 1);
+        case ND_WHILE:
+        case ND_LOOP:
+        case ND_FOR:
+        case ND_FOR_RANGE:
+            return stmt_returns_tainted(n->body, ts, depth + 1);
+        case ND_SWITCH:
+            for (const Node *c = n->body; c != nullptr; c = c->next)
+            {
+                if (stmt_returns_tainted(c->body, ts, depth + 1))
+                {
+                    return true;
+                }
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+static bool stmt_returns_param(const Node *n, Str pname, u32 depth)
+{
+    TaintSet ts = { .count = 0 };
+    taint_add(&ts, pname);
+    return stmt_returns_tainted(n, &ts, depth);
+}
+
 static bool expr_has_local_provenance(Scope *scope, const Node *n)
 {
     if (n == nullptr)
@@ -4148,6 +4388,21 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                    expr_has_local_provenance(scope, n->rhs);
         case ND_TRY:
             return expr_has_local_provenance(scope, n->lhs);
+        case ND_NEG:
+        case ND_BITNOT:
+            return expr_has_local_provenance(scope, n->lhs);
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_SHL:
+        case ND_SHR:
+        case ND_BITOR:
+        case ND_BITAND:
+        case ND_BITXOR:
+            return expr_has_local_provenance(scope, n->lhs) ||
+                   expr_has_local_provenance(scope, n->rhs);
         case ND_CALL:
             if (n->args != nullptr && n->ty != nullptr)
             {
@@ -4156,6 +4411,8 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                 {
                     rt = rt->base;
                 }
+                bool is_extern_call =
+                    n->callee != nullptr && n->callee->is_extern;
                 if (rt->kind == TY_REF || ty_has_ref(rt))
                 {
                     for (const Node *arg = n->args; arg != nullptr;
@@ -4168,11 +4425,51 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
                     }
                     return false;
                 }
-                if (n->callee != nullptr && n->callee->recv_kind != RECV_NONE &&
+                if (!is_extern_call &&
                     (ty_is_any_ptr(rt) || rt->kind == TY_SLICE ||
-                     rt->kind == TY_STR))
+                     rt->kind == TY_STR || rt->kind == TY_STRUCT))
                 {
-                    return expr_has_local_provenance(scope, n->args);
+                    if (n->callee == nullptr)
+                    {
+                        if (ty_contains_ptr_or_slice(rt, 0))
+                        {
+                            for (const Node *arg = n->args; arg != nullptr;
+                                 arg             = arg->next)
+                            {
+                                if (expr_has_local_provenance(scope, arg))
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    if (n->callee->recv_kind != RECV_NONE &&
+                        rt->kind != TY_STRUCT &&
+                        expr_has_local_provenance(scope, n->args))
+                    {
+                        return true;
+                    }
+                    if (n->callee->body != nullptr)
+                    {
+                        const Param *pm  = n->callee->params;
+                        const Node  *arg = n->args;
+                        while (pm != nullptr && arg != nullptr)
+                        {
+                            if (expr_has_local_provenance(scope, arg) &&
+                                stmt_returns_param(
+                                    n->callee->body,
+                                    pm->name,
+                                    0
+                                ))
+                            {
+                                return true;
+                            }
+                            pm  = pm->next;
+                            arg = arg->next;
+                        }
+                    }
+                    return false;
                 }
             }
             return false;
@@ -7440,13 +7737,32 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                     diag_emit(&d);
                 }
 
-                bool src_is_indir = ty_is_any_ptr(src) || ty_is_ref(src) ||
-                                    src->kind == TY_STR ||
-                                    src->kind == TY_CSTR ||
-                                    src->kind == TY_SLICE;
-                bool dst_is_indir = ty_is_any_ptr(dst) || ty_is_ref(dst) ||
-                                    dst->kind == TY_SLICE;
-                if (src_is_indir && dst_is_indir && dst->is_mut && !src->is_mut)
+                bool strips_mut = false;
+                {
+                    const Type *sc = src;
+                    const Type *dc = dst;
+                    while (sc != nullptr && dc != nullptr)
+                    {
+                        bool sc_indir = ty_is_any_ptr(sc) || ty_is_ref(sc) ||
+                                        sc->kind == TY_STR ||
+                                        sc->kind == TY_CSTR ||
+                                        sc->kind == TY_SLICE;
+                        bool dc_indir = ty_is_any_ptr(dc) || ty_is_ref(dc) ||
+                                        dc->kind == TY_SLICE;
+                        if (!sc_indir || !dc_indir)
+                        {
+                            break;
+                        }
+                        if (dc->is_mut && !sc->is_mut)
+                        {
+                            strips_mut = true;
+                            break;
+                        }
+                        sc = sc->base;
+                        dc = dc->base;
+                    }
+                }
+                if (strips_mut)
                 {
                     Diag d = {
                         .stage       = DIAG_TYPE,
@@ -19692,13 +20008,33 @@ static void bind_imported_export(
     {
         ExportEntry *prev_exp =
             (ExportEntry *)strmap_get_ptr(&mi->exports, local_name);
+        if (!is_glob && prev_exp != nullptr && prev_exp->is_glob_export)
+        {
+            // Explicit re-export always supersedes any prior wildcard re-export
+            prev_exp = nullptr;
+        }
         if (prev_exp != nullptr && !export_same_target(prev_exp, exp))
         {
             if (!is_glob)
             {
-                emit_import_conflict_diag("re-export", local_name, import_span);
+                if (!prev_exp->is_glob_export)
+                {
+                    emit_import_conflict_diag(
+                        "re-export", local_name, import_span
+                    );
+                    return;
+                }
+                // Explicit re-export shadows a prior wildcard re-export
+                prev_exp = nullptr;
             }
-            return;
+            else
+            {
+                if (prev_exp->is_glob_export)
+                {
+                    prev_exp->is_ambiguous = true;
+                }
+                return;
+            }
         }
         if (prev_exp == nullptr)
         {
@@ -19728,11 +20064,13 @@ static void bind_imported_export(
                 }
                 eff_vis = exp->vis;
             }
-            ExportEntry *re = arena_push(ctx->arena, ExportEntry);
-            *re             = *exp;
-            re->vis         = eff_vis;
-            re->source_mod  = mi;
-            re->span        = import_span;
+            ExportEntry *re    = arena_push(ctx->arena, ExportEntry);
+            *re                = *exp;
+            re->vis            = eff_vis;
+            re->source_mod     = mi;
+            re->span           = import_span;
+            re->is_glob_export = is_glob;
+            re->is_ambiguous   = exp->is_ambiguous;
             strmap_put_ptr(&mi->exports, local_name, re);
         }
     }

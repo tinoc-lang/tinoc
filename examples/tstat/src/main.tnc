@@ -13,7 +13,7 @@ proc print_usage(): void {
 }
 
 proc main(argc: c_int, argv: [*]c_str): c_int {
-    mut args: Vec(str) = std.os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    mut args: Vec(str) = std.os.args(argc, argv);
     defer args.deinit();
 
     let cfg: CliConfig = parse_args(&args) catch {

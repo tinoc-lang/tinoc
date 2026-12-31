@@ -36,6 +36,8 @@ extern <sys/socket.h> {
     const C_SHUT_RDWR: i32;
     #cname "MSG_NOSIGNAL"
     const C_MSG_NOSIGNAL: i32;
+    #cname "SO_NOSIGPIPE"
+    const C_SO_NOSIGPIPE: i32;
 
     #cname "socket"
     proc c_socket(domain: i32, sock_type: i32, protocol: i32): i32;
@@ -106,6 +108,21 @@ pub struct TcpStream {
     pub fd: i32;
 }
 
+proc tcp_send_flags(): i32 {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        return 0;
+    } else {
+        return C_MSG_NOSIGNAL;
+    }
+}
+
+proc tcp_disable_sigpipe(fd: i32): void {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        let one: i32 = 1;
+        let _ = c_setsockopt(fd, C_SOL_SOCKET, C_SO_NOSIGPIPE, @cast(*void, &one), 4);
+    }
+}
+
 /// Connects to a TCP server by host name (or IPv4 string) and port.
 pub proc TcpStream.connect(host: str, port: u16): NetErr!TcpStream {
     let addr: SocketAddrV4 = try resolve_ipv4(host, port);
@@ -118,6 +135,7 @@ pub proc TcpStream.connect_addr(addr: SocketAddrV4): NetErr!TcpStream {
     if fd < 0 {
         return NetErr.SocketFailed;
     }
+    tcp_disable_sigpipe(fd);
     let sa: SockAddrIn = addr.to_sockaddr_in();
     while true {
         let rc: i32 = c_connect(fd, @cast(*void, &sa), 16);
@@ -225,7 +243,7 @@ pub proc (s: &mut TcpStream) write(data: []u8): NetErr!usize {
         return 0;
     }
     while true {
-        let n: isize = c_send(s.&.fd, @cast(*void, &data[0]), data.len, C_MSG_NOSIGNAL);
+        let n: isize = c_send(s.&.fd, @cast(*void, &data[0]), data.len, tcp_send_flags());
         if n < 0 {
             if c_errno == C_EINTR {
                 continue;
@@ -440,6 +458,7 @@ pub proc (l: &TcpListener) accept_with_addr(): NetErr!TcpAccept {
             }
             return NetErr.AcceptFailed;
         }
+        tcp_disable_sigpipe(client_fd);
         return .{
             .stream = .{ .fd = client_fd },
             .peer = SocketAddrV4.from_sockaddr_in(sa),
@@ -1023,4 +1042,42 @@ proc test_tcp_18(): void {
         return;
     };
     @assert(false);
+}
+
+#test "tcp: tcp_send_flags matches target OS"
+proc test_tcp_p1_25_send_flags(): void {
+    when @target_os() == "macos" or @target_os() == "freebsd" {
+        @assert_eq(tcp_send_flags(), 0);
+    } else {
+        @assert_eq(tcp_send_flags(), C_MSG_NOSIGNAL);
+    }
+}
+
+#test "tcp: loopback write and read with portable sigpipe handling"
+proc test_tcp_p1_25_loopback_write(): void {
+    mut listener: TcpListener = TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+    let addr: SocketAddrV4 = listener.local_addr() catch {
+        @assert(false);
+        return;
+    };
+    mut cli: TcpStream = TcpStream.connect_addr(addr) catch {
+        @assert(false);
+        return;
+    };
+    defer cli.close();
+    mut acc = listener.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer acc.close();
+    let msg: str = "ping";
+    let wn: usize = cli.write(msg.ptr[0..msg.len]) catch 0;
+    @assert_eq(wn, 4);
+    mut buf: [8]u8 = [0; 8];
+    let rn: usize = acc.read(buf[0..8]) catch 0;
+    @assert_eq(rn, 4);
 }

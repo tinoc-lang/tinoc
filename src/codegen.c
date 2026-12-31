@@ -311,7 +311,7 @@ static Str map_c_type_from_ty(const Type *ty)
         case TY_BOOL:
             return STR_LIT("bool");
         case TY_CHAR:
-            return STR_LIT("unsigned char");
+            return STR_LIT("char");
         case TY_I8:
             return STR_LIT("int8_t");
         case TY_I16:
@@ -416,7 +416,7 @@ static void gen_char_lit(StrBuilder *sb, u8 ch)
 {
     if (ch >= 0x80)
     {
-        sb_append_fmt(sb, "((unsigned char)0x%02x)", (unsigned int)ch);
+        sb_append_fmt(sb, "((char)0x%02x)", (unsigned int)ch);
         return;
     }
     sb_append_char(sb, '\'');
@@ -1098,10 +1098,9 @@ gen_builtin_expr(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                     sb_append_cstr(sb, ", ");
                     gen_ident(sb, last_p->name);
                 }
-                else if (cur_fn != nullptr && !cur_fn->is_extern &&
-                         !cur_fn->is_exported)
+                else if (cur_fn != nullptr && cur_fn->is_variadic)
                 {
-                    sb_append_cstr(sb, ", _tnc_va_anchor");
+                    sb_append_cstr(sb, " TNC_VA0_START_COMMA");
                 }
                 sb_append_char(sb, ')');
                 return;
@@ -2858,10 +2857,11 @@ gen_expr_raw_impl(StrBuilder *sb, const Node *node, bool parens, bool in_const)
                 bool va0_fn_ptr     = false;
                 if (node->callee != nullptr)
                 {
-                    need_va_anchor = node->callee->is_variadic &&
-                                     node->callee->params == nullptr &&
-                                     !node->callee->is_extern &&
-                                     !node->callee->is_exported;
+                    if (node->callee->is_variadic &&
+                        node->callee->params == nullptr)
+                    {
+                        va0_fn_ptr = true;
+                    }
                 }
                 else if (node->lhs != nullptr && node->lhs->ty != nullptr &&
                          node->lhs->ty->kind == TY_FN)
@@ -4936,13 +4936,12 @@ static void gen_proc_sig(StrBuilder *sb, const Proc *fn)
         {
             if (fn->params != nullptr)
             {
-                sb_append_cstr(sb, ", ");
+                sb_append_cstr(sb, ", ...");
             }
-            else if (!fn->is_extern && !fn->is_exported)
+            else
             {
-                sb_append_cstr(sb, "int _tnc_va_anchor, ");
+                sb_append_cstr(sb, "TNC_VA0_PARAM");
             }
-            sb_append_cstr(sb, "...");
         }
     }
 
@@ -4979,11 +4978,7 @@ static void gen_proc(StrBuilder *sb, const Proc *fn)
     }
     else
     {
-        if (fn->is_variadic && fn->params == nullptr && !fn->is_extern &&
-            !fn->is_exported)
-        {
-            sb_append_cstr(sb, "    (void)_tnc_va_anchor;\n");
-        }
+
         for (const Param *p = fn->params; p != nullptr; p = p->next)
         {
             sb_append_cstr(sb, "    (void)");
@@ -6676,10 +6671,12 @@ static void emit_program_preamble(
         "#define TNC_VA0_PARAM ...\n"
         "#define TNC_VA0_ARG\n"
         "#define TNC_VA0_ARG_COMMA\n"
+        "#define TNC_VA0_START_COMMA\n"
         "#else\n"
-        "#define TNC_VA0_PARAM int, ...\n"
+        "#define TNC_VA0_PARAM int TNC_UNUSED _tnc_va0_unused, ...\n"
         "#define TNC_VA0_ARG 0\n"
         "#define TNC_VA0_ARG_COMMA 0,\n"
+        "#define TNC_VA0_START_COMMA , _tnc_va0_unused\n"
         "#endif\n"
         "#if defined(_WIN32)\n"
         "#define TNC_EXPORT __declspec(dllexport)\n"
@@ -7933,9 +7930,12 @@ static void header_emit_proc_proto(StrBuilder *sb, const Proc *fn)
         {
             if (fn->params != nullptr)
             {
-                sb_append_cstr(sb, ", ");
+                sb_append_cstr(sb, ", ...");
             }
-            sb_append_cstr(sb, "...");
+            else
+            {
+                sb_append_cstr(sb, "TNC_VA0_PARAM");
+            }
         }
     }
     sb_append_cstr(sb, ");\n");
@@ -7971,7 +7971,8 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
 
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
-        if (fn->is_extern || !fn->is_exported)
+        if (fn->is_extern || !fn->is_exported ||
+            (!fn->is_assoc && str_eq_cstr(fn->name, "main")))
         {
             continue;
         }
@@ -8032,7 +8033,17 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
     sb_append_cstr(&sb, "#include <stdbool.h>\n");
     sb_append_cstr(&sb, "#include <stddef.h>\n");
     sb_append_cstr(&sb, "#include <stdint.h>\n\n");
-    sb_append_cstr(&sb, "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+    sb_append_cstr(
+        &sb,
+        "#ifndef TNC_VA0_PARAM\n"
+        "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L\n"
+        "#define TNC_VA0_PARAM ...\n"
+        "#else\n"
+        "#define TNC_VA0_PARAM int _tnc_va0_unused, ...\n"
+        "#endif\n"
+        "#endif\n\n"
+        "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
+    );
 
     if (hd.need_str)
     {
@@ -8315,7 +8326,8 @@ Str codegen_emit_header(Arena *arena, const Program *prog, Str guard_name)
     // Emit all `#export` procedure prototypes
     for (const Proc *fn = prog->procs; fn != nullptr; fn = fn->next)
     {
-        if (fn->is_extern || !fn->is_exported)
+        if (fn->is_extern || !fn->is_exported ||
+            (!fn->is_assoc && str_eq_cstr(fn->name, "main")))
         {
             continue;
         }

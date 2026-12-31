@@ -917,7 +917,16 @@ static bool need_space_between(
             {
                 return true;
             }
-            if (equal(prev, "*") || equal(prev, "&") || equal(prev, "["))
+            if ((equal(tok, "*") || equal(tok, "&")) &&
+                (equal(prev, "[") ||
+                 ((equal(prev, "*") || equal(prev, "&")) &&
+                  (is_unary_prev(prev2) || prev2_is_cap ||
+                   (tok_is(prev2, "]") &&
+                    !f->last_closed_bracket_is_index)))))
+            {
+                return false;
+            }
+            if ((equal(tok, "-") || equal(tok, "+")) && equal(prev, "["))
             {
                 return false;
             }
@@ -1261,6 +1270,7 @@ Str tinoc_format_source(
 
         // System header `<stdio.h>` / `<sys/stat.h>`
         if (equal(tok, "<") && (tok_is(prev, "extern") ||
+                                (f.in_extern_import && tok_is(prev, "import")) ||
                                 current_brace_kind(&f) == BRACE_EXTERN_IMPORT))
         {
             const Token *scan = tok->next;
@@ -1456,6 +1466,10 @@ Str tinoc_format_source(
         if (equal(tok, ";"))
         {
             f.in_import_stmt = false;
+            if (current_brace_kind(&f) != BRACE_EXTERN_IMPORT)
+            {
+                f.in_extern_import = false;
+            }
             if (!f.in_for_header && f.bracket_depth == 0)
             {
                 const Token *nxt   = tok->next;

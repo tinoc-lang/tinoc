@@ -317,7 +317,7 @@ pub proc run_capture(cmd: str): OsErr!CmdResult {
 }
 
 /// Converts C `argc`/`argv` into a `Vec(str)` of borrowed argument strings.
-pub proc args(argc: i32, argv: [*][*]u8): Vec(str) {
+pub proc args(argc: c_int, argv: [*]c_str): Vec(str) {
     mut out: Vec(str) = Vec(str).init();
     if argc <= 0 or argv == nullptr {
         return out;
@@ -326,7 +326,7 @@ pub proc args(argc: i32, argv: [*][*]u8): Vec(str) {
     out.reserve(count);
     mut i: usize = 0;
     while i < count {
-        out.push(str_util.from_cstr(argv[i]));
+        out.push(str_util.from_cstr(@cast([*]u8, argv[i])));
         i = i + 1;
     }
     return out;
@@ -580,8 +580,8 @@ proc test_os_26(): void {
 
 #test "os: args converts argv array"
 proc test_os_27(): void {
-    let raw: [3][*]u8 = ["tinoc".ptr, "build".ptr, "main.tnc".ptr];
-    mut list: Vec(str) = args(3, @cast([*][*]u8, &raw[0]));
+    let raw: [3]c_str = [@cast(c_str, "tinoc".ptr), @cast(c_str, "build".ptr), @cast(c_str, "main.tnc".ptr)];
+    mut list: Vec(str) = args(3, @cast([*]c_str, &raw[0]));
     defer list.deinit();
     @assert_eq(list.len(), 3);
     @assert(str_util.eq(list.at(0), "tinoc"));
@@ -662,4 +662,24 @@ proc test_os_33(): void {
     let safe_cmd: [4]str = ["test", "a;exit 99", "=", "a;exit 99"];
     let rc_safe: i32 = exec_argv(safe_cmd[0..4]) catch -1;
     @assert_eq(rc_safe, 0);
+}
+
+#test "os: args accepts [*]c_str with single element"
+proc test_os_p1_17_single(): void {
+    let raw: [1]c_str = [@cast(c_str, "prog".ptr)];
+    mut list: Vec(str) = args(1, @cast([*]c_str, &raw[0]));
+    defer list.deinit();
+    @assert_eq(list.len(), 1);
+    @assert(str_util.eq(list.at(0), "prog"));
+}
+
+#test "os: args preserves empty string arguments"
+proc test_os_p1_17_empty_elem(): void {
+    let raw: [3]c_str = [@cast(c_str, "app".ptr), @cast(c_str, "".ptr), @cast(c_str, "--flag".ptr)];
+    mut list: Vec(str) = args(3, @cast([*]c_str, &raw[0]));
+    defer list.deinit();
+    @assert_eq(list.len(), 3);
+    @assert(str_util.eq(list.at(0), "app"));
+    @assert(str_util.eq(list.at(1), ""));
+    @assert(str_util.eq(list.at(2), "--flag"));
 }

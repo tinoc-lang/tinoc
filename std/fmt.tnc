@@ -23,6 +23,13 @@ extern <stdio.h> {
     proc c_snprintf_prec(buf: [*]mut u8, size: usize, fmt: [*]u8, prec: i32, val: f64): i32;
 }
 
+extern <stdlib.h> {
+    #cname "malloc"
+    proc c_fmt_malloc(size: usize): *mut void;
+    #cname "free"
+    proc c_fmt_free(ptr: *mut void): void;
+}
+
 /// Appends a human-readable representation of `val` onto `out`.
 ///
 /// Supports `str`, `String`, `bool`, `char`, signed/unsigned integers, floats,
@@ -220,12 +227,28 @@ pub proc format_f64_prec(out: &mut String, val: f64, decimals: i32): void {
     }
     mut buf: [64]u8 = [0; 64];
     let n: i32 = c_snprintf_prec(@cast([*]mut u8, &mut buf[0]), 64, "%.*f".ptr, prec, val);
-    if n > 0 {
-        mut count: usize = @cast(usize, n);
-        if count >= 64 {
-            count = 63;
-        }
+    if n <= 0 {
+        return;
+    }
+    let count: usize = @cast(usize, n);
+    if count < 64 {
         out.&.push_str(@cast(str, buf[0..count]));
+        return;
+    }
+    let raw: *mut void = c_fmt_malloc(count + 1);
+    if raw == nullptr {
+        return;
+    }
+    defer c_fmt_free(raw);
+    let dyn_ptr: [*]mut u8 = @cast([*]mut u8, raw);
+    let m: i32 = c_snprintf_prec(dyn_ptr, count + 1, "%.*f".ptr, prec, val);
+    if m > 0 {
+        let actual: usize = @cast(usize, m);
+        mut lim: usize = actual;
+        if lim > count {
+            lim = count;
+        }
+        out.&.push_str(@cast(str, dyn_ptr[0..lim]));
     }
 }
 
@@ -771,4 +794,31 @@ proc test_fmt_no_option_false_positive(): void {
     @assert(s.contains("UserBox"));
     @assert(s.contains("has_val: true"));
     @assert(s.contains("val: 7"));
+}
+
+#test "fmt: format_f64_prec handles precision exceeding 64-byte stack buffer"
+proc test_fmt_p1_16_long_prec(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    format_f64_prec(&mut s, 3.5, 80);
+    @assert_eq(s.len(), 82);
+    @assert(s.starts_with("3.5000000000"));
+    @assert(s.ends_with("0000000000"));
+}
+
+#test "fmt: format_f64_prec handles large float with high precision"
+proc test_fmt_p1_16_large_float(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    format_f64_prec(&mut s, 1000000000000.25, 70);
+    @assert_eq(s.len(), 84);
+    @assert(s.starts_with("1000000000000.25"));
+}
+
+#test "fmt: format_f64_prec clamps negative decimals to zero"
+proc test_fmt_p1_16_neg_prec(): void {
+    mut s: String = String.init();
+    defer s.deinit();
+    format_f64_prec(&mut s, 42.0, -5);
+    @assert(s.eq("42"));
 }
