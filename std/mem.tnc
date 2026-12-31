@@ -295,6 +295,9 @@ pub proc (a: &mut Arena) try_alloc_uninit(size: usize, align: usize): MemErr!*mu
     if !is_power_of_two(align) {
         return MemErr.InvalidAlign;
     }
+    if size == 0 {
+        return @cast(*mut void, align);
+    }
     let mask: usize = align - 1;
     let base_addr: usize = @cast(usize, a.&.base);
     if a.&.offset > USIZE_MAX - base_addr {
@@ -325,7 +328,9 @@ pub proc (a: &mut Arena) try_alloc_uninit(size: usize, align: usize): MemErr!*mu
 /// Fallible zero-initialized allocation with explicit alignment.
 pub proc (a: &mut Arena) try_alloc_aligned(size: usize, align: usize): MemErr!*mut void {
     let p: *mut void = try a.&.try_alloc_uninit(size, align);
-    zero(p, size);
+    if size > 0 {
+        zero(p, size);
+    }
     return p;
 }
 
@@ -372,7 +377,9 @@ pub proc (a: &mut Arena) try_realloc_aligned(
     if new_size < copy_len {
         copy_len = new_size;
     }
-    copy(dst, @cast(*void, old_ptr), copy_len);
+    if copy_len > 0 {
+        copy(dst, @cast(*void, old_ptr), copy_len);
+    }
     if new_size > old_size {
         let tail: [*]mut u8 = @cast([*]mut u8, dst);
         zero(@cast(*mut void, &raw mut tail[old_size]), new_size - old_size);
@@ -430,8 +437,7 @@ pub proc (a: &mut Arena) alloc_slice($T, len: usize): []mut $T {
         elem_al = 1;
     }
     if len == 0 {
-        let p: *mut void = a.&.alloc_aligned(0, elem_al);
-        let raw: [*]mut $T = @cast([*]mut $T, p);
+        let raw: [*]mut $T = @cast([*]mut $T, @cast(*mut void, elem_al));
         return raw[0..0];
     }
     if elem_sz > 0 and len > USIZE_MAX / elem_sz {
@@ -990,10 +996,26 @@ proc pool_realloc_impl(
 
 proc pool_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: usize): void {
     let p: *mut PoolAllocator = @cast(*mut PoolAllocator, ctx);
-    if ptr == nullptr {
+    if ptr == nullptr or p.*.total == 0 or p.*.stride == 0 {
+        return;
+    }
+    if p.*.total > USIZE_MAX / p.*.stride {
+        return;
+    }
+    let base: usize = @cast(usize, p.*.buf.ptr);
+    let addr: usize = @cast(usize, ptr);
+    let span: usize = p.*.total * p.*.stride;
+    if addr < base or addr - base >= span or ((addr - base) % p.*.stride) != 0 {
         return;
     }
     let node: *mut PoolNode = @cast(*mut PoolNode, ptr);
+    mut cur: *mut PoolNode = p.*.free_head;
+    while cur != nullptr {
+        if cur == node {
+            return;
+        }
+        cur = cur.*.next;
+    }
     node.*.next = p.*.free_head;
     p.*.free_head = node;
     if p.*.used > 0 {
@@ -1073,13 +1095,20 @@ pub proc (t: &mut TrackingAllocator) reset_stats(): void {
     t.&.total_bytes = 0;
 }
 
+proc sat_add_usize(a: usize, b: usize): usize {
+    if b > USIZE_MAX - a {
+        return USIZE_MAX;
+    }
+    return a + b;
+}
+
 proc tracking_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
     let t: *mut TrackingAllocator = @cast(*mut TrackingAllocator, ctx);
     let p: *mut void = t.*.parent.alloc_fn(t.*.parent.ctx, size, align);
     if p != nullptr {
-        t.*.alloc_count = t.*.alloc_count + 1;
-        t.*.live_bytes = t.*.live_bytes + size;
-        t.*.total_bytes = t.*.total_bytes + size;
+        t.*.alloc_count = sat_add_usize(t.*.alloc_count, 1);
+        t.*.live_bytes = sat_add_usize(t.*.live_bytes, size);
+        t.*.total_bytes = sat_add_usize(t.*.total_bytes, size);
         if t.*.live_bytes > t.*.peak_bytes {
             t.*.peak_bytes = t.*.live_bytes;
         }
@@ -1100,11 +1129,11 @@ proc tracking_realloc_impl(
     }
     let p: *mut void = t.*.parent.realloc_fn(t.*.parent.ctx, ptr, old_size, new_size, align);
     if p != nullptr {
-        t.*.realloc_count = t.*.realloc_count + 1;
+        t.*.realloc_count = sat_add_usize(t.*.realloc_count, 1);
         if new_size >= old_size {
             let delta: usize = new_size - old_size;
-            t.*.live_bytes = t.*.live_bytes + delta;
-            t.*.total_bytes = t.*.total_bytes + delta;
+            t.*.live_bytes = sat_add_usize(t.*.live_bytes, delta);
+            t.*.total_bytes = sat_add_usize(t.*.total_bytes, delta);
         } else {
             let delta: usize = old_size - new_size;
             @assert(t.*.live_bytes >= delta);
@@ -1124,7 +1153,7 @@ proc tracking_free_impl(ctx: *mut void, ptr: *mut void, old_size: usize, align: 
     }
     t.*.parent.free_fn(t.*.parent.ctx, ptr, old_size, align);
     @assert(t.*.live_bytes >= old_size);
-    t.*.free_count = t.*.free_count + 1;
+    t.*.free_count = sat_add_usize(t.*.free_count, 1);
     t.*.live_bytes = t.*.live_bytes - old_size;
 }
 
@@ -1749,4 +1778,63 @@ proc test_mem_p1_15_offset_unchanged(): void {
     let z: *mut void = a.try_alloc(0, 16) catch nullptr;
     @assert(z != nullptr);
     @assert_eq(fba.offset, before);
+}
+
+#test "mem: P2-20 Arena zero-size alloc on full and empty arena"
+proc test_mem_p2_20_arena_zero(): void {
+    mut buf: [16]u8 = [0; 16];
+    mut a: Arena = Arena.from_buf(buf[0..16]);
+    let _ = a.alloc_aligned(16, 1);
+    @assert_eq(a.used(), 16);
+    // Full arena: zero-size alloc and alloc_slice(u64, 0) must succeed without advancing offset
+    let z: *mut void = a.try_alloc_uninit(0, 16) catch nullptr;
+    @assert(z != nullptr);
+    @assert_eq(@cast(usize, z) & 15, 0);
+    @assert_eq(a.used(), 16);
+    let empty_sl: []mut u64 = a.alloc_slice(u64, 0);
+    @assert_eq(empty_sl.len, 0);
+    // Empty/destroyed arena: zero-size alloc must not deref null base
+    mut empty_a: Arena = Arena.from_buf(buf[0..0]);
+    let z2: *mut void = empty_a.try_alloc_uninit(0, 8) catch nullptr;
+    @assert(z2 != nullptr);
+}
+
+#test "mem: P2-21 PoolAllocator ignores double-free and foreign pointers"
+proc test_mem_p2_21_pool_safety(): void {
+    mut backing: [128]u8 = [0; 128];
+    mut pool: PoolAllocator = PoolAllocator.init(backing[0..128], 16);
+    let alloc: Allocator = pool.allocator();
+    let p1: *mut void = alloc.alloc(16, 8);
+    let p2: *mut void = alloc.alloc(16, 8);
+    @assert(p1 != nullptr and p2 != nullptr and p1 != p2);
+    @assert_eq(pool.used_blocks(), 2);
+    // Double-free p1 must be ignored (no cycle, used count decrements once)
+    alloc.free(p1, 16, 8);
+    @assert_eq(pool.used_blocks(), 1);
+    alloc.free(p1, 16, 8);
+    @assert_eq(pool.used_blocks(), 1);
+    // Foreign pointer outside backing buffer must be ignored
+    mut foreign: u64 = 0;
+    alloc.free(@cast(*mut void, &raw mut foreign), 16, 8);
+    @assert_eq(pool.used_blocks(), 1);
+    // Reallocating returns p1 once and then a distinct block (proves no freelist cycle)
+    let r1: *mut void = alloc.alloc(16, 8);
+    let r2: *mut void = alloc.alloc(16, 8);
+    @assert(r1 != r2);
+}
+
+#test "mem: P2-22 TrackingAllocator saturating arithmetic avoids overflow wrap"
+proc test_mem_p2_22_tracking_sat(): void {
+    @assert_eq(sat_add_usize(USIZE_MAX - 5, 10), USIZE_MAX);
+    @assert_eq(sat_add_usize(USIZE_MAX, 1), USIZE_MAX);
+    @assert_eq(sat_add_usize(100, 23), 123);
+    mut buf: [64]u8 = [0; 64];
+    mut fba: FixedBufferAllocator = FixedBufferAllocator.init(buf[0..64]);
+    mut tr: TrackingAllocator = TrackingAllocator.init(fba.allocator());
+    tr.total_bytes = USIZE_MAX - 4;
+    let a: Allocator = tr.allocator();
+    let p: *mut void = a.alloc(16, 8);
+    @assert(p != nullptr);
+    @assert_eq(tr.total_bytes, USIZE_MAX);
+    a.free(p, 16, 8);
 }

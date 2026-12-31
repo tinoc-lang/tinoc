@@ -1184,6 +1184,7 @@ typedef struct HoistEntry
     bool        is_void;
     bool        is_sc;
     bool        is_rtmp;
+    bool        is_val_tmp;
 } HoistEntry;
 
 typedef struct
@@ -1861,6 +1862,15 @@ gen_expr_opt(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 static void
 gen_expr_raw_impl(StrBuilder *sb, const Node *node, bool parens, bool in_const)
 {
+    if (!in_const)
+    {
+        const HoistEntry *vhe = hoist_lookup(node);
+        if (vhe != nullptr && vhe->is_val_tmp)
+        {
+            sb_append_fmt(sb, "_tnc_ev_%u", vhe->id);
+            return;
+        }
+    }
     switch (node->kind)
     {
         case ND_NUM:
@@ -3286,6 +3296,93 @@ static void hoist_record_rtmp(const Node *node, u32 id)
     vec_push(&g_defer.hoists, nullptr, entry);
 }
 
+static void hoist_record_val_tmp(const Node *node, u32 id)
+{
+    HoistEntry entry = {
+        .node       = node,
+        .id         = id,
+        .is_try     = false,
+        .is_void    = false,
+        .is_sc      = false,
+        .is_rtmp    = false,
+        .is_val_tmp = true,
+    };
+    vec_push(&g_defer.hoists, nullptr, entry);
+}
+
+static bool expr_has_hoist_d(const Node *n, u32 depth)
+{
+    if (n == nullptr || depth > MAX_CG_DEPTH)
+    {
+        return false;
+    }
+    if (n->kind == ND_TRY || n->kind == ND_CATCH)
+    {
+        return true;
+    }
+    if (expr_has_hoist_d(n->lhs, depth + 1) ||
+        expr_has_hoist_d(n->rhs, depth + 1) ||
+        expr_has_hoist_d(n->cond, depth + 1) ||
+        expr_has_hoist_d(n->init, depth + 1))
+    {
+        return true;
+    }
+    for (const Node *a = n->args; a != nullptr; a = a->next)
+    {
+        if (expr_has_hoist_d(a, depth + 1))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool expr_may_have_side_effects_d(const Node *n, u32 depth)
+{
+    if (n == nullptr || depth > MAX_CG_DEPTH)
+    {
+        return false;
+    }
+    switch (n->kind)
+    {
+        case ND_CALL:
+        case ND_TRY:
+        case ND_CATCH:
+        case ND_ASSIGN:
+        case ND_IDENT:
+        case ND_FIELD:
+        case ND_INDEX:
+        case ND_DEREF_PTR:
+        case ND_DEREF_REF:
+            return true;
+        case ND_BUILTIN:
+            if (n->builtin == BLT_ASSERT || n->builtin == BLT_ASSERT_EQ ||
+                n->builtin == BLT_VA_ARG || n->builtin == BLT_VA_START ||
+                n->builtin == BLT_VA_END || n->builtin == BLT_VA_COPY)
+            {
+                return true;
+            }
+            break;
+        default:
+            break;
+    }
+    if (expr_may_have_side_effects_d(n->lhs, depth + 1) ||
+        expr_may_have_side_effects_d(n->rhs, depth + 1) ||
+        expr_may_have_side_effects_d(n->cond, depth + 1) ||
+        expr_may_have_side_effects_d(n->init, depth + 1))
+    {
+        return true;
+    }
+    for (const Node *a = n->args; a != nullptr; a = a->next)
+    {
+        if (expr_may_have_side_effects_d(a, depth + 1))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void gen_stmt(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id);
 
 static void defer_emit_range(
@@ -4116,13 +4213,53 @@ static void gen_hoist_expr_d(
         return;
     }
 
-    gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
-    gen_hoist_expr_d(sb, node->rhs, indent, tmp_id, depth + 1);
+    if (node->lhs != nullptr && node->rhs != nullptr &&
+        node->kind != ND_ASSIGN && node->kind != ND_LOGAND &&
+        node->kind != ND_LOGOR && expr_has_hoist_d(node->rhs, 0) &&
+        node->lhs->ty != nullptr && node->lhs->ty->kind != TY_VOID &&
+        node->lhs->ty->kind != TY_ARRAY &&
+        expr_may_have_side_effects_d(node->lhs, 0))
+    {
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
+        u32 id = ++(*tmp_id);
+        sb_append_indent(sb, indent);
+        gen_c_type(sb, node->lhs->ty);
+        sb_append_fmt(sb, " const _tnc_ev_%u = ", id);
+        gen_expr_top(sb, node->lhs);
+        sb_append_cstr(sb, ";\n");
+        hoist_record_val_tmp(node->lhs, id);
+        gen_hoist_expr_d(sb, node->rhs, indent, tmp_id, depth + 1);
+    }
+    else
+    {
+        gen_hoist_expr_d(sb, node->lhs, indent, tmp_id, depth + 1);
+        gen_hoist_expr_d(sb, node->rhs, indent, tmp_id, depth + 1);
+    }
     gen_hoist_expr_d(sb, node->cond, indent, tmp_id, depth + 1);
     gen_hoist_expr_d(sb, node->init, indent, tmp_id, depth + 1);
     for (const Node *a = node->args; a != nullptr; a = a->next)
     {
+        bool later_hoist = false;
+        for (const Node *b = a->next; b != nullptr; b = b->next)
+        {
+            if (expr_has_hoist_d(b, 0))
+            {
+                later_hoist = true;
+                break;
+            }
+        }
         gen_hoist_expr_d(sb, a, indent, tmp_id, depth + 1);
+        if (later_hoist && a->ty != nullptr && a->ty->kind != TY_VOID &&
+            a->ty->kind != TY_ARRAY && expr_may_have_side_effects_d(a, 0))
+        {
+            u32 id = ++(*tmp_id);
+            sb_append_indent(sb, indent);
+            gen_c_type(sb, a->ty);
+            sb_append_fmt(sb, " const _tnc_ev_%u = ", id);
+            gen_expr_top(sb, a);
+            sb_append_cstr(sb, ";\n");
+            hoist_record_val_tmp(a, id);
+        }
     }
 }
 
@@ -4145,6 +4282,62 @@ gen_stmt_impl(StrBuilder *sb, const Node *node, u32 indent, u32 *tmp_id)
             }
         case ND_ASSIGN:
             {
+                const char *fn_prefix = nullptr;
+                bool        is_shift  = false;
+                if (node->lhs->ty != nullptr && ty_is_integer(node->lhs->ty))
+                {
+                    switch (node->assign_op)
+                    {
+                        case ASSIGN_ADD:
+                            fn_prefix = "tinoc_add_assign_";
+                            break;
+                        case ASSIGN_SUB:
+                            fn_prefix = "tinoc_sub_assign_";
+                            break;
+                        case ASSIGN_MUL:
+                            fn_prefix = "tinoc_mul_assign_";
+                            break;
+                        case ASSIGN_DIV:
+                            fn_prefix = "tinoc_div_assign_";
+                            break;
+                        case ASSIGN_MOD:
+                            fn_prefix = "tinoc_mod_assign_";
+                            break;
+                        case ASSIGN_SHL:
+                            fn_prefix = "tinoc_shl_assign_";
+                            is_shift  = true;
+                            break;
+                        case ASSIGN_SHR:
+                            fn_prefix = "tinoc_shr_assign_";
+                            is_shift  = true;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                if (fn_prefix != nullptr)
+                {
+                    gen_hoist_expr(sb, node->lhs, indent, tmp_id);
+                    u32 id = ++(*tmp_id);
+                    sb_append_indent(sb, indent);
+                    gen_c_type(sb, node->lhs->ty);
+                    sb_append_fmt(sb, " * const _tnc_lhs_%u = &(", id);
+                    gen_expr_top(sb, node->lhs);
+                    sb_append_cstr(sb, ");\n");
+                    gen_hoist_expr(sb, node->rhs, indent, tmp_id);
+                    sb_append_indent(sb, indent);
+                    sb_append_fmt(
+                        sb,
+                        "%s%s(_tnc_lhs_%u, %s",
+                        fn_prefix,
+                        ty_name(node->lhs->ty),
+                        id,
+                        is_shift ? "(uint64_t)(" : ""
+                    );
+                    gen_expr_top(sb, node->rhs);
+                    sb_append_cstr(sb, is_shift ? "));\n" : ");\n");
+                    return;
+                }
                 gen_hoist_expr(sb, node->lhs, indent, tmp_id);
                 gen_hoist_expr(sb, node->rhs, indent, tmp_id);
                 sb_append_indent(sb, indent);
@@ -5316,7 +5509,7 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
     {
         sb_append_cstr(
             sb,
-            "static inline void tinoc_assert(bool cond, const char *msg)\n"
+            "TNC_UNUSED static inline void tinoc_assert(bool cond, const char *msg)\n"
             "{\n"
             "    if (!cond)\n"
             "    {\n"

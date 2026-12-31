@@ -855,6 +855,14 @@ static bool need_space_between(
     // Indexing `a[i]` vs slice/array type `x: []u8`, `= [1, 2]`, `catch -> e [`
     if (equal(tok, "["))
     {
+        if (equal(prev, "in"))
+        {
+            return true;
+        }
+        if (equal(prev, ")") && tok_is(tok->next, "]"))
+        {
+            return true;
+        }
         if (!prev_is_cap &&
             (prev->kind == TK_IDENT || prev->kind == TK_STR ||
              equal(prev, ")") || equal(prev, "]") || equal(prev, ".*") ||
@@ -970,9 +978,18 @@ Str tinoc_format_source(
         return STR_EMPTY;
     }
     // 1. Validate syntax via compiler lexer & parser before formatting
+    diag_error_count_reset();
     diag_set_source(filename, source);
     Token *tokens = lexme(arena, source);
     (void)parse(arena, tokens);
+    if (diag_error_count_get() > 0)
+    {
+        diag_fatal(
+            DIAG_PARSE,
+            "cannot format '%s' due to syntax errors",
+            filename
+        );
+    }
 
     // 2. Format token stream while preserving comments & blank lines
     Fmt f = {
@@ -1201,7 +1218,12 @@ Str tinoc_format_source(
             }
 
             // Normal block `{`
-            if (f.style == FMT_CLASSIC)
+            if (bk == BRACE_IMPORT_GROUP && tok_is(prev, "."))
+            {
+                fmt_ensure_indent(&f, 0);
+                fmt_emit_raw(&f, "{", 1);
+            }
+            else if (f.style == FMT_CLASSIC)
             {
                 if (!f.at_line_start)
                 {
@@ -1398,8 +1420,17 @@ Str tinoc_format_source(
             bool is_idx = false;
             if (!prev_is_cap && prev != nullptr)
             {
-                if (prev->kind == TK_IDENT || prev->kind == TK_STR ||
-                    equal(prev, ")") || equal(prev, ".*") || equal(prev, ".&"))
+                if (equal(prev, "in"))
+                {
+                    is_idx = false;
+                }
+                else if (equal(prev, ")") && tok_is(tok->next, "]"))
+                {
+                    is_idx = false;
+                }
+                else if (prev->kind == TK_IDENT || prev->kind == TK_STR ||
+                         equal(prev, ")") || equal(prev, ".*") ||
+                         equal(prev, ".&"))
                 {
                     is_idx = true;
                 }
@@ -1466,6 +1497,7 @@ Str tinoc_format_source(
         if (equal(tok, ";"))
         {
             f.in_import_stmt = false;
+            f.in_enum_decl   = false;
             if (current_brace_kind(&f) != BRACE_EXTERN_IMPORT)
             {
                 f.in_extern_import = false;

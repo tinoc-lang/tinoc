@@ -26,6 +26,17 @@ extern <unistd.h> {
     proc c_close(fd: i32): i32;
 }
 
+extern <pthread.h> {
+    #cname "pthread_once"
+    proc c_pthread_once(once_control: *mut void, init_routine: proc(): void): i32;
+    #cname "pthread_mutex_init"
+    proc c_pthread_mutex_init(m: *mut void, attr: *void): i32;
+    #cname "pthread_mutex_lock"
+    proc c_pthread_mutex_lock(m: *mut void): i32;
+    #cname "pthread_mutex_unlock"
+    proc c_pthread_mutex_unlock(m: *mut void): i32;
+}
+
 // === Level ===
 
 /// Severity level for log entries, ordered from most verbose to silent.
@@ -282,6 +293,33 @@ pub proc (l: &Logger) errf(tmpl: str, args: ...$Args): void {
 
 // === Global Logger ===
 
+mut global_logger_once: [16]u64 = [0; 16];
+mut global_logger_once_macos: [16]u64 = [0x30B1BCBA, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+mut global_logger_mu: [16]u64 = [0; 16];
+
+proc global_logger_init_mu(): void {
+    c_pthread_mutex_init(@cast(*mut void, &raw mut global_logger_mu[0]), nullptr);
+}
+
+proc global_logger_lock(): void {
+    when @target_os() == "macos" {
+        c_pthread_once(@cast(*mut void, &raw mut global_logger_once_macos[0]), global_logger_init_mu);
+    } else {
+        c_pthread_once(@cast(*mut void, &raw mut global_logger_once[0]), global_logger_init_mu);
+    }
+    c_pthread_mutex_lock(@cast(*mut void, &raw mut global_logger_mu[0]));
+}
+
+proc global_logger_unlock(): void {
+    c_pthread_mutex_unlock(@cast(*mut void, &raw mut global_logger_mu[0]));
+}
+
+proc snapshot_global_logger(): Logger {
+    global_logger_lock();
+    defer global_logger_unlock();
+    return global_logger;
+}
+
 mut global_logger: Logger = .{
     .fd = 2,
     .level = Level.Info,
@@ -292,82 +330,112 @@ mut global_logger: Logger = .{
 
 /// Sets the minimum log level on the default global logger.
 pub proc set_level(lvl: Level): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger.level = lvl;
 }
 
 /// Returns the current minimum log level on the default global logger.
 pub proc get_level(): Level {
+    global_logger_lock();
+    defer global_logger_unlock();
     return global_logger.level;
 }
 
 /// Turns ANSI color output on or off for the default global logger.
 pub proc set_color(on: bool): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger.use_color = on;
 }
 
 /// Turns Unix timestamps on or off for the default global logger.
 pub proc set_time(on: bool): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger.show_time = on;
 }
 
 /// Sets the component prefix on the default global logger.
 pub proc set_prefix(p: str): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger.prefix = p;
 }
 
 /// Changes the output file descriptor for the default global logger.
 pub proc set_fd(fd: i32): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger.fd = fd;
+}
+
+proc global_log_msg(lvl: Level, msg: str): void {
+    global_logger_lock();
+    defer global_logger_unlock();
+    global_logger.log_msg(lvl, msg);
+}
+
+proc global_logf(lvl: Level, tmpl: str, args: ...$Args): void {
+    let snap: Logger = snapshot_global_logger();
+    if !snap.enabled(lvl) {
+        return;
+    }
+    mut body: String = fmt.format(tmpl, ...args);
+    defer body.deinit();
+    global_logger_lock();
+    defer global_logger_unlock();
+    global_logger.log_msg(lvl, body.as_str());
 }
 
 /// Writes a plain `Level.Trace` message through the global logger.
 pub proc trace(msg: str): void {
-    global_logger.trace(msg);
+    global_log_msg(Level.Trace, msg);
 }
 
 /// Writes a plain `Level.Debug` message through the global logger.
 pub proc debug(msg: str): void {
-    global_logger.debug(msg);
+    global_log_msg(Level.Debug, msg);
 }
 
 /// Writes a plain `Level.Info` message through the global logger.
 pub proc info(msg: str): void {
-    global_logger.info(msg);
+    global_log_msg(Level.Info, msg);
 }
 
 /// Writes a plain `Level.Warn` message through the global logger.
 pub proc warn(msg: str): void {
-    global_logger.warn(msg);
+    global_log_msg(Level.Warn, msg);
 }
 
 /// Writes a plain `Level.Error` message through the global logger.
 pub proc err(msg: str): void {
-    global_logger.err(msg);
+    global_log_msg(Level.Error, msg);
 }
 
 /// Writes a formatted `Level.Trace` message through the global logger.
 pub proc tracef(tmpl: str, args: ...$Args): void {
-    global_logger.tracef(tmpl, ...args);
+    global_logf(Level.Trace, tmpl, ...args);
 }
 
 /// Writes a formatted `Level.Debug` message through the global logger.
 pub proc debugf(tmpl: str, args: ...$Args): void {
-    global_logger.debugf(tmpl, ...args);
+    global_logf(Level.Debug, tmpl, ...args);
 }
 
 /// Writes a formatted `Level.Info` message through the global logger.
 pub proc infof(tmpl: str, args: ...$Args): void {
-    global_logger.infof(tmpl, ...args);
+    global_logf(Level.Info, tmpl, ...args);
 }
 
 /// Writes a formatted `Level.Warn` message through the global logger.
 pub proc warnf(tmpl: str, args: ...$Args): void {
-    global_logger.warnf(tmpl, ...args);
+    global_logf(Level.Warn, tmpl, ...args);
 }
 
 /// Writes a formatted `Level.Error` message through the global logger.
 pub proc errf(tmpl: str, args: ...$Args): void {
-    global_logger.errf(tmpl, ...args);
+    global_logf(Level.Error, tmpl, ...args);
 }
 
 // --- Built-in tests ---
@@ -377,6 +445,8 @@ proc make_pipe_fds(fds: &mut [2]i32): bool {
 }
 
 proc reset_global_logger(): void {
+    global_logger_lock();
+    defer global_logger_unlock();
     global_logger = .{
         .fd = 2,
         .level = Level.Info,
@@ -1181,4 +1251,67 @@ proc test_log_60(): void {
     defer got.deinit();
     c_close(fds[0]);
     @assert(got.is_empty());
+}
+
+extern <pthread.h> {
+    #cname "pthread_create"
+    proc c_log_pthread_create(tid: *mut void, attr: *void, start: proc(*mut void): *mut void, arg: *mut void): i32;
+    #cname "pthread_join"
+    proc c_log_pthread_join(tid: usize, retval: *mut *mut void): i32;
+    #cname "pthread_join"
+    proc c_log_pthread_join_ptr(tid: *mut void, retval: *mut *mut void): i32;
+}
+
+proc log_worker_fn(arg: *mut void): *mut void {
+    let _ = arg;
+    mut i: i32 = 0;
+    while i < 20 {
+        set_level(Level.Debug);
+        let _ = get_level();
+        infof("worker-msg-{}", i);
+        i += 1;
+    }
+    return nullptr;
+}
+
+#test "log: P2-28 global logger is thread-safe under concurrent writes and level updates"
+proc test_log_p2_28_thread_safe(): void {
+    mut fds: [2]i32 = [0, 0];
+    @assert(make_pipe_fds(&mut fds));
+    defer c_close(fds[0]);
+    reset_global_logger();
+    defer reset_global_logger();
+    set_fd(fds[1]);
+    set_level(Level.Trace);
+    set_prefix("mt");
+
+    mut t1: usize = 0;
+    mut t2: usize = 0;
+    @assert_eq(c_log_pthread_create(@cast(*mut void, &raw mut t1), nullptr, log_worker_fn, nullptr), 0);
+    @assert_eq(c_log_pthread_create(@cast(*mut void, &raw mut t2), nullptr, log_worker_fn, nullptr), 0);
+    mut ret: *mut void = nullptr;
+    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+        @assert_eq(c_log_pthread_join_ptr(@cast(*mut void, t1), &raw mut ret), 0);
+        @assert_eq(c_log_pthread_join_ptr(@cast(*mut void, t2), &raw mut ret), 0);
+    } else {
+        @assert_eq(c_log_pthread_join(t1, &raw mut ret), 0);
+        @assert_eq(c_log_pthread_join(t2, &raw mut ret), 0);
+    }
+    c_close(fds[1]);
+
+    mut got: String = io.read_all(fds[0]) catch {
+        @assert(false);
+        return;
+    };
+    defer got.deinit();
+    let s: str = got.as_str();
+    mut lines: usize = 0;
+    mut k: usize = 0;
+    while k < s.len {
+        if s.ptr[k] == 10 {
+            lines += 1;
+        }
+        k += 1;
+    }
+    @assert_eq(lines, 40);
 }

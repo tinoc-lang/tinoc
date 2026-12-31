@@ -368,6 +368,13 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
     if host.len == 0 {
         return NetErr.ResolveFailed;
     }
+    mut nul_i: usize = 0;
+    while nul_i < host.len {
+        if host.ptr[nul_i] == 0 {
+            return NetErr.ResolveFailed;
+        }
+        nul_i = nul_i + 1;
+    }
     let fast: Option(Ipv4Addr) = try_parse_ipv4(host);
     if fast.is_some() {
         return SocketAddrV4.new(fast.unwrap(), port);
@@ -696,4 +703,24 @@ proc test_addr_p1_24_family_and_port(): void {
         @assert_eq(sa.sin_family, 2);
     }
     @assert_eq(sa.sin_port, 0x3412);
+}
+
+#test "net.addr: P2-30 resolve_ipv4 rejects embedded NUL in IPv4 literal"
+proc test_addr_p2_30_nul_literal(): void {
+    let raw: [14]u8 = [49, 50, 55, 46, 48, 46, 48, 46, 49, 0, 101, 118, 105, 108];
+    let bad: str = @cast(str, raw[0..14]);
+    let _ = resolve_ipv4(bad, 80) catch {
+        return;
+    };
+    @assert(false);
+}
+
+#test "net.addr: P2-30 resolve_ipv4 rejects embedded NUL in hostname"
+proc test_addr_p2_30_nul_host(): void {
+    let raw: [13]u8 = [108, 111, 99, 97, 108, 104, 111, 115, 116, 0, 98, 97, 100];
+    let bad: str = @cast(str, raw[0..13]);
+    let _ = resolve_ipv4(bad, 8080) catch {
+        return;
+    };
+    @assert(false);
 }

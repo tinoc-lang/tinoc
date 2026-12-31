@@ -101,8 +101,26 @@ pub proc write_escaped_str(dst: &mut String, s: str): void {
 
 // === JsonValue Serialization ===
 
-/// Appends compact JSON for `v` onto `dst`.
-pub proc write_value(dst: &mut String, v: JsonValue): void {
+/// Maximum recursion depth for `write_value` and `write_value_pretty`.
+pub const MAX_WRITE_DEPTH: usize = 512;
+const MAX_INDENT_SPACES: usize = 64;
+const MAX_PAD_SPACES: usize = 4096;
+
+proc safe_pad(depth: usize, indent: usize): usize {
+    mut eff_indent: usize = indent;
+    if eff_indent > MAX_INDENT_SPACES {
+        eff_indent = MAX_INDENT_SPACES;
+    }
+    if eff_indent == 0 {
+        return 0;
+    }
+    if depth >= MAX_PAD_SPACES / eff_indent {
+        return MAX_PAD_SPACES;
+    }
+    return depth * eff_indent;
+}
+
+proc write_value_rec(dst: &mut String, v: JsonValue, depth: usize): void {
     if v.kind == JsonKind.Null {
         dst.&.push_str("null");
         return;
@@ -123,6 +141,10 @@ pub proc write_value(dst: &mut String, v: JsonValue): void {
         write_escaped_str(dst, v.str_val);
         return;
     }
+    if depth >= MAX_WRITE_DEPTH {
+        dst.&.push_str("null");
+        return;
+    }
     if v.kind == JsonKind.Array {
         dst.&.push_byte(91); // '['
         mut i: usize = 0;
@@ -130,7 +152,7 @@ pub proc write_value(dst: &mut String, v: JsonValue): void {
             if i > 0 {
                 dst.&.push_byte(44); // ','
             }
-            write_value(dst, v.items[i]);
+            write_value_rec(dst, v.items[i], depth + 1);
             i = i + 1;
         }
         dst.&.push_byte(93); // ']'
@@ -144,10 +166,15 @@ pub proc write_value(dst: &mut String, v: JsonValue): void {
         }
         write_escaped_str(dst, v.entries[i].key);
         dst.&.push_byte(58); // ':'
-        write_value(dst, v.entries[i].val);
+        write_value_rec(dst, v.entries[i].val, depth + 1);
         i = i + 1;
     }
     dst.&.push_byte(125); // '}'
+}
+
+/// Appends compact JSON for `v` onto `dst`.
+pub proc write_value(dst: &mut String, v: JsonValue): void {
+    write_value_rec(dst, v, 0);
 }
 
 proc write_indent(dst: &mut String, spaces: usize): void {
@@ -160,12 +187,16 @@ proc write_indent(dst: &mut String, spaces: usize): void {
 
 proc write_value_pretty_rec(dst: &mut String, v: JsonValue, indent: usize, depth: usize): void {
     if v.kind == JsonKind.Array {
+        if depth >= MAX_WRITE_DEPTH {
+            dst.&.push_str("null");
+            return;
+        }
         if v.items.len == 0 {
             dst.&.push_str("[]");
             return;
         }
         dst.&.push_str("[\n");
-        let child_pad: usize = (depth + 1) * indent;
+        let child_pad: usize = safe_pad(depth + 1, indent);
         mut i: usize = 0;
         while i < v.items.len {
             if i > 0 {
@@ -176,17 +207,21 @@ proc write_value_pretty_rec(dst: &mut String, v: JsonValue, indent: usize, depth
             i = i + 1;
         }
         dst.&.push_byte(10);
-        write_indent(dst, depth * indent);
+        write_indent(dst, safe_pad(depth, indent));
         dst.&.push_byte(93); // ']'
         return;
     }
     if v.kind == JsonKind.Object {
+        if depth >= MAX_WRITE_DEPTH {
+            dst.&.push_str("null");
+            return;
+        }
         if v.entries.len == 0 {
             dst.&.push_str("{}");
             return;
         }
         dst.&.push_str("{\n");
-        let child_pad: usize = (depth + 1) * indent;
+        let child_pad: usize = safe_pad(depth + 1, indent);
         mut i: usize = 0;
         while i < v.entries.len {
             if i > 0 {
@@ -199,11 +234,11 @@ proc write_value_pretty_rec(dst: &mut String, v: JsonValue, indent: usize, depth
             i = i + 1;
         }
         dst.&.push_byte(10);
-        write_indent(dst, depth * indent);
+        write_indent(dst, safe_pad(depth, indent));
         dst.&.push_byte(125); // '}'
         return;
     }
-    write_value(dst, v);
+    write_value_rec(dst, v, depth);
 }
 
 /// Appends indented multi-line JSON for `v` onto `dst`, using `indent` spaces
@@ -815,4 +850,27 @@ proc test_jwrite_22(): void {
     mut s: String = encode(pts);
     defer s.deinit();
     t.expect_str_eq(s.as_str(), "[{\"x\":1,\"y\":2},{\"x\":3,\"y\":4}]");
+}
+
+#test "json.writer: P2-33 write_value_pretty clamps huge indent without overflow"
+proc test_jwriter_p2_33_huge_indent(): void {
+    mut items: [1]JsonValue = [JsonValue.from_i64(1)];
+    let arr: JsonValue = JsonValue.from_array(items[0..1]);
+    mut out: String = stringify_pretty(arr, ~@cast(usize, 0));
+    defer out.deinit();
+    @assert(out.len() > 0);
+    @assert(out.len() < 128);
+}
+
+#test "json.writer: P2-33 write_value bounds recursion depth"
+proc test_jwriter_p2_33_depth_cap(): void {
+    mut nodes: [520]JsonValue = [JsonValue.null(); 520];
+    mut i: usize = 1;
+    while i < 520 {
+        nodes[i] = JsonValue.from_array(nodes[(i - 1)..i]);
+        i = i + 1;
+    }
+    mut out: String = stringify(nodes[519]);
+    defer out.deinit();
+    @assert(out.len() > 0);
 }

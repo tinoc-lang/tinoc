@@ -26,6 +26,9 @@ import .value : JsonErr, JsonEntry, JsonValue;
 /// Default maximum nesting depth for arrays and objects.
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
+/// Hard upper bound on nesting depth to prevent stack overflow.
+pub const HARD_MAX_DEPTH: usize = 512;
+
 const USIZE_MAX: usize = ~@cast(usize, 0);
 
 // === Internal Parser State ===
@@ -156,6 +159,9 @@ proc (p: &mut Parser) parse_string_escaped(content_start: usize, first_esc: usiz
         return JsonErr.UnexpectedEof;
     }
     let raw_end: usize = scan;
+    if !utf8.is_valid(p.&.src[content_start..raw_end]) {
+        return JsonErr.InvalidUnicode;
+    }
     let max_out: usize = raw_end - content_start;
     let buf: []mut u8 = p.&.arena.*.try_alloc_bytes(max_out) catch {
         return JsonErr.OutOfMemory;
@@ -250,8 +256,12 @@ proc (p: &mut Parser) parse_string_escaped(content_start: usize, first_esc: usiz
             return JsonErr.InvalidEscape;
         }
     }
+    let out_str: str = @cast(str, buf[0..out_len]);
+    if !utf8.is_valid(out_str) {
+        return JsonErr.InvalidUnicode;
+    }
     p.&.pos = raw_end + 1;
-    return @cast(str, buf[0..out_len]);
+    return out_str;
 }
 
 proc (p: &mut Parser) parse_string(): JsonErr!str {
@@ -264,10 +274,14 @@ proc (p: &mut Parser) parse_string(): JsonErr!str {
     p.&.pos = p.&.pos + 1;
     let start: usize = p.&.pos;
     // Fast path: scan until '"' without any backslash or control byte.
+    mut has_non_ascii: bool = false;
     while p.&.pos < p.&.src.len {
         let b: u8 = p.&.src.ptr[p.&.pos];
         if b == 34 {
             let s: str = p.&.src[start..p.&.pos];
+            if has_non_ascii and !utf8.is_valid(s) {
+                return JsonErr.InvalidUnicode;
+            }
             p.&.pos = p.&.pos + 1;
             return s;
         }
@@ -276,6 +290,9 @@ proc (p: &mut Parser) parse_string(): JsonErr!str {
         }
         if b < 0x20 {
             return JsonErr.UnexpectedToken;
+        }
+        if b >= 0x80 {
+            has_non_ascii = true;
         }
         p.&.pos = p.&.pos + 1;
     }
@@ -524,12 +541,18 @@ pub proc parse(a: &mut Arena, src: str): JsonErr!JsonValue {
 /// `max_depth`, and `JsonErr.TrailingTokens` if non-whitespace bytes remain
 /// after the root value.
 pub proc parse_with_depth(a: &mut Arena, src: str, max_depth: usize): JsonErr!JsonValue {
+    mut eff_depth: usize = max_depth;
+    if eff_depth > HARD_MAX_DEPTH {
+        eff_depth = HARD_MAX_DEPTH;
+    }
+    mut checkpoint = a.&.temp();
+    errdefer checkpoint.end();
     mut p: Parser = .{
         .arena = @cast(*mut Arena, a),
         .src = src,
         .pos = 0,
         .depth = 0,
-        .max_depth = max_depth,
+        .max_depth = eff_depth,
     };
     let root: JsonValue = try p.parse_value();
     p.skip_ws();
@@ -974,4 +997,99 @@ proc test_jparse_28(): void {
         return;
     };
     t.expect_str_eq(t.expect_some(b.get_str("k")), "second");
+}
+
+#test "json.parser: P2-31 rejects invalid raw UTF-8 in plain and escaped strings"
+proc test_jparse_p2_31_invalid_utf8(): void {
+    // Lone 0xFF byte inside plain string
+    let s1: [3]u8 = [34, 0xFF, 34];
+    expect_parse_err(@cast(str, s1[0..3]), JsonErr.InvalidUnicode);
+    // Overlong C0 AF inside plain string
+    let s2: [4]u8 = [34, 0xC0, 0xAF, 34];
+    expect_parse_err(@cast(str, s2[0..4]), JsonErr.InvalidUnicode);
+    // Raw UTF-8 surrogate ED A0 80 inside plain string
+    let s3: [5]u8 = [34, 0xED, 0xA0, 0x80, 34];
+    expect_parse_err(@cast(str, s3[0..5]), JsonErr.InvalidUnicode);
+    // Invalid raw byte in escaped string
+    let s4: [6]u8 = [34, 92, 110, 0x80, 97, 34];
+    expect_parse_err(@cast(str, s4[0..6]), JsonErr.InvalidUnicode);
+}
+
+#test "json.parser: P2-32 arena offset is restored on parse error"
+proc test_jparse_p2_32_arena_rollback(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let before: usize = arena.used();
+    let bad: str = "[[1, 2, 3], \"hello\\nworld\", INVALID]";
+    let _ = parse(&mut arena, bad) catch {
+        @assert_eq(arena.used(), before);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: P2-32 repeated failed parses do not leak arena memory"
+proc test_jparse_p2_32_arena_no_leak(): void {
+    mut arena: Arena = Arena.create(mem.kb(4));
+    defer arena.destroy();
+    let before: usize = arena.used();
+    mut i: usize = 0;
+    while i < 64 {
+        let _ = parse(&mut arena, "[{\"a\":\"\\n\\t\\u0041\"}, 1, 2, }") catch {
+            i = i + 1;
+            continue;
+        };
+        @assert(false);
+    }
+    @assert_eq(arena.used(), before);
+}
+
+#test "json.parser: P2-33 parse_with_depth clamps huge max_depth to HARD_MAX_DEPTH"
+proc test_jparse_p2_33_depth_clamp(): void {
+    mut buf: [1200]u8 = [0; 1200];
+    mut i: usize = 0;
+    while i < 520 {
+        buf[i] = 91; // '['
+        i = i + 1;
+    }
+    while i < 1040 {
+        buf[i] = 93; // ']'
+        i = i + 1;
+    }
+    mut arena: Arena = Arena.create(mem.kb(64));
+    defer arena.destroy();
+    let _ = parse_with_depth(&mut arena, @cast(str, buf[0..1040]), 1000000) catch -> e {
+        @assert_eq(e, JsonErr.MaxDepthExceeded);
+        return;
+    };
+    @assert(false);
+}
+
+#test "json.parser: R12 valid multi-byte UTF-8 with escapes and TrailingTokens arena rollback"
+proc test_jparse_r12_utf8_and_trailing_rollback(): void {
+    mut arena: Arena = Arena.create(mem.kb(8));
+    defer arena.destroy();
+    let v: JsonValue = parse(&mut arena, "\"caf\\u00e9\\n\\uD83D\\uDE80!\"") catch {
+        @assert(false);
+        return;
+    };
+    @assert(v.as_str().is_some());
+    let s: str = v.as_str().unwrap();
+    @assert(utf8.is_valid(s));
+    @assert(s.len > 6);
+
+    let v2: JsonValue = parse(&mut arena, "\"café\\n!\"") catch {
+        @assert(false);
+        return;
+    };
+    @assert(v2.as_str().is_some());
+    @assert(utf8.is_valid(v2.as_str().unwrap()));
+
+    let before: usize = arena.used();
+    let _ = parse(&mut arena, "[1, 2, 3] trailing") catch -> e {
+        @assert_eq(e, JsonErr.TrailingTokens);
+        @assert_eq(arena.used(), before);
+        return;
+    };
+    @assert(false);
 }

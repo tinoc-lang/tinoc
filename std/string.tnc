@@ -190,12 +190,15 @@ pub proc last_index_of(s: str, needle: str): Option(usize) {
     if needle.len > s.len {
         return Option(usize).none();
     }
-    mut i: usize = s.len - needle.len + 1;
-    while i > 0 {
-        i = i - 1;
+    mut i: usize = s.len - needle.len;
+    loop {
         if eq(s[i..(i + needle.len)], needle) {
             return Option(usize).some(i);
         }
+        if i == 0 {
+            break;
+        }
+        i = i - 1;
     }
     return Option(usize).none();
 }
@@ -241,7 +244,7 @@ pub proc count(s: str, needle: str): usize {
     }
     mut total: usize = 0;
     mut i: usize = 0;
-    while i + needle.len <= s.len {
+    while i <= s.len - needle.len {
         if eq(s[i..(i + needle.len)], needle) {
             total = total + 1;
             i = i + needle.len;
@@ -708,7 +711,7 @@ pub proc replace(a: &mut Arena, s: str, old_s: str, new_s: str): str {
     mut pos: usize = 0;
     mut i: usize = 0;
     while i < s.len {
-        if i + old_s.len <= s.len and eq(s[i..(i + old_s.len)], old_s) {
+        if i <= s.len - old_s.len and eq(s[i..(i + old_s.len)], old_s) {
             mut k: usize = 0;
             while k < new_s.len {
                 buf[pos] = new_s.ptr[k];
@@ -1040,4 +1043,17 @@ proc test_string_f64_edge_cases(): void {
     // True overflow returns ParseErr.Overflow
     let ov: f64 = parse_f64("1e400") catch -999.0;
     @assert(ov == -999.0);
+}
+
+#test "string: P2-23 last_index_of, count, replace boundary lengths"
+proc test_string_p2_23_bounds(): void {
+    @assert_eq(last_index_of("abc", "abc").unwrap_or(99), 0);
+    @assert_eq(last_index_of("ababa", "aba").unwrap_or(99), 2);
+    @assert(last_index_of("ab", "abc").is_none());
+    @assert_eq(count("aaaa", "aa"), 2);
+    @assert_eq(count("a", "a"), 1);
+    mut a: Arena = Arena.create(256);
+    defer a.destroy();
+    @assert(eq(replace(&mut a, "aba", "aba", "xy"), "xy"));
+    @assert(eq(replace(&mut a, "abab", "ab", "z"), "zz"));
 }

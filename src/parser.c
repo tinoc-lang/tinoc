@@ -2493,47 +2493,11 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
 
     if (match_idx == sizeof(BUILTINS) / sizeof(BUILTINS[0]))
     {
-        static const char *const BLT_NAMES[] = {
-            "cast",
-            "bit_cast",
-            "size_of",
-            "align_of",
-            "min",
-            "max",
-            "clamp",
-            "abs",
-            "assert",
-            "assert_eq",
-            "error_name",
-            "va_start",
-            "va_arg",
-            "va_end",
-            "va_copy",
-            "compile_error",
-            "is_int",
-            "is_float",
-            "is_signed",
-            "is_unsigned",
-            "is_bool",
-            "is_pointer",
-            "is_ref",
-            "is_slice",
-            "is_array",
-            "is_struct",
-            "is_union",
-            "is_enum",
-            "has_field",
-            "type_name",
-            "fields_of",
-            "field",
-            "enum_name",
-            "has_feature",
-            "target_os",
-            "target_arch",
-            "target_pointer_width",
-            "target_endian",
-            "build_profile",
-        };
+        const char *blt_names[sizeof(BUILTINS) / sizeof(BUILTINS[0])];
+        for (usize i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)
+        {
+            blt_names[i] = BUILTINS[i].name;
+        }
 
         char found_buf[64] = {};
         char title_buf[96] = {};
@@ -2554,8 +2518,8 @@ static Node *builtin_expr(Arena *arena, Token **rest, Token *tok)
 
         const char *closest = diag_find_closest_cstr(
             name,
-            BLT_NAMES,
-            sizeof(BLT_NAMES) / sizeof(BLT_NAMES[0]),
+            blt_names,
+            sizeof(blt_names) / sizeof(blt_names[0]),
             2
         );
         if (closest != nullptr)

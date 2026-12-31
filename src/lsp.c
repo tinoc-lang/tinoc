@@ -17636,19 +17636,7 @@ static bool lsp_dispatch_message(
         bool           is_hover = str_eq_cstr(method, "textDocument/hover");
         u32            ln       = json_u32_clamped(line, 0);
         u32            col      = json_u32_clamped(ch, 0);
-        if (is_hover)
-        {
-            lsp_flush_doc_interactive(plan, state, doc);
-            if (doc != nullptr && doc->dirty && doc->has_index &&
-                lsp_find_entry(doc, ln, col) == nullptr)
-            {
-                lsp_flush_doc(plan, state, doc);
-            }
-        }
-        else
-        {
-            lsp_flush_doc(plan, state, doc);
-        }
+        lsp_flush_doc(plan, state, doc);
         if (state->cancel_flag != 0)
         {
             lsp_send_cancelled(req_arena, id_val->raw);

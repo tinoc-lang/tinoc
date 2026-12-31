@@ -19,6 +19,10 @@ import std.collections.vec : Vec;
 extern <stdlib.h> {
     #cname "getenv"
     proc c_getenv(name: [*]u8): [*]u8;
+    #cname "setenv"
+    proc c_setenv(name: c_str, val: c_str, overwrite: i32): i32;
+    #cname "unsetenv"
+    proc c_unsetenv(name: c_str): i32;
     #cname "system"
     proc c_system(cmd: [*]u8): i32;
     #cname "exit"
@@ -40,6 +44,33 @@ extern <unistd.h> {
     proc c_execvp(file: c_str, argv: *mut void): i32;
     #cname "_exit"
     proc c__exit(status: i32): void;
+    #cname "pipe"
+    proc c_pipe(fds: [*]mut i32): i32;
+    #cname "dup"
+    proc c_dup(oldfd: i32): i32;
+    #cname "dup2"
+    proc c_dup2(oldfd: i32, newfd: i32): i32;
+    #cname "close"
+    proc c_close(fd: i32): i32;
+    #cname "read"
+    proc c_read(fd: i32, buf: *mut void, count: usize): isize;
+}
+
+extern <poll.h> {
+    #c_struct
+    struct pollfd {
+        fd: i32;
+        events: i16;
+        revents: i16;
+    }
+    #cname "POLLIN"
+    const C_POLLIN: i16;
+    #cname "POLLHUP"
+    const C_POLLHUP: i16;
+    #cname "POLLERR"
+    const C_POLLERR: i16;
+    #cname "poll"
+    proc c_poll(fds: [*]mut pollfd, nfds: usize, timeout: i32): i32;
 }
 
 extern <sys/wait.h> {
@@ -58,16 +89,13 @@ extern <stdio.h> {
     struct FILE;
     #cname "fread"
     proc c_fread(ptr: *mut void, size: usize, nmemb: usize, fp: *mut FILE): usize;
+    #cname "ferror"
+    proc c_ferror(fp: *mut FILE): i32;
+    #cname "popen"
+    proc c_popen(cmd: c_str, mode: c_str): *mut FILE;
+    #cname "pclose"
+    proc c_pclose(stream: *mut FILE): i32;
 }
-
-#cname "setenv"
-extern proc c_setenv(name: c_str, val: c_str, overwrite: i32): i32;
-#cname "unsetenv"
-extern proc c_unsetenv(name: c_str): i32;
-#cname "popen"
-extern proc c_popen(cmd: c_str, mode: c_str): *mut FILE;
-#cname "pclose"
-extern proc c_pclose(stream: *mut FILE): i32;
 
 /// Error values returned by OS and process operations.
 pub enum OsErr : error {
@@ -292,6 +320,189 @@ pub proc spawn(argv: []str): OsErr!i32 {
     return exec_argv(argv);
 }
 
+/// Output (stdout and stderr) and exit code captured from `exec_argv_capture`.
+pub struct ExecCaptureResult {
+    pub exit_code: i32;
+    pub stdout: String;
+    pub stderr: String;
+}
+
+/// Frees the captured stdout and stderr buffers.
+pub proc (r: &mut ExecCaptureResult) deinit(): void {
+    r.&.stdout.deinit();
+    r.&.stderr.deinit();
+}
+
+/// Spawns a subprocess directly without a shell and captures stdout, stderr, and exit code.
+pub proc exec_argv_capture(argv: []str): OsErr!ExecCaptureResult {
+    if argv.len == 0 or argv[0].len == 0 {
+        return OsErr.SpawnFailed;
+    }
+    mut owned: Vec(String) = Vec(String).init();
+    defer {
+        mut i: usize = 0;
+        while i < owned.len() {
+            mut s: String = owned.at(i);
+            s.deinit();
+            i = i + 1;
+        }
+        owned.deinit();
+    }
+    mut i: usize = 0;
+    while i < argv.len {
+        owned.push(String.from_str(argv[i]));
+        i = i + 1;
+    }
+    mut ptrs: Vec([*]u8) = Vec([*]u8).init();
+    defer ptrs.deinit();
+    mut j: usize = 0;
+    while j < owned.len() {
+        let s: String = owned.at(j);
+        ptrs.push(s.as_cstr());
+        j = j + 1;
+    }
+    ptrs.push(nullptr);
+
+    mut out_pipe: [2]i32 = [-1, -1];
+    mut err_pipe: [2]i32 = [-1, -1];
+    if c_pipe(&raw mut out_pipe[0]) != 0 {
+        return OsErr.SpawnFailed;
+    }
+    if c_pipe(&raw mut err_pipe[0]) != 0 {
+        c_close(out_pipe[0]);
+        c_close(out_pipe[1]);
+        return OsErr.SpawnFailed;
+    }
+
+    let child: i32 = c_fork();
+    if child < 0 {
+        c_close(out_pipe[0]);
+        c_close(out_pipe[1]);
+        c_close(err_pipe[0]);
+        c_close(err_pipe[1]);
+        return OsErr.SpawnFailed;
+    }
+    if child == 0 {
+        c_close(out_pipe[0]);
+        c_close(err_pipe[0]);
+        if out_pipe[1] == 1 {
+            if err_pipe[1] != 2 {
+                if c_dup2(err_pipe[1], 2) < 0 {
+                    c__exit(127);
+                }
+                c_close(err_pipe[1]);
+            }
+        } else if err_pipe[1] == 1 {
+            mut out_w: i32 = out_pipe[1];
+            if out_w == 2 {
+                out_w = c_dup(out_w);
+                if out_w < 0 {
+                    c__exit(127);
+                }
+            }
+            if c_dup2(err_pipe[1], 2) < 0 {
+                c__exit(127);
+            }
+            c_close(err_pipe[1]);
+            if c_dup2(out_w, 1) < 0 {
+                c__exit(127);
+            }
+            if out_w != 1 {
+                c_close(out_w);
+            }
+        } else {
+            if c_dup2(out_pipe[1], 1) < 0 {
+                c__exit(127);
+            }
+            if out_pipe[1] != 2 {
+                c_close(out_pipe[1]);
+            }
+            if err_pipe[1] != 2 {
+                if c_dup2(err_pipe[1], 2) < 0 {
+                    c__exit(127);
+                }
+                c_close(err_pipe[1]);
+            }
+        }
+        c_execvp(@cast(c_str, ptrs.at(0)), @cast(*mut void, ptrs.as_mut_slice().ptr));
+        c__exit(127);
+    }
+
+    c_close(out_pipe[1]);
+    c_close(err_pipe[1]);
+
+    mut out_buf: String = String.init();
+    mut err_buf: String = String.init();
+    mut pfds: [2]pollfd = [
+        .{ .fd = out_pipe[0], .events = C_POLLIN, .revents = 0 },
+        .{ .fd = err_pipe[0], .events = C_POLLIN, .revents = 0 },
+    ];
+    mut open_count: i32 = 2;
+    mut poll_failed: bool = false;
+    mut chunk: [1024]u8 = [0; 1024];
+    while open_count > 0 {
+        let prc: i32 = c_poll(&raw mut pfds[0], 2, -1);
+        if prc < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            poll_failed = true;
+            break;
+        }
+        mut k: usize = 0;
+        while k < 2 {
+            if pfds[k].fd >= 0 and pfds[k].revents != 0 {
+                let n: isize = c_read(pfds[k].fd, @cast(*mut void, &raw mut chunk[0]), 1024);
+                if n > 0 {
+                    let s: str = @cast(str, chunk[0..@cast(usize, n)]);
+                    if k == 0 {
+                        out_buf.push_str(s);
+                    } else {
+                        err_buf.push_str(s);
+                    }
+                } else if n < 0 and c_errno == C_EINTR {
+                    // retry on next poll
+                } else {
+                    c_close(pfds[k].fd);
+                    pfds[k].fd = -1;
+                    open_count = open_count - 1;
+                }
+            }
+            k = k + 1;
+        }
+    }
+    if pfds[0].fd >= 0 {
+        c_close(pfds[0].fd);
+    }
+    if pfds[1].fd >= 0 {
+        c_close(pfds[1].fd);
+    }
+
+    mut status: i32 = 0;
+    while true {
+        let w: i32 = c_waitpid(child, &raw mut status, 0);
+        if w < 0 {
+            if c_errno == C_EINTR {
+                continue;
+            }
+            out_buf.deinit();
+            err_buf.deinit();
+            return OsErr.SpawnFailed;
+        }
+        break;
+    }
+    if poll_failed {
+        out_buf.deinit();
+        err_buf.deinit();
+        return OsErr.SpawnFailed;
+    }
+    return .{
+        .exit_code = decode_wait_status(status),
+        .stdout = out_buf,
+        .stderr = err_buf,
+    };
+}
+
 /// Runs a shell command and captures its standard output and exit code.
 pub proc run_capture(cmd: str): OsErr!CmdResult {
     mut c: String = String.from_str(cmd);
@@ -309,7 +520,12 @@ pub proc run_capture(cmd: str): OsErr!CmdResult {
         }
         out.push_str(@cast(str, chunk[0..n]));
     }
+    let read_err: bool = c_ferror(fp) != 0;
     let raw_status: i32 = c_pclose(fp);
+    if read_err {
+        out.deinit();
+        return OsErr.SpawnFailed;
+    }
     return .{
         .exit_code = decode_wait_status(raw_status),
         .stdout = out,
@@ -682,4 +898,38 @@ proc test_os_p1_17_empty_elem(): void {
     @assert(str_util.eq(list.at(0), "app"));
     @assert(str_util.eq(list.at(1), ""));
     @assert(str_util.eq(list.at(2), "--flag"));
+}
+
+#test "os: P2-25 exec_argv_capture captures stdout and stderr separately"
+proc test_os_p2_25_exec_capture(): void {
+    let argv: [3]str = ["sh", "-c", "printf 'out-text'; printf 'err-text' >&2"];
+    mut res: ExecCaptureResult = exec_argv_capture(argv[0..3]) catch {
+        @assert(false);
+        return;
+    };
+    defer res.deinit();
+    @assert_eq(res.exit_code, 0);
+    @assert(res.stdout.eq("out-text"));
+    @assert(res.stderr.eq("err-text"));
+}
+
+#test "os: P2-25 exec_argv_capture propagates non-zero exit code and rejects empty argv"
+proc test_os_p2_25_exec_capture_err(): void {
+    let argv: [3]str = ["sh", "-c", "exit 7"];
+    mut res: ExecCaptureResult = exec_argv_capture(argv[0..3]) catch {
+        @assert(false);
+        return;
+    };
+    defer res.deinit();
+    @assert_eq(res.exit_code, 7);
+    @assert(check_empty_argv_fails());
+}
+
+proc check_empty_argv_fails(): bool {
+    let empty: [1]str = [""];
+    mut r: ExecCaptureResult = exec_argv_capture(empty[0..0]) catch {
+        return true;
+    };
+    r.deinit();
+    return false;
 }

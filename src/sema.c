@@ -128,6 +128,7 @@ struct Symbol
     bool  is_param;
     bool  is_local_ref;
     bool  is_known_null;
+    bool  from_const_ptr;
     bool  has_const_val;
     i64   const_val;
     bool  has_const_str;
@@ -4746,7 +4747,7 @@ static bool expr_is_known_null(Scope *scope, const Node *n)
         Symbol *sym = scope_lookup(scope, n->name);
         return sym != nullptr && sym->is_known_null;
     }
-    if (n->kind == ND_BUILTIN && n->builtin == BLT_CAST)
+    if (n->kind == ND_BUILTIN && (n->builtin == BLT_CAST || n->builtin == BLT_BIT_CAST))
     {
         return expr_is_known_null(scope, n->args);
     }
@@ -5925,6 +5926,30 @@ static Type *instantiate_generic_type(
     }
 
     // TY_DECL_ENUM
+    if (active_gen_contains(ctx, mangled))
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = inst_span,
+            .primary_msg   = "cyclic generic enum definition",
+            .secondary     = entry->span,
+            .secondary_msg = "generic enum declared here",
+        };
+        diag_emit(&d);
+    }
+    if (ctx->active_gen_depth >= MAX_MONO_DEPTH)
+    {
+        Diag d = {
+            .stage         = DIAG_SEMA,
+            .primary       = inst_span,
+            .primary_msg   = "maximum generic instantiation depth exceeded",
+            .secondary     = entry->span,
+            .secondary_msg = "generic enum declared here",
+        };
+        diag_emit(&d);
+    }
+    ctx->active_gen_keys[ctx->active_gen_depth++] = mangled;
+
     EnumDecl *tmpl            = entry->enum_decl;
     Type     *inst_ty         = ty_make_enum(ctx->arena, disp_str, &ty_i32);
     inst_ty->owner_mod_id     = entry->owner->mod->id;
@@ -5955,18 +5980,40 @@ static Type *instantiate_generic_type(
     inst_ed->variants   = vhead.next;
     inst_ed->ty         = inst_ty;
 
-    ModInfo  *saved_mod = ctx->cur_mod;
-    GenEnv   *saved_env = ctx->gen_env;
-    LspIndex *saved_lsp = g_lsp_index;
-    g_lsp_index         = nullptr;
-    ctx->cur_mod        = entry->owner;
-    ctx->gen_env        = &new_env;
+    ModInfo      *saved_mod        = ctx->cur_mod;
+    GenEnv       *saved_env        = ctx->gen_env;
+    LspIndex     *saved_lsp        = g_lsp_index;
+    volatile u32  saved_mono_depth = ctx->mono_depth;
+    volatile u32  saved_active_gen = ctx->active_gen_depth - 1;
+    g_lsp_index                    = nullptr;
+    ctx->cur_mod                   = entry->owner;
+    ctx->gen_env                   = &new_env;
     ctx->mono_depth++;
-    resolve_enum_decl(ctx, entry->owner, inst_ed);
-    ctx->mono_depth--;
-    g_lsp_index  = saved_lsp;
-    ctx->cur_mod = saved_mod;
-    ctx->gen_env = saved_env;
+    if (diag_is_collecting() || diag_is_suppressed())
+    {
+        jmp_buf renv = {};
+        if (diag_recover_push(&renv))
+        {
+            if (setjmp(renv) == 0)
+            {
+                resolve_enum_decl(ctx, entry->owner, inst_ed);
+                diag_recover_pop();
+            }
+        }
+        else
+        {
+            resolve_enum_decl(ctx, entry->owner, inst_ed);
+        }
+    }
+    else
+    {
+        resolve_enum_decl(ctx, entry->owner, inst_ed);
+    }
+    ctx->mono_depth       = saved_mono_depth;
+    ctx->active_gen_depth = saved_active_gen;
+    g_lsp_index           = saved_lsp;
+    ctx->cur_mod          = saved_mod;
+    ctx->gen_env          = saved_env;
 
     strmap_put_ptr(&ctx->mono_types, mangled, inst_ty);
 
@@ -6881,8 +6928,57 @@ static i64 truncate_int_to_type(i64 v, const Type *ty)
 }
 
 // duplicate-case checking. Returns false if the expression cannot be folded.
+static bool const_signed_bounds(const Type *ty, i64 *lo_out, i64 *hi_out)
+{
+    if (ty == nullptr || !ty_is_signed(ty))
+    {
+        return false;
+    }
+    usize sz = ty_size(ty);
+    switch (sz)
+    {
+        case 1:
+            *lo_out = INT8_MIN;
+            *hi_out = INT8_MAX;
+            return true;
+        case 2:
+            *lo_out = INT16_MIN;
+            *hi_out = INT16_MAX;
+            return true;
+        case 4:
+            *lo_out = INT32_MIN;
+            *hi_out = INT32_MAX;
+            return true;
+        case 8:
+            *lo_out = INT64_MIN;
+            *hi_out = INT64_MAX;
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool eval_const_int_depth_ex(
+    Scope      *scope,
+    const Node *node,
+    i64        *out,
+    u32         depth,
+    bool       *overflowed
+);
+
 static bool
 eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
+{
+    return eval_const_int_depth_ex(scope, node, out, depth, nullptr);
+}
+
+static bool eval_const_int_depth_ex(
+    Scope      *scope,
+    const Node *node,
+    i64        *out,
+    u32         depth,
+    bool       *overflowed
+)
 {
     if (node == nullptr || depth >= MAX_CONST_DEPTH)
     {
@@ -6981,14 +7077,49 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
             }
 
         case ND_POS:
-            return eval_const_int_depth(scope, node->lhs, out, depth + 1);
+            return eval_const_int_depth_ex(scope, node->lhs, out, depth + 1, overflowed);
 
         case ND_NEG:
             {
                 i64 v = 0;
-                if (!eval_const_int_depth(scope, node->lhs, &v, depth + 1))
+                if (!eval_const_int_depth_ex(
+                        scope,
+                        node->lhs,
+                        &v,
+                        depth + 1,
+                        overflowed
+                    ))
                 {
                     return false;
+                }
+                i64 lo = 0;
+                i64 hi = 0;
+                if (const_signed_bounds(node->ty, &lo, &hi))
+                {
+                    if (node->lhs != nullptr && node->lhs->kind == ND_NUM)
+                    {
+                        i64 res = (i64)(0ULL - (u64)v);
+                        if (v < 0 || res < lo || res > hi)
+                        {
+                            if (overflowed != nullptr)
+                            {
+                                *overflowed = true;
+                            }
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        i64 sv = truncate_int_to_type(v, node->ty);
+                        if (sv == lo)
+                        {
+                            if (overflowed != nullptr)
+                            {
+                                *overflowed = true;
+                            }
+                            return false;
+                        }
+                    }
                 }
                 *out = truncate_int_to_type((i64)(0ULL - (u64)v), node->ty);
                 return true;
@@ -7111,31 +7242,106 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
             {
                 i64 lv = 0;
                 i64 rv = 0;
-                if (!eval_const_int_depth(scope, node->lhs, &lv, depth + 1) ||
-                    !eval_const_int_depth(scope, node->rhs, &rv, depth + 1))
+                if (!eval_const_int_depth_ex(
+                        scope,
+                        node->lhs,
+                        &lv,
+                        depth + 1,
+                        overflowed
+                    ) ||
+                    !eval_const_int_depth_ex(
+                        scope,
+                        node->rhs,
+                        &rv,
+                        depth + 1,
+                        overflowed
+                    ))
                 {
                     return false;
                 }
                 switch (node->kind)
                 {
                     case ND_ADD:
-                        *out = truncate_int_to_type(
-                            (i64)((u64)lv + (u64)rv),
-                            node->ty
-                        );
-                        return true;
+                        {
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi))
+                            {
+                                i64 slv = truncate_int_to_type(lv, node->ty);
+                                i64 srv = truncate_int_to_type(rv, node->ty);
+                                i64 res = 0;
+                                if (__builtin_add_overflow(slv, srv, &res) ||
+                                    res < lo || res > hi)
+                                {
+                                    if (overflowed != nullptr)
+                                    {
+                                        *overflowed = true;
+                                    }
+                                    return false;
+                                }
+                                *out = res;
+                                return true;
+                            }
+                            *out = truncate_int_to_type(
+                                (i64)((u64)lv + (u64)rv),
+                                node->ty
+                            );
+                            return true;
+                        }
                     case ND_SUB:
-                        *out = truncate_int_to_type(
-                            (i64)((u64)lv - (u64)rv),
-                            node->ty
-                        );
-                        return true;
+                        {
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi))
+                            {
+                                i64 slv = truncate_int_to_type(lv, node->ty);
+                                i64 srv = truncate_int_to_type(rv, node->ty);
+                                i64 res = 0;
+                                if (__builtin_sub_overflow(slv, srv, &res) ||
+                                    res < lo || res > hi)
+                                {
+                                    if (overflowed != nullptr)
+                                    {
+                                        *overflowed = true;
+                                    }
+                                    return false;
+                                }
+                                *out = res;
+                                return true;
+                            }
+                            *out = truncate_int_to_type(
+                                (i64)((u64)lv - (u64)rv),
+                                node->ty
+                            );
+                            return true;
+                        }
                     case ND_MUL:
-                        *out = truncate_int_to_type(
-                            (i64)((u64)lv * (u64)rv),
-                            node->ty
-                        );
-                        return true;
+                        {
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi))
+                            {
+                                i64 slv = truncate_int_to_type(lv, node->ty);
+                                i64 srv = truncate_int_to_type(rv, node->ty);
+                                i64 res = 0;
+                                if (__builtin_mul_overflow(slv, srv, &res) ||
+                                    res < lo || res > hi)
+                                {
+                                    if (overflowed != nullptr)
+                                    {
+                                        *overflowed = true;
+                                    }
+                                    return false;
+                                }
+                                *out = res;
+                                return true;
+                            }
+                            *out = truncate_int_to_type(
+                                (i64)((u64)lv * (u64)rv),
+                                node->ty
+                            );
+                            return true;
+                        }
                     case ND_DIV:
                         {
                             bool is_u = (node->ty != nullptr &&
@@ -7161,8 +7367,27 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
                             }
                             i64 slv = truncate_int_to_type(lv, node->ty);
                             i64 srv = truncate_int_to_type(rv, node->ty);
-                            if (srv == 0 || (slv == INT64_MIN && srv == -1))
+                            if (srv == 0)
                             {
+                                return false;
+                            }
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi) &&
+                                slv == lo && srv == -1)
+                            {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
+                                return false;
+                            }
+                            if (slv == INT64_MIN && srv == -1)
+                            {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
                                 return false;
                             }
                             *out = truncate_int_to_type(slv / srv, node->ty);
@@ -7193,8 +7418,27 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
                             }
                             i64 slv = truncate_int_to_type(lv, node->ty);
                             i64 srv = truncate_int_to_type(rv, node->ty);
-                            if (srv == 0 || (slv == INT64_MIN && srv == -1))
+                            if (srv == 0)
                             {
+                                return false;
+                            }
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi) &&
+                                slv == lo && srv == -1)
+                            {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
+                                return false;
+                            }
+                            if (slv == INT64_MIN && srv == -1)
+                            {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
                                 return false;
                             }
                             *out = truncate_int_to_type(slv % srv, node->ty);
@@ -7215,7 +7459,42 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
                                                : 64;
                             if (rv < 0 || rv >= max_bits)
                             {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
                                 return false;
+                            }
+                            i64 lo = 0;
+                            i64 hi = 0;
+                            if (const_signed_bounds(node->ty, &lo, &hi))
+                            {
+                                i64 slv = truncate_int_to_type(lv, shift_ty);
+                                u64 mag =
+                                    slv < 0 ? (0ULL - (u64)slv) : (u64)slv;
+                                u64 shifted = (u64)slv << (u64)rv;
+                                i64 res     = truncate_int_to_type(
+                                    (i64)shifted,
+                                    node->ty
+                                );
+                                bool sign_flipped =
+                                    (slv > 0 && res < 0) ||
+                                    (slv < 0 && res > 0);
+                                bool bits_lost =
+                                    (rv > 0 &&
+                                     ((mag << (u64)rv) >> (u64)rv) != mag) ||
+                                    ((i64)(res >> (u64)rv) != slv);
+                                if (sign_flipped || bits_lost || res < lo ||
+                                    res > hi)
+                                {
+                                    if (overflowed != nullptr)
+                                    {
+                                        *overflowed = true;
+                                    }
+                                    return false;
+                                }
+                                *out = res;
+                                return true;
                             }
                             u64 ulv = (u64)truncate_int_to_type(lv, shift_ty);
                             *out    = truncate_int_to_type(
@@ -7480,17 +7759,36 @@ eval_const_int_depth(Scope *scope, const Node *node, i64 *out, u32 depth)
                 case BLT_ABS:
                     {
                         i64 x = 0;
-                        if (!eval_const_int_depth(
+                        if (!eval_const_int_depth_ex(
                                 scope,
                                 node->args,
                                 &x,
-                                depth + 1
+                                depth + 1,
+                                overflowed
                             ))
                         {
                             return false;
                         }
-                        if (x == INT64_MIN)
+                        i64 lo = 0;
+                        i64 hi = 0;
+                        if (const_signed_bounds(node->ty, &lo, &hi))
                         {
+                            i64 sx = truncate_int_to_type(x, node->ty);
+                            if (sx == lo)
+                            {
+                                if (overflowed != nullptr)
+                                {
+                                    *overflowed = true;
+                                }
+                                return false;
+                            }
+                        }
+                        else if (x == INT64_MIN)
+                        {
+                            if (overflowed != nullptr)
+                            {
+                                *overflowed = true;
+                            }
                             return false;
                         }
                         *out = truncate_int_to_type(
@@ -7677,6 +7975,68 @@ static void  analyze_block_stmts(SemaCtx *ctx, Scope *scope, Node *block);
 static void
 check_condition(SemaCtx *ctx, Scope *scope, Node *cond, const char *stmt_name);
 
+static bool ty_is_immut_indir(const Type *t)
+{
+    if (t == nullptr)
+    {
+        return false;
+    }
+    if (ty_is_any_ptr(t) || ty_is_ref(t) || t->kind == TY_SLICE)
+    {
+        return !t->is_mut;
+    }
+    return t->kind == TY_STR || t->kind == TY_CSTR;
+}
+
+static bool expr_from_const_ptr(Scope *scope, const Node *n, u32 depth)
+{
+    if (n == nullptr || depth >= MAX_SEMA_DEPTH)
+    {
+        return false;
+    }
+    switch (n->kind)
+    {
+        case ND_IDENT:
+            if (scope != nullptr)
+            {
+                Symbol *sym = scope_lookup(scope, n->name);
+                if (sym != nullptr && sym->from_const_ptr)
+                {
+                    return true;
+                }
+            }
+            return false;
+        case ND_BUILTIN:
+            if (n->builtin == BLT_CAST && n->args != nullptr)
+            {
+                if (ty_is_immut_indir(n->args->ty))
+                {
+                    return true;
+                }
+                return expr_from_const_ptr(scope, n->args, depth + 1);
+            }
+            return false;
+        case ND_POS:
+        case ND_NEG:
+        case ND_BITNOT:
+            return expr_from_const_ptr(scope, n->lhs, depth + 1);
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_MOD:
+        case ND_SHL:
+        case ND_SHR:
+        case ND_BITAND:
+        case ND_BITOR:
+        case ND_BITXOR:
+            return expr_from_const_ptr(scope, n->lhs, depth + 1) ||
+                   expr_from_const_ptr(scope, n->rhs, depth + 1);
+        default:
+            return false;
+    }
+}
+
 static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
 {
     switch (node->builtin)
@@ -7761,6 +8121,19 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                         sc = sc->base;
                         dc = dc->base;
                     }
+                }
+                if (!strips_mut &&
+                    (ty_is_any_ptr(dst) || ty_is_ref(dst) ||
+                     dst->kind == TY_SLICE) &&
+                    dst->is_mut &&
+                    !(dst->kind == TY_PTR && dst->base != nullptr &&
+                      dst->base->kind == TY_VOID) &&
+                    ((src->kind == TY_USIZE || src->kind == TY_ISIZE) ||
+                     (src->kind == TY_PTR && src->base != nullptr &&
+                      src->base->kind == TY_VOID)) &&
+                    expr_from_const_ptr(scope, node->args, 0))
+                {
+                    strips_mut = true;
                 }
                 if (strips_mut)
                 {
@@ -13642,6 +14015,18 @@ static Type *analyze_expr_expected_impl(
                             &inst_ty
                         ))
                     {
+                        if (inst_ty != nullptr && inst_ty->kind == TY_ENUM)
+                        {
+                            const EnumVariant *ev =
+                                ty_find_variant(inst_ty, node->name);
+                            if (ev != nullptr)
+                            {
+                                node->kind = ND_ENUM_LIT;
+                                node->val  = ev->val;
+                                node->ty   = inst_ty;
+                                return node->ty;
+                            }
+                        }
                         Proc *meth = (Proc *)
                             strmap_get_ptr(&owner_e->methods, node->name);
                         if (meth != nullptr)
@@ -15890,12 +16275,32 @@ static void make_usize_const_inplace(Arena *arena, Node *n, usize val)
 typedef struct
 {
     bool               is_field;
+    bool               in_when_branch;
     Str                item_name;
     Str                pack_param_name;
     const StructField *sf;
     Str                idx_name;
     usize              idx_val;
 } WhenForSub;
+
+static void make_compile_error_inplace(Arena *arena, Node *n, const char *msg)
+{
+    Span  sp  = n->span;
+    Node *arg = arena_push(arena, Node);
+    *arg      = (Node){
+             .kind = ND_STR,
+             .span = sp,
+             .str  = str_from_cstr(msg),
+    };
+    n->kind      = ND_BUILTIN;
+    n->builtin   = BLT_COMPILE_ERROR;
+    n->args      = arg;
+    n->lhs       = nullptr;
+    n->rhs       = nullptr;
+    n->type_expr = nullptr;
+    n->name      = STR_EMPTY;
+    n->c_name    = STR_EMPTY;
+}
 
 static void
 sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth);
@@ -16005,6 +16410,15 @@ sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth)
             n->c_name   = STR_EMPTY;
             return;
         }
+        if (sub.in_when_branch)
+        {
+            make_compile_error_inplace(
+                arena,
+                n,
+                "field descriptor only supports '.name', '.index', and '.is_pub'"
+            );
+            return;
+        }
         Diag d = {
             .stage       = DIAG_SEMA,
             .primary     = n->span,
@@ -16020,6 +16434,15 @@ sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth)
         {
             if (sub.is_field)
             {
+                if (sub.in_when_branch)
+                {
+                    make_compile_error_inplace(
+                        arena,
+                        n,
+                        "cannot use compile-time field descriptor as a runtime value"
+                    );
+                    return;
+                }
                 Diag d = {
                     .stage       = DIAG_SEMA,
                     .primary     = n->span,
@@ -16177,8 +16600,13 @@ sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth)
     sub_when_for_list_depth(arena, n->args, sub, depth + 1);
     sub_when_for_node_depth(arena, n->cond, sub, depth + 1);
     sub_when_for_node_depth(arena, n->step, sub, depth + 1);
-    sub_when_for_node_depth(arena, n->then_branch, sub, depth + 1);
-    sub_when_for_node_depth(arena, n->else_branch, sub, depth + 1);
+    WhenForSub branch_sub = sub;
+    if (n->kind == ND_WHEN)
+    {
+        branch_sub.in_when_branch = true;
+    }
+    sub_when_for_node_depth(arena, n->then_branch, branch_sub, depth + 1);
+    sub_when_for_node_depth(arena, n->else_branch, branch_sub, depth + 1);
     sub_when_for_type_expr_depth(arena, n->type_expr, sub, depth + 1);
 }
 
@@ -16322,8 +16750,9 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                     .ty            = ty,
                     .is_mut        = node->is_mut,
                     .is_const      = node->is_const,
-                    .is_local_ref  = init_local_ref,
-                    .is_known_null = init_known_null,
+                    .is_local_ref   = init_local_ref,
+                    .is_known_null  = init_known_null,
+                    .from_const_ptr = expr_from_const_ptr(scope, node->init, 0),
                     .span          = node->span,
                     .const_init    = node->is_const ? node->init : nullptr,
                 };
@@ -16340,8 +16769,24 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                     }
                     else
                     {
-                        sym->has_const_val =
-                            eval_const_int(scope, node->init, &sym->const_val);
+                        bool const_ovf     = false;
+                        sym->has_const_val = eval_const_int_depth_ex(
+                            scope,
+                            node->init,
+                            &sym->const_val,
+                            0,
+                            &const_ovf
+                        );
+                        if (const_ovf)
+                        {
+                            Diag d = {
+                                .stage       = DIAG_SEMA,
+                                .primary     = node->init->span,
+                                .primary_msg = "constant integer expression "
+                                               "overflows target signed type",
+                            };
+                            diag_emit(&d);
+                        }
                     }
                 }
 
@@ -16530,6 +16975,18 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                             node->rhs,
                             "type mismatch in assignment"
                         );
+                        if (node->lhs != nullptr && node->lhs->kind == ND_IDENT)
+                        {
+                            Symbol *asym = scope_lookup(scope, node->lhs->name);
+                            if (asym != nullptr)
+                            {
+                                asym->from_const_ptr = expr_from_const_ptr(
+                                    scope,
+                                    node->rhs,
+                                    0
+                                );
+                            }
+                        }
                         if (node->rhs != nullptr &&
                             expr_has_local_provenance(scope, node->rhs))
                         {
@@ -18067,11 +18524,24 @@ static void resolve_global_impl(SemaCtx *ctx, GlobalEntry *entry, Span ref_span)
         }
         else
         {
-            entry->sym->has_const_val = eval_const_int(
+            bool const_ovf            = false;
+            entry->sym->has_const_val = eval_const_int_depth_ex(
                 &entry->owner->scope,
                 decl->init,
-                &entry->sym->const_val
+                &entry->sym->const_val,
+                0,
+                &const_ovf
             );
+            if (const_ovf)
+            {
+                Diag d = {
+                    .stage       = DIAG_SEMA,
+                    .primary     = decl->init->span,
+                    .primary_msg = "constant integer expression overflows "
+                                   "target signed type",
+                };
+                diag_emit(&d);
+            }
         }
     }
 

@@ -61,6 +61,25 @@ proc has_bad_authority_char(s: str): bool {
     return false;
 }
 
+proc is_valid_ipv6_literal(s: str): bool {
+    if s.len == 0 {
+        return false;
+    }
+    mut has_colon: bool = false;
+    mut i: usize = 0;
+    while i < s.len {
+        let b: u8 = s.ptr[i];
+        let is_hex: bool = (b >= 48 and b <= 57) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102);
+        if b == 58 {
+            has_colon = true;
+        } else if !is_hex and b != 46 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return has_colon;
+}
+
 proc parse_port(s: str): HttpErr!u16 {
     if s.len == 0 or s.len > 5 {
         return HttpErr.InvalidUrl;
@@ -127,23 +146,65 @@ pub proc Url.parse(raw: str): HttpErr!Url {
         return HttpErr.InvalidUrl;
     }
 
-    mut host: str = authority;
+    // Strip optional userinfo@ prefix (RFC 3986 authority = [ userinfo "@" ] host [ ":" port ])
+    mut hostport: str = authority;
+    let at_opt = str_util.index_of_byte(authority, 64);
+    if at_opt.is_some() {
+        let at_idx: usize = at_opt.unwrap();
+        hostport = authority[(at_idx + 1)..authority.len];
+        if hostport.len == 0 or str_util.contains_byte(hostport, 64) {
+            return HttpErr.InvalidUrl;
+        }
+    }
+
+    mut host: str = hostport;
     mut port: u16 = 0;
     mut has_port: bool = false;
 
-    let colon_opt = str_util.index_of_byte(authority, 58);
-    if colon_opt.is_some() {
-        let colon: usize = colon_opt.unwrap();
-        host = authority[0..colon];
-        let port_str: str = authority[(colon + 1)..authority.len];
-        if host.len == 0 or port_str.len == 0 {
+    if hostport.ptr[0] == 91 {
+        // Bracketed IPv6 literal: [::1] or [::1]:8080
+        let close_opt = str_util.index_of_byte(hostport, 93);
+        if close_opt.is_none() {
             return HttpErr.InvalidUrl;
         }
-        if str_util.contains_byte(port_str, 58) {
+        let close_idx: usize = close_opt.unwrap();
+        if close_idx <= 1 {
             return HttpErr.InvalidUrl;
         }
-        port = try parse_port(port_str);
-        has_port = true;
+        if !is_valid_ipv6_literal(hostport[1..close_idx]) {
+            return HttpErr.InvalidUrl;
+        }
+        host = hostport[0..(close_idx + 1)];
+        let after_bracket: str = hostport[(close_idx + 1)..hostport.len];
+        if after_bracket.len > 0 {
+            if after_bracket.ptr[0] != 58 {
+                return HttpErr.InvalidUrl;
+            }
+            let port_str: str = after_bracket[1..after_bracket.len];
+            if port_str.len == 0 or str_util.contains_byte(port_str, 58) {
+                return HttpErr.InvalidUrl;
+            }
+            port = try parse_port(port_str);
+            has_port = true;
+        }
+    } else {
+        if str_util.contains_byte(hostport, 91) or str_util.contains_byte(hostport, 93) {
+            return HttpErr.InvalidUrl;
+        }
+        let colon_opt = str_util.index_of_byte(hostport, 58);
+        if colon_opt.is_some() {
+            let colon: usize = colon_opt.unwrap();
+            host = hostport[0..colon];
+            let port_str: str = hostport[(colon + 1)..hostport.len];
+            if host.len == 0 or port_str.len == 0 {
+                return HttpErr.InvalidUrl;
+            }
+            if str_util.contains_byte(port_str, 58) {
+                return HttpErr.InvalidUrl;
+            }
+            port = try parse_port(port_str);
+            has_port = true;
+        }
     }
 
     if host.len == 0 {
@@ -469,4 +530,57 @@ proc test_http_url_18(): void {
     };
     @assert_eq(u.effective_port(), 443);
     @assert(str_util.eq(u.host, "example.com"));
+}
+
+#test "http.url: P2-34 parses bracketed IPv6 host with and without port"
+proc test_url_p2_34_ipv6(): void {
+    let u1: Url = Url.parse("http://[::1]:8080/api?k=1") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u1.host, "[::1]"));
+    @assert(u1.has_port);
+    @assert_eq(u1.port, @cast(u16, 8080));
+    @assert(str_util.eq(u1.path, "/api"));
+    @assert(str_util.eq(u1.query, "k=1"));
+
+    let u2: Url = Url.parse("https://[2001:db8::1]/status") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u2.host, "[2001:db8::1]"));
+    @assert(!u2.has_port);
+    @assert_eq(u2.effective_port(), @cast(u16, 443));
+}
+
+#test "http.url: P2-34 parses userinfo@ and rejects malformed brackets"
+proc test_url_p2_34_userinfo_and_errors(): void {
+    let u: Url = Url.parse("https://alice:secret@example.com:8443/v1") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.host, "example.com"));
+    @assert(u.has_port);
+    @assert_eq(u.port, @cast(u16, 8443));
+    @assert(str_util.eq(u.path, "/v1"));
+
+    expect_url_err("http://[::1/path");
+    expect_url_err("http://[]/path");
+    expect_url_err("http://[::1]junk/path");
+    expect_url_err("http://user@/path");
+    expect_url_err("http://[not-ipv6]/path");
+    expect_url_err("http://[[::1]]/path");
+    expect_url_err("http://[1234]/path");
+
+    let u3: Url = Url.parse("http://user:pass@[::1]:8080/path") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u3.host, "[::1]"));
+    @assert(u3.has_port);
+    @assert_eq(u3.port, @cast(u16, 8080));
+    @assert(str_util.eq(u3.path, "/path"));
+    mut s3: String = u3.to_string();
+    defer s3.deinit();
+    @assert(str_util.eq(s3.as_str(), "http://[::1]:8080/path"));
 }

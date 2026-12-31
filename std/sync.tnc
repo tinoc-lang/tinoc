@@ -35,6 +35,10 @@ extern <time.h> {
         tv_sec: i64;
         tv_nsec: i64;
     }
+    #cname "CLOCK_REALTIME"
+    const C_CLOCK_REALTIME: i32;
+    #cname "CLOCK_MONOTONIC"
+    const C_CLOCK_MONOTONIC: i32;
     #cname "clock_gettime"
     proc c_clock_gettime(clk_id: i32, tp: *mut timespec): i32;
 }
@@ -51,6 +55,12 @@ extern <pthread.h> {
     #cname "pthread_mutex_unlock"
     proc c_mutex_unlock(m: *mut void): i32;
 
+    #cname "pthread_condattr_init"
+    proc c_condattr_init(attr: *mut void): i32;
+    #cname "pthread_condattr_destroy"
+    proc c_condattr_destroy(attr: *mut void): i32;
+    #cname "pthread_condattr_setclock"
+    proc c_condattr_setclock(attr: *mut void, clock_id: i32): i32;
     #cname "pthread_cond_init"
     proc c_cond_init(c: *mut void, attr: *void): i32;
     #cname "pthread_cond_destroy"
@@ -82,7 +92,6 @@ extern <pthread.h> {
 }
 
 const PTHREAD_STORAGE_SIZE: usize = 128;
-const CLOCK_REALTIME: i32 = 0;
 const NS_PER_MS: i64 = 1000000;
 const NS_PER_SEC: i64 = 1000000000;
 
@@ -123,14 +132,16 @@ pub proc Mutex.init(): SyncErr!Mutex {
 }
 
 /// Acquires the lock, waiting until it is free if another thread holds it.
+/// Traps if called on an uninitialized or deinitialized `Mutex`.
 pub proc (m: &mut Mutex) lock(): void {
-    if m.&.raw != nullptr {
-        c_mutex_lock(m.&.raw);
-    }
+    @assert(m.&.raw != nullptr);
+    let rc: i32 = c_mutex_lock(m.&.raw);
+    @assert(rc == 0);
 }
 
 /// Tries to acquire the lock without waiting.
-/// Returns `true` if the lock was acquired, or `false` if another thread holds it.
+/// Returns `true` if the lock was acquired, or `false` if another thread holds it
+/// or the mutex has been deinitialized.
 pub proc (m: &mut Mutex) try_lock(): bool {
     if m.&.raw == nullptr {
         return false;
@@ -139,10 +150,11 @@ pub proc (m: &mut Mutex) try_lock(): bool {
 }
 
 /// Releases the lock so another waiting thread can take it.
+/// Traps if called on an uninitialized or deinitialized `Mutex`.
 pub proc (m: &mut Mutex) unlock(): void {
-    if m.&.raw != nullptr {
-        c_mutex_unlock(m.&.raw);
-    }
+    @assert(m.&.raw != nullptr);
+    let rc: i32 = c_mutex_unlock(m.&.raw);
+    @assert(rc == 0);
 }
 
 /// Destroys the OS lock and frees its memory. Safe to call more than once.
@@ -162,26 +174,47 @@ pub proc (m: &mut Mutex) deinit(): void {
 /// that checks your condition, because wakeups can happen early.
 pub struct CondVar {
     raw: *mut void;
+    use_monotonic: bool;
 }
 
 /// Creates and initializes a new `CondVar`.
+/// Uses `CLOCK_MONOTONIC` on platforms that support `pthread_condattr_setclock`
+/// so `wait_timeout_ms` is immune to wall-clock adjustments.
 pub proc CondVar.init(): SyncErr!CondVar {
     let raw: *mut void = c_calloc(1, PTHREAD_STORAGE_SIZE);
     if raw == nullptr {
         return SyncErr.OutOfMemory;
     }
+    mut use_mono: bool = false;
+    when @target_os() != "macos" {
+        mut attr_buf: [16]u64 = [0; 16];
+        let attr_ptr: *mut void = @cast(*mut void, &raw mut attr_buf[0]);
+        if c_condattr_init(attr_ptr) == 0 {
+            if c_condattr_setclock(attr_ptr, C_CLOCK_MONOTONIC) == 0 {
+                use_mono = true;
+            }
+            let init_rc: i32 = c_cond_init(raw, attr_ptr);
+            c_condattr_destroy(attr_ptr);
+            if init_rc != 0 {
+                c_free(raw);
+                return SyncErr.InitFailed;
+            }
+            return .{ .raw = raw, .use_monotonic = use_mono };
+        }
+    }
     if c_cond_init(raw, nullptr) != 0 {
         c_free(raw);
         return SyncErr.InitFailed;
     }
-    return .{ .raw = raw };
+    return .{ .raw = raw, .use_monotonic = false };
 }
 
 /// Releases `m`, sleeps until signaled, and locks `m` again before returning.
+/// Traps if called on an uninitialized or deinitialized `CondVar` or `Mutex`.
 pub proc (cv: &mut CondVar) wait(m: &mut Mutex): void {
-    if cv.&.raw != nullptr and m.&.raw != nullptr {
-        c_cond_wait(cv.&.raw, m.&.raw);
-    }
+    @assert(cv.&.raw != nullptr and m.&.raw != nullptr);
+    let rc: i32 = c_cond_wait(cv.&.raw, m.&.raw);
+    @assert(rc == 0);
 }
 
 /// Waits up to `ms` milliseconds for a signal while releasing and re-locking `m`.
@@ -191,7 +224,13 @@ pub proc (cv: &mut CondVar) wait_timeout_ms(m: &mut Mutex, ms: u64): bool {
         return false;
     }
     mut ts: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
-    c_clock_gettime(CLOCK_REALTIME, &raw mut ts);
+    mut clk_id: i32 = C_CLOCK_REALTIME;
+    if cv.&.use_monotonic {
+        clk_id = C_CLOCK_MONOTONIC;
+    }
+    if c_clock_gettime(clk_id, &raw mut ts) != 0 {
+        return false;
+    }
     let max_sec: i64 = 9223372036854775806;
     let raw_sec: u64 = ms / 1000;
     let add_nsec: i64 = @cast(i64, ms % 1000) * NS_PER_MS;
@@ -207,7 +246,13 @@ pub proc (cv: &mut CondVar) wait_timeout_ms(m: &mut Mutex, ms: u64): bool {
         }
     }
     let rc: i32 = c_cond_timedwait(cv.&.raw, m.&.raw, &raw ts);
-    return rc == 0;
+    if rc == 0 {
+        return true;
+    }
+    if rc == C_ETIMEDOUT {
+        return false;
+    }
+    return false;
 }
 
 /// Wakes up one thread that is waiting on this condition variable.
@@ -1865,4 +1910,37 @@ proc test_sync_p1_19_mutex_cond_cycles(): void {
         m.unlock();
         i = i + 1;
     }
+}
+
+#test "sync: P2-26 CondVar uses CLOCK_MONOTONIC on non-macOS and times out accurately"
+proc test_sync_p2_26_monotonic_condvar(): void {
+    mut m: Mutex = Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+    mut cv: CondVar = CondVar.init() catch {
+        @assert(false);
+        return;
+    };
+    defer cv.deinit();
+    when @target_os() != "macos" {
+        @assert(cv.use_monotonic);
+    }
+    m.lock();
+    defer m.unlock();
+    let t0: time.Instant = time.Instant.now();
+    let woken: bool = cv.wait_timeout_ms(&mut m, 15);
+    let dt_ms: i64 = t0.elapsed().as_ms();
+    @assert(!woken);
+    @assert(dt_ms >= 10);
+}
+
+#test "sync: P2-29 clock constants match OS headers"
+proc test_sync_p2_29_clock_consts(): void {
+    mut ts_rt: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    mut ts_mo: timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+    @assert_eq(c_clock_gettime(C_CLOCK_REALTIME, &raw mut ts_rt), 0);
+    @assert_eq(c_clock_gettime(C_CLOCK_MONOTONIC, &raw mut ts_mo), 0);
+    @assert(ts_rt.tv_sec > 0);
 }

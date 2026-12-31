@@ -167,42 +167,43 @@ pub proc (s: &mut Sha1) update_str(data: str): void {
     s.&.update(data.ptr[0..data.len]);
 }
 
-/// Finishes the hash, applies standard padding, and returns the 20-byte digest.
-/// Do not call `update()` after `final()` because the internal buffer is padded.
+/// Finishes the hash on a local copy of the state and returns the 20-byte digest.
+/// Calling `final()` repeatedly is idempotent and does not corrupt the hasher.
 pub proc (s: &mut Sha1) final(): [20]u8 {
-    let bit_len: u64 = s.&.total_len * 8;
+    mut tmp: Sha1 = s.&;
+    let bit_len: u64 = tmp.total_len * 8;
 
-    s.&.buf[s.&.buf_len] = 0x80;
-    s.&.buf_len = s.&.buf_len + 1;
+    tmp.buf[tmp.buf_len] = 0x80;
+    tmp.buf_len = tmp.buf_len + 1;
 
-    if s.&.buf_len > 56 {
-        while s.&.buf_len < BLOCK_LEN {
-            s.&.buf[s.&.buf_len] = 0;
-            s.&.buf_len = s.&.buf_len + 1;
+    if tmp.buf_len > 56 {
+        while tmp.buf_len < BLOCK_LEN {
+            tmp.buf[tmp.buf_len] = 0;
+            tmp.buf_len = tmp.buf_len + 1;
         }
-        compress(&mut s.&.state, s.&.buf[0..64]);
-        s.&.buf_len = 0;
+        compress(&mut tmp.state, tmp.buf[0..64]);
+        tmp.buf_len = 0;
     }
 
-    while s.&.buf_len < 56 {
-        s.&.buf[s.&.buf_len] = 0;
-        s.&.buf_len = s.&.buf_len + 1;
+    while tmp.buf_len < 56 {
+        tmp.buf[tmp.buf_len] = 0;
+        tmp.buf_len = tmp.buf_len + 1;
     }
 
-    s.&.buf[56] = @cast(u8, (bit_len >> 56) & 0xff);
-    s.&.buf[57] = @cast(u8, (bit_len >> 48) & 0xff);
-    s.&.buf[58] = @cast(u8, (bit_len >> 40) & 0xff);
-    s.&.buf[59] = @cast(u8, (bit_len >> 32) & 0xff);
-    s.&.buf[60] = @cast(u8, (bit_len >> 24) & 0xff);
-    s.&.buf[61] = @cast(u8, (bit_len >> 16) & 0xff);
-    s.&.buf[62] = @cast(u8, (bit_len >> 8) & 0xff);
-    s.&.buf[63] = @cast(u8, bit_len & 0xff);
+    tmp.buf[56] = @cast(u8, (bit_len >> 56) & 0xff);
+    tmp.buf[57] = @cast(u8, (bit_len >> 48) & 0xff);
+    tmp.buf[58] = @cast(u8, (bit_len >> 40) & 0xff);
+    tmp.buf[59] = @cast(u8, (bit_len >> 32) & 0xff);
+    tmp.buf[60] = @cast(u8, (bit_len >> 24) & 0xff);
+    tmp.buf[61] = @cast(u8, (bit_len >> 16) & 0xff);
+    tmp.buf[62] = @cast(u8, (bit_len >> 8) & 0xff);
+    tmp.buf[63] = @cast(u8, bit_len & 0xff);
 
-    compress(&mut s.&.state, s.&.buf[0..64]);
+    compress(&mut tmp.state, tmp.buf[0..64]);
 
     mut out: [20]u8 = [0; 20];
     for 0..5 -> i {
-        write_be32(out[0..20], @cast(usize, i * 4), s.&.state[i]);
+        write_be32(out[0..20], @cast(usize, i * 4), tmp.state[i]);
     }
     return out;
 }
@@ -441,4 +442,39 @@ proc test_sha1_18(): void {
     mut b: String = hash_str_hex(s);
     defer b.deinit();
     @assert(a.eq(b.as_str()));
+}
+
+#test "crypto.sha1: P2-35 calling final() twice is idempotent"
+proc test_sha1_p2_35_double_final(): void {
+    mut h: Sha1 = Sha1.init();
+    h.update_str("hello world");
+    let d1: [20]u8 = h.final();
+    let d2: [20]u8 = h.final();
+    for 0..20 -> i {
+        @assert_eq(d1[i], d2[i]);
+    }
+    h.update_str("!");
+    let d3: [20]u8 = h.final();
+    let expected: [20]u8 = hash_str("hello world!");
+    for 0..20 -> i {
+        @assert_eq(d3[i], expected[i]);
+    }
+}
+
+#test "crypto.sha1: R15 double final() at 55, 56, 64 byte block boundaries"
+proc test_sha1_r15_block_boundaries(): void {
+    let lens: [3]usize = [55, 56, 64];
+    mut buf: [64]u8 = [0x61; 64];
+    for 0..3 -> idx {
+        let n: usize = lens[idx];
+        mut h: Sha1 = Sha1.init();
+        h.update(buf[0..n]);
+        let d1: [20]u8 = h.final();
+        let d2: [20]u8 = h.final();
+        let expected: [20]u8 = hash(buf[0..n]);
+        for 0..20 -> i {
+            @assert_eq(d1[i], expected[i]);
+            @assert_eq(d2[i], expected[i]);
+        }
+    }
 }

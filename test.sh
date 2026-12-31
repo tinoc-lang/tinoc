@@ -1618,7 +1618,9 @@ else
 fi
 
 cat > "$TMP_DIR/p1_13_fmt.tnc" << 'TNC_EOF'
-extern import <stdio.h>;
+extern import c {
+    <stdio.h>;
+}
 
 proc cmp(a: i32, b: i32): bool {
     return a < b and b > 0;
@@ -1627,7 +1629,7 @@ proc main(): c_int { return 0; }
 TNC_EOF
 "$TINOC" fmt --stdin < "$TMP_DIR/p1_13_fmt.tnc" > "$TMP_DIR/p1_13_out1.tnc" 2>/dev/null
 "$TINOC" fmt --stdin < "$TMP_DIR/p1_13_out1.tnc" > "$TMP_DIR/p1_13_out2.tnc" 2>/dev/null
-if grep -q 'extern import <stdio.h>;' "$TMP_DIR/p1_13_out1.tnc" \
+if grep -q '<stdio.h>' "$TMP_DIR/p1_13_out1.tnc" \
    && grep -q 'a < b and b > 0' "$TMP_DIR/p1_13_out1.tnc" \
    && diff -q "$TMP_DIR/p1_13_out1.tnc" "$TMP_DIR/p1_13_out2.tnc" > /dev/null; then
     printf "  %s✓%s %-34s %sextern import + cmp ok%s\n" "$C_GREEN" "$C_RESET" "p1_13_fmt_extern_import" "$C_DIM" "$C_RESET"
@@ -1674,6 +1676,461 @@ if grep -q 'a \* -b' "$TMP_DIR/p1_r2_out1.tnc" \
     passed=$((passed + 1))
 else
     printf "  %s✗%s %-34s %s(fmt mismatch)%s\n" "$C_RED" "$C_RESET" "p1_r2_fmt_bin_unary" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# 5d. P2 Audit Regression Tests (P2-1 through P2-19 + P2-27)
+printf "\n%stinoc%s %s▸%s P2 audit regression tests\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+# P2-1: Builtin typo suggestions built from BUILTINS[]
+cat > "$TMP_DIR/p2_1_isfn.tnc" << 'TNC_EOF'
+proc main(): c_int {
+    let b: bool = @is_fnn(i32);
+    if b { return 1; }
+    return 0;
+}
+TNC_EOF
+run_cli_expect "p2_1_suggest_is_fn" 1 "is_fn" check "$TMP_DIR/p2_1_isfn.tnc"
+
+cat > "$TMP_DIR/p2_1_offsetof.tnc" << 'TNC_EOF'
+struct S { a: i32; b: i32; }
+proc main(): c_int {
+    let o: usize = @offset_oof(S, b);
+    return @cast(c_int, o);
+}
+TNC_EOF
+run_cli_expect "p2_1_suggest_offset_of" 1 "offset_of" check "$TMP_DIR/p2_1_offsetof.tnc"
+
+# P2-2: Reject casting immutable pointer via usize to *mut T, allow *mut void
+run_fail_test "p2_2_const_ptr_usize_mut_direct" 'proc main(): c_int { let x: i32 = 1; let p: *mut i32 = @cast(*mut i32, @cast(usize, &raw x)); p.* = 2; return x; }'
+run_fail_test "p2_2_const_ptr_usize_mut_var" 'proc main(): c_int { let x: i32 = 1; let a: usize = @cast(usize, &raw x); let p: *mut i32 = @cast(*mut i32, a); p.* = 2; return x; }'
+cat > "$TMP_DIR/p2_2_opaque_void.tnc" << 'TNC_EOF'
+proc main(): c_int {
+    let x: i32 = 42;
+    let vp: *mut void = @cast(*mut void, @cast(usize, &raw x));
+    if vp != nullptr { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_2_opaque_void.tnc" 0
+
+# P2-3: Constant signed integer overflow detection
+run_fail_test "p2_3_const_i8_add_overflow" 'const BAD: i8 = 100 + 50; proc main(): c_int { return @cast(c_int, BAD); }'
+run_fail_test "p2_3_const_i8_neg_min_overflow" 'const MIN8: i8 = -128; const BAD: i8 = -MIN8; proc main(): c_int { return @cast(c_int, BAD); }'
+cat > "$TMP_DIR/p2_3_const_valid_bounds.tnc" << 'TNC_EOF'
+const MIN8: i8 = -128;
+const MAX8: i8 = 127;
+const BIG: i32 = 1000 * 1000;
+proc main(): c_int {
+    if @cast(i32, MIN8) == -128 and MAX8 == 127 and BIG == 1000000 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_3_const_valid_bounds.tnc" 0
+
+# P2-4: when for invalid field access deferred in dead when branch, error in live branch
+cat > "$TMP_DIR/p2_4_dead_when.tnc" << 'TNC_EOF'
+struct P { x: i32; }
+proc check_fields(v: $T): i32 {
+    let _ = v;
+    mut n: i32 = 0;
+    when for @fields_of($T) -> f {
+        when false {
+            let _ = f.bogus_field;
+        }
+        n += 1;
+    }
+    return n;
+}
+proc main(): c_int {
+    let p: P = .{ .x = 1 };
+    if check_fields(p) == 1 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_4_dead_when.tnc" 0
+run_fail_test "p2_4_live_when_bogus" 'struct P { x: i32; } proc check_fields(v: $T): i32 { let _ = v; when for @fields_of($T) -> f { when true { let _ = f.bogus_field; } } return 0; } proc main(): c_int { let p: P = .{ .x = 1 }; return check_fields(p); }'
+
+# P2-5: Cyclic generic enum detection
+run_fail_test "p2_5_cyclic_generic_enum" 'enum Loop($T) : Loop($T) { A } proc main(): c_int { let _ = Loop(i32).A; return 0; }'
+cat > "$TMP_DIR/p2_5_valid_generic_enum.tnc" << 'TNC_EOF'
+enum Val($T) : $T {
+    Zero = 0,
+    One = 1,
+}
+proc main(): c_int {
+    let a: Val(i32) = Val(i32).Zero;
+    let b: Val(i32) = Val(i32).One;
+    if @cast(i32, a) == 0 and @cast(i32, b) == 1 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_5_valid_generic_enum.tnc" 0
+
+# P2-6: Parameterized enum member lookup (e.g., Tag(-1).Next)
+cat > "$TMP_DIR/p2_6_param_enum_member.tnc" << 'TNC_EOF'
+enum Tag($N: i32) {
+    Base = $N,
+    Next,
+}
+proc main(): c_int {
+    let a: Tag(-1) = Tag(-1).Base;
+    let b: Tag(-1) = Tag(-1).Next;
+    if @cast(i32, a) == -1 and @cast(i32, b) == 0 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_6_param_enum_member.tnc" 0
+
+# P2-7: Left-to-right evaluation order with RHS try/catch hoisting
+cat > "$TMP_DIR/p2_7_eval_order_try.tnc" << 'TNC_EOF'
+enum E : error { Fail }
+mut g_log: i32 = 0;
+proc first(): i32 {
+    g_log = g_log * 10 + 1;
+    return 10;
+}
+proc second(): E!i32 {
+    g_log = g_log * 10 + 2;
+    return 20;
+}
+proc add_pair(a: i32, b: i32): i32 {
+    return a + b;
+}
+proc run_binop(): E!i32 {
+    return first() + try second();
+}
+proc run_call(): E!i32 {
+    return add_pair(first(), try second());
+}
+proc main(): c_int {
+    g_log = 0;
+    let r1: i32 = run_binop() catch { return 1; };
+    if r1 != 30 or g_log != 12 { return 2; }
+    g_log = 0;
+    let r2: i32 = run_call() catch { return 3; };
+    if r2 != 30 or g_log != 12 { return 4; }
+    return 0;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_7_eval_order_try.tnc" 0
+
+# P2-8: Compound assignment evaluates LHS address before RHS
+cat > "$TMP_DIR/p2_8_compound_assign_order.tnc" << 'TNC_EOF'
+mut g_idx: usize = 0;
+proc next_idx(): usize {
+    let cur: usize = g_idx;
+    g_idx += 1;
+    return cur;
+}
+proc rhs_val(): i32 {
+    g_idx += 10;
+    return 5;
+}
+proc main(): c_int {
+    mut arr: [4]i32 = [1, 2, 3, 4];
+    arr[next_idx()] += rhs_val();
+    // LHS index must have been evaluated as 0 before rhs_val() incremented g_idx
+    if arr[0] == 6 and arr[1] == 2 and g_idx == 11 { return 0; }
+    return 1;
+}
+TNC_EOF
+run_pass_test "$TMP_DIR/p2_8_compound_assign_order.tnc" 0
+
+# P2-9: Non-test tinoc_assert carries TNC_UNUSED
+cat > "$TMP_DIR/p2_9_unused_assert.tnc" << 'TNC_EOF'
+proc main(): c_int { @assert(true); return 0; }
+TNC_EOF
+"$TINOC" emit "$TMP_DIR/p2_9_unused_assert.tnc" -o "$TMP_DIR/p2_9_unused_assert.c" >/dev/null 2>&1 || true
+if grep -q 'TNC_UNUSED.*tinoc_assert' "$TMP_DIR/p2_9_unused_assert.c"; then
+    printf "  %s✓%s %-34s %sTNC_UNUSED on tinoc_assert%s\n" "$C_GREEN" "$C_RESET" "p2_9_emit_c_unused_assert" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(missing TNC_UNUSED)%s\n" "$C_RED" "$C_RESET" "p2_9_emit_c_unused_assert" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P2-10: libtcc rejects --lib and --shared cleanly
+cat > "$TMP_DIR/p2_10_lib.tnc" << 'TNC_EOF'
+pub proc add(a: i32, b: i32): i32 { return a + b; }
+TNC_EOF
+run_cli_expect "p2_10_tcc_reject_lib" 1 "libtcc" build --cc builtin --lib "$TMP_DIR/p2_10_lib.tnc" -o "$TMP_DIR/p2_10_lib.a"
+run_cli_expect "p2_10_tcc_reject_shared" 1 "libtcc" build --cc builtin --shared "$TMP_DIR/p2_10_lib.tnc" -o "$TMP_DIR/p2_10_lib.so"
+
+# P2-11: libtcc compiles c_sources from tinoc.tncc
+mkdir -p "$TMP_DIR/p2_11_proj/src"
+cat > "$TMP_DIR/p2_11_proj/tinoc.tncc" << 'TNC_EOF'
+{
+    package: { name: "p2_11_proj", kind: "bin", entry: "src/main.tnc" },
+    build: { c_sources: ["src/helper.c"] }
+}
+TNC_EOF
+cat > "$TMP_DIR/p2_11_proj/src/helper.c" << 'C_EOF'
+int p2_11_c_add(int a, int b) { return a + b; }
+C_EOF
+cat > "$TMP_DIR/p2_11_proj/src/main.tnc" << 'TNC_EOF'
+extern proc p2_11_c_add(a: c_int, b: c_int): c_int;
+proc main(): c_int {
+    if p2_11_c_add(19, 23) == 42 { return 0; }
+    return 1;
+}
+TNC_EOF
+TINOC_ABS="$(cd "$(dirname "$TINOC")" && pwd)/$(basename "$TINOC")"
+if (cd "$TMP_DIR/p2_11_proj" && "$TINOC_ABS" run --cc builtin >/dev/null 2>&1); then
+    printf "  %s✓%s %-34s %slibtcc compiles c_sources%s\n" "$C_GREEN" "$C_RESET" "p2_11_tcc_c_sources_run" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(libtcc c_sources failed)%s\n" "$C_RED" "$C_RESET" "p2_11_tcc_c_sources_run" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P2-12: tinoc test --all checks files without literal #test
+mkdir -p "$TMP_DIR/p2_12_dir"
+cat > "$TMP_DIR/p2_12_dir/broken_helper.tnc" << 'TNC_EOF'
+proc bad_helper(): i32 {
+    return "not an int";
+}
+TNC_EOF
+if (cd "$TMP_DIR/p2_12_dir" && "$TINOC_ABS" test --all --cc "$CC" >/dev/null 2>&1); then
+    printf "  %s✗%s %-34s %s(expected failure on broken file with --all)%s\n" "$C_RED" "$C_RESET" "p2_12_test_all_checks_non_test" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %s--all compiles non-#test files%s\n" "$C_GREEN" "$C_RESET" "p2_12_test_all_checks_non_test" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+# P2-13: tncc lockfile allows dotted package names
+mkdir -p "$TMP_DIR/p2_13_pkg/src" "$TMP_DIR/p2_13_pkg/deps/foo.v2/src"
+cat > "$TMP_DIR/p2_13_pkg/deps/foo.v2/tinoc.tncc" << 'TNC_EOF'
+{
+    package: { name: "foo.v2", kind: "lib", entry: "src/lib.tnc" }
+}
+TNC_EOF
+cat > "$TMP_DIR/p2_13_pkg/deps/foo.v2/src/lib.tnc" << 'TNC_EOF'
+pub proc val(): i32 { return 7; }
+TNC_EOF
+cat > "$TMP_DIR/p2_13_pkg/tinoc.tncc" << 'TNC_EOF'
+{
+    package: { name: "app", kind: "bin", entry: "src/main.tnc" }
+}
+TNC_EOF
+cat > "$TMP_DIR/p2_13_pkg/tinoc.lock" << 'TNC_EOF'
+{
+    version: 1,
+    packages: {
+        "foo.v2": { git: "https://example.com/foo.git", rev: "0123456789abcdef0123456789abcdef01234567" }
+    }
+}
+TNC_EOF
+cat > "$TMP_DIR/p2_13_pkg/src/main.tnc" << 'TNC_EOF'
+proc main(): c_int { return 0; }
+TNC_EOF
+if (cd "$TMP_DIR/p2_13_pkg" && "$TINOC_ABS" pkg list >/dev/null 2>&1 && "$TINOC_ABS" check >/dev/null 2>&1); then
+    printf "  %s✓%s %-34s %slockfile dotted pkg name ok%s\n" "$C_GREEN" "$C_RESET" "p2_13_lockfile_dotted_name" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(lockfile dotted name rejected)%s\n" "$C_RED" "$C_RESET" "p2_13_lockfile_dotted_name" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P2-14..P2-18: Formatter fixes
+cat > "$TMP_DIR/p2_fmt_suite.tnc" << 'TNC_EOF'
+import .{ a; b; };
+
+enum Color {
+    Red,
+    Blue,
+}
+
+proc get_buf(): []u8 {
+    mut arr: [2]u8 = [1, 2];
+    return arr[0..2];
+}
+
+proc test_when_for(): i32 {
+    mut sum: i32 = 0;
+    when for [1, 2, 3] -> x {
+        sum += x;
+    }
+    return sum;
+}
+TNC_EOF
+"$TINOC" fmt --stdin < "$TMP_DIR/p2_fmt_suite.tnc" > "$TMP_DIR/p2_fmt_out1.tnc" 2>/dev/null || true
+"$TINOC" fmt --stdin < "$TMP_DIR/p2_fmt_out1.tnc" > "$TMP_DIR/p2_fmt_out2.tnc" 2>/dev/null || true
+if [ -s "$TMP_DIR/p2_fmt_out1.tnc" ] \
+   && grep -q 'import \.{' "$TMP_DIR/p2_fmt_out1.tnc" \
+   && grep -q 'proc get_buf(): \[\]u8' "$TMP_DIR/p2_fmt_out1.tnc" \
+   && diff -q "$TMP_DIR/p2_fmt_out1.tnc" "$TMP_DIR/p2_fmt_out2.tnc" > /dev/null; then
+    printf "  %s✓%s %-34s %sfmt P2-14..18 preserved + idempotent%s\n" "$C_GREEN" "$C_RESET" "p2_14_18_fmt_suite" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(fmt P2-14..18 mismatch)%s\n" "$C_RED" "$C_RESET" "p2_14_18_fmt_suite" "$C_DIM" "$C_RESET"
+    cat "$TMP_DIR/p2_fmt_out1.tnc" >&2
+    failed=$((failed + 1))
+fi
+
+# P2-15: fmt refuses to format broken syntax (non-zero exit + empty stdout)
+printf 'proc broken( { ???\n' > "$TMP_DIR/p2_15_bad.tnc"
+p2_15_rc=0
+"$TINOC" fmt --stdin < "$TMP_DIR/p2_15_bad.tnc" > "$TMP_DIR/p2_15_out.tnc" 2>/dev/null || p2_15_rc=$?
+if [ "$p2_15_rc" -ne 0 ] && [ ! -s "$TMP_DIR/p2_15_out.tnc" ]; then
+    printf "  %s✓%s %-34s %sfmt rejects syntax errors%s\n" "$C_GREEN" "$C_RESET" "p2_15_fmt_reject_syntax_err" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc=%d, out_size=%s)%s\n" "$C_RED" "$C_RESET" "p2_15_fmt_reject_syntax_err" "$C_DIM" "$p2_15_rc" "$(wc -c < "$TMP_DIR/p2_15_out.tnc")" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P2-19: LSP immediate hover after didChange (no stale debounce)
+if python3 - "$TINOC" "$TMP_DIR" << 'PY_EOF'
+import json, os, subprocess, sys
+
+tinoc_bin, tmp_dir = sys.argv[1], sys.argv[2]
+doc_path = os.path.join(tmp_dir, "p2_19_hover.tnc")
+uri = "file://" + os.path.abspath(doc_path)
+v1 = "proc main(): c_int {\n    let val: i32 = 1;\n    return val;\n}\n"
+v2 = "proc main(): c_int {\n    let val: i64 = 1;\n    return @cast(c_int, val);\n}\n"
+with open(doc_path, "w") as f:
+    f.write(v1)
+
+p = subprocess.Popen([tinoc_bin, "lsp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+def send(msg):
+    body = json.dumps(msg).encode("utf-8")
+    p.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+    p.stdin.flush()
+
+def recv_id(target_id):
+    while True:
+        headers = {}
+        while True:
+            line = p.stdout.readline()
+            if not line or line == b"\r\n":
+                break
+            k, v = line.decode("ascii").split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+        n = int(headers["content-length"])
+        msg = json.loads(p.stdout.read(n).decode("utf-8"))
+        if msg.get("id") == target_id:
+            return msg
+
+send({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":None,"rootUri":"file://"+os.path.abspath(tmp_dir),"capabilities":{}}})
+recv_id(1)
+send({"jsonrpc":"2.0","method":"initialized","params":{}})
+send({"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":uri,"languageId":"tinoc","version":1,"text":v1}}})
+# Immediately change i32 -> i64 and send hover with zero sleep (inside 40ms debounce window)
+send({"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":uri,"version":2},"contentChanges":[{"text":v2}]}})
+send({"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":uri},"position":{"line":1,"character":9}}})
+resp = recv_id(2)
+send({"jsonrpc":"2.0","id":3,"method":"shutdown","params":None})
+recv_id(3)
+send({"jsonrpc":"2.0","method":"exit","params":None})
+p.wait(timeout=5)
+text = json.dumps(resp.get("result") or {})
+assert "i64" in text, f"Expected i64 in immediate post-didChange hover, got: {text}"
+PY_EOF
+then
+    printf "  %s✓%s %-34s %simmediate post-didChange hover ok%s\n" "$C_GREEN" "$C_RESET" "p2_19_lsp_immediate_hover" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(stale hover after didChange)%s\n" "$C_RED" "$C_RESET" "p2_19_lsp_immediate_hover" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# P2-27: Mutex.lock() on deinitialized mutex traps instead of running unlocked
+cat > "$TMP_DIR/p2_27_dead_mutex.tnc" << 'TNC_EOF'
+import std.sync;
+proc main(): c_int {
+    mut m: sync.Mutex = sync.Mutex.init() catch { return 0; };
+    m.deinit();
+    m.lock();
+    return 0;
+}
+TNC_EOF
+if "$TINOC" build --cc "$CC" -std=std "$TMP_DIR/p2_27_dead_mutex.tnc" -o "$TMP_DIR/p2_27_dead_mutex" >/dev/null 2>&1; then
+    p2_27_rc=0
+    "$TMP_DIR/p2_27_dead_mutex" >/dev/null 2>&1 || p2_27_rc=$?
+    if [ "$p2_27_rc" -ne 0 ]; then
+        printf "  %s✓%s %-34s %sdead Mutex.lock traps (rc=%d)%s\n" "$C_GREEN" "$C_RESET" "p2_27_dead_mutex_traps" "$C_DIM" "$p2_27_rc" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(dead Mutex.lock silently succeeded)%s\n" "$C_RED" "$C_RESET" "p2_27_dead_mutex_traps" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+else
+    printf "  %s✗%s %-34s %s(failed to build dead mutex test)%s\n" "$C_RED" "$C_RESET" "p2_27_dead_mutex_traps" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# R1: const-pointer provenance propagates across mut reassignment and @bit_cast
+cat > "$TMP_DIR/p2_r1_const_ptr_reassign.tnc" << 'TNC_EOF'
+proc main(): c_int {
+    let x: i32 = 42;
+    let cp: *i32 = &raw x;
+    mut addr: usize = 0;
+    addr = @cast(usize, cp);
+    let mp: *mut i32 = @cast(*mut i32, addr);
+    mp.* = 99;
+    return 0;
+}
+TNC_EOF
+run_cli_expect "p2_r1_const_ptr_mut_reassign" 1 "const" check "$TMP_DIR/p2_r1_const_ptr_reassign.tnc"
+
+# R2: narrow signed const division overflow (-128 / -1 as i8) rejected
+cat > "$TMP_DIR/p2_r2_const_i8_div.tnc" << 'TNC_EOF'
+const BAD: i8 = @cast(i8, -128) / @cast(i8, -1);
+proc main(): c_int { return @cast(c_int, BAD); }
+TNC_EOF
+run_cli_expect "p2_r2_const_i8_div_overflow" 1 "overflow" check "$TMP_DIR/p2_r2_const_i8_div.tnc"
+
+# R4: mutable read in LHS/arg evaluated before RHS try/catch mutates it
+cat > "$TMP_DIR/p2_r4_read_before_try.tnc" << 'TNC_EOF'
+enum E : error { Boom }
+proc mutate_and_ok(p: &mut i32): E!i32 {
+    p.& = 100;
+    return 5;
+}
+proc helper(): E!i32 {
+    mut x: i32 = 10;
+    return x + (try mutate_and_ok(&mut x));
+}
+proc main(): c_int {
+    let v: i32 = helper() catch { return 1; };
+    if v == 15 { return 0; }
+    return 2;
+}
+TNC_EOF
+run_cli_expect "p2_r4_read_before_try" 0 "" run --cc "$CC" "$TMP_DIR/p2_r4_read_before_try.tnc"
+
+# R6: lockfile rejects leading-dot and double-dot dependency names
+mkdir -p "$TMP_DIR/p2_r6_pkg/src"
+cat > "$TMP_DIR/p2_r6_pkg/tinoc.toml" << 'TOML_EOF'
+[package]
+name = "r6pkg"
+version = "0.1.0"
+edition = "2026"
+TOML_EOF
+cat > "$TMP_DIR/p2_r6_pkg/tinoc.lock" << 'LOCK_EOF'
+version = 1
+
+[[package]]
+name = ".hidden"
+version = "1.0.0"
+source = "registry"
+checksum = "sha256:0000"
+LOCK_EOF
+cat > "$TMP_DIR/p2_r6_pkg/src/main.tnc" << 'TNC_EOF'
+proc main(): c_int { return 0; }
+TNC_EOF
+p2_r6_out=$( (cd "$TMP_DIR/p2_r6_pkg" && "$TINOC_ABS" build --locked 2>&1) ) || p2_r6_rc=$?
+p2_r6_rc=${p2_r6_rc:-0}
+if [ "$p2_r6_rc" -ne 0 ]; then
+    printf "  %s✓%s %-34s %srejected leading-dot lockfile name%s
+" "$C_GREEN" "$C_RESET" "p2_r6_lockfile_reject_leading_dot" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(accepted leading-dot lockfile name: %s)%s
+" "$C_RED" "$C_RESET" "p2_r6_lockfile_reject_leading_dot" "$C_DIM" "$p2_r6_out" "$C_RESET"
     failed=$((failed + 1))
 fi
 

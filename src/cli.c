@@ -4579,6 +4579,17 @@ static void build_with_libtcc(
     StageTimes      *times
 )
 {
+    if (plan->artifact_kind != ARTIFACT_BIN)
+    {
+        Diag d = {
+            .stage = DIAG_BUILD,
+            .title = "built-in libtcc backend only supports executable builds",
+            .help  = "pass '--cc clang' or '--cc gcc' when building static or "
+                     "shared libraries",
+        };
+        diag_emit(&d);
+    }
+
     double    t0  = now_ms();
     TCCState *tcc = tcc_new();
     if (tcc == nullptr)
@@ -4610,6 +4621,8 @@ static void build_with_libtcc(
         tcc_define_symbol(tcc, "TINOC_RELEASE", "1");
     }
 
+
+
     (void)tcc_set_output_type(tcc, TCC_OUTPUT_EXE);
 
     char input_dir[PATH_MAX] = {};
@@ -4629,6 +4642,24 @@ static void build_with_libtcc(
                      "'--cc clang'",
         };
         diag_emit(&d);
+    }
+
+    for (usize i = 0; i < plan->config_c_sources.len; i++)
+    {
+        const char *cs = arena_push_cstr(arena, plan->config_c_sources.items[i]);
+        err_buf.has_err = false;
+        err_buf.msg[0]  = '\0';
+        if (tcc_add_file(tcc, cs) < 0)
+        {
+            tcc_delete(tcc);
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "built-in libtcc failed to compile C source",
+                .note  = err_buf.has_err ? err_buf.msg : cs,
+                .help  = "try '--cc clang' or '--cc gcc'",
+            };
+            diag_emit(&d);
+        }
     }
 
     apply_libtcc_lib_paths(arena, tcc, plan);
@@ -4792,6 +4823,24 @@ static bool run_with_libtcc_jit(
                      "'--cc clang'",
         };
         diag_emit(&d);
+    }
+
+    for (usize i = 0; i < plan->config_c_sources.len; i++)
+    {
+        const char *cs = arena_push_cstr(arena, plan->config_c_sources.items[i]);
+        err_buf.has_err = false;
+        err_buf.msg[0]  = '\0';
+        if (tcc_add_file(tcc, cs) < 0)
+        {
+            tcc_delete(tcc);
+            Diag d = {
+                .stage = DIAG_BUILD,
+                .title = "built-in libtcc JIT failed to compile C source",
+                .note  = err_buf.has_err ? err_buf.msg : cs,
+                .help  = "try '--cc clang' or '--cc gcc'",
+            };
+            diag_emit(&d);
+        }
     }
 
     apply_libtcc_lib_paths(arena, tcc, plan);
@@ -8341,7 +8390,8 @@ static int run_single_test_file(
 {
     Arena       arena  = arena_create(mb(64));
     const char *source = read_file_text(&arena, file_path);
-    if (skip_if_no_tests && strstr(source, "#test") == nullptr)
+    if (skip_if_no_tests && !plan->test_all && !plan->test_include_std &&
+        strstr(source, "#test") == nullptr)
     {
         arena_destroy(&arena);
         return 0;

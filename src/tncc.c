@@ -1526,8 +1526,7 @@ static bool tncc_has_ctrl_char(Str s)
 static bool tncc_is_safe_name(Str s, bool allow_dot)
 {
     if (s.len == 0 || s.ptr == nullptr || s.ptr[0] == '-' ||
-        (s.len == 1 && s.ptr[0] == '.') ||
-        (s.len == 2 && s.ptr[0] == '.' && s.ptr[1] == '.'))
+        s.ptr[0] == '.' || s.ptr[s.len - 1] == '.')
     {
         return false;
     }
@@ -1537,7 +1536,7 @@ static bool tncc_is_safe_name(Str s, bool allow_dot)
         bool          ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
                   (c >= '0' && c <= '9') || c == '_' || c == '-' ||
                   (allow_dot && c == '.');
-        if (!ok)
+        if (!ok || (c == '.' && i + 1 < s.len && s.ptr[i + 1] == '.'))
         {
             return false;
         }
@@ -2927,7 +2926,7 @@ TnccLockEntry *tncc_load_lockfile(Arena *arena, const char *path)
         }
         for (const TnccField *pf = f->val->fields; pf != nullptr; pf = pf->next)
         {
-            if (!tncc_is_safe_name(pf->key, false))
+            if (!tncc_is_safe_name(pf->key, true))
             {
                 diag_fatal(
                     DIAG_BUILD,
