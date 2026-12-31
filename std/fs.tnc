@@ -930,10 +930,13 @@ proc test_fs_ferror_and_try_close(): void {
 
 #test "fs: is_dir and is_file distinguish directories from regular files"
 proc test_fs_p1_18_dir_vs_file(): void {
-    @assert(is_dir("/tmp"));
-    @assert(!is_file("/tmp"));
-    @assert(!is_dir("/tmp/tinoc_nonexistent_p1_18_path_xyz"));
-    @assert(!is_file("/tmp/tinoc_nonexistent_p1_18_path_xyz"));
+    let td: str = test_tmp_dir();
+    @assert(is_dir(td));
+    @assert(!is_file(td));
+    mut missing: String = test_tmp_path("tinoc_nonexistent_p1_18_path_xyz");
+    defer missing.deinit();
+    @assert(!is_dir(missing.as_str()));
+    @assert(!is_file(missing.as_str()));
 }
 
 #test "fs: is_file returns false on char device /dev/null"
@@ -944,12 +947,16 @@ proc test_fs_p1_18_char_dev(): void {
 
 #test "fs: is_file returns true on regular file"
 proc test_fs_p1_18_regular_file(): void {
-    let p: str = "/tmp/tinoc_p1_18_reg_file.txt";
+    mut p_s: String = test_tmp_path("tinoc_p1_18_reg_file.txt");
+    defer p_s.deinit();
+    let p: str = p_s.as_str();
     write_file(p, "hello") catch {
         @assert(false);
         return;
     };
+    defer {
+        remove(p) catch {};
+    }
     @assert(is_file(p));
     @assert(!is_dir(p));
-    remove(p) catch {};
 }
