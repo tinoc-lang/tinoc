@@ -1111,6 +1111,20 @@ static void print_help(void)
     );
     help_row(
         t,
+        false,
+        t.bold,
+        "explain",
+        "explain a diagnostic error code (list|<CODE>) [--json] [--plain]"
+    );
+    help_row(
+        t,
+        false,
+        t.bold,
+        "inspect",
+        "inspect resolved symbols & cursor types (<file[:line:col]>) [--json]"
+    );
+    help_row(
+        t,
         true,
         t.bold,
         "-e \"<code>\"",
@@ -1400,6 +1414,8 @@ static bool parse_subcommand_name(const char *s, CliCmd *out)
     if (strcmp(s, "clean") == 0) { *out = CMD_CLEAN; return true; }
     if (strcmp(s, "guide") == 0) { *out = CMD_GUIDE; return true; }
     if (strcmp(s, "doc") == 0) { *out = CMD_DOC; return true; }
+    if (strcmp(s, "explain") == 0) { *out = CMD_EXPLAIN; return true; }
+    if (strcmp(s, "inspect") == 0) { *out = CMD_INSPECT; return true; }
     if (strcmp(s, "version") == 0) { *out = CMD_VERSION; return true; }
     return false;
 }
@@ -1477,7 +1493,8 @@ static void print_subcommand_help(CliCmd target, bool plain)
             help_row(t, false, t.yellow, "--branch <name>", "pin git dependency to a branch");
             help_row(t, false, t.yellow, "--rev <hash>", "pin git dependency to a commit hash");
             help_row(t, false, t.yellow, "--workspace", "operate on workspace-level dependencies");
-            help_row(t, true, t.yellow, "--offline", "do not fetch from remote git repositories");
+            help_row(t, false, t.yellow, "--offline", "do not fetch from remote git repositories");
+            help_row(t, true, t.yellow, "--json", "emit structured JSON for list/tree on stdout");
             break;
         case CMD_TARGET:
             print_subcmd_header(t, "TARGET", "manage cross-compilation sysroots", "tinoc target <subcommand> [triple]");
@@ -1486,6 +1503,8 @@ static void print_subcommand_help(CliCmd target, bool plain)
             help_row(t, false, t.bold, "add, install <t>", "download and install sysroot for target triple");
             help_row(t, false, t.bold, "remove, rm <t>", "remove an installed target sysroot");
             help_row(t, true, t.bold, "dir", "print global sysroots directory path");
+            help_section(t, "flags");
+            help_row(t, true, t.yellow, "--json", "emit structured JSON for target list on stdout");
             break;
         case CMD_BUILD:
             print_subcmd_header(t, "BUILD", "compile project or file to native binary or library", "tinoc build [file.tnc] [flags]");
@@ -1500,7 +1519,8 @@ static void print_subcommand_help(CliCmd target, bool plain)
             help_row(t, false, t.yellow, "--cc <compiler>", "override C backend (builtin, $CC, clang) | --c11 / --c23");
             help_row(t, false, t.yellow, "--no-build-script", "skip running build.tnc");
             help_row(t, false, t.yellow, "--keep-c", "save generated .c next to output");
-            help_row(t, true, t.yellow, "--no-cache", "bypass .tinoc/ incremental build cache");
+            help_row(t, false, t.yellow, "--no-cache", "bypass .tinoc/ incremental build cache");
+            help_row(t, true, t.yellow, "--json", "emit structured JSON build report on stdout");
             break;
         case CMD_RUN:
             print_subcmd_header(t, "RUN", "build (or JIT) and execute a Tinoc program", "tinoc run [file.tnc] [flags] [-- program-args...]");
@@ -1544,7 +1564,8 @@ static void print_subcommand_help(CliCmd target, bool plain)
             help_row(t, false, t.yellow, "--style <mode>", "modern (default, Allman) | classic (K&R)");
             help_row(t, false, t.yellow, "--modern/--classic", "shorthand for --style=modern / --style=classic");
             help_row(t, false, t.yellow, "--check", "exit non-zero if any file needs formatting");
-            help_row(t, true, t.yellow, "--stdin", "read source from stdin and write formatted output");
+            help_row(t, false, t.yellow, "--stdin", "read source from stdin and write formatted output");
+            help_row(t, true, t.yellow, "--json", "emit structured JSON formatting report on stdout");
             break;
         case CMD_LSP:
             print_subcmd_header(t, "LSP", "start the Tinoc Language Server over stdio", "tinoc lsp [flags]");
@@ -1560,6 +1581,25 @@ static void print_subcommand_help(CliCmd target, bool plain)
             break;
         case CMD_VERSION:
             print_subcmd_header(t, "VERSION", "print the Tinoc compiler version", "tinoc version | tinoc -V | tinoc --version");
+            break;
+        case CMD_EXPLAIN:
+            print_subcmd_header(t, "EXPLAIN", "offline diagnostic error code reference", "tinoc explain [CODE|list] [flags]");
+            help_section(t, "subcommands");
+            help_row(t, false, t.bold, "<CODE>", "show why an error occurs with failing & fixed examples (e.g. E0102)");
+            help_row(t, true, t.bold, "list", "list all diagnostic codes (default when no code given)");
+            help_section(t, "flags");
+            help_row(t, false, t.yellow, "--json", "emit structured JSON explanation on stdout");
+            help_row(t, true, t.yellow, "--plain", "disable ANSI colors");
+            break;
+        case CMD_INSPECT:
+            print_subcmd_header(t, "INSPECT", "one-shot semantic symbol and cursor type inspection", "tinoc inspect <file[:line:col]> [flags]");
+            help_section(t, "usage");
+            help_row(t, false, t.bold, "<file> --symbols", "list resolved symbols with inferred types and spans");
+            help_row(t, true, t.bold, "<file>:<line>:<col>", "inspect symbol, type, doc, and definition at 1-based cursor");
+            help_section(t, "flags");
+            help_row(t, false, t.yellow, "--symbols", "list all symbol definitions in the file");
+            help_row(t, false, t.yellow, "--json", "emit structured JSON output on stdout");
+            help_row(t, true, t.yellow, "--plain", "disable ANSI colors");
             break;
         case CMD_HELP:
         case CMD_GUIDE:
@@ -1856,6 +1896,34 @@ static BuildPlan parse_cli(int argc, char **argv)
     {
         plan.cmd = CMD_GUIDE;
         idx      = 2;
+    }
+    else if (strcmp(argv[1], "explain") == 0)
+    {
+        plan.cmd = CMD_EXPLAIN;
+        idx      = 2;
+        if (idx < argc &&
+            (strcmp(argv[idx], "help") == 0 || strcmp(argv[idx], "--help") == 0 ||
+             strcmp(argv[idx], "-h") == 0))
+        {
+            plan.cmd             = CMD_HELP;
+            plan.help_target     = CMD_EXPLAIN;
+            plan.has_help_target = true;
+            return plan;
+        }
+    }
+    else if (strcmp(argv[1], "inspect") == 0)
+    {
+        plan.cmd = CMD_INSPECT;
+        idx      = 2;
+        if (idx < argc &&
+            (strcmp(argv[idx], "help") == 0 || strcmp(argv[idx], "--help") == 0 ||
+             strcmp(argv[idx], "-h") == 0))
+        {
+            plan.cmd             = CMD_HELP;
+            plan.help_target     = CMD_INSPECT;
+            plan.has_help_target = true;
+            return plan;
+        }
     }
     else if (strcmp(argv[1], "doc") == 0)
     {
@@ -2371,6 +2439,11 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.json = true;
             continue;
         }
+        if (strcmp(arg, "--symbols") == 0 && plan.cmd == CMD_INSPECT)
+        {
+            plan.inspect_symbols = true;
+            continue;
+        }
         if (strcmp(arg, "--plain") == 0)
         {
             plan.plain = true;
@@ -2515,6 +2588,24 @@ static BuildPlan parse_cli(int argc, char **argv)
                 continue;
             }
             diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc guide'");
+        }
+        if (plan.cmd == CMD_EXPLAIN)
+        {
+            if (plan.explain_code == nullptr)
+            {
+                plan.explain_code = arg;
+                continue;
+            }
+            diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc explain'");
+        }
+        if (plan.cmd == CMD_INSPECT)
+        {
+            if (plan.inspect_target == nullptr)
+            {
+                plan.inspect_target = arg;
+                continue;
+            }
+            diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc inspect'");
         }
         if (plan.cmd == CMD_DOC)
         {
@@ -8418,8 +8509,10 @@ static void print_build_report(
 
 typedef struct
 {
-    usize checked;
-    usize changed;
+    Arena *arena;
+    StrVec unformatted;
+    usize  checked;
+    usize  changed;
 } FmtStats;
 
 static const char *fmt_style_name(FmtStyle style)
@@ -8499,10 +8592,18 @@ format_single_file(const char *path, const BuildPlan *plan, FmtStats *stats)
     if (!str_eq(orig, formatted))
     {
         stats->changed++;
+        if (stats->arena != nullptr)
+        {
+            vec_push(
+                &stats->unformatted,
+                stats->arena,
+                arena_push_str(stats->arena, str_from_cstr(path))
+            );
+        }
         UiTheme t = ui_theme();
         if (plan->fmt_check)
         {
-            if (!plan->quiet)
+            if (!plan->quiet && !plan->json)
             {
                 (void)fprintf(
                     stderr,
@@ -8518,7 +8619,7 @@ format_single_file(const char *path, const BuildPlan *plan, FmtStats *stats)
         else
         {
             write_file_bytes(path, formatted.ptr, formatted.len);
-            if (!plan->quiet && plan->verbose)
+            if (!plan->quiet && !plan->json && plan->verbose)
             {
                 (void)fprintf(
                     stderr,
@@ -8620,6 +8721,50 @@ format_path_recursive(const char *path, const BuildPlan *plan, FmtStats *stats)
     format_path_recursive_depth(path, plan, stats, 0);
 }
 
+static void emit_fmt_json(
+    const BuildPlan *plan,
+    const FmtStats  *stats,
+    double           ms,
+    const DiagList  *diags,
+    bool             ok
+)
+{
+    (void)fputs("{\"schema_version\":1,\"version\":", stdout);
+    diag_write_json_str(stdout, TINOC_VERSION);
+    (void)fprintf(
+        stdout,
+        ",\"command\":\"fmt\",\"ok\":%s,\"check\":%s,\"style\":",
+        ok ? "true" : "false",
+        plan->fmt_check ? "true" : "false"
+    );
+    diag_write_json_str(stdout, fmt_style_name(plan->fmt_style));
+    (void)fprintf(
+        stdout,
+        ",\"checked\":%zu,\"unformatted_count\":%zu,\"unformatted\":[",
+        stats != nullptr ? stats->checked : (usize)0,
+        stats != nullptr ? stats->changed : (usize)0
+    );
+    if (stats != nullptr)
+    {
+        for (usize i = 0; i < stats->unformatted.len; i++)
+        {
+            if (i > 0)
+            {
+                (void)fputc(',', stdout);
+            }
+            diag_write_json_str_n(
+                stdout,
+                stats->unformatted.items[i].ptr,
+                stats->unformatted.items[i].len
+            );
+        }
+    }
+    (void)fprintf(stdout, "],\"duration_ms\":%.2f,\"diagnostics\":", ms);
+    diag_print_json_items(stdout, diags);
+    (void)fputs("}\n", stdout);
+    (void)fflush(stdout);
+}
+
 static int run_fmt_command(const BuildPlan *plan)
 {
     if (plan->fmt_stdin)
@@ -8641,8 +8786,9 @@ static int run_fmt_command(const BuildPlan *plan)
         return (plan->fmt_check && diff) ? 1 : 0;
     }
 
-    double   t0    = now_ms();
-    FmtStats stats = {};
+    double   t0        = now_ms();
+    Arena    fmt_arena = arena_create(kb(64));
+    FmtStats stats     = {.arena = &fmt_arena};
 
     if (g_fmt_path_count == 0)
     {
@@ -8658,6 +8804,14 @@ static int run_fmt_command(const BuildPlan *plan)
     fmt_paths_reset();
 
     double ms = now_ms() - t0;
+    bool   ok = !(plan->fmt_check && stats.changed > 0);
+
+    if (plan->json)
+    {
+        emit_fmt_json(plan, &stats, ms, nullptr, ok);
+        arena_destroy(&fmt_arena);
+        return ok ? 0 : 1;
+    }
 
     if (!plan->quiet)
     {
@@ -8685,7 +8839,8 @@ static int run_fmt_command(const BuildPlan *plan)
         );
     }
 
-    return (plan->fmt_check && stats.changed > 0) ? 1 : 0;
+    arena_destroy(&fmt_arena);
+    return ok ? 0 : 1;
 }
 
 static bool is_global_tinoc_home(const char *path)
@@ -12763,8 +12918,177 @@ static void print_pkg_tree_node(
     }
 }
 
+static void emit_pkg_tree_nodes_json(
+    Arena               *arena,
+    const char          *pkg_root,
+    const TnccDep       *deps,
+    const TnccLockEntry *locked,
+    StrVec              *visited_stack
+)
+{
+    (void)fputc('[', stdout);
+    bool first = true;
+    for (const TnccDep *d = deps; d != nullptr; d = d->next)
+    {
+        if (!first)
+        {
+            (void)fputc(',', stdout);
+        }
+        first = false;
+
+        char dep_dir[PATH_MAX] = {};
+        bool resolved          = try_dep_root_resolution(
+            arena,
+            pkg_root,
+            d,
+            dep_dir,
+            sizeof(dep_dir)
+        );
+        char        canon[PATH_MAX] = {};
+        const char *canon_p =
+            (resolved && realpath(dep_dir, canon) != nullptr) ? canon : dep_dir;
+
+        bool is_cycle = false;
+        if (resolved)
+        {
+            for (usize vi = 0; vi < visited_stack->len; vi++)
+            {
+                if (str_eq_cstr(visited_stack->items[vi], canon_p))
+                {
+                    is_cycle = true;
+                    break;
+                }
+            }
+        }
+
+        TinocConfig child_cfg     = {};
+        bool        has_child_cfg = false;
+        if (resolved && !is_cycle)
+        {
+            char child_tncc[PATH_MAX] = {};
+            if (path_fmt_checked(
+                    child_tncc,
+                    sizeof(child_tncc),
+                    "%s/tinoc.tncc",
+                    dep_dir
+                ) &&
+                file_exists(child_tncc))
+            {
+                has_child_cfg = tncc_load_file(arena, child_tncc, &child_cfg);
+            }
+        }
+
+        const char *src_kind =
+            d->path.len > 0 ? "path"
+                            : (d->workspace ? "workspace"
+                                            : (d->git.len > 0 ? "git" : ""));
+        Str rev = STR_EMPTY;
+        for (const TnccLockEntry *lp = locked; lp != nullptr; lp = lp->next)
+        {
+            if (str_eq(lp->name, d->name) && lp->rev.len > 0)
+            {
+                rev = lp->rev;
+                break;
+            }
+        }
+
+        (void)fputs("{\"name\":", stdout);
+        diag_write_json_str_n(stdout, d->name.ptr, d->name.len);
+        (void)fputs(",\"version\":", stdout);
+        if (has_child_cfg && child_cfg.version.len > 0)
+        {
+            diag_write_json_str_n(
+                stdout,
+                child_cfg.version.ptr,
+                child_cfg.version.len
+            );
+        }
+        else
+        {
+            (void)fputs("\"\"", stdout);
+        }
+        (void)fputs(",\"source\":", stdout);
+        diag_write_json_str(stdout, src_kind);
+        (void)fputs(",\"path\":", stdout);
+        if (d->path.len > 0)
+        {
+            diag_write_json_str_n(stdout, d->path.ptr, d->path.len);
+        }
+        else
+        {
+            (void)fputs("\"\"", stdout);
+        }
+        (void)fputs(",\"git\":", stdout);
+        if (d->git.len > 0)
+        {
+            diag_write_json_str_n(stdout, d->git.ptr, d->git.len);
+        }
+        else
+        {
+            (void)fputs("\"\"", stdout);
+        }
+        (void)fputs(",\"rev\":", stdout);
+        if (rev.len > 0)
+        {
+            diag_write_json_str_n(stdout, rev.ptr, rev.len);
+        }
+        else
+        {
+            (void)fputs("\"\"", stdout);
+        }
+        (void)fprintf(
+            stdout,
+            ",\"cycle\":%s,\"dependencies\":",
+            is_cycle ? "true" : "false"
+        );
+        if (has_child_cfg && child_cfg.deps != nullptr && !is_cycle)
+        {
+            char                 child_lock[PATH_MAX] = {};
+            const TnccLockEntry *child_locked         = locked;
+            if (path_fmt_checked(
+                    child_lock,
+                    sizeof(child_lock),
+                    "%s/tinoc.lock",
+                    dep_dir
+                ) &&
+                file_exists(child_lock))
+            {
+                child_locked = tncc_load_lockfile(arena, child_lock);
+            }
+            usize saved_len = visited_stack->len;
+            vec_push(
+                visited_stack,
+                arena,
+                arena_push_str(arena, str_from_cstr(canon_p))
+            );
+            emit_pkg_tree_nodes_json(
+                arena,
+                dep_dir,
+                child_cfg.deps,
+                child_locked,
+                visited_stack
+            );
+            visited_stack->len = saved_len;
+        }
+        else
+        {
+            (void)fputs("[]", stdout);
+        }
+        (void)fputc('}', stdout);
+    }
+    (void)fputc(']', stdout);
+}
+
 static int run_pkg_command(const BuildPlan *plan)
 {
+    if (plan->json && plan->pkg_subcmd != PKG_CMD_LIST &&
+        plan->pkg_subcmd != PKG_CMD_TREE)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "'--json' is only supported for 'pkg list' and 'pkg tree'"
+        );
+    }
     if (!plan->has_config || plan->project_config_path == nullptr)
     {
         Diag d = {
@@ -12792,6 +13116,95 @@ static int run_pkg_command(const BuildPlan *plan)
             diag_fatal(DIAG_BUILD, "lockfile path too long");
         }
         const TnccLockEntry *locked = tncc_load_lockfile(&arena, lock_path);
+
+        if (plan->json)
+        {
+            TinocConfig self_cfg = {};
+            bool        has_self =
+                tncc_load_file(&arena, plan->project_config_path, &self_cfg);
+            (void)fputs("{\"schema_version\":1,\"version\":", stdout);
+            diag_write_json_str(stdout, TINOC_VERSION);
+            (void)fputs(",\"command\":\"pkg list\",\"ok\":true,\"package\":", stdout);
+            diag_write_json_str(
+                stdout,
+                plan->project_name != nullptr ? plan->project_name : "project"
+            );
+            (void)fputs(",\"package_version\":", stdout);
+            if (has_self && self_cfg.version.len > 0)
+            {
+                diag_write_json_str_n(
+                    stdout,
+                    self_cfg.version.ptr,
+                    self_cfg.version.len
+                );
+            }
+            else
+            {
+                (void)fputs("\"\"", stdout);
+            }
+            (void)fputs(",\"dependencies\":[", stdout);
+            bool first = true;
+            for (const TnccDep *d = plan->config_deps; d != nullptr;
+                 d                = d->next)
+            {
+                if (!first)
+                {
+                    (void)fputc(',', stdout);
+                }
+                first = false;
+                const char *src_kind =
+                    d->path.len > 0
+                        ? "path"
+                        : (d->workspace ? "workspace"
+                                        : (d->git.len > 0 ? "git" : ""));
+                Str rev = STR_EMPTY;
+                for (const TnccLockEntry *lp = locked; lp != nullptr;
+                     lp                      = lp->next)
+                {
+                    if (str_eq(lp->name, d->name) && lp->rev.len > 0)
+                    {
+                        rev = lp->rev;
+                        break;
+                    }
+                }
+                (void)fputs("{\"name\":", stdout);
+                diag_write_json_str_n(stdout, d->name.ptr, d->name.len);
+                (void)fputs(",\"source\":", stdout);
+                diag_write_json_str(stdout, src_kind);
+                (void)fputs(",\"path\":", stdout);
+                if (d->path.len > 0)
+                {
+                    diag_write_json_str_n(stdout, d->path.ptr, d->path.len);
+                }
+                else
+                {
+                    (void)fputs("\"\"", stdout);
+                }
+                (void)fputs(",\"git\":", stdout);
+                if (d->git.len > 0)
+                {
+                    diag_write_json_str_n(stdout, d->git.ptr, d->git.len);
+                }
+                else
+                {
+                    (void)fputs("\"\"", stdout);
+                }
+                (void)fputs(",\"rev\":", stdout);
+                if (rev.len > 0)
+                {
+                    diag_write_json_str_n(stdout, rev.ptr, rev.len);
+                }
+                else
+                {
+                    (void)fputs("\"\"", stdout);
+                }
+                (void)fputc('}', stdout);
+            }
+            (void)fputs("]}\n", stdout);
+            (void)fflush(stdout);
+            arena_destroy(&arena);
+            return 0;
+        }
 
         (void)fprintf(
             stderr,
@@ -12893,6 +13306,127 @@ static int run_pkg_command(const BuildPlan *plan)
                 &arena,
                 arena_push_str(&arena, str_from_cstr(canon_root))
             );
+        }
+
+        if (plan->json)
+        {
+            (void)fputs("{\"schema_version\":1,\"version\":", stdout);
+            diag_write_json_str(stdout, TINOC_VERSION);
+            (void)fputs(",\"command\":\"pkg tree\",\"ok\":true,\"root\":", stdout);
+            diag_write_json_str(
+                stdout,
+                plan->project_name != nullptr ? plan->project_name : "workspace"
+            );
+            (void)fputs(",\"kind\":", stdout);
+            diag_write_json_str(
+                stdout,
+                plan->config_kind == TNCC_KIND_WORKSPACE ? "workspace"
+                                                         : "package"
+            );
+            (void)fputs(",\"nodes\":", stdout);
+            if (plan->config_kind == TNCC_KIND_WORKSPACE)
+            {
+                (void)fputc('[', stdout);
+                bool first_m = true;
+                for (usize mi = 0; mi < plan->config_workspace_members.len;
+                     mi++)
+                {
+                    Str m = plan->config_workspace_members.items[mi];
+                    if (!is_safe_relative_subpath(m) ||
+                        (m.len == 1 && m.ptr[0] == '.'))
+                    {
+                        continue;
+                    }
+                    char mdir[PATH_MAX] = {};
+                    char mcfg[PATH_MAX] = {};
+                    if (!path_fmt_checked(
+                            mdir,
+                            sizeof(mdir),
+                            "%s/" STR_FMT,
+                            root,
+                            STR_ARG(m)
+                        ) ||
+                        !path_fmt_checked(
+                            mcfg,
+                            sizeof(mcfg),
+                            "%s/tinoc.tncc",
+                            mdir
+                        ))
+                    {
+                        continue;
+                    }
+                    TinocConfig member_cfg = {};
+                    if (!tncc_load_file(&arena, mcfg, &member_cfg))
+                    {
+                        continue;
+                    }
+                    char                 mlock[PATH_MAX] = {};
+                    const TnccLockEntry *mlocked         = nullptr;
+                    if (path_fmt_checked(
+                            mlock,
+                            sizeof(mlock),
+                            "%s/tinoc.lock",
+                            mdir
+                        ))
+                    {
+                        mlocked = tncc_load_lockfile(&arena, mlock);
+                    }
+                    if (!first_m)
+                    {
+                        (void)fputc(',', stdout);
+                    }
+                    first_m = false;
+                    (void)fputs("{\"name\":", stdout);
+                    diag_write_json_str_n(
+                        stdout,
+                        member_cfg.name.ptr,
+                        member_cfg.name.len
+                    );
+                    (void)fputs(",\"version\":", stdout);
+                    diag_write_json_str_n(
+                        stdout,
+                        member_cfg.version.ptr,
+                        member_cfg.version.len
+                    );
+                    (void)fputs(",\"path\":", stdout);
+                    diag_write_json_str_n(stdout, m.ptr, m.len);
+                    (void)fputs(",\"dependencies\":", stdout);
+                    emit_pkg_tree_nodes_json(
+                        &arena,
+                        mdir,
+                        member_cfg.deps,
+                        mlocked,
+                        &visited
+                    );
+                    (void)fputc('}', stdout);
+                }
+                (void)fputc(']', stdout);
+            }
+            else
+            {
+                char                 lock_path[PATH_MAX] = {};
+                const TnccLockEntry *locked              = nullptr;
+                if (path_fmt_checked(
+                        lock_path,
+                        sizeof(lock_path),
+                        "%s/tinoc.lock",
+                        root
+                    ))
+                {
+                    locked = tncc_load_lockfile(&arena, lock_path);
+                }
+                emit_pkg_tree_nodes_json(
+                    &arena,
+                    root,
+                    plan->config_deps,
+                    locked,
+                    &visited
+                );
+            }
+            (void)fputs("}\n", stdout);
+            (void)fflush(stdout);
+            arena_destroy(&arena);
+            return 0;
         }
 
         if (plan->config_kind == TNCC_KIND_WORKSPACE)
@@ -15290,8 +15824,63 @@ static int run_target_command(const BuildPlan *plan)
         return 0;
     }
 
+    if (plan->json && plan->target_subcmd != TARGET_CMD_LIST)
+    {
+        arena_destroy(&arena);
+        diag_fatal(DIAG_BUILD, "'--json' is only supported for 'target list'");
+    }
+
     if (plan->target_subcmd == TARGET_CMD_LIST)
     {
+        if (plan->json)
+        {
+            char host_buf[128] = {};
+            (void)snprintf(
+                host_buf,
+                sizeof(host_buf),
+                "%s-%s",
+                host_os_name(),
+                host_arch_name()
+            );
+            (void)fputs("{\"schema_version\":1,\"version\":", stdout);
+            diag_write_json_str(stdout, TINOC_VERSION);
+            (void)fputs(",\"command\":\"target list\",\"ok\":true,\"host\":", stdout);
+            diag_write_json_str(stdout, host_buf);
+            (void)fputs(",\"sysroot_dir\":", stdout);
+            diag_write_json_str(stdout, sr_root);
+            (void)fputs(",\"targets\":[", stdout);
+            usize count = sizeof(BUILTIN_TARGETS) / sizeof(BUILTIN_TARGETS[0]);
+            for (usize i = 0; i < count; i++)
+            {
+                const BuiltinTargetSpec *sp                = &BUILTIN_TARGETS[i];
+                char                     dir_buf[PATH_MAX] = {};
+                bool                     installed         = path_fmt_checked(
+                                     dir_buf,
+                                     sizeof(dir_buf),
+                                     "%s/%s",
+                                     sr_root,
+                                     sp->triple
+                                 ) &&
+                                 dir_exists(dir_buf);
+                if (i > 0)
+                {
+                    (void)fputc(',', stdout);
+                }
+                (void)fputs("{\"triple\":", stdout);
+                diag_write_json_str(stdout, sp->triple);
+                (void)fputs(",\"desc\":", stdout);
+                diag_write_json_str(stdout, sp->desc);
+                (void)fprintf(
+                    stdout,
+                    ",\"installed\":%s,\"builtin\":true}",
+                    installed ? "true" : "false"
+                );
+            }
+            (void)fputs("]}\n", stdout);
+            (void)fflush(stdout);
+            arena_destroy(&arena);
+            return 0;
+        }
         UiTheme ot = ui_theme_fd(STDOUT_FILENO);
         (void)printf(
             "%s%stinoc[TARGET]%s%s: %s%s\n"
@@ -16108,6 +16697,86 @@ static int run_doc_command(const BuildPlan *plan)
     return rc;
 }
 
+static const char *artifact_kind_str(BuildArtifactKind kind)
+{
+    if (kind == ARTIFACT_STATIC_LIB)
+    {
+        return "static_lib";
+    }
+    if (kind == ARTIFACT_SHARED_LIB)
+    {
+        return "shared_lib";
+    }
+    return "bin";
+}
+
+static void emit_build_json(
+    const BuildPlan  *plan,
+    const char       *input_path,
+    const char       *out_path,
+    const StageTimes *times,
+    const DiagList   *diags,
+    bool              ok
+)
+{
+    double total = 0.0;
+    bool   cached = false;
+    if (times != nullptr)
+    {
+        total = times->lex_ms + times->parse_ms + times->sema_ms +
+                times->codegen_ms + times->cc_ms + times->link_ms;
+        cached = times->cache_hit;
+    }
+    char target_buf[128] = {};
+    if (plan->target_triple != nullptr && plan->target_triple[0] != '\0')
+    {
+        (void)snprintf(target_buf, sizeof(target_buf), "%s", plan->target_triple);
+    }
+    else
+    {
+        (void)snprintf(
+            target_buf,
+            sizeof(target_buf),
+            "%s-%s",
+            plan->target_os != nullptr ? plan->target_os : host_os_name(),
+            plan->target_arch != nullptr ? plan->target_arch : host_arch_name()
+        );
+    }
+    const char *cc = resolve_cc(plan);
+    const char *cstd =
+        (plan->c_std != nullptr && plan->c_std[0] != '\0') ? plan->c_std : "c11";
+
+    (void)fputs("{\"schema_version\":1,\"version\":", stdout);
+    diag_write_json_str(stdout, TINOC_VERSION);
+    (void)fprintf(
+        stdout,
+        ",\"command\":\"build\",\"ok\":%s,\"input\":",
+        ok ? "true" : "false"
+    );
+    diag_write_json_str(stdout, input_path != nullptr ? input_path : "");
+    (void)fputs(",\"output\":", stdout);
+    diag_write_json_str(stdout, out_path != nullptr ? out_path : "");
+    (void)fputs(",\"artifact_kind\":", stdout);
+    diag_write_json_str(stdout, artifact_kind_str(plan->artifact_kind));
+    (void)fputs(",\"profile\":", stdout);
+    diag_write_json_str(stdout, effective_profile_name(plan));
+    (void)fputs(",\"target\":", stdout);
+    diag_write_json_str(stdout, target_buf);
+    (void)fputs(",\"cc\":", stdout);
+    diag_write_json_str(stdout, cc != nullptr ? cc : "");
+    (void)fputs(",\"c_std\":", stdout);
+    diag_write_json_str(stdout, cstd);
+    (void)fprintf(
+        stdout,
+        ",\"cached\":%s,\"duration_ms\":%.2f,\"diagnostics\":",
+        cached ? "true" : "false",
+        total
+    );
+    diag_print_json_items(stdout, diags);
+    (void)fputs("}\n", stdout);
+    (void)fflush(stdout);
+}
+
 int tinoc_cli_main(int argc, char **argv)
 {
     BuildPlan plan = parse_cli(argc, argv);
@@ -16149,11 +16818,22 @@ int tinoc_cli_main(int argc, char **argv)
         return run_doc_command(&plan);
     }
 
-    if (plan.json && plan.cmd != CMD_CHECK && plan.cmd != CMD_TEST)
+    if (plan.cmd == CMD_EXPLAIN)
+    {
+        return run_explain_command(&plan);
+    }
+
+    if (plan.cmd == CMD_INSPECT)
+    {
+        return run_inspect_command(&plan);
+    }
+
+    if (plan.json && plan.cmd != CMD_CHECK && plan.cmd != CMD_TEST &&
+        plan.cmd != CMD_BUILD && plan.cmd != CMD_FMT && plan.cmd != CMD_PKG)
     {
         diag_fatal(
             DIAG_BUILD,
-            "'--json' is only supported for 'check', 'test', and 'guide'"
+            "'--json' is only supported for 'build', 'check', 'test', 'fmt', 'pkg', 'target', 'guide', and 'doc'"
         );
     }
 
@@ -16166,7 +16846,9 @@ int tinoc_cli_main(int argc, char **argv)
     DiagList cfg_diags     = {};
     jmp_buf  cfg_trap;
     bool     cfg_json_trap =
-        plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_TEST);
+        plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_TEST ||
+                      plan.cmd == CMD_BUILD || plan.cmd == CMD_FMT ||
+                      plan.cmd == CMD_PKG);
     const char *volatile cfg_file_hint =
         plan.input_path != nullptr ? plan.input_path : "";
 
@@ -16182,6 +16864,27 @@ int tinoc_cli_main(int argc, char **argv)
             if (plan.cmd == CMD_TEST)
             {
                 emit_test_json_error(cfg_file_hint, false, &cfg_diags, nullptr);
+            }
+            else if (plan.cmd == CMD_BUILD)
+            {
+                emit_build_json(&plan, cfg_file_hint, "", nullptr, &cfg_diags, false);
+            }
+            else if (plan.cmd == CMD_FMT)
+            {
+                emit_fmt_json(&plan, nullptr, 0.0, &cfg_diags, false);
+            }
+            else if (plan.cmd == CMD_PKG)
+            {
+                const char *pkg_cmd_name =
+                    plan.pkg_subcmd == PKG_CMD_TREE ? "pkg tree" : "pkg list";
+                diag_print_json_list(
+                    stdout,
+                    pkg_cmd_name,
+                    "",
+                    &cfg_diags,
+                    false
+                );
+                (void)fflush(stdout);
             }
             else
             {
@@ -16436,6 +17139,12 @@ int tinoc_cli_main(int argc, char **argv)
     if (plan.cmd == CMD_PKG)
     {
         int rc = run_pkg_command(&plan);
+        if (cfg_json_trap)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_list_free(&cfg_diags);
+        }
         arena_destroy(&cfg_arena);
         return rc;
     }
@@ -16443,6 +17152,12 @@ int tinoc_cli_main(int argc, char **argv)
     if (plan.cmd == CMD_FMT)
     {
         int rc = run_fmt_command(&plan);
+        if (cfg_json_trap)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_list_free(&cfg_diags);
+        }
         arena_destroy(&cfg_arena);
         return rc;
     }
@@ -16488,7 +17203,8 @@ int tinoc_cli_main(int argc, char **argv)
     const char *diag_file  = nullptr;
     DiagList             check_diags     = {};
     jmp_buf              check_trap;
-    bool                 check_json      = (plan.cmd == CMD_CHECK && plan.json);
+    bool                 check_json =
+        plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_BUILD);
     const char *volatile check_file_hint =
         plan.eval_code != nullptr
             ? "<eval>"
@@ -16503,14 +17219,28 @@ int tinoc_cli_main(int argc, char **argv)
         {
             diag_trap_end();
             diag_collect_end();
-            diag_print_json_list(
-                stdout,
-                "check",
-                check_file_hint,
-                &check_diags,
-                false
-            );
-            (void)fflush(stdout);
+            if (plan.cmd == CMD_BUILD)
+            {
+                emit_build_json(
+                    &plan,
+                    check_file_hint,
+                    "",
+                    nullptr,
+                    &check_diags,
+                    false
+                );
+            }
+            else
+            {
+                diag_print_json_list(
+                    stdout,
+                    "check",
+                    check_file_hint,
+                    &check_diags,
+                    false
+                );
+                (void)fflush(stdout);
+            }
             diag_list_free(&check_diags);
             arena_destroy(&arena);
             arena_destroy(&cfg_arena);
@@ -16897,7 +17627,24 @@ int tinoc_cli_main(int argc, char **argv)
             ensure_parent_dir(hdr_path);
             write_file_bytes(hdr_path, c_header.ptr, c_header.len);
         }
-        print_build_report("BUILD", input_path, bin_path, &plan, &times);
+        if (check_json)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            emit_build_json(
+                &plan,
+                input_path,
+                bin_path,
+                &times,
+                &check_diags,
+                true
+            );
+            diag_list_free(&check_diags);
+        }
+        else
+        {
+            print_build_report("BUILD", input_path, bin_path, &plan, &times);
+        }
         arena_destroy(&arena);
         arena_destroy(&cfg_arena);
         return 0;

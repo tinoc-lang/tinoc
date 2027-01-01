@@ -5,7 +5,7 @@ Read this card once before writing any `.tnc` code.
 ## Inner Loop & Finish Gate
 - Edit loop: `tinoc check` (syntax+types) -> `tinoc test` (runs `#test` via JIT).
 - Finish gate: `tinoc fmt --check` && `tinoc test --all` && `tinoc build --release`.
-- Machine-readable output: `tinoc check --json`, `tinoc test --json`, `tinoc guide <t> --json`.
+- Machine-readable output: `tinoc check --json`, `tinoc build --json`, `tinoc test --json`, `tinoc fmt --check --json`, `tinoc pkg list|tree --json`, `tinoc target list --json`, `tinoc doc <t> --json`, `tinoc explain <CODE> --json`, `tinoc inspect <file[:line:col]> --json`, `tinoc guide <t> --json`.
 
 ## Write This, Not That
 | Write (Tinoc) | Not (Rust / Zig / C / Go habit) |

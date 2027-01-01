@@ -9,13 +9,17 @@
 - `tinoc guide search <query>` — search across all embedded cards
 - `tinoc check --json <file>` — structured JSON compiler diagnostics on `stdout`
 - `tinoc test --json [path]` — structured JSON test results on `stdout`
+- `tinoc build --json [file]` / `tinoc fmt --check --json` / `tinoc pkg list|tree --json` / `tinoc target list --json` — machine-readable CLI parity (`schema_version: 1`)
+- `tinoc doc std` / `tinoc doc std.<mod> --json` / `tinoc doc . --html` — offline API docs for `std` and user projects
+- `tinoc explain <CODE>` — offline diagnostic code reference with failing/fixed snippets (`--json` supported)
+- `tinoc inspect <file> --symbols --json` / `tinoc inspect <file>:<line>:<col> --json` — one-shot resolved symbols and cursor types
 
 ## Primary Documentation
 
 - [Agent Skill (`skills/tinoc/SKILL.md`)](skills/tinoc/SKILL.md): Primary reference for writing, testing, formatting, and building Tinoc code.
 - [Language Reference (`skills/tinoc/references/language.md`)](skills/tinoc/references/language.md): Syntax, 28 keywords, 6 `#` tags, 45 `@` builtins, generics, comptime `when`/`where`, C interop.
 - [Standard Library Reference (`skills/tinoc/references/stdlib.md`)](skills/tinoc/references/stdlib.md): Exact signatures and ownership rules for all 49 `std/` modules.
-- [Tooling Reference (`skills/tinoc/references/tooling.md`)](skills/tinoc/references/tooling.md): All 15 CLI subcommands, `tinoc.tncc` schema, `build.tnc`, `tinoc pkg`, `tinoc lsp`, `tinoc fmt`.
+- [Tooling Reference (`skills/tinoc/references/tooling.md`)](skills/tinoc/references/tooling.md): All 18 CLI subcommands, `tinoc.tncc` schema, `build.tnc`, `tinoc pkg`, `tinoc lsp`, `tinoc fmt`.
 - [Common Traps (`skills/tinoc/references/traps.md`)](skills/tinoc/references/traps.md): Verbatim diagnostics, ownership rules, and C-interop pitfalls.
 - [Standard Library Overview (`std/README.md`)](std/README.md): Module map, dependency layers, and conventions.
 - [Offline Guide Cards (`docs/guide/`)](docs/guide/topics.tsv): Source markdown for `tinoc guide` (embedded into `src/guide_data.h`).

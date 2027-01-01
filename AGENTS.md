@@ -46,7 +46,7 @@ Keep this file concise (`<= 8 KiB`). Do not duplicate the Tinoc language manual 
 - **Unity C23 build (`src/unity.c`, zero external deps; optional `libtcc`):**
   - Base layer: `types.h`, `arena.h`, `vec.h`, `str.h`, `map.h`, `term.h`
   - Compiler pipeline: `lexer.c` -> `parser.c` -> `sema.c` -> `codegen.c` (with `type.c`, `diag.c`)
-  - Tooling: `cli.c` (CLI, `--json` diagnostics/tests, module loader, cache, `libtcc` JIT, `tinoc pkg`, `tinoc target`, `build.tnc`), `guide.c` (`docs/guide/` -> `guide_data.h`), `fmt.c`, `tncc.c`, `lsp.c`
+  - Tooling: `cli.c` (CLI, `--json` diagnostics/tests, module loader, cache, `libtcc` JIT, `tinoc pkg`, `tinoc target`, `build.tnc`), `guide.c` (`docs/guide/` -> `guide_data.h`), `doc.c` (`tinoc doc`), `explain.c` (`tinoc explain`), `inspect.c` (`tinoc inspect`), `fmt.c`, `tncc.c`, `lsp.c`
 - **Standard library:** `std/` (pure Tinoc + `extern` POSIX/libc bindings).
 
 ## Invariants

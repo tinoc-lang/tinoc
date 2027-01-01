@@ -2493,7 +2493,7 @@ proc t_abort() {
 }
 EOF
 
-run_cli_expect "json_unsupported_cmd" 1 "only supported for" build --json "$JDIR/ok.tnc"
+run_cli_expect "json_unsupported_cmd" 1 "only supported for" emit --json "$JDIR/ok.tnc"
 run_json_check "test_json_eu_nonvoid" 1 "d['ok'] is False and d['total'] == 0 and len(d.get('diagnostics', [])) >= 1 and d['diagnostics'][0]['stage'] == 'TYPE' and 'E!void' in d['diagnostics'][0]['title'] and err == ''" test --json "$JDIR/test_eu_val.tnc"
 run_json_check "test_json_crash_jit"  134 "d['ok'] is False and 'crashed (signal' in d.get('error', '')" test --json "$JDIR/test_crash.tnc"
 run_json_check "test_json_crash_cc"   134 "d['ok'] is False and 'crashed (signal' in d.get('error', '')" test --json --cc "$CC" "$JDIR/test_crash.tnc"
@@ -2725,6 +2725,67 @@ else
     printf "  %s✗%s %-34s %s(default tinoc-out/doc.html or font embed failed)%s\n" "$C_RED" "$C_RESET" "doc_html_default_and_fonts" "$C_DIM" "$C_RESET"
     failed=$((failed + 1))
 fi
+
+# 5g. Phase 2 M1/M3/M4 (--json parity, error codes + explain, inspect)
+printf "\n%stinoc%s %s▸%s Phase 2 CLI (--json parity, explain, inspect)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+run_json_check "m1_target_list_json" 0 "d['schema_version']==1 and d['command']=='target list' and d['ok'] is True and len(d['targets'])>=4" target list --json
+run_json_check "m1_build_json_ok"    0 "d['schema_version']==1 and d['command']=='build' and d['ok'] is True and d['artifact_kind']=='bin'" build --json "$JDIR/ok.tnc" -o "$TMP_DIR/m1_ok_bin"
+run_json_check "m1_build_json_err"   1 "d['schema_version']==1 and d['command']=='build' and d['ok'] is False and len(d['diagnostics'])>=1" build --json "$JDIR/type_err.tnc" -o "$TMP_DIR/m1_bad_bin"
+
+cat >"$TMP_DIR/m1_ugly.tnc" <<'EOF'
+proc main():c_int{return 0;}
+EOF
+run_json_check "m1_fmt_check_dirty"  1 "d['schema_version']==1 and d['command']=='fmt' and d['ok'] is False and d['unformatted_count']==1" fmt --check --json "$TMP_DIR/m1_ugly.tnc"
+run_json_check "m1_fmt_apply_json"   0 "d['schema_version']==1 and d['command']=='fmt' and d['ok'] is True and d['checked']==1" fmt --json "$TMP_DIR/m1_ugly.tnc"
+run_json_check "m1_fmt_check_clean"  0 "d['schema_version']==1 and d['command']=='fmt' and d['ok'] is True and d['unformatted_count']==0" fmt --check --json "$TMP_DIR/m1_ugly.tnc"
+
+m1_pkg_ok=0
+rm -rf "$TMP_DIR/m1_pkg"
+mkdir -p "$TMP_DIR/m1_pkg"
+(cd "$TMP_DIR/m1_pkg" && "$TINOC_ABS" new dep --lib >/dev/null 2>&1 && "$TINOC_ABS" new app >/dev/null 2>&1 && cd app && "$TINOC_ABS" pkg add dep --path ../dep >/dev/null 2>&1) || m1_pkg_ok=1
+(cd "$TMP_DIR/m1_pkg/app" && "$TINOC_ABS" pkg list --json) | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='pkg list' and d['ok'] and len(d['dependencies'])==1 and d['dependencies'][0]['name']=='dep'" || m1_pkg_ok=1
+(cd "$TMP_DIR/m1_pkg/app" && "$TINOC_ABS" pkg tree --json) | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='pkg tree' and d['ok'] and len(d['nodes'])==1 and d['nodes'][0]['name']=='dep'" || m1_pkg_ok=1
+if [ "$m1_pkg_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %spkg list/tree --json valid%s\n" "$C_GREEN" "$C_RESET" "m1_pkg_list_tree_json" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(pkg --json failed)%s\n" "$C_RED" "$C_RESET" "m1_pkg_list_tree_json" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+run_cli_expect "m3_explain_help"     0 "EXPLAIN" explain --help
+run_cli_expect "m3_explain_text"     0 "E0102"   explain E0102 --plain
+run_json_check "m3_explain_list"     0 "d['schema_version']==1 and d['command']=='explain' and d['ok'] is True and len(d['codes'])>=15" explain list --json
+run_json_check "m3_explain_code"     0 "d['schema_version']==1 and d['ok'] is True and d['entry']['code']=='E0102'" explain E0102 --json
+run_json_check "m3_explain_alias"    0 "d['schema_version']==1 and d['ok'] is True and d['entry']['code']=='W0001'" explain W001 --json
+run_json_check "m3_explain_unknown"  1 "d['schema_version']==1 and d['ok'] is False" explain E9999 --json
+
+cat >"$TMP_DIR/m3_fn_trap.tnc" <<'EOF'
+fn main(): c_int { return 0; }
+EOF
+cat >"$TMP_DIR/m3_bad_main.tnc" <<'EOF'
+proc main(): str { return "hi"; }
+EOF
+run_json_check "m3_diag_code_e0001"  1 "d['schema_version']==1 and d['diagnostics'][0].get('code')=='E0001'" check --json "$TMP_DIR/m3_fn_trap.tnc"
+run_json_check "m3_diag_edits"       1 "d['schema_version']==1 and len(d['diagnostics'][0].get('edits', []))==1 and d['diagnostics'][0]['edits'][0]['new_text']=='proc main(): c_int'" check --json "$TMP_DIR/m3_bad_main.tnc"
+
+cat >"$TMP_DIR/m4_inspect.tnc" <<'EOF'
+/// Adds two numbers.
+pub proc add(a: i32, b: i32): i32
+{
+    return a + b;
+}
+proc main(): c_int
+{
+    let sum = add(3, 4);
+    return @cast(c_int, sum);
+}
+EOF
+run_cli_expect "m4_inspect_help"     0 "INSPECT" inspect --help
+run_json_check "m4_inspect_symbols"  0 "d['schema_version']==1 and d['command']=='inspect' and d['ok'] is True and any(s['name']=='sum' and s['type']=='i32' for s in d['symbols'])" inspect "$TMP_DIR/m4_inspect.tnc" --symbols --json
+run_json_check "m4_inspect_cursor"   0 "d['schema_version']==1 and d['ok'] is True and d['symbol']['name']=='add' and d['symbol']['def_line']==2 and 'Adds two numbers' in d['symbol']['doc']" inspect "$TMP_DIR/m4_inspect.tnc:8:15" --json
 
 # 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"

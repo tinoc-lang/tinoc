@@ -25,6 +25,8 @@ typedef enum
     CMD_CLEAN,    // tinoc clean [--all]
     CMD_GUIDE,    // tinoc guide [topic|list|search <q>|help|--all] [--json] [--plain]
     CMD_DOC,      // tinoc doc [std|std.<mod>|<file>|.|search <q>] [--symbol|--private|--json|--md|--html|--plain]
+    CMD_EXPLAIN,  // tinoc explain [CODE|list] [--json] [--plain]
+    CMD_INSPECT,  // tinoc inspect <file[:line:col]> [--symbols] [--json] [--plain]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -114,6 +116,8 @@ typedef struct
     usize             guide_arg_count;
     usize             doc_arg_count;
     const char       *doc_symbol;
+    const char       *explain_code;
+    const char       *inspect_target;
     char            **run_argv;
     StrVec            eff_profile_c_flags;
     StrVec            active_features;
@@ -176,7 +180,8 @@ typedef struct
     bool              plain;       // --plain (disable ANSI color in guide/doc)
     bool              doc_private; // --private (include non-pub decls in doc)
     bool              doc_md;      // --md (Markdown output in doc)
-    bool              doc_html;    // --html (offline HTML output in doc)
+    bool              doc_html;
+    bool              inspect_symbols;    // --html (offline HTML output in doc)
     bool              has_help_target;
 } BuildPlan;
 

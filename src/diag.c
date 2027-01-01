@@ -1370,9 +1370,10 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         .tags      = diag->tags,
     };
 
-    if (diag->code != nullptr && diag->code[0] != '\0')
+    const char *eff_code = diag_infer_code(diag);
+    if (eff_code != nullptr && eff_code[0] != '\0')
     {
-        (void)snprintf(cap->code, sizeof(cap->code), "%s", diag->code);
+        (void)snprintf(cap->code, sizeof(cap->code), "%s", eff_code);
     }
 
     const char *title = "compilation failed";
@@ -2395,6 +2396,16 @@ void diag_print_json_items(FILE *out, const DiagList *list)
                 (void)fprintf(out, ",\"fix_line\":%u", fl1);
                 (void)fputs(",\"fix_text\":", out);
                 diag_write_json_str(out, cap->fix_text);
+                (void)fputs(",\"edits\":[{\"path\":", out);
+                diag_write_json_str(out, cap->path);
+                (void)fprintf(
+                    out,
+                    ",\"start_line\":%u,\"start_col\":1,\"end_line\":%u,\"end_col\":1,\"new_text\":",
+                    fl1,
+                    fl1
+                );
+                diag_write_json_str(out, cap->fix_text);
+                (void)fputs("}]", out);
             }
             if (cap->has_secondary)
             {
@@ -2446,7 +2457,7 @@ void diag_print_json_list(
             }
         }
     }
-    (void)fputs("{\"version\":", out);
+    (void)fputs("{\"schema_version\":1,\"version\":", out);
     diag_write_json_str(out, TINOC_VERSION);
     (void)fputs(",\"command\":", out);
     diag_write_json_str(out, command != nullptr ? command : "check");
