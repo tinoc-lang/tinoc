@@ -332,6 +332,7 @@ static const char *doc_vis_str(Visibility vis)
 // === AST Signature & TypeExpr Pretty-Printer ===
 
 static void doc_fmt_type_expr(StrBuilder *sb, const TypeExpr *te);
+static void doc_fmt_type_expr(StrBuilder *sb, const TypeExpr *te);
 static void doc_fmt_expr_short(StrBuilder *sb, const Node *n);
 
 static void doc_fmt_gen_params(StrBuilder *sb, const GenericParam *gp)
@@ -420,6 +421,44 @@ static void doc_fmt_expr_short(StrBuilder *sb, const Node *n)
             else if (n->kind == ND_SHL) sb_append_cstr(sb, " << ");
             else sb_append_cstr(sb, " >> ");
             doc_fmt_expr_short(sb, n->rhs);
+            break;
+        case ND_MOD:
+        case ND_EQ:
+        case ND_NE:
+        case ND_LT:
+        case ND_LE:
+        case ND_GT:
+        case ND_GE:
+        case ND_LOGAND:
+        case ND_LOGOR:
+            doc_fmt_expr_short(sb, n->lhs);
+            if (n->kind == ND_MOD) sb_append_cstr(sb, " % ");
+            else if (n->kind == ND_EQ) sb_append_cstr(sb, " == ");
+            else if (n->kind == ND_NE) sb_append_cstr(sb, " != ");
+            else if (n->kind == ND_LT) sb_append_cstr(sb, " < ");
+            else if (n->kind == ND_LE) sb_append_cstr(sb, " <= ");
+            else if (n->kind == ND_GT) sb_append_cstr(sb, " > ");
+            else if (n->kind == ND_GE) sb_append_cstr(sb, " >= ");
+            else if (n->kind == ND_LOGAND) sb_append_cstr(sb, " and ");
+            else sb_append_cstr(sb, " or ");
+            doc_fmt_expr_short(sb, n->rhs);
+            break;
+        case ND_NOT:
+            sb_append_char(sb, '!');
+            doc_fmt_expr_short(sb, n->lhs);
+            break;
+        case ND_CALL:
+            doc_fmt_expr_short(sb, n->lhs);
+            sb_append_char(sb, '(');
+            for (const Node *a = n->args; a != nullptr; a = a->next)
+            {
+                if (a != n->args) sb_append_cstr(sb, ", ");
+                doc_fmt_expr_short(sb, a);
+            }
+            sb_append_char(sb, ')');
+            break;
+        case ND_TYPE_ARG:
+            doc_fmt_type_expr(sb, n->type_expr);
             break;
         case ND_FIELD:
             doc_fmt_expr_short(sb, n->lhs);
@@ -580,9 +619,61 @@ static void doc_fmt_type_expr(StrBuilder *sb, const TypeExpr *te)
     }
 }
 
+static void doc_fmt_tags(StrBuilder *sb, const Tag *tags, bool multiline)
+{
+    for (const Tag *t = tags; t != nullptr; t = t->next)
+    {
+        switch (t->kind)
+        {
+            case TAG_C_STRUCT:
+                sb_append_cstr(sb, "#c_struct");
+                break;
+            case TAG_EXPORT:
+                sb_append_cstr(sb, "#export");
+                break;
+            case TAG_ALIGN:
+                sb_append_fmt(sb, "#align %llu", (unsigned long long)t->int_val);
+                break;
+            case TAG_CNAME:
+                sb_append_cstr(sb, "#cname \"");
+                sb_append_str(sb, t->str_val);
+                sb_append_char(sb, '"');
+                break;
+            case TAG_LINK:
+                sb_append_cstr(sb, "#link \"");
+                sb_append_str(sb, t->str_val);
+                sb_append_char(sb, '"');
+                break;
+            case TAG_TEST:
+                continue;
+        }
+        sb_append_char(sb, multiline ? '\n' : ' ');
+    }
+}
+
+static void doc_fmt_where_clauses(StrBuilder *sb, const Node *wc)
+{
+    if (wc == nullptr)
+    {
+        return;
+    }
+    sb_append_cstr(sb, " where ");
+    bool first = true;
+    for (const Node *w = wc; w != nullptr; w = w->next)
+    {
+        if (!first)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        first = false;
+        doc_fmt_expr_short(sb, w);
+    }
+}
+
 static Str doc_fmt_proc_sig(Arena *arena, const Proc *p)
 {
     StrBuilder sb = { .arena = arena };
+    doc_fmt_tags(&sb, p->tags, false);
     if (p->vis == VIS_PUB)
     {
         sb_append_cstr(&sb, "pub ");
@@ -633,17 +724,20 @@ static Str doc_fmt_proc_sig(Arena *arena, const Proc *p)
         sb_append_cstr(&sb, ": ");
         doc_fmt_type_expr(&sb, p->ret_type_expr);
     }
+    doc_fmt_where_clauses(&sb, p->where_clauses);
     return doc_sb_to_str(arena, &sb);
 }
 
 static Str doc_fmt_struct_decl(Arena *arena, const StructDecl *sd, bool include_private)
 {
     StrBuilder sb = { .arena = arena };
+    doc_fmt_tags(&sb, sd->tags, true);
     if (sd->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
     else if (sd->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
     sb_append_cstr(&sb, sd->is_union ? "union " : "struct ");
     sb_append_str(&sb, sd->name);
     doc_fmt_gen_params(&sb, sd->gen_params);
+    doc_fmt_where_clauses(&sb, sd->where_clauses);
     if (sd->is_opaque)
     {
         sb_append_char(&sb, ';');
@@ -677,6 +771,7 @@ static Str doc_fmt_struct_decl(Arena *arena, const StructDecl *sd, bool include_
 static Str doc_fmt_enum_decl(Arena *arena, const EnumDecl *ed)
 {
     StrBuilder sb = { .arena = arena };
+    doc_fmt_tags(&sb, ed->tags, true);
     if (ed->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
     else if (ed->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
     sb_append_cstr(&sb, "enum ");
@@ -691,6 +786,7 @@ static Str doc_fmt_enum_decl(Arena *arena, const EnumDecl *ed)
         sb_append_cstr(&sb, " : ");
         doc_fmt_type_expr(&sb, ed->backing_type);
     }
+    doc_fmt_where_clauses(&sb, ed->where_clauses);
     sb_append_cstr(&sb, " {\n");
     for (const VariantDecl *v = ed->variants; v != nullptr; v = v->next)
     {
@@ -715,6 +811,7 @@ static Str doc_fmt_alias_decl(Arena *arena, const TypeAliasDecl *ad)
     sb_append_cstr(&sb, "type ");
     sb_append_str(&sb, ad->name);
     doc_fmt_gen_params(&sb, ad->gen_params);
+    doc_fmt_where_clauses(&sb, ad->where_clauses);
     sb_append_cstr(&sb, " = ");
     doc_fmt_type_expr(&sb, ad->target);
     sb_append_char(&sb, ';');
@@ -724,8 +821,10 @@ static Str doc_fmt_alias_decl(Arena *arena, const TypeAliasDecl *ad)
 static Str doc_fmt_global_decl(Arena *arena, const Node *g, Str *out_type, Str *out_val)
 {
     StrBuilder sb = { .arena = arena };
+    doc_fmt_tags(&sb, g->tags, false);
     if (g->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
     else if (g->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    if (g->is_extern) sb_append_cstr(&sb, "extern ");
     if (g->is_const) sb_append_cstr(&sb, "const ");
     else if (g->is_mut) sb_append_cstr(&sb, "mut ");
     else sb_append_cstr(&sb, "let ");
@@ -809,10 +908,19 @@ typedef struct
     Str        sig;
     Str        doc;
     Str        short_doc;
+    Str        source_snippet;
     Visibility vis;
     bool       is_static; // associated proc without receiver (e.g. Arena.init)
     u32        line;
 } DocMethod;
+
+typedef struct
+{
+    Str        decl;       // e.g. "pub import .bot.{Bot, Config};"
+    Str        target_mod; // target module path (e.g. "tinocord.bot" or "std.mem")
+    Visibility vis;
+    u32        line;
+} DocReexport;
 
 typedef struct
 {
@@ -829,6 +937,7 @@ typedef struct
     Visibility  vis;
     bool        is_error;
     bool        is_opaque;
+    bool        is_extern;
     u32         line;
     DocField   *fields;
     usize       field_count;
@@ -840,17 +949,19 @@ typedef struct
 
 typedef struct
 {
-    Str        id;        // e.g. "std.mem", "std.collections.vec"
-    Str        file_path; // e.g. "std/mem.tnc"
-    Str        doc;       // module `//!` doc
-    Str        short_doc; // first line of module doc
-    DocSymbol *symbols;
-    usize      symbol_count;
-    usize      struct_count;
-    usize      enum_count;
-    usize      alias_count;
-    usize      const_count;
-    usize      proc_count;
+    Str          id;        // e.g. "std.mem", "std.collections.vec"
+    Str          file_path; // e.g. "std/mem.tnc"
+    Str          doc;       // module `//!` doc
+    Str          short_doc; // first line of module doc
+    DocReexport *reexports;
+    usize        reexport_count;
+    DocSymbol   *symbols;
+    usize        symbol_count;
+    usize        struct_count;
+    usize        enum_count;
+    usize        alias_count;
+    usize        const_count;
+    usize        proc_count;
 } DocModule;
 
 typedef struct
@@ -1090,6 +1201,99 @@ static void doc_collect_dir(
 
 // === Module Parser ===
 
+static Str doc_fmt_reexport_decl(Arena *arena, const ImportDecl *imp)
+{
+    StrBuilder sb = { .arena = arena };
+    if (imp->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+    else if (imp->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    sb_append_cstr(&sb, "import ");
+    for (u32 d = 0; d < imp->rel_depth; d++)
+    {
+        sb_append_char(&sb, '.');
+    }
+    sb_append_str(&sb, imp->path);
+    if (imp->kind == IMP_GLOB)
+    {
+        sb_append_cstr(&sb, ".*");
+    }
+    else if (imp->kind == IMP_SELECTIVE)
+    {
+        sb_append_cstr(&sb, " : ");
+        bool first = true;
+        for (const ImportItem *it = imp->items; it != nullptr; it = it->next)
+        {
+            if (!first) sb_append_cstr(&sb, ", ");
+            first = false;
+            sb_append_str(&sb, it->name);
+            if (it->alias.len > 0 && !str_eq(it->alias, it->name))
+            {
+                sb_append_cstr(&sb, " as ");
+                sb_append_str(&sb, it->alias);
+            }
+        }
+    }
+    else if (imp->alias.len > 0)
+    {
+        const char *last_seg = imp->path.ptr;
+        usize       last_len = imp->path.len;
+        for (usize i = 0; i < imp->path.len; i++)
+        {
+            if (imp->path.ptr[i] == '.')
+            {
+                last_seg = imp->path.ptr + i + 1;
+                last_len = imp->path.len - i - 1;
+            }
+        }
+        if (!(imp->alias.len == last_len && memcmp(imp->alias.ptr, last_seg, last_len) == 0))
+        {
+            sb_append_cstr(&sb, " as ");
+            sb_append_str(&sb, imp->alias);
+        }
+    }
+    sb_append_char(&sb, ';');
+    return doc_sb_to_str(arena, &sb);
+}
+
+static Str doc_resolve_reexport_target(Arena *arena, Str cur_mod_id, const ImportDecl *imp)
+{
+    if (imp->rel_depth == 0)
+    {
+        return imp->path;
+    }
+    usize prefix_len = cur_mod_id.len;
+    for (u32 d = 1; d < imp->rel_depth; d++)
+    {
+        usize dot   = 0;
+        bool  found = false;
+        for (usize i = 0; i < prefix_len; i++)
+        {
+            if (cur_mod_id.ptr[i] == '.')
+            {
+                dot   = i;
+                found = true;
+            }
+        }
+        if (!found)
+        {
+            prefix_len = 0;
+            break;
+        }
+        prefix_len = dot;
+    }
+    if (prefix_len == 0)
+    {
+        return imp->path;
+    }
+    StrBuilder sb = { .arena = arena };
+    sb_append_str(&sb, (Str){ cur_mod_id.ptr, prefix_len });
+    if (imp->path.len > 0)
+    {
+        sb_append_char(&sb, '.');
+        sb_append_str(&sb, imp->path);
+    }
+    return doc_sb_to_str(arena, &sb);
+}
+
 static bool doc_parse_module(
     Arena      *arena,
     const char *abs_path,
@@ -1196,7 +1400,7 @@ static bool doc_parse_module(
         sb_append_str(&sig_sb, sym->full_name);
         sym->sig            = doc_sb_to_str(arena, &sig_sb);
         sym->decl           = doc_fmt_struct_decl(arena, sd, include_private);
-        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 24);
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 48);
 
         usize fcount = 0;
         for (const FieldDecl *f = sd->fields; f != nullptr; f = f->next)
@@ -1253,7 +1457,7 @@ static bool doc_parse_module(
         if (ed->is_error) sb_append_cstr(&sig_sb, " : error");
         sym->sig            = doc_sb_to_str(arena, &sig_sb);
         sym->decl           = doc_fmt_enum_decl(arena, ed);
-        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 24);
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 48);
 
         usize vcount = 0;
         for (const VariantDecl *v = ed->variants; v != nullptr; v = v->next)
@@ -1318,12 +1522,14 @@ static bool doc_parse_module(
         sym->kind      = DOC_SYM_CONST;
         sym->name      = g->name;
         sym->full_name = g->name;
-        sym->vis       = g->vis;
-        sym->line      = doc_line_of(src, g->span.loc);
-        sym->doc       = str_trim(g->doc);
-        sym->short_doc = doc_first_line(sym->doc);
-        sym->decl      = doc_fmt_global_decl(arena, g, &sym->type_str, &sym->val_str);
-        sym->sig       = sym->decl;
+        sym->vis            = g->vis;
+        sym->is_extern      = g->is_extern;
+        sym->line           = doc_line_of(src, g->span.loc);
+        sym->doc            = str_trim(g->doc);
+        sym->short_doc      = doc_first_line(sym->doc);
+        sym->decl           = doc_fmt_global_decl(arena, g, &sym->type_str, &sym->val_str);
+        sym->sig            = sym->decl;
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 8);
         out->const_count++;
     }
 
@@ -1358,15 +1564,17 @@ static bool doc_parse_module(
                 if (p->is_assoc && str_eq(p->owner_name, owner_sym->name))
                 {
                     Str doc_s = str_trim(p->doc);
+                    u32 mline = doc_line_of(src, p->span.loc);
                     owner_sym->methods[mi++] = (DocMethod){
-                        .name      = p->name,
-                        .owner     = p->owner_name,
-                        .sig       = doc_fmt_proc_sig(arena, p),
-                        .doc       = doc_s,
-                        .short_doc = doc_first_line(doc_s),
-                        .vis       = p->vis,
-                        .is_static = (p->recv_kind == RECV_NONE),
-                        .line      = doc_line_of(src, p->span.loc),
+                        .name           = p->name,
+                        .owner          = p->owner_name,
+                        .sig            = doc_fmt_proc_sig(arena, p),
+                        .doc            = doc_s,
+                        .short_doc      = doc_first_line(doc_s),
+                        .source_snippet = doc_extract_source_snippet(arena, src, mline, 36),
+                        .vis            = p->vis,
+                        .is_static      = (p->recv_kind == RECV_NONE),
+                        .line           = mline,
                     };
                 }
             }
@@ -1415,13 +1623,44 @@ static bool doc_parse_module(
         }
         sym->full_name      = sym->name;
         sym->vis            = p->vis;
+        sym->is_extern      = p->is_extern;
         sym->line           = doc_line_of(src, p->span.loc);
         sym->doc            = str_trim(p->doc);
         sym->short_doc      = doc_first_line(sym->doc);
         sym->sig            = doc_fmt_proc_sig(arena, p);
         sym->decl           = sym->sig;
-        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 12);
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 36);
         out->proc_count++;
+    }
+
+    // 6. Re-exports (`pub import`, and `pkg import` when include_private)
+    usize reexp_cap = 0;
+    for (const ImportDecl *imp = prog.imports; imp != nullptr; imp = imp->next)
+    {
+        if (imp->vis == VIS_PUB || (include_private && imp->vis == VIS_PKG))
+        {
+            reexp_cap++;
+        }
+    }
+    if (reexp_cap > 0)
+    {
+        DocReexport *reexps = (DocReexport *)arena_alloc(arena, reexp_cap * sizeof(DocReexport));
+        usize        ri     = 0;
+        for (const ImportDecl *imp = prog.imports; imp != nullptr; imp = imp->next)
+        {
+            if (imp->vis != VIS_PUB && !(include_private && imp->vis == VIS_PKG))
+            {
+                continue;
+            }
+            reexps[ri++] = (DocReexport){
+                .decl       = doc_fmt_reexport_decl(arena, imp),
+                .target_mod = doc_resolve_reexport_target(arena, out->id, imp),
+                .vis        = imp->vis,
+                .line       = doc_line_of(src, imp->span.loc),
+            };
+        }
+        out->reexports      = reexps;
+        out->reexport_count = ri;
     }
 
     out->symbols      = syms;
@@ -1530,6 +1769,7 @@ static void doc_write_json_symbol(FILE *out, const DocSymbol *sym, bool html_scr
     (void)fprintf(out, ",\"line\":%u", sym->line);
     if (sym->is_error) (void)fputs(",\"is_error\":true", out);
     if (sym->is_opaque) (void)fputs(",\"is_opaque\":true", out);
+    if (sym->is_extern) (void)fputs(",\"is_extern\":true", out);
     (void)fputs(",\"signature\":", out);
     doc_write_json_str_safe(out, sym->sig.ptr, sym->sig.len, html_script);
     (void)fputs(",\"decl\":", out);
@@ -1605,6 +1845,17 @@ static void doc_write_json_symbol(FILE *out, const DocSymbol *sym, bool html_scr
             doc_write_json_str_safe(out, m->doc.ptr, m->doc.len, html_script);
             (void)fputs(",\"short_doc\":", out);
             doc_write_json_str_safe(out, m->short_doc.ptr, m->short_doc.len, html_script);
+            if (m->vis != VIS_PUB)
+            {
+                const char *mvs = doc_vis_str(m->vis);
+                (void)fputs(",\"visibility\":", out);
+                doc_write_json_str_safe(out, mvs, strlen(mvs), html_script);
+            }
+            if (html_script && m->source_snippet.len > 0)
+            {
+                (void)fputs(",\"source\":", out);
+                doc_write_json_str_safe(out, m->source_snippet.ptr, m->source_snippet.len, html_script);
+            }
             (void)fprintf(out, ",\"is_static\":%s,\"line\":%u}", m->is_static ? "true" : "false", m->line);
         }
         (void)fputc(']', out);
@@ -1633,6 +1884,24 @@ static void doc_write_json_module(FILE *out, const DocModule *mod, bool full, bo
     );
     if (full)
     {
+        if (mod->reexport_count > 0)
+        {
+            (void)fputs(",\"reexports\":[", out);
+            for (usize i = 0; i < mod->reexport_count; i++)
+            {
+                if (i > 0) (void)fputc(',', out);
+                const DocReexport *r  = &mod->reexports[i];
+                const char        *rv = doc_vis_str(r->vis);
+                (void)fputs("{\"decl\":", out);
+                doc_write_json_str_safe(out, r->decl.ptr, r->decl.len, html_script);
+                (void)fputs(",\"target\":", out);
+                doc_write_json_str_safe(out, r->target_mod.ptr, r->target_mod.len, html_script);
+                (void)fputs(",\"visibility\":", out);
+                doc_write_json_str_safe(out, rv, strlen(rv), html_script);
+                (void)fprintf(out, ",\"line\":%u}", r->line);
+            }
+            (void)fputc(']', out);
+        }
         (void)fputs(",\"symbols\":[", out);
         for (usize i = 0; i < mod->symbol_count; i++)
         {
@@ -1814,6 +2083,20 @@ static void doc_render_term_module(FILE *out, const DocModule *mod, DocTheme t)
     {
         (void)fputc('\n', out);
         doc_print_indented_doc(out, mod->doc, "  ", t);
+    }
+    if (mod->reexport_count > 0)
+    {
+        (void)fprintf(out, "\n%sRe-exports%s\n", t.bold, t.reset);
+        for (usize i = 0; i < mod->reexport_count; i++)
+        {
+            const char *branch = (i + 1 == mod->reexport_count) ? "╰─" : "├─";
+            (void)fprintf(
+                out,
+                "  %s%s%s %s%.*s%s\n",
+                t.dim, branch, t.reset,
+                t.cyan, STR_ARG(mod->reexports[i].decl), t.reset
+            );
+        }
     }
 
     const DocSymKind order[6]  = {
@@ -2016,6 +2299,14 @@ static void doc_render_md_module(FILE *out, const DocModule *mod)
     {
         (void)fprintf(out, "\n%.*s\n", STR_ARG(mod->doc));
     }
+    if (mod->reexport_count > 0)
+    {
+        (void)fputs("\n## Re-exports\n\n", out);
+        for (usize i = 0; i < mod->reexport_count; i++)
+        {
+            (void)fprintf(out, "- `%.*s`\n", STR_ARG(mod->reexports[i].decl));
+        }
+    }
 
     const DocSymKind order[6]  = {
         DOC_SYM_STRUCT, DOC_SYM_UNION, DOC_SYM_ENUM,
@@ -2088,7 +2379,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     "<meta charset=\"UTF-8\">\n"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
     "<title>tinoc doc</title>\n"
-    "<style>\n",
+    "<style>\n"
     ":root{\n"
     "  --bg:#ffffff;--sidebar-bg:#f5f5f5;--code-bg:#f5f5f5;--header-bg:#f0f0f0;--hover-bg:#eaeaea;\n"
     "  --border:#e0e0e0;--border-strong:#c8c8c8;--text:#1c1c1c;--text-muted:#595959;--text-faint:#767676;\n"
@@ -2113,7 +2404,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     "  --link:#39bae6;--link-hover:#73d0ff;\n"
     "  --c-mod:#ffb454;--c-struct:#59c2ff;--c-enum:#aad94c;--c-proc:#f29668;--c-const:#d2a6ff;\n"
     "  --syn-kw:#ff8f40;--syn-ty:#59c2ff;--syn-fn:#ffb454;--syn-str:#aad94c;--syn-num:#d2a6ff;--syn-cmt:#5c6773;\n"
-    "}\n",
+    "}\n"
     "*,*::before,*::after{box-sizing:border-box;}\n"
     "html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.58;-webkit-font-smoothing:antialiased;}\n"
     "a{color:var(--link);text-decoration:none;}a:hover{color:var(--link-hover);text-decoration:underline;}\n"
@@ -2129,7 +2420,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".sb-ver{font-family:var(--mono);font-size:11px;color:var(--text-faint);}\n"
     ".sb-brand-right{display:flex;align-items:center;gap:6px;}\n"
     ".sb-close-btn{display:none;background:none;border:1px solid var(--border-strong);color:var(--text-muted);font-family:var(--mono);font-size:14px;line-height:1;width:26px;height:26px;align-items:center;justify-content:center;cursor:pointer;}\n"
-    ".sb-close-btn:hover{color:var(--text);background:var(--hover-bg);}\n"
+    ".sb-close-btn:hover{color:var(--text);background:var(--hover-bg);}\n",
     ".sb-location{font-family:var(--mono);font-size:13px;font-weight:600;padding:5px 8px;margin-bottom:12px;border:1px solid var(--border);background:var(--bg);color:var(--text);word-break:break-word;}\n"
     ".sb-heading{font-size:12px;font-weight:600;color:var(--text-muted);margin:14px 0 5px;padding-bottom:2px;border-bottom:1px solid var(--border);}\n"
     ".sb-list{list-style:none;margin:0;padding:0;}\n"
@@ -2140,7 +2431,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".sb-all-link:hover{background:var(--hover-bg);text-decoration:none;color:var(--text);}\n"
     ".main-wrap{flex:1;min-width:0;padding:14px 36px 64px;max-width:960px;}\n"
     ".sub-nav{display:flex;align-items:center;gap:10px;margin-bottom:20px;}\n"
-    ".mobile-menu-btn{display:none;background:var(--sidebar-bg);border:1px solid var(--border-strong);color:var(--text);font-family:var(--mono);font-size:12px;padding:5px 9px;cursor:pointer;}\n",
+    ".mobile-menu-btn{display:none;background:var(--sidebar-bg);border:1px solid var(--border-strong);color:var(--text);font-family:var(--mono);font-size:12px;padding:5px 9px;cursor:pointer;}\n"
     ".search-box{position:relative;flex:1;}\n"
     ".search-input{width:100%;height:34px;padding:0 12px;font-family:var(--sans);font-size:13.5px;color:var(--text);background:var(--bg);border:1px solid var(--border-strong);border-radius:2px;outline:none;}\n"
     ".search-input:focus{border-color:var(--link);}.search-input::placeholder{color:var(--text-faint);}\n"
@@ -2159,16 +2450,24 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".help-btn{background:var(--bg);border:1px solid var(--border-strong);border-radius:2px;color:var(--text-muted);font-family:var(--mono);font-size:12px;font-weight:600;width:30px;height:30px;cursor:pointer;flex-shrink:0;}\n"
     ".help-btn:hover{background:var(--hover-bg);color:var(--text);}\n"
     ".main-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;margin-bottom:14px;border-bottom:1px solid var(--border);flex-wrap:wrap;}\n"
-    ".main-heading h1{margin:0;font-size:23px;font-weight:600;line-height:1.3;letter-spacing:-0.015em;}\n"
+    ".main-heading h1{margin:0;font-size:23px;font-weight:600;line-height:1.3;letter-spacing:-0.015em;}\n",
     ".heading-kind{font-weight:400;color:var(--text-muted);margin-right:6px;}\n"
     ".heading-path{font-family:var(--mono);font-size:21px;}\n"
     ".heading-actions{font-family:var(--mono);font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:10px;}\n"
     ".action-link{background:none;border:none;color:var(--link);font-family:var(--mono);font-size:12px;padding:0;cursor:pointer;}\n"
     ".action-link:hover{text-decoration:underline;}\n"
-    ".defined-in{font-family:var(--mono);font-size:12px;color:var(--text-muted);margin:-8px 0 14px;}\n",
+    ".defined-in{font-family:var(--mono);font-size:12px;color:var(--text-muted);margin:-8px 0 14px;}\n"
     ".decl-pre{background:var(--code-bg);border:1px solid var(--border);padding:12px 15px;margin:0 0 16px;font-size:13.5px;line-height:1.55;overflow-x:auto;}\n"
     ".src-drawer{display:none;background:var(--code-bg);border:1px solid var(--border);margin:-8px 0 16px;padding:10px 14px;font-size:12.5px;line-height:1.5;overflow-x:auto;}\n"
     ".src-drawer.open{display:block;}\n"
+    ".badge{display:inline-block;font-family:var(--mono);font-size:10.5px;font-weight:600;padding:1px 6px;border-radius:3px;vertical-align:middle;margin-left:6px;letter-spacing:.02em;border:1px solid var(--border);background:var(--code-bg);color:var(--muted)}\n"
+    ".badge-err{color:#e06c75;border-color:rgba(224,108,117,.38);background:rgba(224,108,117,.08)}\n"
+    ".badge-opaque{color:var(--k-struct);border-color:var(--border)}\n"
+    ".badge-extern{color:var(--k-const);border-color:var(--border)}\n"
+    ".badge-pkg{color:var(--muted)}\n"
+    ".method-meta{display:flex;align-items:center;gap:8px;flex-shrink:0}\n"
+    ".reexport-row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}\n"
+    ".reexport-target{font-family:var(--mono);font-size:12px;color:var(--muted);white-space:nowrap}\n"
     ".src-line-num{display:inline-block;width:36px;color:var(--text-faint);user-select:none;text-align:right;padding-right:12px;}\n"
     ".docblock{font-family:var(--body);font-size:14.5px;line-height:1.72;}\n"
     ".docblock p{margin:0 0 12px;max-width:70ch;}\n"
@@ -2187,7 +2486,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".code-wrap:hover .copy-btn,.copy-btn:focus{opacity:1;}\n"
     ".copy-btn:hover{color:var(--text);}\n"
     "h2.section-header{font-size:18px;font-weight:600;margin:26px 0 10px;padding-bottom:4px;border-bottom:1px solid var(--border);position:relative;}\n"
-    ".anchor{color:var(--text-faint);font-family:var(--mono);font-size:13px;font-weight:400;margin-left:6px;opacity:0;transition:opacity 0.1s;text-decoration:none;}\n"
+    ".anchor{color:var(--text-faint);font-family:var(--mono);font-size:13px;font-weight:400;margin-left:6px;opacity:0;transition:opacity 0.1s;text-decoration:none;}\n",
     "h2.section-header:hover .anchor,.doc-h:hover .anchor,tr:hover .anchor,.method-sig-bar:hover .anchor,.anchor:focus{opacity:1;text-decoration:none;}\n"
     ".anchor:hover{color:var(--link);}\n"
     ".cppref-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 26px;margin-top:16px;}\n"
@@ -2202,7 +2501,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".item-table tr:last-child td{border-bottom:none;}\n"
     ".item-name{width:30%;padding-right:18px !important;font-family:var(--mono);font-size:13.5px;font-weight:500;white-space:nowrap;}\n"
     ".item-type{width:24%;padding-right:14px !important;font-family:var(--mono);font-size:13px;color:var(--c-struct);}\n"
-    ".item-desc{color:var(--text-muted);font-size:14px;}\n",
+    ".item-desc{color:var(--text-muted);font-size:14px;}\n"
     ".impl-header{background:var(--header-bg);border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px 12px;margin:18px 0 10px;font-family:var(--mono);font-size:13.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center;}\n"
     ".impl-group-note{font-family:var(--sans);font-weight:400;font-size:12.5px;color:var(--text-muted);}\n"
     ".method-item{margin:0 0 14px;padding-left:14px;}\n"
@@ -2221,13 +2520,13 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".all-jumps{display:flex;flex-wrap:wrap;gap:8px 14px;margin:0 0 18px;font-family:var(--mono);font-size:12.5px;}\n"
     ".help-modal{display:none;position:fixed;inset:0;z-index:80;background:rgba(0,0,0,0.45);align-items:center;justify-content:center;padding:16px;}\n"
     ".help-modal.open{display:flex;}\n"
-    ".help-card{background:var(--bg);border:1px solid var(--border-strong);max-width:460px;width:100%;padding:18px 20px;box-shadow:0 10px 30px rgba(0,0,0,0.22);}\n"
+    ".help-card{background:var(--bg);border:1px solid var(--border-strong);max-width:460px;width:100%;padding:18px 20px;box-shadow:0 10px 30px rgba(0,0,0,0.22);}\n",
     ".help-card-hd{display:flex;justify-content:space-between;align-items:center;padding-bottom:8px;margin-bottom:12px;border-bottom:1px solid var(--border);font-weight:600;font-size:15px;}\n"
     ".help-tbl{width:100%;border-collapse:collapse;font-size:13px;}\n"
     ".help-tbl td{padding:5px 0;border-bottom:1px solid var(--border);}\n"
     ".help-tbl tr:last-child td{border-bottom:none;}\n"
     ".help-tbl kbd{font-family:var(--mono);font-size:11.5px;background:var(--code-bg);border:1px solid var(--border-strong);border-radius:2px;padding:1px 5px;color:var(--text);}\n"
-    ".backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.35);z-index:30;}.backdrop.open{display:block;}\n",
+    ".backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.35);z-index:30;}.backdrop.open{display:block;}\n"
     "@media(hover:none){.copy-btn{opacity:0.85;}.anchor{opacity:0.55;}}\n"
     "@media(max-width:900px){.cppref-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}\n"
     "@media(max-width:780px){.mobile-menu-btn{display:inline-flex;align-items:center;height:34px;padding:0 11px;font-size:13px;order:1;}.theme-switch{order:2;margin-left:auto;}.theme-opt{height:34px;padding:0 10px;font-size:12px;}.help-btn{order:2;height:34px;width:34px;}.search-box{order:3;flex:1 0 100%;min-width:0;}.search-input{height:38px;font-size:16px;}.sub-nav{flex-wrap:wrap;gap:8px;position:sticky;top:0;background:var(--bg);padding:8px 0;margin:-12px 0 14px;z-index:25;border-bottom:1px solid var(--border);}.sidebar{position:fixed;left:0;top:0;bottom:0;z-index:40;width:260px;transform:translateX(-100%);transition:transform 0.16s ease;}.sidebar.open{transform:translateX(0);}.sb-close-btn{display:inline-flex;}.main-wrap{padding:12px 16px 48px;}.cppref-grid{grid-template-columns:1fr;}.cppref-mod-list li{padding:4px 0;}.item-name,.item-type,.item-desc{display:block;width:auto;white-space:normal;}.method-sig-bar{flex-direction:column;gap:2px;}.method-sig-left{max-width:100%;overflow-wrap:anywhere;}.method-item{padding-left:6px;}.method-body{padding-left:14px;}.sr-row{grid-template-columns:52px minmax(0,1fr);gap:2px 8px;}.sr-desc{grid-column:1 / -1;}}\n"
@@ -2258,7 +2557,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     "        <div id=\"searchResults\" class=\"search-results\" role=\"listbox\"></div>\n"
     "      </div>\n"
     "      <div class=\"theme-switch\" role=\"group\" aria-label=\"Theme\">\n"
-    "        <button type=\"button\" class=\"theme-opt active\" data-set-theme=\"light\">Light</button>\n"
+    "        <button type=\"button\" class=\"theme-opt active\" data-set-theme=\"light\">Light</button>\n",
     "        <button type=\"button\" class=\"theme-opt\" data-set-theme=\"dark\">Dark</button>\n"
     "        <button type=\"button\" class=\"theme-opt\" data-set-theme=\"ayu\">Ayu</button>\n"
     "      </div>\n"
@@ -2268,7 +2567,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     "  </div>\n"
     "</div>\n"
     "<script>\n"
-    "const DOC_DATA = "
+    "const DOC_DATA = ",
 };
 
 static const char *const DOC_HTML_JS_PARTS[] = {
@@ -2327,13 +2626,13 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  return null;\n"
     "}\n"
     "function esc(s){return String(s||\"\").replace(/&/g,\"&amp;\").replace(/</g,\"&lt;\").replace(/>/g,\"&gt;\").replace(/\"/g,\"&quot;\");}\n"
-    "function slugify(s){return \"h-\"+String(s||\"\").toLowerCase().replace(/[^a-z0-9]+/g,\"-\").replace(/^-|-$/g,\"\");}\n",
+    "function slugify(s){return \"h-\"+String(s||\"\").toLowerCase().replace(/[^a-z0-9]+/g,\"-\").replace(/^-|-$/g,\"\");}\n"
     "function fmtDoc(s,curMod,curSym){\n"
     "  var t=esc(s);\n"
     "  t=t.replace(/\\[`([^`]+)`\\]\\(([^)]+)\\)/g,function(_,lbl,u){\n"
     "    if(/^(https?:\\/\\/|#|\\/)/.test(u))return '<a href=\"'+u+'\"'+(/^https?:/.test(u)?' target=\"_blank\" rel=\"noopener\"':'')+'><code>'+lbl+'</code></a>';\n"
     "    var r=resolveIntraLink(u,curMod,curSym);return r?'<a href=\"'+r+'\"><code>'+lbl+'</code></a>':'<code>'+lbl+'</code>';\n"
-    "  });\n"
+    "  });\n",
     "  t=t.replace(/\\[`([^`]+)`\\]/g,function(_,lbl){\n"
     "    var r=resolveIntraLink(lbl,curMod,curSym);return r?'<a href=\"'+r+'\"><code>'+lbl+'</code></a>':'<code>'+lbl+'</code>';\n"
     "  });\n"
@@ -2383,12 +2682,12 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "      var tb='<table class=\"doc-table\"><thead><tr>'+hdr.map(function(c){return '<th>'+fmtDoc(c,curMod,curSym)+'</th>';}).join(\"\")+'</tr></thead><tbody>';\n"
     "      tb+=rows.map(function(r){return '<tr>'+r.map(function(c){return '<td>'+fmtDoc(c,curMod,curSym)+'</td>';}).join(\"\")+'</tr>';}).join(\"\")+'</tbody></table>';\n"
     "      out.push(tb);continue;\n"
-    "    }\n",
+    "    }\n"
     "    if(/^[-*]\\s+/.test(tr)){\n"
     "      var li=[];while(i<lines.length&&/^[-*]\\s+/.test(lines[i].trim())){li.push(\"<li>\"+fmtDoc(lines[i].trim().slice(2),curMod,curSym)+\"</li>\");i++;}\n"
     "      out.push('<ul class=\"doc-list\">'+li.join(\"\")+\"</ul>\");continue;\n"
     "    }\n"
-    "    if(/^\\d+\\.\\s+/.test(tr)){\n"
+    "    if(/^\\d+\\.\\s+/.test(tr)){\n",
     "      var oi=[];while(i<lines.length&&/^\\d+\\.\\s+/.test(lines[i].trim())){oi.push(\"<li>\"+fmtDoc(lines[i].trim().replace(/^\\d+\\.\\s+/,\"\"),curMod,curSym)+\"</li>\");i++;}\n"
     "      out.push('<ol class=\"doc-list\">'+oi.join(\"\")+\"</ol>\");continue;\n"
     "    }\n"
@@ -2396,7 +2695,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "    var p=[];while(i<lines.length&&lines[i].trim()&&!isBlk(lines[i])){p.push(lines[i].trim());i++;}\n"
     "    if(p.length)out.push(\"<p>\"+fmtDoc(p.join(\" \"),curMod,curSym)+\"</p>\");\n"
     "  }return out.join(\"\");\n"
-    "}\n",
+    "}\n"
     "function copyText(txt,btn){function done(){var o=btn.textContent;btn.textContent=\"Copied\";setTimeout(function(){btn.textContent=o;},1200);}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done,function(){fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n"
     "function fallbackCopy(txt){var ta=document.createElement(\"textarea\");ta.value=txt;ta.style.position=\"fixed\";ta.style.opacity=\"0\";document.body.appendChild(ta);ta.select();try{document.execCommand(\"copy\");}catch(_){}document.body.removeChild(ta);}\n"
     "var KWS=new Set([\"pub\",\"pkg\",\"proc\",\"struct\",\"union\",\"enum\",\"type\",\"const\",\"mut\",\"let\",\"import\",\"extern\",\"error\",\"return\",\"if\",\"else\",\"for\",\"while\",\"defer\",\"try\",\"catch\",\"nullptr\",\"true\",\"false\",\"where\"]);\n"
@@ -2434,7 +2733,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var p=[];if(st)p.push(st+(st===1?\" struct\":\" structs\"));if(en)p.push(en+(en===1?\" enum\":\" enums\"));if(pr)p.push(pr+(pr===1?\" proc\":\" procs\"));if(ot&&!p.length)p.push(ot+(ot===1?\" item\":\" items\"));\n"
     "  return p.join(\" · \");\n"
     "}\n"
-    "function groupModules(mods){\n"
+    "function groupModules(mods){\n",
     "  var allStd=mods.length>0&&mods.every(function(m){return m.id===\"std\"||m.id.indexOf(\"std.\")===0;});\n"
     "  if(!allStd){\n"
     "    var pb={};\n"
@@ -2444,7 +2743,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "      var grp=dot>0?clean.slice(0,dot):\"Modules\";\n"
     "      if(!pb[grp])pb[grp]=[];pb[grp].push(m);\n"
     "    });\n"
-    "    var keys=Object.keys(pb).sort(function(a,b){if(a===\"Modules\")return -1;if(b===\"Modules\")return 1;return a.localeCompare(b);});\n",
+    "    var keys=Object.keys(pb).sort(function(a,b){if(a===\"Modules\")return -1;if(b===\"Modules\")return 1;return a.localeCompare(b);});\n"
     "    return keys.map(function(k){return {name:k,modules:pb[k]};});\n"
     "  }\n"
     "  var order=[\"Core & Memory\",\"Collections\",\"Strings & Formatting\",\"I/O & Filesystem\",\"Networking & HTTP\",\"Encoding & JSON\",\"Crypto & Hashing\",\"Math & Random\",\"System & Concurrency\",\"Testing & Other\"];\n"
@@ -2481,12 +2780,12 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(DOC_DATA.modules.length===1){state.view=\"mod\";state.modId=DOC_DATA.modules[0].id;state.symName=\"\";return;}\n"
     "  state.view=\"home\";state.modId=\"\";state.symName=\"\";\n"
     "}\n"
-    "function navigate(r){if(location.hash===r){parseHash();render();}else location.hash=r;}\n",
+    "function navigate(r){if(location.hash===r){parseHash();render();}else location.hash=r;}\n"
     "function renderSidebar(){\n"
     "  var sb=document.getElementById(\"sidebar\"),out=[];\n"
     "  out.push('<div class=\"sb-brand\"><a class=\"sb-logo\" href=\"#/home\">'+esc(DOC_DATA.title)+'</a><div class=\"sb-brand-right\">'+(DOC_DATA.version?'<span class=\"sb-ver\">'+esc(DOC_DATA.version)+'</span>':'')+'<button id=\"closeDrawerBtn\" class=\"sb-close-btn\" type=\"button\" aria-label=\"Close menu\">&times;</button></div></div>');\n"
     "  if(state.view===\"home\"||state.view===\"all\"){\n"
-    "    out.push('<div class=\"sb-location\">'+esc(DOC_DATA.kind||\"Library\")+' '+esc(DOC_DATA.title)+'</div>');\n"
+    "    out.push('<div class=\"sb-location\">'+esc(DOC_DATA.kind||\"Library\")+' '+esc(DOC_DATA.title)+'</div>');\n",
     "    out.push('<a class=\"sb-all-link'+(state.view===\"all\"?\" current\":\"\")+'\" href=\"#/all\">All items &rarr;</a>');\n"
     "    if(state.view===\"home\"&&GROUPS.length>1){out.push('<div class=\"sb-heading\">Groups</div><ul class=\"sb-list\">');GROUPS.forEach(function(g){out.push('<li><a href=\"#/home\" data-scroll-group=\"'+esc(g.name)+'\">'+esc(g.name)+'</a></li>');});out.push('</ul>');}\n"
     "    out.push('<div class=\"sb-heading\">Modules ('+DOC_DATA.modules.length+')</div><ul class=\"sb-list\">');\n"
@@ -2496,6 +2795,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "    var m=MOD_MAP[state.modId];\n"
     "    out.push('<div class=\"sb-location\">Module '+esc(m.id)+'</div>');\n"
     "    out.push('<a class=\"sb-all-link\" href=\"#/all\">All items &rarr;</a>');\n"
+    "    if(m.reexports&&m.reexports.length)out.push('<div class=\"sb-heading\">Sections</div><ul class=\"sb-list\"><li><a href=\"#/mod/'+encodeURIComponent(m.id)+'#reexports\">Re-exports ('+m.reexports.length+')</a></li></ul>');\n"
     "    var secs=[[\"Structs\",[\"struct\",\"union\"],\"k-struct\"],[\"Enums\",[\"enum\"],\"k-enum\"],[\"Aliases\",[\"type\"],\"k-struct\"],[\"Constants\",[\"const\"],\"k-const\"],[\"Procedures\",[\"proc\"],\"k-proc\"]];\n"
     "    secs.forEach(function(sc){\n"
     "      var items=(m.symbols||[]).filter(function(s){return sc[1].indexOf(s.kind)>=0;});\n"
@@ -2515,7 +2815,12 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "    out.push('<a class=\"sb-all-link\" href=\"#/all\">All items &rarr;</a>');\n"
     "    if(sym&&sym.fields&&sym.fields.length){out.push('<div class=\"sb-heading\">Fields ('+sym.fields.length+')</div><ul class=\"sb-list\">');sym.fields.forEach(function(f){out.push('<li><a href=\"'+sBase+'#f-'+encodeURIComponent(f.name)+'\">'+esc(f.name)+'</a></li>');});out.push('</ul>');}\n"
     "    if(sym&&sym.variants&&sym.variants.length){out.push('<div class=\"sb-heading\">Variants ('+sym.variants.length+')</div><ul class=\"sb-list\">');sym.variants.forEach(function(v){out.push('<li><a class=\"k-enum\" href=\"'+sBase+'#v-'+encodeURIComponent(v.name)+'\">'+esc(v.name)+'</a></li>');});out.push('</ul>');}\n"
-    "    if(sym&&sym.methods&&sym.methods.length){out.push('<div class=\"sb-heading\">Methods ('+sym.methods.length+')</div><ul class=\"sb-list\">');sym.methods.forEach(function(mt){out.push('<li><a class=\"k-proc\" href=\"'+sBase+'#m-'+encodeURIComponent(mt.name)+'\">'+esc(mt.name)+'</a></li>');});out.push('</ul>');}\n",
+    "    if(sym&&sym.methods&&sym.methods.length){\n"
+    "      var sAssoc=sym.methods.filter(function(mt){return !!mt.is_static;});\n"
+    "      var sRecv=sym.methods.filter(function(mt){return !mt.is_static;});\n"
+    "      if(sAssoc.length){out.push('<div class=\"sb-heading\">Associated ('+sAssoc.length+')</div><ul class=\"sb-list\">');sAssoc.forEach(function(mt){out.push('<li><a class=\"k-proc\" href=\"'+sBase+'#m-'+encodeURIComponent(mt.name)+'\">'+esc(mt.name)+'</a></li>');});out.push('</ul>');}\n",
+    "      if(sRecv.length){out.push('<div class=\"sb-heading\">Methods ('+sRecv.length+')</div><ul class=\"sb-list\">');sRecv.forEach(function(mt){out.push('<li><a class=\"k-proc\" href=\"'+sBase+'#m-'+encodeURIComponent(mt.name)+'\">'+esc(mt.name)+'</a></li>');});out.push('</ul>');}\n"
+    "    }\n"
     "    out.push('<div class=\"sb-heading\">In <a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a></div><ul class=\"sb-list\">');\n"
     "    (m.symbols||[]).forEach(function(s){\n"
     "      var cur=s.name===state.symName?\" current\":\"\";\n"
@@ -2558,9 +2863,9 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "      out.push('</ul></section>');\n"
     "    });\n"
     "    out.push('</div>');\n"
-    "  }\n"
+    "  }\n",
     "  return out.join(\"\");\n"
-    "}\n",
+    "}\n"
     "function renderAll(){\n"
     "  var out=[],buckets={struct:[],enum:[],type:[],const:[],proc:[]};\n"
     "  DOC_DATA.modules.forEach(function(m){\n"
@@ -2587,6 +2892,17 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  });\n"
     "  return out.join(\"\");\n"
     "}\n"
+    "function symBadges(s){\n"
+    "  var b=[];\n"
+    "  if(s.is_error)b.push('<span class=\"badge badge-err\">error</span>');\n"
+    "  if(s.is_opaque)b.push('<span class=\"badge badge-opaque\">opaque</span>');\n"
+    "  if(s.is_extern)b.push('<span class=\"badge badge-extern\">extern</span>');\n"
+    "  if(s.visibility===\"pkg\")b.push('<span class=\"badge badge-pkg\">pkg</span>');\n"
+    "  return b.join(\"\");\n"
+    "}\n"
+    "function fmtSrcLines(srcText,modId){\n"
+    "  return srcText.split(\"\\n\").map(function(ln){var ix=ln.indexOf(\":\");return '<span class=\"src-line-num\">'+esc(ln.slice(0,ix))+'</span>'+hl(ln.slice(ix+1),modId);}).join(\"\\n\");\n"
+    "}\n"
     "function renderMod(modId){\n"
     "  var m=MOD_MAP[modId],out=[];\n"
     "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">Module</span><span class=\"heading-path k-mod\">'+esc(m.id)+'</span></h1><div class=\"heading-actions\"><button type=\"button\" class=\"action-link\" data-copy=\"'+esc(m.id)+'\">Copy path</button><span>'+esc(m.file)+'</span></div></div>');\n"
@@ -2599,12 +2915,30 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var consts=syms.filter(function(s){return s.kind===\"const\";});\n"
     "  var procs=syms.filter(function(s){return s.kind===\"proc\";});\n"
     "  var mBase=\"#/mod/\"+encodeURIComponent(m.id);\n"
-    "  if(structs.length){out.push('<h2 id=\"structs\" class=\"section-header\">Structs<a class=\"anchor\" href=\"'+mBase+'#structs\">&sect;</a></h2><table class=\"item-table\"><tbody>');structs.forEach(function(s){out.push('<tr><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(s.name)+'\">'+esc(s.full_name)+'</a></td><td class=\"item-desc\">'+fmtDoc(s.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n",
-    "  if(enums.length){out.push('<h2 id=\"enums\" class=\"section-header\">Enums<a class=\"anchor\" href=\"'+mBase+'#enums\">&sect;</a></h2><table class=\"item-table\"><tbody>');enums.forEach(function(e){out.push('<tr><td class=\"item-name\"><a class=\"k-enum\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(e.name)+'\">'+esc(e.full_name)+'</a></td><td class=\"item-desc\">'+fmtDoc(e.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
-    "  if(aliases.length){out.push('<h2 id=\"aliases\" class=\"section-header\">Type Aliases<a class=\"anchor\" href=\"'+mBase+'#aliases\">&sect;</a></h2><table class=\"item-table\"><tbody>');aliases.forEach(function(a){out.push('<tr id=\"s-'+esc(a.name)+'\"><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(a.name)+'\">'+esc(a.full_name)+'</a></td><td class=\"item-desc\">'+fmtDoc(a.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(a.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
-    "  if(consts.length){out.push('<h2 id=\"constants\" class=\"section-header\">Constants<a class=\"anchor\" href=\"'+mBase+'#constants\">&sect;</a></h2><table class=\"item-table\"><tbody>');consts.forEach(function(c){out.push('<tr id=\"s-'+esc(c.name)+'\"><td class=\"item-name\"><a class=\"k-const\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(c.name)+'\">'+esc(c.name)+'</a></td><td class=\"item-type\">'+hl((c.type||\"\")+(c.value?\" = \"+c.value:\"\"),m.id)+'</td><td class=\"item-desc\">'+fmtDoc(c.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
-    "  if(procs.length){out.push('<h2 id=\"procedures\" class=\"section-header\">Procedures<a class=\"anchor\" href=\"'+mBase+'#procedures\">&sect;</a></h2><table class=\"item-table\"><tbody>');procs.forEach(function(p){out.push('<tr id=\"s-'+esc(p.name)+'\"><td class=\"item-name\"><a class=\"k-proc\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(p.name)+'\">'+esc(p.name)+'</a></td><td class=\"item-desc\">'+fmtDoc(p.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(p.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(m.reexports&&m.reexports.length){\n",
+    "    out.push('<h2 id=\"reexports\" class=\"section-header\">Re-exports<a class=\"anchor\" href=\"'+mBase+'#reexports\">&sect;</a></h2><table class=\"item-table\"><tbody>');\n"
+    "    m.reexports.forEach(function(r){\n"
+    "      var tgt=r.target&&(MOD_MAP[r.target]?r.target:(MOD_MAP[m.id+\".\"+r.target]?m.id+\".\"+r.target:null));\n"
+    "      var tlink=tgt?'<a class=\"k-mod reexport-target\" href=\"#/mod/'+encodeURIComponent(tgt)+'\">&rarr; '+esc(tgt)+'</a>':'';\n"
+    "      out.push('<tr><td class=\"item-desc\"><div class=\"reexport-row\"><span style=\"font-family:var(--mono);font-size:12.5px\">'+hl(r.decl,m.id)+'</span>'+tlink+'</div></td></tr>');\n"
+    "    });\n"
+    "    out.push('</tbody></table>');\n"
+    "  }\n"
+    "  if(structs.length){out.push('<h2 id=\"structs\" class=\"section-header\">Structs<a class=\"anchor\" href=\"'+mBase+'#structs\">&sect;</a></h2><table class=\"item-table\"><tbody>');structs.forEach(function(s){out.push('<tr><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(s.name)+'\">'+esc(s.full_name)+'</a>'+symBadges(s)+'</td><td class=\"item-desc\">'+fmtDoc(s.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(enums.length){out.push('<h2 id=\"enums\" class=\"section-header\">Enums<a class=\"anchor\" href=\"'+mBase+'#enums\">&sect;</a></h2><table class=\"item-table\"><tbody>');enums.forEach(function(e){out.push('<tr><td class=\"item-name\"><a class=\"k-enum\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(e.name)+'\">'+esc(e.full_name)+'</a>'+symBadges(e)+'</td><td class=\"item-desc\">'+fmtDoc(e.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(aliases.length){out.push('<h2 id=\"aliases\" class=\"section-header\">Type Aliases<a class=\"anchor\" href=\"'+mBase+'#aliases\">&sect;</a></h2><table class=\"item-table\"><tbody>');aliases.forEach(function(a){out.push('<tr id=\"s-'+esc(a.name)+'\"><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(a.name)+'\">'+esc(a.full_name)+'</a>'+symBadges(a)+'</td><td class=\"item-desc\">'+fmtDoc(a.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(a.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(consts.length){out.push('<h2 id=\"constants\" class=\"section-header\">Constants<a class=\"anchor\" href=\"'+mBase+'#constants\">&sect;</a></h2><table class=\"item-table\"><tbody>');consts.forEach(function(c){out.push('<tr id=\"s-'+esc(c.name)+'\"><td class=\"item-name\"><a class=\"k-const\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(c.name)+'\">'+esc(c.name)+'</a>'+symBadges(c)+'</td><td class=\"item-type\">'+hl((c.type||\"\")+(c.value?\" = \"+c.value:\"\"),m.id)+'</td><td class=\"item-desc\">'+fmtDoc(c.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(procs.length){out.push('<h2 id=\"procedures\" class=\"section-header\">Procedures<a class=\"anchor\" href=\"'+mBase+'#procedures\">&sect;</a></h2><table class=\"item-table\"><tbody>');procs.forEach(function(p){out.push('<tr id=\"s-'+esc(p.name)+'\"><td class=\"item-name\"><a class=\"k-proc\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(p.name)+'\">'+esc(p.name)+'</a>'+symBadges(p)+'</td><td class=\"item-desc\">'+fmtDoc(p.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(p.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
     "  return out.join(\"\");\n"
+    "}\n"
+    "function renderMethodCards(list,m,sym,sBase,out){\n"
+    "  list.forEach(function(mt){\n"
+    "    var cc=state.allCollapsed?\" collapsed\":\"\",mid=\"m-\"+esc(mt.name),srcId=\"src-\"+mid;\n",
+    "    var srcBtn=mt.source?'<button type=\"button\" class=\"action-link\" data-toggle-src=\"'+srcId+'\">[src]</button>':'';\n"
+    "    var srcPre=mt.source?'<pre id=\"'+srcId+'\" class=\"src-drawer\">'+fmtSrcLines(mt.source,m.id)+'</pre>':'';\n"
+    "    var pkgB=mt.visibility===\"pkg\"?'<span class=\"badge badge-pkg\">pkg</span>':'';\n"
+    "    out.push('<div id=\"'+mid+'\" class=\"method-item'+cc+'\"><div class=\"method-sig-bar\"><div class=\"method-sig-left\"><button type=\"button\" class=\"collapse-btn\" data-toggle-method=\"'+mid+'\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button><span>'+hl(mt.signature,m.id)+'</span>'+pkgB+'<a class=\"anchor\" href=\"'+sBase+'#'+mid+'\">&sect;</a></div><div class=\"method-meta\">'+srcBtn+'<span class=\"defined-in\" style=\"margin:0\">'+esc(m.file)+':'+mt.line+'</span></div></div>'+srcPre+'<div class=\"method-body\">'+(mt.doc?renderDoc(mt.doc,m.id,sym.name):'')+'</div></div>');\n"
+    "  });\n"
     "}\n"
     "function renderSym(){\n"
     "  var m=MOD_MAP[state.modId];\n"
@@ -2614,22 +2948,27 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var kindLabel=kmap[sym.kind]||\"Item\",cls=symCls(sym.kind),out=[];\n"
     "  var sBase=\"#/sym/\"+encodeURIComponent(m.id)+\"/\"+encodeURIComponent(sym.name);\n"
     "  var fullPath=m.id+\".\"+sym.name;\n"
-    "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">'+kindLabel+'</span><span class=\"heading-path\"><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a>.<span class=\"'+cls+'\">'+esc(sym.full_name)+'</span></span></h1><div class=\"heading-actions\"><button type=\"button\" class=\"action-link\" data-copy=\"'+esc(fullPath)+'\">Copy path</button>'+(sym.source?'<button type=\"button\" class=\"action-link\" data-toggle-src=\"item-src\">[src]</button>':'')+(sym.methods&&sym.methods.length?'<button type=\"button\" class=\"action-link\" id=\"collapseAllBtn\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button>':'')+'</div></div>');\n"
+    "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">'+kindLabel+'</span><span class=\"heading-path\"><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a>.<span class=\"'+cls+'\">'+esc(sym.full_name)+'</span>'+symBadges(sym)+'</span></h1><div class=\"heading-actions\"><button type=\"button\" class=\"action-link\" data-copy=\"'+esc(fullPath)+'\">Copy path</button>'+(sym.source?'<button type=\"button\" class=\"action-link\" data-toggle-src=\"item-src\">[src]</button>':'')+(sym.methods&&sym.methods.length?'<button type=\"button\" class=\"action-link\" id=\"collapseAllBtn\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button>':'')+'</div></div>');\n"
     "  out.push('<div class=\"defined-in\">Defined in <code>'+esc(m.file)+':'+sym.line+'</code></div>');\n"
-    "  out.push(codeBox(sym.decl||sym.signature||\"\",m.id));\n",
-    "  if(sym.source){var sl=sym.source.split(\"\\n\").map(function(ln){var ix=ln.indexOf(\":\");return '<span class=\"src-line-num\">'+esc(ln.slice(0,ix))+'</span>'+hl(ln.slice(ix+1),m.id);}).join(\"\\n\");out.push('<pre id=\"item-src\" class=\"src-drawer\">'+sl+'</pre>');}\n"
+    "  out.push(codeBox(sym.decl||sym.signature||\"\",m.id));\n"
+    "  if(sym.source)out.push('<pre id=\"item-src\" class=\"src-drawer\">'+fmtSrcLines(sym.source,m.id)+'</pre>');\n"
     "  if(sym.doc)out.push('<div class=\"docblock\">'+renderDoc(sym.doc,m.id,sym.name)+'</div>');\n"
     "  if(sym.fields&&sym.fields.length){out.push('<h2 id=\"fields\" class=\"section-header\">Fields<a class=\"anchor\" href=\"'+sBase+'#fields\">&sect;</a></h2><table class=\"item-table\"><tbody>');sym.fields.forEach(function(f){var fid=\"f-\"+esc(f.name);out.push('<tr id=\"'+fid+'\"><td class=\"item-name\">'+esc(f.name)+'<a class=\"anchor\" href=\"'+sBase+'#'+fid+'\">&sect;</a></td><td class=\"item-type\">'+hl(f.type,m.id)+'</td><td class=\"item-desc\">'+fmtDoc(f.doc,m.id,sym.name)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.variants&&sym.variants.length){out.push('<h2 id=\"variants\" class=\"section-header\">Variants<a class=\"anchor\" href=\"'+sBase+'#variants\">&sect;</a></h2><table class=\"item-table\"><tbody>');sym.variants.forEach(function(v){var vid=\"v-\"+esc(v.name);out.push('<tr id=\"'+vid+'\"><td class=\"item-name k-enum\">'+esc(sym.name+\".\"+v.name)+(v.value?' = '+esc(v.value):'')+'<a class=\"anchor\" href=\"'+sBase+'#'+vid+'\">&sect;</a></td><td class=\"item-desc\">'+fmtDoc(v.doc,m.id,sym.name)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.methods&&sym.methods.length){\n"
-    "    out.push('<h2 id=\"methods\" class=\"section-header\">Methods<a class=\"anchor\" href=\"'+sBase+'#methods\">&sect;</a></h2><div class=\"impl-header\"><span>impl '+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+sym.methods.length+' '+(sym.methods.length===1?\"method\":\"methods\")+'</span></div>');\n"
-    "    sym.methods.forEach(function(mt){\n"
-    "      var cc=state.allCollapsed?\" collapsed\":\"\",mid=\"m-\"+esc(mt.name);\n"
-    "      out.push('<div id=\"'+mid+'\" class=\"method-item'+cc+'\"><div class=\"method-sig-bar\"><div class=\"method-sig-left\"><button type=\"button\" class=\"collapse-btn\" data-toggle-method=\"'+mid+'\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button><span>'+hl(mt.signature,m.id)+'</span><a class=\"anchor\" href=\"'+sBase+'#'+mid+'\">&sect;</a></div><span class=\"defined-in\" style=\"margin:0\">'+esc(m.file)+':'+mt.line+'</span></div><div class=\"method-body\">'+(mt.doc?renderDoc(mt.doc,m.id,sym.name):'')+'</div></div>');\n"
-    "    });\n"
+    "    var assoc=sym.methods.filter(function(mt){return !!mt.is_static;});\n"
+    "    var recv=sym.methods.filter(function(mt){return !mt.is_static;});\n"
+    "    if(assoc.length){\n",
+    "      out.push('<h2 id=\"associated\" class=\"section-header\">Associated Procedures<a class=\"anchor\" href=\"'+sBase+'#associated\">&sect;</a></h2><div class=\"impl-header\"><span>'+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+assoc.length+' '+(assoc.length===1?\"procedure\":\"procedures\")+'</span></div>');\n"
+    "      renderMethodCards(assoc,m,sym,sBase,out);\n"
+    "    }\n"
+    "    if(recv.length){\n"
+    "      out.push('<h2 id=\"methods\" class=\"section-header\">Methods<a class=\"anchor\" href=\"'+sBase+'#methods\">&sect;</a></h2><div class=\"impl-header\"><span>impl '+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+recv.length+' '+(recv.length===1?\"method\":\"methods\")+'</span></div>');\n"
+    "      renderMethodCards(recv,m,sym,sBase,out);\n"
+    "    }\n"
     "  }\n"
     "  return out.join(\"\");\n"
-    "}\n",
+    "}\n"
     "function render(){\n"
     "  renderSidebar();\n"
     "  var el=document.getElementById(\"content\"),html=\"\";\n"
@@ -2679,7 +3018,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  scored.sort(function(a,b){return b.sc-a.sc||a.it.name.length-b.it.name.length||a.it.name.localeCompare(b.it.name);});\n"
     "  var ms=scored.slice(0,24).map(function(x){return x.it;});\n"
     "  state.srMatches=ms;state.srIdx=0;\n"
-    "  if(!ms.length)sr.innerHTML='<div class=\"sr-empty\">No results for \"'+esc(raw)+'\"</div>';\n"
+    "  if(!ms.length)sr.innerHTML='<div class=\"sr-empty\">No results for \"'+esc(raw)+'\"</div>';\n",
     "  else sr.innerHTML=ms.map(function(m,i){return '<div class=\"sr-row'+(i===0?\" active\":\"\")+'\" data-sr=\"'+i+'\" role=\"option\"><span class=\"sr-kind\">'+esc(m.kind)+'</span><span class=\"sr-name '+m.cls+'\">'+esc(m.name)+'</span><span class=\"sr-desc\">'+esc(m.desc)+'</span></div>';}).join(\"\");\n"
     "  sr.classList.add(\"open\");\n"
     "}\n"
@@ -2687,7 +3026,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "si.addEventListener(\"input\",runSearch);\n"
     "si.addEventListener(\"keydown\",function(e){\n"
     "  if(!sr.classList.contains(\"open\"))return;\n"
-    "  if(e.key===\"ArrowDown\"){e.preventDefault();if(state.srMatches.length){state.srIdx=(state.srIdx+1)%state.srMatches.length;sr.querySelectorAll(\".sr-row\").forEach(function(el,i){el.classList.toggle(\"active\",i===state.srIdx);});}}\n",
+    "  if(e.key===\"ArrowDown\"){e.preventDefault();if(state.srMatches.length){state.srIdx=(state.srIdx+1)%state.srMatches.length;sr.querySelectorAll(\".sr-row\").forEach(function(el,i){el.classList.toggle(\"active\",i===state.srIdx);});}}\n"
     "  else if(e.key===\"ArrowUp\"){e.preventDefault();if(state.srMatches.length){state.srIdx=(state.srIdx-1+state.srMatches.length)%state.srMatches.length;sr.querySelectorAll(\".sr-row\").forEach(function(el,i){el.classList.toggle(\"active\",i===state.srIdx);});}}\n"
     "  else if(e.key===\"Enter\"){e.preventDefault();openSr(state.srIdx);}\n"
     "  else if(e.key===\"Escape\"){sr.classList.remove(\"open\");si.blur();}\n"
@@ -2715,12 +3054,12 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(e.target&&e.target.id===\"collapseAllBtn\"){state.allCollapsed=!state.allCollapsed;render();}\n"
     "});\n"
     "var sbEl=document.getElementById(\"sidebar\"),bdEl=document.getElementById(\"backdrop\");\n"
-    "function closeDrawer(){sbEl.classList.remove(\"open\");bdEl.classList.remove(\"open\");document.body.style.overflow=\"\";}\n"
+    "function closeDrawer(){sbEl.classList.remove(\"open\");bdEl.classList.remove(\"open\");document.body.style.overflow=\"\";}\n",
     "sbEl.addEventListener(\"click\",function(e){if(e.target&&e.target.id===\"closeDrawerBtn\"){closeDrawer();return;}var gl=e.target.closest(\"[data-scroll-group]\");if(gl){e.preventDefault();var sec=document.querySelector('[data-group-section=\"'+gl.getAttribute(\"data-scroll-group\")+'\"]');if(sec)sec.scrollIntoView({behavior:\"smooth\",block:\"start\"});closeDrawer();return;}if(e.target.closest(\"a\"))closeDrawer();});\n"
     "document.getElementById(\"menuBtn\").addEventListener(\"click\",function(){var o=!sbEl.classList.contains(\"open\");sbEl.classList.toggle(\"open\",o);bdEl.classList.toggle(\"open\",o);document.body.style.overflow=o?\"hidden\":\"\";});\n"
     "bdEl.addEventListener(\"click\",closeDrawer);\n"
     "function syncPlaceholder(){si.placeholder=window.innerWidth<=780?\"Search docs...\":\"Search docs (S or /)...\";}\n"
-    "syncPlaceholder();window.addEventListener(\"resize\",syncPlaceholder);\n",
+    "syncPlaceholder();window.addEventListener(\"resize\",syncPlaceholder);\n"
     "function applyTheme(t){if(t===\"light\")document.documentElement.removeAttribute(\"data-theme\");else document.documentElement.setAttribute(\"data-theme\",t);document.querySelectorAll(\"[data-set-theme]\").forEach(function(b){b.classList.toggle(\"active\",b.getAttribute(\"data-set-theme\")===t);});try{localStorage.setItem(\"tinoc_doc_theme\",t);}catch(_){}}\n"
     "document.querySelectorAll(\"[data-set-theme]\").forEach(function(b){b.addEventListener(\"click\",function(){applyTheme(b.getAttribute(\"data-set-theme\"));});});\n"
     "try{var sv=localStorage.getItem(\"tinoc_doc_theme\");if(sv===\"dark\"||sv===\"ayu\"||sv===\"light\")applyTheme(sv);}catch(_){}\n"
@@ -2729,7 +3068,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "})();\n"
     "</script>\n"
     "</body>\n"
-    "</html>\n"
+    "</html>\n",
 };
 
 

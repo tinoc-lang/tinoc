@@ -2747,8 +2747,37 @@ DOC_TNCC_EOF
 cat > "$TMP_DIR/doc_tncc_proj/src/mod.tnc" << 'DOC_TNCC_EOF'
 //! Root docs for tinocord.
 
+pub import .cdn : avatar_url;
+
 /// API version.
 pub const API_VERSION: i32 = 10;
+
+/// Discord API error codes.
+pub enum ApiError : error {
+    RateLimited,
+    Unauthorized,
+}
+
+/// Gateway client handle.
+#align 8
+pub struct Client {
+    pub id: u64;
+}
+
+/// Creates a new client.
+pub proc Client.new(id: u64): Client {
+    return Client { .id = id };
+}
+
+/// Pings the gateway.
+pub proc (c: &Client) ping(): bool {
+    return c.id > 0;
+}
+
+/// Clamps small values.
+pub proc small_id(x: $T): $T where Numeric($T) {
+    return x;
+}
 DOC_TNCC_EOF
 cat > "$TMP_DIR/doc_tncc_proj/src/cdn.tnc" << 'DOC_TNCC_EOF'
 //! CDN asset URL helpers.
@@ -2764,6 +2793,7 @@ pub proc demo(): void {}
 DOC_TNCC_EOF
 (cd "$TMP_DIR/doc_tncc_proj" && "$TINOC_ABS" doc . --json > "../doc_tncc.json" 2>/dev/null) || doc_tncc_ok=1
 (cd "$TMP_DIR/doc_tncc_proj" && "$TINOC_ABS" doc . --html >/dev/null 2>&1) || doc_tncc_ok=1
+(cd "$TMP_DIR/doc_tncc_proj" && "$TINOC_ABS" doc src/mod.tnc --md > "../doc_tncc.md" 2>/dev/null) || doc_tncc_ok=1
 python3 -c '
 import json, re, sys
 from pathlib import Path
@@ -2778,10 +2808,24 @@ d = json.loads(m.group(1))
 assert d["title"] == "tinocord" and d["version"] == "0.4.2" and d["kind"] == "Library"
 assert d["root_mod_id"] == "tinocord" and d["license"] == "MIT"
 assert [x["id"] for x in d["modules"]] == ["tinocord", "tinocord.cdn"]
+root_m = d["modules"][0]
+assert len(root_m.get("reexports", [])) == 1
+assert "pub import .cdn : avatar_url;" in root_m["reexports"][0]["decl"]
+assert root_m["reexports"][0]["target"] == "tinocord.cdn"
+syms = {s["name"]: s for s in root_m["symbols"]}
+assert syms["ApiError"].get("is_error") is True
+assert "#align 8" in syms["Client"]["decl"]
+assert "where Numeric($T)" in syms["small_id"]["signature"]
+assert "API_VERSION" in syms["API_VERSION"].get("source", "")
+meths = {mt["name"]: mt for mt in syms["Client"]["methods"]}
+assert meths["new"]["is_static"] is True and "Client.new" in meths["new"].get("source", "")
+assert meths["ping"]["is_static"] is False and "ping" in meths["ping"].get("source", "")
 assert "@media(hover:none){.copy-btn{opacity:0.85;}.anchor{opacity:0.55;}}" in h
-for feat in ["resolveTypeLink", "resolveIntraLink", "renderAll", "helpModal", "kindFilter", "retFilter", "doc-table", "Copy path"]:
+for feat in ["resolveTypeLink", "resolveIntraLink", "renderAll", "helpModal", "kindFilter", "retFilter", "doc-table", "Copy path", "Associated Procedures", "Re-exports", "symBadges", "renderMethodCards"]:
     assert feat in h, feat
-' "$TMP_DIR/doc_tncc.json" "$TMP_DIR/doc_tncc_proj/tinoc-out/doc.html" || doc_tncc_ok=1
+md = Path(sys.argv[3]).read_text(encoding="utf-8")
+assert "## Re-exports" in md and "pub import .cdn : avatar_url;" in md
+' "$TMP_DIR/doc_tncc.json" "$TMP_DIR/doc_tncc_proj/tinoc-out/doc.html" "$TMP_DIR/doc_tncc.md" || doc_tncc_ok=1
 if [ "$doc_tncc_ok" -eq 0 ]; then
     printf "  %s✓%s %-34s %stinoc.tncc metadata + clean module IDs%s\n" "$C_GREEN" "$C_RESET" "doc_project_tncc_meta" "$C_DIM" "$C_RESET"
     passed=$((passed + 1))
