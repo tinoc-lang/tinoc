@@ -1,0 +1,28 @@
+# Tinoc (`beta-v1.0-p1`)
+
+> Tinoc is a procedural systems programming language compiled to C11 (optional C23) with a built-in `libtcc` JIT backend, zero external compiler dependencies, and a single binary (`tinoc`) shipping compiler, formatter, test runner, LSP, package manager, sysroot manager, and offline guide.
+
+## Fastest Offline Onboarding (Zero Network)
+
+- `tinoc guide agent` — concise AI-agent cheat sheet ("Write This, Not That", everyday `std`, workflow)
+- `tinoc guide list` — list all 13 embedded offline guide cards (`--json` / `--plain` supported)
+- `tinoc guide search <query>` — search across all embedded cards
+- `tinoc check --json <file>` — structured JSON compiler diagnostics on `stdout`
+- `tinoc test --json [path]` — structured JSON test results on `stdout`
+
+## Primary Documentation
+
+- [Agent Skill (`skills/tinoc/SKILL.md`)](skills/tinoc/SKILL.md): Primary reference for writing, testing, formatting, and building Tinoc code.
+- [Language Reference (`skills/tinoc/references/language.md`)](skills/tinoc/references/language.md): Syntax, 28 keywords, 6 `#` tags, 45 `@` builtins, generics, comptime `when`/`where`, C interop.
+- [Standard Library Reference (`skills/tinoc/references/stdlib.md`)](skills/tinoc/references/stdlib.md): Exact signatures and ownership rules for all 49 `std/` modules.
+- [Tooling Reference (`skills/tinoc/references/tooling.md`)](skills/tinoc/references/tooling.md): All 15 CLI subcommands, `tinoc.tncc` schema, `build.tnc`, `tinoc pkg`, `tinoc lsp`, `tinoc fmt`.
+- [Common Traps (`skills/tinoc/references/traps.md`)](skills/tinoc/references/traps.md): Verbatim diagnostics, ownership rules, and C-interop pitfalls.
+- [Standard Library Overview (`std/README.md`)](std/README.md): Module map, dependency layers, and conventions.
+- [Offline Guide Cards (`docs/guide/`)](docs/guide/topics.tsv): Source markdown for `tinoc guide` (embedded into `src/guide_data.h`).
+- [Runnable Examples (`skills/tinoc/examples/`)](skills/tinoc/examples/): Compiler-tested `.tnc` recipes with `#test` blocks and `build_script_demo/`.
+
+## Repository & Contribution
+
+- [README (`README.md`)](README.md): Installation, quick start, project config, and CLI overview.
+- [AGENTS (`AGENTS.md`)](AGENTS.md): Contributor inner loop, finish gate, and repository invariants.
+- [Contributing (`CONTRIBUTING.md`)](CONTRIBUTING.md): Unity C23 compiler layout, test suites, and CI matrix.

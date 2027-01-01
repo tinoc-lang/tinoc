@@ -1030,7 +1030,7 @@ static void print_help(void)
         false,
         t.bold,
         "pkg <subcmd>",
-        "manage deps (add | remove | update | sync | list)"
+        "manage deps (add | remove | update | sync | list | tree | vendor)"
     );
     help_row(
         t,
@@ -1088,6 +1088,13 @@ static void print_help(void)
         t.bold,
         "clean [--all]",
         "remove tinoc-out/ (and .tinoc/ with --all)"
+    );
+    help_row(
+        t,
+        false,
+        t.bold,
+        "guide [topic]",
+        "offline guide (list|search <q>|--all) [--json] [--plain]"
     );
     help_row(
         t,
@@ -1261,6 +1268,13 @@ static void print_help(void)
         t.yellow,
         "--filter <str>",
         "test: run only matching '#test' names"
+    );
+    help_row(
+        t,
+        false,
+        t.yellow,
+        "--json",
+        "check/test/guide: emit structured JSON on stdout"
     );
     help_row(
         t,
@@ -1593,6 +1607,11 @@ static BuildPlan parse_cli(int argc, char **argv)
         plan.cmd = CMD_CLEAN;
         idx      = 2;
     }
+    else if (strcmp(argv[1], "guide") == 0)
+    {
+        plan.cmd = CMD_GUIDE;
+        idx      = 2;
+    }
     else if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 ||
              strcmp(argv[1], "-h") == 0)
     {
@@ -1618,6 +1637,21 @@ static BuildPlan parse_cli(int argc, char **argv)
 
         if (strcmp(arg, "--") == 0)
         {
+            if (plan.cmd == CMD_GUIDE)
+            {
+                for (int j = i + 1; j < argc; j++)
+                {
+                    if (plan.guide_arg_count < 16)
+                    {
+                        plan.guide_args[plan.guide_arg_count++] = argv[j];
+                    }
+                    else
+                    {
+                        diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc guide'");
+                    }
+                }
+                break;
+            }
             plan.run_argc = argc - (i + 1);
             plan.run_argv = argv + (i + 1);
             break;
@@ -2048,6 +2082,16 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.offline = true;
             continue;
         }
+        if (strcmp(arg, "--json") == 0)
+        {
+            plan.json = true;
+            continue;
+        }
+        if (strcmp(arg, "--plain") == 0)
+        {
+            plan.plain = true;
+            continue;
+        }
 
         if (strcmp(arg, "--c11") == 0)
         {
@@ -2149,6 +2193,15 @@ static BuildPlan parse_cli(int argc, char **argv)
                 "unexpected extra argument '%s' for 'tinoc target'",
                 arg
             );
+        }
+        if (plan.cmd == CMD_GUIDE)
+        {
+            if (plan.guide_arg_count < 16)
+            {
+                plan.guide_args[plan.guide_arg_count++] = arg;
+                continue;
+            }
+            diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc guide'");
         }
         if (plan.cmd == CMD_FMT)
         {
@@ -4127,10 +4180,14 @@ static Str run_frontend_ext(
 
     times->sema_ms = t3 - t2;
 
-    if (!diag_is_collecting() && diag_error_count_get() > 0)
+    if (diag_error_count_get() > 0)
     {
         g_mod_cache.pin_epoch = prev_pin_epoch;
-        exit(1);
+        if (!diag_is_collecting())
+        {
+            exit(1);
+        }
+        return STR_EMPTY;
     }
 
     if (out_test_count != nullptr)
@@ -8381,38 +8438,118 @@ void tinoc_check_buffer(
 static void
 merge_config_links(Arena *arena, const BuildPlan *plan, StrVec *out);
 
+static void emit_test_json_error(
+    const char     *suite,
+    bool            suite_only,
+    const DiagList *diags,
+    const char     *err_msg
+)
+{
+    if (!suite_only)
+    {
+        (void)fputs("{\"version\":", stdout);
+        diag_write_json_str(stdout, TINOC_VERSION);
+        (void)fputs(",\"command\":\"test\",\"suite\":", stdout);
+    }
+    else
+    {
+        (void)fputs("{\"suite\":", stdout);
+    }
+    diag_write_json_str(stdout, suite != nullptr ? suite : "");
+    (void)fputs(
+        ",\"cases\":[],\"passed\":0,\"failed\":0,\"total\":0,"
+        "\"duration_ms\":0.00,\"ok\":false",
+        stdout
+    );
+    if (err_msg != nullptr && err_msg[0] != '\0')
+    {
+        (void)fputs(",\"error\":", stdout);
+        diag_write_json_str(stdout, err_msg);
+    }
+    if (diags != nullptr)
+    {
+        (void)fputs(",\"diagnostics\":", stdout);
+        diag_print_json_items(stdout, diags);
+    }
+    (void)fputs(suite_only ? "}" : "}\n", stdout);
+    (void)fflush(stdout);
+}
+
 static int run_single_test_file(
     const BuildPlan *plan,
     const char      *file_path,
     bool             skip_if_no_tests,
+    bool             json_suite_only,
+    bool            *json_need_comma,
     usize           *out_suites_run
 )
 {
-    Arena       arena  = arena_create(mb(64));
+    Arena       arena      = arena_create(mb(64));
+    StageTimes  times      = {};
+    StrVec      link_libs  = {};
+    usize       test_count = 0;
+    Str         c_src      = STR_EMPTY;
+    DiagList    json_diags = {};
+    jmp_buf     json_trap;
+    bool        json_mode  = plan->json;
+
+    if (json_mode)
+    {
+        diag_error_count_reset();
+        diag_collect_begin(&json_diags);
+        diag_trap_begin(&json_trap, nullptr);
+        if (setjmp(json_trap) != 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            if (json_suite_only && json_need_comma != nullptr)
+            {
+                if (*json_need_comma)
+                {
+                    (void)fputc(',', stdout);
+                }
+                *json_need_comma = true;
+            }
+            if (out_suites_run != nullptr)
+            {
+                (*out_suites_run)++;
+            }
+            emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+            diag_list_free(&json_diags);
+            arena_destroy(&arena);
+            return 1;
+        }
+    }
+
     const char *source = read_file_text(&arena, file_path);
     if (skip_if_no_tests && !plan->test_all && !plan->test_include_std &&
         strstr(source, "#test") == nullptr)
     {
+        if (json_mode)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_list_free(&json_diags);
+        }
         arena_destroy(&arena);
         return 0;
     }
-    StageTimes times      = {};
-    StrVec     link_libs  = {};
-    usize      test_count = 0;
 
     CodegenOpts cg_opts = {
-        .test_mode        = true,
-        .test_all_mods    = plan->test_all,
-        .test_include_std = plan->test_include_std,
-        .test_only_fail   = plan->test_only_fail,
-        .test_suite_name  = str_from_cstr(file_path),
-        .test_filter      = plan->test_filter != nullptr
-                                ? str_from_cstr(plan->test_filter)
-                                : STR_EMPTY,
-        .use_color        = term_has_color(STDERR_FILENO),
+        .test_mode            = true,
+        .test_all_mods        = plan->test_all,
+        .test_include_std     = plan->test_include_std,
+        .test_only_fail       = plan->test_only_fail,
+        .test_suite_name      = str_from_cstr(file_path),
+        .test_filter          = plan->test_filter != nullptr
+                                    ? str_from_cstr(plan->test_filter)
+                                    : STR_EMPTY,
+        .use_color            = !json_mode && term_has_color(STDERR_FILENO),
+        .test_json            = json_mode,
+        .test_json_suite_only = json_suite_only,
     };
 
-    Str c_src = run_frontend_ext(
+    c_src = run_frontend_ext(
         &arena,
         plan,
         file_path,
@@ -8425,10 +8562,50 @@ static int run_single_test_file(
         nullptr,
         &times
     );
+    if (json_mode)
+    {
+        usize err_cnt = 0;
+        for (usize i = 0; i < json_diags.count; i++)
+        {
+            if (json_diags.items[i].severity == DIAG_SEV_ERROR ||
+                json_diags.items[i].severity == 0)
+            {
+                err_cnt++;
+            }
+        }
+        if (err_cnt > 0 || diag_error_count_get() > 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            if (json_suite_only && json_need_comma != nullptr)
+            {
+                if (*json_need_comma)
+                {
+                    (void)fputc(',', stdout);
+                }
+                *json_need_comma = true;
+            }
+            if (out_suites_run != nullptr)
+            {
+                (*out_suites_run)++;
+            }
+            emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+            diag_list_free(&json_diags);
+            arena_destroy(&arena);
+            return 1;
+        }
+    }
+
     merge_config_links(&arena, plan, &link_libs);
 
     if (skip_if_no_tests && test_count == 0)
     {
+        if (json_mode)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_list_free(&json_diags);
+        }
         arena_destroy(&arena);
         return 0;
     }
@@ -8438,10 +8615,31 @@ static int run_single_test_file(
         (*out_suites_run)++;
     }
 
+    bool emitted_comma = false;
+    if (json_mode && json_suite_only && json_need_comma != nullptr)
+    {
+        if (*json_need_comma)
+        {
+            (void)fputc(',', stdout);
+        }
+        *json_need_comma = true;
+        emitted_comma    = true;
+    }
+    if (json_mode)
+    {
+        (void)fflush(stdout);
+    }
+
 #ifdef TINOC_HAS_LIBTCC
     const char *cc = resolve_cc(plan);
     if (is_builtin_cc(cc) && !plan->keep_c)
     {
+        if (json_mode)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_list_free(&json_diags);
+        }
         char *jit_argv[4] = {};
         int   jit_argc    = 1;
         jit_argv[0]       = arena_strdup_mut(&arena, file_path);
@@ -8458,6 +8656,29 @@ static int run_single_test_file(
         pid_t jit_pid = fork();
         if (jit_pid == 0)
         {
+            DiagList child_diags = {};
+            jmp_buf  child_trap;
+            if (json_mode)
+            {
+                diag_error_count_reset();
+                diag_collect_begin(&child_diags);
+                diag_trap_begin(&child_trap, nullptr);
+                if (setjmp(child_trap) != 0)
+                {
+                    diag_trap_end();
+                    diag_collect_end();
+                    emit_test_json_error(
+                        file_path,
+                        json_suite_only,
+                        &child_diags,
+                        nullptr
+                    );
+                    diag_list_free(&child_diags);
+                    (void)fflush(stdout);
+                    (void)fflush(stderr);
+                    _exit(1);
+                }
+            }
             int  jit_rc = 0;
             bool jit_ok = run_with_libtcc_jit(
                 &arena,
@@ -8470,6 +8691,12 @@ static int run_single_test_file(
                 &times,
                 &jit_rc
             );
+            if (json_mode)
+            {
+                diag_trap_end();
+                diag_collect_end();
+                diag_list_free(&child_diags);
+            }
             (void)fflush(stdout);
             (void)fflush(stderr);
             _exit(jit_ok ? (jit_rc & 0xFF) : 126);
@@ -8497,12 +8724,26 @@ static int run_single_test_file(
             else if (wrc == jit_pid && WIFSIGNALED(wstatus))
             {
                 int sig = WTERMSIG(wstatus);
-                (void)fprintf(
-                    stderr,
-                    "error: test suite '%s' crashed (signal %d)\n",
-                    file_path,
-                    sig
-                );
+                if (json_mode)
+                {
+                    char cbuf[128] = {};
+                    (void)snprintf(
+                        cbuf,
+                        sizeof(cbuf),
+                        "test suite crashed (signal %d)",
+                        sig
+                    );
+                    emit_test_json_error(file_path, json_suite_only, nullptr, cbuf);
+                }
+                else
+                {
+                    (void)fprintf(
+                        stderr,
+                        "error: test suite '%s' crashed (signal %d)\n",
+                        file_path,
+                        sig
+                    );
+                }
                 arena_destroy(&arena);
                 return 128 + sig;
             }
@@ -8525,6 +8766,22 @@ static int run_single_test_file(
             {
                 arena_destroy(&arena);
                 return jit_rc;
+            }
+        }
+        if (json_mode)
+        {
+            diag_error_count_reset();
+            diag_collect_begin(&json_diags);
+            diag_trap_begin(&json_trap, nullptr);
+            if (setjmp(json_trap) != 0)
+            {
+                diag_trap_end();
+                diag_collect_end();
+                (void)emitted_comma;
+                emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+                diag_list_free(&json_diags);
+                arena_destroy(&arena);
+                return 1;
             }
         }
     }
@@ -8554,6 +8811,14 @@ static int run_single_test_file(
         &times
     );
 
+    if (json_mode)
+    {
+        diag_trap_end();
+        diag_collect_end();
+        diag_list_free(&json_diags);
+        (void)fflush(stdout);
+    }
+
     char *run_argv[4] = {};
     int   run_argc    = 1;
     run_argv[0]       = arena_strdup_mut(&arena, bin_path);
@@ -8568,9 +8833,34 @@ static int run_single_test_file(
     bool ran       = run_process(run_argv, &exit_code);
     if (!ran)
     {
+        if (json_mode)
+        {
+            char ebuf[512] = {};
+            (void)snprintf(
+                ebuf,
+                sizeof(ebuf),
+                "failed to execute test runner '%s'",
+                bin_path
+            );
+            emit_test_json_error(file_path, json_suite_only, nullptr, ebuf);
+            arena_destroy(&arena);
+            return 1;
+        }
         diag_fatal(DIAG_BUILD, "failed to execute test runner '%s'", bin_path);
     }
+    if (json_mode && exit_code > 128)
+    {
+        char cbuf[128] = {};
+        (void)snprintf(
+            cbuf,
+            sizeof(cbuf),
+            "test suite crashed (signal %d)",
+            exit_code - 128
+        );
+        emit_test_json_error(file_path, json_suite_only, nullptr, cbuf);
+    }
 
+    (void)emitted_comma;
     arena_destroy(&arena);
     return exit_code;
 }
@@ -8664,7 +8954,6 @@ static int run_test_command(const BuildPlan *plan)
         {
             target = "tests";
         }
-
         else if (file_exists("src/main.tnc"))
         {
             target = "src/main.tnc";
@@ -8675,6 +8964,16 @@ static int run_test_command(const BuildPlan *plan)
         }
         else
         {
+            if (plan->json)
+            {
+                emit_test_json_error(
+                    "",
+                    false,
+                    nullptr,
+                    "no test file or directory found"
+                );
+                return 1;
+            }
             Diag d = {
                 .stage = DIAG_BUILD,
                 .title = "no test file or directory found",
@@ -8687,12 +8986,35 @@ static int run_test_command(const BuildPlan *plan)
 
     if (!dir_exists(target))
     {
-        return run_single_test_file(plan, target, false, nullptr);
+        return run_single_test_file(plan, target, false, false, nullptr, nullptr);
     }
 
-    Arena  arena = arena_create(mb(8));
-    StrVec files = {};
+    Arena    arena      = arena_create(mb(8));
+    StrVec   files      = {};
+    DiagList dir_diags  = {};
+    jmp_buf  dir_trap;
+    if (plan->json)
+    {
+        diag_error_count_reset();
+        diag_collect_begin(&dir_diags);
+        diag_trap_begin(&dir_trap, nullptr);
+        if (setjmp(dir_trap) != 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            emit_test_json_error(target, false, &dir_diags, nullptr);
+            diag_list_free(&dir_diags);
+            arena_destroy(&arena);
+            return 1;
+        }
+    }
     collect_test_files_recursive(&arena, target, &files);
+    if (plan->json)
+    {
+        diag_trap_end();
+        diag_collect_end();
+        diag_list_free(&dir_diags);
+    }
 
     const char **sorted = arena_push_array(&arena, const char *, files.len + 1);
     for (usize i = 0; i < files.len; i++)
@@ -8706,13 +9028,50 @@ static int run_test_command(const BuildPlan *plan)
 
     usize suites_run    = 0;
     usize suites_failed = 0;
+    bool  need_comma    = false;
+
+    if (plan->json)
+    {
+        (void)fputs("{\"version\":", stdout);
+        diag_write_json_str(stdout, TINOC_VERSION);
+        (void)fputs(",\"command\":\"test\",\"target\":", stdout);
+        diag_write_json_str(stdout, target);
+        (void)fputs(",\"suites\":[", stdout);
+        (void)fflush(stdout);
+    }
+
     for (usize i = 0; i < files.len; i++)
     {
-        int rc = run_single_test_file(plan, sorted[i], true, &suites_run);
+        int rc = run_single_test_file(
+            plan,
+            sorted[i],
+            true,
+            plan->json,
+            &need_comma,
+            &suites_run
+        );
         if (rc != 0)
         {
             suites_failed++;
         }
+    }
+
+    if (plan->json)
+    {
+        (void)fprintf(
+            stdout,
+            "],\"suites_run\":%zu,\"suites_failed\":%zu,\"ok\":%s}\n",
+            suites_run,
+            suites_failed,
+            suites_failed == 0 ? "true" : "false"
+        );
+        bool write_err = (fflush(stdout) != 0) || ferror(stdout);
+        arena_destroy(&arena);
+        if (write_err)
+        {
+            return 1;
+        }
+        return suites_failed > 0 ? 1 : 0;
     }
 
     if (suites_run == 0 && !plan->quiet)
@@ -15349,7 +15708,57 @@ int tinoc_cli_main(int argc, char **argv)
         return run_target_command(&plan);
     }
 
-    Arena cfg_arena = arena_create(kb(128));
+    if (plan.cmd == CMD_GUIDE)
+    {
+        return run_guide_command(&plan);
+    }
+
+    if (plan.json && plan.cmd != CMD_CHECK && plan.cmd != CMD_TEST)
+    {
+        diag_fatal(
+            DIAG_BUILD,
+            "'--json' is only supported for 'check', 'test', and 'guide'"
+        );
+    }
+
+    Arena    cfg_arena     = arena_create(kb(128));
+    DiagList cfg_diags     = {};
+    jmp_buf  cfg_trap;
+    bool     cfg_json_trap =
+        plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_TEST);
+    const char *volatile cfg_file_hint =
+        plan.input_path != nullptr ? plan.input_path : "";
+
+    if (cfg_json_trap)
+    {
+        diag_error_count_reset();
+        diag_collect_begin(&cfg_diags);
+        diag_trap_begin(&cfg_trap, nullptr);
+        if (setjmp(cfg_trap) != 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            if (plan.cmd == CMD_TEST)
+            {
+                emit_test_json_error(cfg_file_hint, false, &cfg_diags, nullptr);
+            }
+            else
+            {
+                diag_print_json_list(
+                    stdout,
+                    "check",
+                    cfg_file_hint,
+                    &cfg_diags,
+                    false
+                );
+                (void)fflush(stdout);
+            }
+            diag_list_free(&cfg_diags);
+            arena_destroy(&cfg_arena);
+            return 1;
+        }
+    }
+
     apply_project_config(&cfg_arena, &plan);
 
     bool is_ws_cmd =
@@ -15617,6 +16026,14 @@ int tinoc_cli_main(int argc, char **argv)
         );
     }
 
+    if (cfg_json_trap)
+    {
+        diag_trap_end();
+        diag_collect_end();
+        diag_list_free(&cfg_diags);
+        cfg_json_trap = false;
+    }
+
     if (plan.cmd == CMD_TEST)
     {
         int rc = run_test_command(&plan);
@@ -15628,6 +16045,37 @@ int tinoc_cli_main(int argc, char **argv)
     const char *input_path = nullptr;
     const char *source     = nullptr;
     const char *diag_file  = nullptr;
+    DiagList             check_diags     = {};
+    jmp_buf              check_trap;
+    bool                 check_json      = (plan.cmd == CMD_CHECK && plan.json);
+    const char *volatile check_file_hint =
+        plan.eval_code != nullptr
+            ? "<eval>"
+            : (plan.input_path != nullptr ? plan.input_path : "");
+
+    if (check_json)
+    {
+        diag_error_count_reset();
+        diag_collect_begin(&check_diags);
+        diag_trap_begin(&check_trap, nullptr);
+        if (setjmp(check_trap) != 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            diag_print_json_list(
+                stdout,
+                "check",
+                check_file_hint,
+                &check_diags,
+                false
+            );
+            (void)fflush(stdout);
+            diag_list_free(&check_diags);
+            arena_destroy(&arena);
+            arena_destroy(&cfg_arena);
+            return 1;
+        }
+    }
 
     if (plan.eval_code != nullptr)
     {
@@ -15826,8 +16274,9 @@ int tinoc_cli_main(int argc, char **argv)
             diag_emit(&d);
         }
 
-        input_path = resolve_input_path(&plan);
-        source     = read_file_text(&arena, input_path);
+        input_path      = resolve_input_path(&plan);
+        check_file_hint = input_path;
+        source          = read_file_text(&arena, input_path);
         diag_file  = input_path;
     }
 
@@ -15848,6 +16297,31 @@ int tinoc_cli_main(int argc, char **argv)
             nullptr,
             &times
         );
+        if (check_json)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            usize err_cnt = 0;
+            for (usize i = 0; i < check_diags.count; i++)
+            {
+                if (check_diags.items[i].severity == DIAG_SEV_ERROR ||
+                    check_diags.items[i].severity == 0)
+                {
+                    err_cnt++;
+                }
+            }
+            bool ok = (err_cnt == 0 && diag_error_count_get() == 0);
+            diag_print_json_list(stdout, "check", input_path, &check_diags, ok);
+            bool write_err = (fflush(stdout) != 0) || ferror(stdout);
+            diag_list_free(&check_diags);
+            arena_destroy(&arena);
+            arena_destroy(&cfg_arena);
+            if (write_err)
+            {
+                return 1;
+            }
+            return ok ? 0 : 1;
+        }
         print_build_report("CHECK", input_path, nullptr, &plan, &times);
         arena_destroy(&arena);
         arena_destroy(&cfg_arena);

@@ -23,6 +23,7 @@ Tinoc compiles as a single unity build (`src/unity.c`) using `build.c`. Every fi
   - `tncc.h` / `tncc.c` — `tinoc.tncc` manifest and `tinoc.lock` parsing and schema validation.
   - `fmt.h` / `fmt.c` — Source formatter (`modern` and `classic` styles).
   - `lsp.h` / `lsp.c` — Language Server Protocol (LSP) server over stdio.
+  - `guide.h` / `guide.c` / `guide_data.h` — Offline `tinoc guide` CLI (generated from `docs/guide/` via `scripts/gen_guide.py`).
   - `main.c`, `unity.c` — Entry point and unity build file.
 - **Standard library (`std/`)**: Written in Tinoc with built-in `#test` suites. See [std/README.md](std/README.md) for layer rules and guidelines.
 
@@ -50,8 +51,11 @@ Tinoc compiles with a C23 compiler (`clang` 19+ or `gcc` 14+) and has no externa
 ./test.sh
 sh tests/test_module_system.sh
 sh tests/test_project_pkg.sh
+sh tests/test_p0_p2_regression.sh
 python3 tests/test_lsp.py --bin ./out/tinoc
+python3 tests/test_lsp_all.py --bin ./out/tinoc
 python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
+python3 scripts/gen_guide.py --check
 ```
 
 ## Before Sending a Pull Request
@@ -66,6 +70,6 @@ python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 
 We use three GitHub Actions workflows in `.github/workflows/`:
 
-- `ci.yml` (`CI - Main Platforms`) — runs on pushes and pull requests to `main`. It builds and tests Tinoc on Linux (x86_64 and aarch64), macOS (x86_64 and aarch64), and Windows (MSYS2).
+- `ci.yml` (`CI - Main Platforms`) — runs on pushes and pull requests to `main`. It builds and tests Tinoc on Linux (x86_64 and aarch64), macOS (aarch64), and Windows (x86_64 MSYS2).
 - `ci-extended.yml` (`CI - Extra Platforms`) — runs on `main`, release tags, and every Monday. It checks FreeBSD, OpenBSD, Linux riscv64 (with QEMU), and Android Termux aarch64.
 - `release.yml` (`Release`) — runs on pushes to `main` (updates the `rolling` prerelease) and on `v*` / `beta-v*` tags (creates a full release with archives and `SHA256SUMS.txt`).

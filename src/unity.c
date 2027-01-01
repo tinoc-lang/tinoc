@@ -23,6 +23,7 @@
 #include "codegen.h"
 #include "diag.h"
 #include "fmt.h"
+#include "guide.h"
 #include "lexer.h"
 #include "lsp.h"
 #include "parser.h"
@@ -35,6 +36,7 @@
 #include "codegen.c" // NOLINT(bugprone-suspicious-include)
 #include "diag.c"    // NOLINT(bugprone-suspicious-include)
 #include "fmt.c"     // NOLINT(bugprone-suspicious-include)
+#include "guide.c"   // NOLINT(bugprone-suspicious-include)
 #include "lexer.c"   // NOLINT(bugprone-suspicious-include)
 #include "lsp.c"     // NOLINT(bugprone-suspicious-include)
 #include "main.c"    // NOLINT(bugprone-suspicious-include)

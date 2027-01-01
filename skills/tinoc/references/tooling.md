@@ -4,7 +4,7 @@ Source-verified against `src/cli.c`, `src/tncc.c`, `src/lsp.c`, `src/fmt.c`, `in
 
 ---
 
-## 1. CLI Subcommands (All 14)
+## 1. CLI Subcommands (All 15)
 
 There is **no `tinoc doc`** subcommand and **no standalone `-l`** CLI flag.
 
@@ -12,15 +12,16 @@ There is **no `tinoc doc`** subcommand and **no standalone `-l`** CLI flag.
 |---|---|
 | `tinoc new <name> [--bin\|--lib]` | Create a new project folder with `tinoc.tncc` and `src/` |
 | `tinoc init [--bin\|--lib]` | Initialize `tinoc.tncc` in the current folder |
-| `tinoc build [file] [flags]` | Compile to native binary (`--debug`, `--release`, `--fast`, `--profile <p>`, `--bin <name>`, `--example <name>`, `--lib`, `--cc <cc>`, `--target <triple>`, `--sysroot <dir>`, `--feature <f>`, `--no-build-script`, `--keep-c`, `-o <path>`) |
+| `tinoc build [file] [flags]` | Compile to native binary or lib (`--debug`, `--release`, `--fast`, `--profile <p>`, `--bin <name>`, `--example <name>`, `--lib`, `--static`/`--shared`, `--emit-header[=<path>]`, `--c11`/`--c23`, `--cc <cc>`, `--target <triple>`, `--sysroot <dir>`, `--features <a,b>`, `--no-default-features`, `--all-features`, `-j`/`--jobs <N>`, `--timings`, `--no-build-script`, `--keep-c`, `--no-cache`, `--offline`, `-o <path>`) |
 | `tinoc run [file] [flags] [-- args]` | Build (or JIT via built-in `libtcc`) and execute |
-| `tinoc test [file] [flags]` | Run `#test` procs (`--all`, `--include-std`, `--only-fail`, `--filter <str>`, `--no-build-script`) |
-| `tinoc check [file]` | Parse + typecheck only (fast, no C compilation) |
-| `tinoc emit [file] [-o out.c]` | Emit generated C11/C23 source |
+| `tinoc test [path] [flags]` | Run `#test` procs (`--json`, `--all`, `--include-std`, `--only-fail`, `--filter <str>`, `--no-build-script`) |
+| `tinoc check [file] [--json]` | Parse + typecheck only (fast, no C compilation; `--json` emits structured diagnostics on `stdout`) |
+| `tinoc emit [file] [-o out.c]` | Emit generated C11/C23 source (or `tinoc -e "<code>"` for inline snippets) |
 | `tinoc fmt [paths...] [flags]` | Format `.tnc` files (`--style=modern\|classic`, `--modern`, `--classic`, `--check`, `--stdin`, `-q`, `-v`) |
 | `tinoc lsp [flags]` | Start Tinoc Language Server over stdio (`--style=modern\|classic`, `-std=<path>`) |
 | `tinoc pkg <subcmd>` | Dependency management: `list\|ls`, `add <name> (--path <dir> \| --git <url> [--tag\|--branch\|--rev <r>])`, `remove\|rm <name>`, `update\|up`, `sync`, `tree`, `vendor` |
 | `tinoc target <subcmd>` | Cross-compile sysroots: `list\|ls`, `add\|install <triple>`, `remove\|rm <triple>`, `dir` |
+| `tinoc guide [topic]` | Embedded offline guide (`list|ls`, `search|find <q>`, `--all`, `--json`, `--plain`) |
 | `tinoc clean [--all]` | Delete `tinoc-out/` (`--all` also deletes `.tinoc/`) |
 | `tinoc help` | Print CLI help |
 | `tinoc version` / `--version` | Print compiler version (`tinoc beta-v1.0-p1`) |

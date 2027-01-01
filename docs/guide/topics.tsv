@@ -1,0 +1,14 @@
+id	aliases	max_lines	title	summary
+start	quickstart,intro,home	90	Getting Started	One-screen quickstart, inner loop, and topic index
+agent	ai,llm,bootstrap	140	AI Agent Bootstrap	Compact single-shot reference: syntax traps, std signatures, and finish gate
+syntax	lang,language,types,builtins	160	Language & Syntax	Keywords, types, structs, enums, generics, control flow, and @builtins
+memory	ownership,alloc,arena,pointers	140	Memory & Ownership	References (.&) vs pointers (.*), defer/errdefer, Arena, and allocators
+errors	error,result,option,try,catch	120	Error Handling & Option	enum E : error, E!T, try/catch/catch -> e, and Option($T)
+std	stdlib,modules,collections	150	Standard Library Index	All 49 std/ files, collections, lifecycles, and anti-reinvention map
+io	fs,os,path,time,log,term	130	I/O, Files, OS & Logging	std.io, std.fs, std.path, std.os.exec_argv_capture, std.time, std.log
+net	http,json,crypto,encoding	130	Networking, HTTP, JSON & Crypto	std.net (IPv4), std.http (HTTP/1.1), std.json, std.encoding, std.crypto
+concurrency	sync,threads,mutex,atomics	110	Concurrency & Sync	std.sync Mutex, CondVar, Once, WaitGroup, Thread, and mutex-backed atomics
+ffi	c,extern,interop,build-script,cross	130	C FFI & Build Scripts	extern <header>, #link/#cname, c_str, build.tnc, and tinoc target
+testing	test,assert,leaks	110	Testing & Leak Checks	#test blocks, @assert/@assert_eq, tinoc test flags, TrackingAllocator
+projects	pkg,tncc,fmt,lsp,workspace	130	Projects, Packages & Tooling	tinoc.tncc, workspaces, tinoc pkg, tinoc fmt, and tinoc lsp
+traps	gotchas,pitfalls,mistakes	140	Common Traps & Gotchas	Rust/Zig/C/Go habit mismatches and hardened compiler/runtime rules

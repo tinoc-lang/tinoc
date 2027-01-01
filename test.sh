@@ -2134,6 +2134,466 @@ else
     failed=$((failed + 1))
 fi
 
+# 5e. Offline Guide (`tinoc guide`) tests (Step 1)
+printf "\n%stinoc%s %s▸%s offline guide (tinoc guide)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+run_guide_json_check() {
+    g_name="$1"
+    g_want_rc="$2"
+    g_py_expr="$3"
+    shift 3
+    g_rc=0
+    g_out=$("$TINOC" "$@" 2>/dev/null) || g_rc=$?
+    if [ "$g_rc" -ne "$g_want_rc" ]; then
+        printf "  %s✗%s %-34s %sexpected rc=%d, got rc=%d%s\n" "$C_RED" "$C_RESET" "$g_name" "$C_DIM" "$g_want_rc" "$g_rc" "$C_RESET"
+        failed=$((failed + 1))
+        return
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if printf '%s' "$g_out" | python3 -c "import sys, json; d = json.load(sys.stdin); assert ($g_py_expr)" >/dev/null 2>&1; then
+            printf "  %s✓%s %-34s %sexit %d (json ok)%s\n" "$C_GREEN" "$C_RESET" "$g_name" "$C_DIM" "$g_rc" "$C_RESET"
+            passed=$((passed + 1))
+        else
+            printf "  %s✗%s %-34s %sjson check failed (%s)%s\n" "$C_RED" "$C_RESET" "$g_name" "$C_DIM" "$g_py_expr" "$C_RESET"
+            failed=$((failed + 1))
+        fi
+    else
+        printf "  %s✓%s %-34s %sexit %d (no python3)%s\n" "$C_GREEN" "$C_RESET" "$g_name" "$C_DIM" "$g_rc" "$C_RESET"
+        passed=$((passed + 1))
+    fi
+}
+
+run_cli_expect "guide_default_start"        0 "Tinoc Quickstart"        guide
+run_cli_expect "guide_default_plain"        0 "Topics"                  guide --plain
+run_guide_json_check "guide_default_json"   0 "d['id'] == 'start' and len(d['body']) > 100" guide --json
+run_cli_expect "guide_list_text"            0 "13 offline cards"        guide list
+run_cli_expect "guide_list_alias_ls"        0 "13 offline cards"        guide ls
+run_guide_json_check "guide_list_json"      0 "d['count'] == 13 and len(d['topics']) == 13" guide list --json
+run_cli_expect "guide_topic_agent"          0 "Write This, Not That"    guide agent
+run_cli_expect "guide_topic_syntax"         0 "Keywords (28)"           guide syntax
+run_cli_expect "guide_topic_memory"         0 "TrackingAllocator"       guide memory
+run_cli_expect "guide_topic_errors"         0 "enum ParseErr : error"   guide errors
+run_cli_expect "guide_topic_std"            0 "49 Files"                guide std
+run_cli_expect "guide_topic_io"             0 "exec_argv_capture"       guide io
+run_cli_expect "guide_topic_net"            0 "UnsupportedScheme"       guide net
+run_cli_expect "guide_topic_concurrency"    0 "CLOCK_MONOTONIC"         guide concurrency
+run_cli_expect "guide_topic_ffi"            0 "tinoc:link-lib="         guide ffi
+run_cli_expect "guide_topic_testing"        0 "TrackingAllocator"       guide testing
+run_cli_expect "guide_topic_projects"       0 "tinoc.tncc"              guide projects
+run_cli_expect "guide_topic_traps"          0 "Const-pointer provenance" guide traps
+run_cli_expect "guide_alias_ai"             0 "Tinoc AI Agent Bootstrap" guide ai
+run_cli_expect "guide_alias_c"              0 "C Interop (FFI)"         guide c
+run_cli_expect "guide_alias_gotchas"        0 "Common Traps & Gotchas"  guide gotchas
+run_cli_expect "guide_case_insensitive"     0 "Memory, Ownership"       guide MEMORY
+run_guide_json_check "guide_topic_json"     0 "d['id'] == 'traps' and 'gotchas' in d['aliases'] and len(d['body']) > 100" guide traps --json
+run_cli_expect "guide_all_text"             0 "Common Traps & Gotchas"  guide --all
+run_guide_json_check "guide_all_json"       0 "d['count'] == 13 and all(len(t['body']) > 50 for t in d['topics'])" guide --all --json
+run_cli_expect "guide_search_basic"         0 "Arena.create"            guide search Arena
+run_cli_expect "guide_search_multiword"     0 "block-scoped LIFO"       guide search block-scoped LIFO
+run_guide_json_check "guide_search_json"    0 "d['total_matches'] > 0 and len(d['hits']) > 0" guide search TrackingAllocator --json
+run_guide_json_check "guide_search_nomatch" 0 "d['total_matches'] == 0 and d['hits'] == []" guide search zzz_no_such_symbol_999 --json
+run_cli_expect "guide_search_empty_err"     1 "expected search query"   guide search
+run_cli_expect "guide_unknown_suggest"      1 "did you mean 'tinoc guide memory'" guide memry
+run_guide_json_check "guide_unknown_json"   1 "d['suggestion'] == 'memory' and d['topic'] == 'memry'" guide memry --json
+run_cli_expect "guide_extra_arg_err"        1 "unexpected extra argument" guide memory extra
+run_cli_expect "guide_list_extra_err"       1 "unexpected extra argument" guide list extra
+run_cli_expect "guide_all_extra_err"        1 "unexpected extra argument" guide --all memory
+run_cli_expect "guide_search_dashdash"      0 "tinoc build --release"     guide search -- --release
+run_cli_expect "guide_search_whitespace"    1 "expected search query"     guide search "   "
+run_cli_expect "guide_find_alias"           0 "Arena.create"              guide find Arena
+run_guide_json_check "guide_search_meta"    0 "d['total_matches'] > 0 and any(h['id'] == 'traps' for h in d['hits'])" guide search pitfalls --json
+run_guide_json_check "guide_unknown_nosugg" 1 "'suggestion' not in d and d['error'] == 'unknown guide topic'" guide zzzzzzzzz --json
+# Verify --plain emits zero ANSI escapes
+if "$TINOC" guide --plain | grep -q "$(printf '\033')"; then
+    printf "  %s✗%s %-34s %s(--plain emitted ANSI escape)%s\n" "$C_RED" "$C_RESET" "guide_plain_no_ansi" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %szero ANSI escapes%s\n" "$C_GREEN" "$C_RESET" "guide_plain_no_ansi" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+# Verify guide works outside any project directory (no tinoc.tncc)
+mkdir -p "$TMP_DIR/guide_outside_proj"
+g_out_rc=0
+g_out_txt=$( (cd "$TMP_DIR/guide_outside_proj" && "$TINOC_ABS" guide agent 2>&1) ) || g_out_rc=$?
+if [ "$g_out_rc" -eq 0 ] && printf '%s' "$g_out_txt" | grep -q "Write This, Not That"; then
+    printf "  %s✓%s %-34s %sworks outside any project%s\n" "$C_GREEN" "$C_RESET" "guide_outside_project" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc=%d)%s\n" "$C_RED" "$C_RESET" "guide_outside_project" "$C_DIM" "$g_out_rc" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# Verify scripts/gen_guide.py --check (zero drift between docs/guide/ and src/guide_data.h)
+g_chk_rc=0
+python3 scripts/gen_guide.py --check >/dev/null 2>&1 || g_chk_rc=$?
+if [ "$g_chk_rc" -eq 0 ]; then
+    printf "  %s✓%s %-34s %sdocs/guide synced with guide_data.h%s\n" "$C_GREEN" "$C_RESET" "guide_gen_check" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(guide_data.h out of sync)%s\n" "$C_RED" "$C_RESET" "guide_gen_check" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+# 5f. Structured --json Diagnostics & Test Runner tests (Step 2)
+printf "\n%stinoc%s %s▸%s structured --json diagnostics & test runner\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+run_json_check() {
+    jc_name="$1"
+    jc_want_rc="$2"
+    jc_py_expr="$3"
+    shift 3
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf "  %s✓%s %-34s %s(skipped: no python3)%s\n" "$C_GREEN" "$C_RESET" "$jc_name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+        return
+    fi
+    jc_out="$TMP_DIR/${jc_name}.stdout.json"
+    jc_err="$TMP_DIR/${jc_name}.stderr.txt"
+    jc_rc=0
+    "$TINOC" "$@" >"$jc_out" 2>"$jc_err" || jc_rc=$?
+    if [ "$jc_rc" -ne "$jc_want_rc" ]; then
+        printf "  %s✗%s %-34s %s(exit=%d, want %d)%s\n" "$C_RED" "$C_RESET" "$jc_name" "$C_DIM" "$jc_rc" "$jc_want_rc" "$C_RESET"
+        failed=$((failed + 1))
+        return
+    fi
+    if python3 - "$jc_out" "$jc_err" "$jc_py_expr" <<'PYEOF'
+import json, sys
+raw = open(sys.argv[1], "rb").read().decode("utf-8")
+err = open(sys.argv[2], "rb").read().decode("utf-8", errors="replace")
+d = json.loads(raw)
+ok = eval(sys.argv[3], {"d": d, "err": err, "raw": raw})
+sys.exit(0 if ok else 1)
+PYEOF
+    then
+        printf "  %s✓%s %-34s %sjson ok (rc=%d)%s\n" "$C_GREEN" "$C_RESET" "$jc_name" "$C_DIM" "$jc_rc" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(json assertion failed)%s\n" "$C_RED" "$C_RESET" "$jc_name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+}
+
+JDIR="$TMP_DIR/step2_json"
+rm -rf "$JDIR"
+mkdir -p "$JDIR/empty_dir" "$JDIR/dir_ok" "$JDIR/dir_mix" "$JDIR/dir_err" "$JDIR/dir_empty"
+
+cat >"$JDIR/ok.tnc" <<'EOF'
+proc add(a: i32, b: i32): i32 {
+    return a + b;
+}
+proc main(): i32 {
+    return add(1, 2) - 3;
+}
+EOF
+
+cat >"$JDIR/lex_err.tnc" <<'EOF'
+proc main(): i32 {
+    const s = "unterminated
+    return 0;
+}
+EOF
+
+cat >"$JDIR/parse_err.tnc" <<'EOF'
+proc main(): i32 {
+    const x = ;
+    return 0;
+}
+EOF
+
+cat >"$JDIR/type_err.tnc" <<'EOF'
+proc main(): i32 {
+    const x: i32 = "hello";
+    return x;
+}
+EOF
+
+cat >"$JDIR/sema_err.tnc" <<'EOF'
+proc main(): i32 {
+    return missing_var_xyz;
+}
+EOF
+
+cat >"$JDIR/multi_err.tnc" <<'EOF'
+proc main(): i32 {
+    const a: i32 = "one";
+    const b: i32 = "two";
+    return a + b;
+}
+EOF
+
+cat >"$JDIR/test_ok.tnc" <<'EOF'
+#test "adds two"
+proc t_add() {
+    @assert(2 + 2 == 4);
+}
+#test "subs two"
+proc t_sub() {
+    @assert(5 - 2 == 3);
+}
+EOF
+
+cat >"$JDIR/test_fail.tnc" <<'EOF'
+#test "pass one"
+proc t_pass() {
+    @assert(true);
+}
+#test "fail one"
+proc t_fail() {
+    @assert(1 == 2);
+}
+EOF
+
+cat >"$JDIR/test_errunion.tnc" <<'EOF'
+enum Boom : error { Exploded }
+proc might_fail(): Boom!void {
+    return Boom.Exploded;
+}
+#test "returns error union"
+proc t_eu(): Boom!void {
+    try might_fail();
+}
+EOF
+
+cat >"$JDIR/test_noisy.tnc" <<'EOF'
+import std.io;
+#test "prints to stdout"
+proc t_noisy() {
+    io.println("NOISY_STDOUT_LINE");
+    @assert(10 == 10);
+}
+EOF
+
+cat >"$JDIR/test_quotes.tnc" <<'EOF'
+#test "handles \"quotes\" and \\slash"
+proc t_q() {
+    @assert(true);
+}
+EOF
+
+cat >"$JDIR/test_bad_compile.tnc" <<'EOF'
+#test "broken"
+proc t_bad() {
+    const x: i32 = "nope";
+}
+EOF
+
+cat >"$JDIR/dir_ok/helper.tnc" <<'EOF'
+pub proc twice(x: i32): i32 { return x * 2; }
+EOF
+cat >"$JDIR/dir_ok/a_test.tnc" <<'EOF'
+#test "a1"
+proc t_a1() { @assert(1 == 1); }
+EOF
+cat >"$JDIR/dir_ok/b_test.tnc" <<'EOF'
+#test "b1"
+proc t_b1() { @assert(2 == 2); }
+EOF
+
+cp "$JDIR/dir_ok/a_test.tnc" "$JDIR/dir_mix/a_test.tnc"
+cp "$JDIR/test_fail.tnc" "$JDIR/dir_mix/b_test.tnc"
+
+cp "$JDIR/dir_ok/a_test.tnc" "$JDIR/dir_err/a_test.tnc"
+cp "$JDIR/test_bad_compile.tnc" "$JDIR/dir_err/b_bad.tnc"
+
+run_cli_expect "json_flag_in_help" 0 "check/test/guide: emit structured JSON" --help
+run_json_check "check_json_ok"          0 "d['command'] == 'check' and d['ok'] is True and d['error_count'] == 0 and d['warning_count'] == 0 and d['diagnostics'] == [] and err == ''" check --json "$JDIR/ok.tnc"
+run_json_check "check_json_eval_ok"     0 "d['ok'] is True and d['file'] == '<eval>' and d['error_count'] == 0 and err == ''" check --json -e "proc main(): i32 { return 0; }"
+run_json_check "check_json_version"     0 "d['version'] == 'beta-v1.0-p1' and d['truncated'] is False" check --json "$JDIR/ok.tnc"
+run_json_check "check_json_lex_err"     1 "d['ok'] is False and d['error_count'] >= 1 and d['diagnostics'][0]['stage'] == 'LEX' and d['diagnostics'][0]['line'] == 2 and err == ''" check --json "$JDIR/lex_err.tnc"
+run_json_check "check_json_parse_err"   1 "d['ok'] is False and d['error_count'] >= 1 and d['diagnostics'][0]['stage'] == 'PARSE' and d['diagnostics'][0]['line'] == 2 and err == ''" check --json "$JDIR/parse_err.tnc"
+run_json_check "check_json_type_err"    1 "d['ok'] is False and d['error_count'] >= 1 and d['diagnostics'][0]['stage'] == 'TYPE' and d['diagnostics'][0]['severity'] == 'error' and d['diagnostics'][0]['line'] == 2 and d['diagnostics'][0]['col'] >= 1 and 'str' in d['diagnostics'][0]['found'] and 'i32' in d['diagnostics'][0]['expected'] and err == ''" check --json "$JDIR/type_err.tnc"
+run_json_check "check_json_sema_err"    1 "d['ok'] is False and d['error_count'] >= 1 and d['diagnostics'][0]['stage'] == 'SEMA' and 'missing_var_xyz' in d['diagnostics'][0]['title'] and err == ''" check --json "$JDIR/sema_err.tnc"
+run_json_check "check_json_multi_err"   1 "d['ok'] is False and d['error_count'] >= 2 and {x['line'] for x in d['diagnostics']} >= {2, 3} and err == ''" check --json "$JDIR/multi_err.tnc"
+run_json_check "check_json_missing"     1 "d['ok'] is False and d['error_count'] == 1 and d['diagnostics'][0]['stage'] == 'BUILD' and d['diagnostics'][0]['line'] == 0 and err == ''" check --json "$JDIR/no_such_file.tnc"
+run_json_check "check_json_eval_err"    1 "d['ok'] is False and d['file'] == '<eval>' and d['error_count'] >= 1 and err == ''" check --json -e 'proc main(): i32 { return "bad"; }'
+
+# check --json in empty dir (no file, no tinoc.tncc)
+if command -v python3 >/dev/null 2>&1; then
+    je_rc=0
+    je_out="$TMP_DIR/check_json_empty_dir.json"
+    (cd "$JDIR/empty_dir" && "$TINOC_ABS" check --json) >"$je_out" 2>/dev/null || je_rc=$?
+    if [ "$je_rc" -eq 1 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d['ok'] is False and d['command']=='check' and d['error_count']>=1 else 1)" "$je_out"; then
+        printf "  %s✓%s %-34s %sjson ok (rc=1)%s\n" "$C_GREEN" "$C_RESET" "check_json_empty_dir" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(rc=%d)%s\n" "$C_RED" "$C_RESET" "check_json_empty_dir" "$C_DIM" "$je_rc" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+fi
+
+# test --json (single file)
+run_json_check "test_json_ok"           0 "d['command'] == 'test' and d['ok'] is True and d['passed'] == 2 and d['failed'] == 0 and d['total'] == 2 and len(d['cases']) == 2 and d['duration_ms'] >= 0 and err == ''" test --json "$JDIR/test_ok.tnc"
+run_json_check "test_json_fail"         1 "d['ok'] is False and d['passed'] == 1 and d['failed'] == 1 and d['total'] == 2 and d['cases'][0]['ok'] is True and d['cases'][1]['ok'] is False and 'assertion failed' in d['cases'][1]['error']" test --json "$JDIR/test_fail.tnc"
+run_json_check "test_json_errunion"     1 "d['ok'] is False and d['failed'] == 1 and 'returned error:' in d['cases'][0]['error'] and 'Exploded' in d['cases'][0]['error']" test --json "$JDIR/test_errunion.tnc"
+run_json_check "test_json_noisy_stdout" 0 "d['ok'] is True and d['passed'] == 1 and 'NOISY_STDOUT_LINE' in err" test --json -std=std "$JDIR/test_noisy.tnc"
+run_json_check "test_json_quotes"       0 "d['ok'] is True and d['passed'] == 1 and '\"quotes\"' in d['cases'][0]['name'] and '\\slash' in d['cases'][0]['name'] and err == ''" test --json "$JDIR/test_quotes.tnc"
+run_json_check "test_json_filter_hit"   0 "d['ok'] is True and d['passed'] == 1 and d['failed'] == 0 and d['total'] == 1 and d['cases'][0]['name'] == 'pass one'" test --json --filter "pass" "$JDIR/test_fail.tnc"
+run_json_check "test_json_filter_miss"  0 "d['ok'] is True and d['passed'] == 0 and d['failed'] == 0 and d['total'] == 0 and d['cases'] == []" test --json --filter "no_match_zzz" "$JDIR/test_ok.tnc"
+run_json_check "test_json_only_fail"    1 "d['ok'] is False and d['passed'] == 1 and d['failed'] == 1 and d['total'] == 2 and len(d['cases']) == 1 and d['cases'][0]['ok'] is False" test --json --only-fail "$JDIR/test_fail.tnc"
+run_json_check "test_json_compile_err"  1 "d['ok'] is False and d['total'] == 0 and len(d.get('diagnostics', [])) >= 1 and d['diagnostics'][0]['stage'] == 'TYPE'" test --json "$JDIR/test_bad_compile.tnc"
+run_json_check "test_json_parse_err"    1 "d['ok'] is False and d['total'] == 0 and len(d.get('diagnostics', [])) >= 1 and d['diagnostics'][0]['stage'] == 'PARSE'" test --json "$JDIR/parse_err.tnc"
+run_json_check "test_json_missing"      1 "d['ok'] is False and len(d.get('diagnostics', [])) >= 1" test --json "$JDIR/does_not_exist_test.tnc"
+
+# test --json in empty dir (no target)
+if command -v python3 >/dev/null 2>&1; then
+    te_rc=0
+    te_out="$TMP_DIR/test_json_empty_cwd.json"
+    (cd "$JDIR/empty_dir" && "$TINOC_ABS" test --json) >"$te_out" 2>/dev/null || te_rc=$?
+    if [ "$te_rc" -eq 1 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d['ok'] is False and d['command']=='test' and 'error' in d else 1)" "$te_out"; then
+        printf "  %s✓%s %-34s %sjson ok (rc=1)%s\n" "$C_GREEN" "$C_RESET" "test_json_empty_cwd" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(rc=%d)%s\n" "$C_RED" "$C_RESET" "test_json_empty_cwd" "$C_DIM" "$te_rc" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+fi
+
+# test --json (directory mode)
+run_json_check "test_json_dir_ok"       0 "d['command'] == 'test' and d['ok'] is True and d['suites_run'] == 2 and d['suites_failed'] == 0 and len(d['suites']) == 2 and all(s['ok'] for s in d['suites'])" test --json "$JDIR/dir_ok"
+run_json_check "test_json_dir_mix"      1 "d['ok'] is False and d['suites_run'] == 2 and d['suites_failed'] == 1 and len(d['suites']) == 2" test --json "$JDIR/dir_mix"
+run_json_check "test_json_dir_err"      1 "d['ok'] is False and d['suites_run'] == 2 and d['suites_failed'] == 1 and len(d['suites']) == 2 and any(s['ok'] for s in d['suites']) and any('diagnostics' in s for s in d['suites'])" test --json "$JDIR/dir_err"
+run_json_check "test_json_dir_empty"    0 "d['ok'] is True and d['suites_run'] == 0 and d['suites_failed'] == 0 and d['suites'] == []" test --json "$JDIR/dir_empty"
+
+# test --json with native C compiler backend (--cc $CC)
+run_json_check "test_json_cc_ok"        0 "d['ok'] is True and d['passed'] == 2 and d['failed'] == 0" test --json --cc "$CC" "$JDIR/test_ok.tnc"
+run_json_check "test_json_cc_fail"      1 "d['ok'] is False and d['passed'] == 1 and d['failed'] == 1" test --json --cc "$CC" "$JDIR/test_fail.tnc"
+run_json_check "test_json_cc_dir"       0 "d['ok'] is True and d['suites_run'] == 2 and d['suites_failed'] == 0" test --json --cc "$CC" "$JDIR/dir_ok"
+run_json_check "test_json_cc_noisy"     0 "d['ok'] is True and d['passed'] == 1 and 'NOISY_STDOUT_LINE' in err" test --json --cc "$CC" -std=std "$JDIR/test_noisy.tnc"
+run_json_check "test_json_cc_errunion"  1 "d['ok'] is False and d['failed'] == 1 and 'returned error:' in d['cases'][0]['error'] and 'Exploded' in d['cases'][0]['error'] and err == ''" test --json --cc "$CC" "$JDIR/test_errunion.tnc"
+
+# Additional Step 2 edge-case tests (invalid tinoc.tncc, non-void errunion, crash signal, unsupported --json)
+mkdir -p "$JDIR/bad_cfg"
+cat >"$JDIR/bad_cfg/tinoc.tncc" <<'EOF'
+package: { name: "bad", build: { out_dir: "../escape" } }
+EOF
+cat >"$JDIR/bad_cfg/main.tnc" <<'EOF'
+proc main(): i32 { return 0; }
+EOF
+
+cat >"$JDIR/test_eu_val.tnc" <<'EOF'
+enum ValErr : error { BadVal }
+proc give_err(): ValErr!i32 { return ValErr.BadVal; }
+#test "non-void err union"
+proc t_val(): ValErr!i32 {
+    const v = try give_err();
+    return v;
+}
+EOF
+
+cat >"$JDIR/test_crash.tnc" <<'EOF'
+extern "stdlib.h" {
+    proc abort();
+}
+#test "aborts process"
+proc t_abort() {
+    abort();
+}
+EOF
+
+run_cli_expect "json_unsupported_cmd" 1 "only supported for" build --json "$JDIR/ok.tnc"
+run_json_check "test_json_eu_nonvoid" 1 "d['ok'] is False and d['total'] == 0 and len(d.get('diagnostics', [])) >= 1 and d['diagnostics'][0]['stage'] == 'TYPE' and 'E!void' in d['diagnostics'][0]['title'] and err == ''" test --json "$JDIR/test_eu_val.tnc"
+run_json_check "test_json_crash_jit"  134 "d['ok'] is False and 'crashed (signal' in d.get('error', '')" test --json "$JDIR/test_crash.tnc"
+run_json_check "test_json_crash_cc"   134 "d['ok'] is False and 'crashed (signal' in d.get('error', '')" test --json --cc "$CC" "$JDIR/test_crash.tnc"
+
+if command -v python3 >/dev/null 2>&1; then
+    bc_rc=0
+    bc_out="$TMP_DIR/check_json_bad_cfg.json"
+    (cd "$JDIR/bad_cfg" && "$TINOC_ABS" check --json main.tnc) >"$bc_out" 2>/dev/null || bc_rc=$?
+    if [ "$bc_rc" -eq 1 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d['ok'] is False and d['command']=='check' and d['error_count']>=1 else 1)" "$bc_out"; then
+        printf "  %s✓%s %-34s %sjson ok (rc=1)%s
+" "$C_GREEN" "$C_RESET" "check_json_bad_cfg" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(rc=%d)%s
+" "$C_RED" "$C_RESET" "check_json_bad_cfg" "$C_DIM" "$bc_rc" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+    bt_rc=0
+    bt_out="$TMP_DIR/test_json_bad_cfg.json"
+    (cd "$JDIR/bad_cfg" && "$TINOC_ABS" test --json main.tnc) >"$bt_out" 2>/dev/null || bt_rc=$?
+    if [ "$bt_rc" -eq 1 ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d['ok'] is False and d['command']=='test' and len(d.get('diagnostics',[]))>=1 else 1)" "$bt_out"; then
+        printf "  %s✓%s %-34s %sjson ok (rc=1)%s
+" "$C_GREEN" "$C_RESET" "test_json_bad_cfg" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(rc=%d)%s
+" "$C_RED" "$C_RESET" "test_json_bad_cfg" "$C_DIM" "$bt_rc" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+fi
+
+# 5g. Docs, Skills, llms.txt & Runnable Skill Examples tests (Step 3)
+printf "\n%stinoc%s %s▸%s docs, skills, llms.txt & skill examples\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+for ex_file in skills/tinoc/examples/*.tnc; do
+    ex_base=$(basename "$ex_file")
+    run_cli_expect "skill_ex_test:$ex_base" 0 "passed" test --cc "$CC" -std=std "$ex_file"
+    run_cli_expect "skill_ex_fmt:$ex_base"  0 "0 unformatted" fmt --check "$ex_file"
+done
+
+# build_script_demo project (copied into TMP_DIR so source tree stays clean)
+BSD_TMP="$TMP_DIR/build_script_demo"
+rm -rf "$BSD_TMP"
+cp -R skills/tinoc/examples/build_script_demo "$BSD_TMP"
+STD_ABS="$(pwd)/std"
+bsd_rc=0
+bsd_out=$( (cd "$BSD_TMP" && "$TINOC_ABS" test --cc "$CC" -std="$STD_ABS" 2>&1) ) || bsd_rc=$?
+if [ "$bsd_rc" -eq 0 ] && printf '%s' "$bsd_out" | grep -Fq "1/1 passed"; then
+    printf "  %s✓%s %-34s %sbuild_script_demo test passed%s\n" "$C_GREEN" "$C_RESET" "skill_ex:build_script_demo_test" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc=%d)%s\n" "$C_RED" "$C_RESET" "skill_ex:build_script_demo_test" "$C_DIM" "$bsd_rc" "$C_RESET"
+    printf "%s\n" "$bsd_out" >&2
+    failed=$((failed + 1))
+fi
+bsd_skip_rc=0
+bsd_skip_out=$( (cd "$BSD_TMP" && "$TINOC_ABS" run --no-build-script --cc "$CC" -std="$STD_ABS" 2>&1) ) || bsd_skip_rc=$?
+if [ "$bsd_skip_rc" -eq 0 ] && printf '%s' "$bsd_skip_out" | grep -Fq "build.tnc skipped"; then
+    printf "  %s✓%s %-34s %s--no-build-script skips feature%s\n" "$C_GREEN" "$C_RESET" "skill_ex:build_script_demo_skip" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(rc=%d)%s\n" "$C_RED" "$C_RESET" "skill_ex:build_script_demo_skip" "$C_DIM" "$bsd_skip_rc" "$C_RESET"
+    printf "%s\n" "$bsd_skip_out" >&2
+    failed=$((failed + 1))
+fi
+run_cli_expect "skill_ex_run:comptime_reflect" 0 "type=User fields=3" run --cc "$CC" -std=std skills/tinoc/examples/comptime_reflect.tnc
+run_cli_expect "skill_ex_run:net_http"         0 "loopback=127.0.0.1" run --cc "$CC" -std=std skills/tinoc/examples/net_http.tnc
+run_cli_expect "skill_ex_run:sync_log"         0 "sync_log ok"        run --cc "$CC" -std=std skills/tinoc/examples/sync_log.tnc
+run_cli_expect "skill_ex_run:cli_json"         0 "cli_json:"          run --cc "$CC" -std=std skills/tinoc/examples/cli_json.tnc
+run_cli_expect "skill_ex:build_script_demo_fmt" 0 "0 unformatted" fmt --check skills/tinoc/examples/build_script_demo/src/main.tnc skills/tinoc/examples/build_script_demo/build.tnc
+
+run_doc_check() {
+    dc_name="$1"
+    dc_py="$2"
+    if ! command -v python3 >/dev/null 2>&1; then
+        printf "  %s✓%s %-34s %s(skipped: no python3)%s\n" "$C_GREEN" "$C_RESET" "$dc_name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+        return
+    fi
+    if python3 -c "$dc_py"; then
+        printf "  %s✓%s %-34s %sdoc invariant ok%s\n" "$C_GREEN" "$C_RESET" "$dc_name" "$C_DIM" "$C_RESET"
+        passed=$((passed + 1))
+    else
+        printf "  %s✗%s %-34s %s(doc check failed)%s\n" "$C_RED" "$C_RESET" "$dc_name" "$C_DIM" "$C_RESET"
+        failed=$((failed + 1))
+    fi
+}
+
+run_doc_check "doc_llms_txt_valid" "from pathlib import Path; s=Path('llms.txt').read_text(); assert len(s.splitlines()) <= 40 and 'tinoc guide agent' in s and 'skills/tinoc/SKILL.md' in s and 'tinoc check --json' in s and 'tinoc test --json' in s"
+run_doc_check "doc_llms_txt_links" "import re; from pathlib import Path; s=Path('llms.txt').read_text(); links=re.findall(r'\]\(([^)]+)\)', s); assert len(links) >= 8 and all(Path(l).exists() for l in links)"
+run_doc_check "doc_claude_md_pointer" "from pathlib import Path; assert Path('CLAUDE.md').read_text().strip() == '@AGENTS.md'"
+run_doc_check "doc_agents_md_synced" "from pathlib import Path; b=Path('AGENTS.md').read_bytes(); s=b.decode(); assert len(b) <= 8192 and 'tinoc guide' in s and 'test_p0_p2_regression.sh' in s and 'gen_guide.py --check' in s"
+run_doc_check "doc_readme_synced" "from pathlib import Path; s=Path('README.md').read_text(); assert all(k in s for k in ('tinoc guide', 'tinoc target', '--json', 'llms.txt', 'test_p0_p2_regression.sh', 'test_lsp_all.py'))"
+run_doc_check "doc_contributing_synced" "from pathlib import Path; s=Path('CONTRIBUTING.md').read_text(); assert 'macOS (x86_64' not in s and 'test_p0_p2_regression.sh' in s and 'test_lsp_all.py' in s"
+run_doc_check "doc_std_readme_no_ghosts" 'import re; from pathlib import Path; s=Path("std/README.md").read_text(); assert not re.search(r"`expect`|`get_array`|`get_object`|`set_read_timeout`|`set_write_timeout`|`shutdown`|UdpSocket.*`connect`", s)'
+run_doc_check "doc_skill_md_synced" 'from pathlib import Path; s=Path("skills/tinoc/SKILL.md").read_text(encoding="utf-8"); assert all(k in s for k in ("tinoc guide", "--json", "mut args = os.args(argc, argv);", "comptime_reflect.tnc", "net_http.tnc", "sync_log.tnc", "cli_json.tnc", "build_script_demo/"))'
+run_doc_check "doc_ref_tooling_synced" 'from pathlib import Path; s=Path("skills/tinoc/references/tooling.md").read_text(); assert "--features <a,b>" in s and "tinoc guide" in s and "--feature <f>" not in s'
+run_doc_check "doc_ref_lang_synced" 'from pathlib import Path; s=Path("skills/tinoc/references/language.md").read_text(); assert "os.args(@cast(" not in s and "`--feature`" not in s and "`--features`" in s' 
+
 # 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"

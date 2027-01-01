@@ -5,9 +5,9 @@ description: Write, test, format, build, link C libraries, and develop tools in 
 
 # Tinoc (`beta-v1.0-p1`)
 
-Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (optional C23) with a built-in `libtcc` JIT backend for fast debug runs. One binary (`tinoc`) ships the compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), package manager (`tinoc pkg`), and cross-compilation sysroot manager (`tinoc target`).
+Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (optional C23) with a built-in `libtcc` JIT backend for fast debug runs. One binary (`tinoc`) ships the compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), package manager (`tinoc pkg`), cross-compilation sysroot manager (`tinoc target`), and offline guide (`tinoc guide`).
 
-- **Inner loop (while editing):** edit -> `tinoc test` (or `tinoc check` for parse+typecheck only; `tinoc run` uses built-in `libtcc` JIT automatically in debug mode).
+- **Inner loop (while editing):** edit -> `tinoc check --json <file>` / `tinoc test --json [path]` (or `tinoc run`, which uses built-in `libtcc` JIT automatically in debug mode). Run `tinoc guide <topic>` or `tinoc guide search <q>` anytime offline.
 - **Finish gate (once before stopping):** `tinoc fmt --check` + `tinoc test --all` + `tinoc build --release` (for binaries).
 - **Working on the Tinoc compiler repo itself?** Read `AGENTS.md` and `CONTRIBUTING.md`.
 
@@ -42,7 +42,7 @@ Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (opt
 | `mut a = mem.Arena.create(mem.kb(64));` | `mem.Arena.init()` (does not exist) |
 | `defer a.destroy();` (for `Arena`) | `defer a.deinit();` (`Arena` uses `destroy`) |
 | `proc main(argc: c_int, argv: [*]c_str): c_int` | `proc main(argc: c_int, argv: [*][*]u8)` |
-| `os.args(@cast(i32, argc), @cast([*][*]u8, argv))` | `os.args(argc, argv)` |
+| `os.args(argc, argv)` (takes `c_int`, `[*]c_str`) | `os.args(@cast(i32, argc), ...)` (unnecessary cast) |
 | `let s: c_str = "hi"; printf("%s\n", s);` | `printf("%s\n", "hi")` (variadic passes `str_t`) |
 | `build: { c_includes: ["inc"], c_flags: ["-Llib"] }` | `include_dirs` / `lib_dirs` (don't exist) |
 | `@target_pointer_width()` | `@target_ptr_width()` |
@@ -54,7 +54,7 @@ Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (opt
 ```tinoc
 // CLI & args
 proc main(argc: c_int, argv: [*]c_str): c_int {
-    mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    mut args = os.args(argc, argv);
     defer args.deinit();
     io.printlnf("prog={} count={}", args.at(0), args.len());
     return 0;
@@ -85,7 +85,7 @@ Check `std` before hand-rolling utilities (full signatures in `references/stdlib
 
 - **Memory & Core:** `std.mem` (`Allocator`, `heap_allocator`, `Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), `std.option` (`Option($T)`), `std.slice`, `std.string` (`SplitIter`, `LineIter`, `ParseErr`), `std.utf8`, `std.fmt`, `std.hash`, `std.math`, `std.rand`.
 - **Collections:** `std.collections` (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`).
-- **I/O, OS & CLI:** `std.io` (`print`/`println`/`printlnf`/`eprintlnf`, `BufReader`), `std.fs` (`File`, `read_to_string`, `read_file`, `write_file`, `mkdir`), `std.path` (`join`, `dirname`, `basename`, `extension`, `normalize`), `std.os` (`args`, `env`, `cwd`, `exec_argv`, `run_capture`), `std.time` (`Duration`, `Instant`, `Stopwatch`, `sleep_ms`), `std.term` (`Color`, `supports_color`, `term_size`).
+- **I/O, OS & CLI:** `std.io` (`print`/`println`/`printlnf`/`eprintlnf`, `BufReader`), `std.fs` (`File`, `read_to_string`, `read_file`, `write_file`, `mkdir`), `std.path` (`join`, `dirname`, `basename`, `extension`, `normalize`), `std.os` (`args`, `env`, `cwd`, `exec_argv`, `exec_argv_capture`, `run_capture`), `std.time` (`Duration`, `Instant`, `Stopwatch`, `sleep_ms`), `std.term` (`Color`, `supports_color`, `term_size`).
 - **Concurrency & Logging:** `std.sync` (`Mutex`, `CondVar`, `Once`, `WaitGroup`, `Thread`, `AtomicI64`, `AtomicBool` — add `links: ["pthread"]` where needed), `std.log` (`Level`, `Logger`, global `info`/`warn`/`err` + `*f`).
 - **Data, Crypto & Net:** `std.encoding.{base64,hex,url}`, `std.crypto.{sha256,sha1,hmac,random}` (pure Tinoc + `/dev/urandom`), `std.json.{value,parser,writer}` (DOM + streaming `JsonWriter` + reflection `encode`), `std.net.{addr,tcp,udp}` (IPv4), `std.http.{url,headers,message,client}` (HTTP/1.1), `std.testing`.
 
@@ -125,23 +125,24 @@ Link native C code/libraries in three ways (combine as needed; details in `refer
 - **`str` is not NUL-terminated**; print slices via `%.*s` with `@cast(c_int, s.len), @cast(c_str, s.ptr)`.
 - **`json.parse` zero-copy strings** borrow directly from input `src` — `src` must outlive `JsonValue`, and `arena.destroy()` frees escaped strings/arrays/objects.
 - **No `tinoc doc` subcommand** and **no standalone `-l` CLI flag**.
-- **Doc-vs-code mismatches in `std/README.md`:** `Option.expect`, `JsonValue.get_array`/`get_object`, and `UdpSocket.connect` do **not** exist in `std/`.
+- **Non-existent methods (do not hallucinate):** `Option.expect` (use `unwrap`/`unwrap_or`), `JsonValue.get_array`/`get_object` (use `v.get("k").unwrap().as_array()` / `.as_object()`), and `UdpSocket.connect` (use `send_to`/`recv_from`) do **not** exist in `std/`.
 
 ---
 
-## The CLI (All 14 Subcommands)
+## The CLI (All 15 Subcommands)
 
 | Question / Task | Command |
 |---|---|
 | Create or init project | `tinoc new <name> [--bin\|--lib]` / `tinoc init [--bin\|--lib]` |
-| Fast syntax + type check | `tinoc check [file]` |
-| Run `#test` procs | `tinoc test [--all] [--include-std] [--only-fail] [--filter <s>]` |
+| Fast syntax + type check | `tinoc check [file] [--json]` |
+| Run `#test` procs | `tinoc test [path] [--json] [--all] [--include-std] [--only-fail] [--filter <s>]` |
 | Build or JIT-run | `tinoc run [file] [-- args]` / `tinoc build [--release\|--fast\|--cc clang]` |
 | Inspect generated C11/C23 | `tinoc emit [file] [-o out.c]` |
 | Format / verify formatting | `tinoc fmt [paths] [--style=modern\|classic]` / `tinoc fmt --check` / `--stdin` |
 | Manage dependencies | `tinoc pkg <add\|remove\|update\|sync\|list\|tree\|vendor>` |
 | Cross-compile sysroots | `tinoc target <list\|add\|remove\|dir>` + `tinoc build --release --target <triple>` |
 | Start Language Server (stdio) | `tinoc lsp [--style=modern\|classic]` (20+ LSP features; `install.sh --helix`) |
+| Offline language & stdlib guide | `tinoc guide [topic\|list\|search <q>\|--all] [--json] [--plain]` |
 | Clean build artifacts | `tinoc clean [--all]` |
 
 ---
@@ -161,4 +162,4 @@ Link native C code/libraries in three ways (combine as needed; details in `refer
 | Complete `std.*` module signatures, allocators, JSON, net, HTTP, sync | `references/stdlib.md` |
 | `tinoc.tncc` 12-section schema, `build.tnc`, `tinoc pkg`, LSP, fmt, `tree-sitter-tinoc`, editor configs | `references/tooling.md` |
 | Verbatim compiler errors -> exact fixes, runtime/ownership/C-interop traps | `references/traps.md` |
-| Working, compiler-verified `.tnc` recipes with `#test` blocks | `examples/` (`hello.tnc`, `tour.tnc`, `errors_defer.tnc`, `allocators.tnc`, `cli_json.tnc`, `c_interop.tnc`, `build_script_demo/`) |
+| Working, compiler-verified `.tnc` recipes with `#test` blocks | `examples/` (`hello.tnc`, `tour.tnc`, `errors_defer.tnc`, `allocators.tnc`, `cli_json.tnc`, `c_interop.tnc`, `comptime_reflect.tnc`, `net_http.tnc`, `sync_log.tnc`, `build_script_demo/`) |

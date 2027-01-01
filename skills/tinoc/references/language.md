@@ -14,7 +14,7 @@ Source-verified against `src/lexer.c`, `src/parser.c`, `src/type.c`, `src/sema.c
 
 ### Entrypoint (`main`)
 - Valid signatures: `proc main(): c_int` (or `i32`/`void`) or `proc main(argc: c_int, argv: [*]c_str): c_int`.
-- Pass CLI args to `std.os.args` with: `mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv)); defer args.deinit();`.
+- Pass CLI args to `std.os.args` directly: `mut args = os.args(argc, argv); defer args.deinit();`.
 
 ### Disallowed / Non-Existent Syntax
 - No `fn`/`func`/`def`, `var`, `let mut`, `alias`, `orelse`, `null`/`none`, `?T`, `&&`/`||` (expressions), `|x|` captures, labeled `break`/`continue`, raw/multiline strings, numeric type suffixes (`10u32`, `1.0f32`), or `#packed`/`#inline`.
@@ -205,7 +205,7 @@ Verified exhaustively against `src/parser.c` and `src/sema.c`.
 | `@type_name(T)` | `(Type)` | `str` | Comptime type name string. |
 | `@fields_of(T)` | `(Type)` | *(iter)* | Only valid in `when for @fields_of($T) -> f`. |
 | `@field(expr, "f")` | `(expr, str)` | field type | Comptime field access on struct/union or `&T` (auto-derefs `&T`). |
-| `@has_feature("f")` | `(str)` | `bool` | Checks active build feature from `tinoc.tncc` / `--feature` / `build.tnc`. |
+| `@has_feature("f")` | `(str)` | `bool` | Checks active build feature from `tinoc.tncc` / `--features` / `build.tnc`. |
 | `@target_os()` | `()` | `str` | Comptime target OS (e.g. `"linux"`, `"macos"`, `"windows"`, `"wasi"`). |
 | `@target_arch()` | `()` | `str` | Comptime target arch (e.g. `"x86_64"`, `"aarch64"`, `"wasm32"`). |
 | `@target_pointer_width()` | `()` | `usize` | Pointer bit width (`32` or `64`). Exact spelling: `pointer_width`. |

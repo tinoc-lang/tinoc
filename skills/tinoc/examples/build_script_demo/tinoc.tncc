@@ -1,0 +1,19 @@
+{
+    package: {
+        name: "build_script_demo",
+        version: "0.1.0",
+        min_tinoc_version: "beta-v1.0-p1",
+        kind: "bin",
+        entry: "src/main.tnc",
+    },
+
+    build: {
+        c_std: "c11",
+        out_dir: "tinoc-out",
+    },
+
+    features: {
+        default: [],
+        generated_config: [],
+    },
+}

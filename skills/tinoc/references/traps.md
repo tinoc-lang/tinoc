@@ -51,7 +51,7 @@ Source-verified against `src/parser.c`, `src/sema.c`, `src/cli.c`, `src/codegen.
 | `json.JsonWriter` | `init()` / `init_in(alloc)` | `deinit()` | Yes (`init_in`) | `as_str()` borrows from writer |
 | `fs.File`, `TcpStream`, `TcpListener`, `UdpSocket` | `open_*` / `connect` / `bind` | **`close()`** | N/A | `File` also has `try_close(): FsErr!void` to catch flush errors |
 | `os.env(name)` | `os.env("KEY")` | none (borrowed) | `os.env_alloc(name, alloc)` | `env()` borrows libc `getenv` buffer (may be invalidated by `set_env`/`unset_env`) |
-| `os.args(...)` | `os.args(@cast(i32, argc), @cast([*][*]u8, argv))` | `args.deinit()` | No | `Vec` is heap-owned; elements borrow C `argv` |
+| `os.args(...)` | `os.args(argc, argv)` | `args.deinit()` | No | `Vec` is heap-owned; elements borrow C `argv` |
 | `http.Url.parse(raw)` | `Url.parse(raw)` | none (borrowed) | N/A | All fields borrow from `raw` |
 | `http.{Headers,Request,Response,MultipartBuilder}` | `init(...)` | `deinit()` | No | Heap-owned internal buffers |
 
@@ -70,9 +70,9 @@ Source-verified against `src/parser.c`, `src/sema.c`, `src/cli.c`, `src/codegen.
 
 ## 5. Known Doc-vs-Code Discrepancies (Verified Against Source)
 
-- **`std/README.md` mentions `Option.expect`** — does **not** exist in `std/option.tnc`. Use `unwrap()` or `unwrap_or()`.
-- **`std/README.md` mentions `JsonValue.get_array` / `get_object`** — do **not** exist in `std/json/value.tnc`. Use `v.get("k").unwrap().as_array()` / `.as_object()`.
-- **`std/README.md` mentions `UdpSocket.connect`** — does **not** exist in `std/net/udp.tnc`. Use `send_to` / `recv_from`.
+- **`Option.expect` does not exist** in `std/option.tnc` — use `unwrap()` or `unwrap_or()`.
+- **`JsonValue.get_array` / `get_object` do not exist** in `std/json/value.tnc` — use `v.get("k").unwrap().as_array()` / `.as_object()`.
+- **`UdpSocket.connect` does not exist** in `std/net/udp.tnc` — use `send_to` / `recv_from`.
 - **`tinoc.tncc` keys:** It is `build.c_includes` (not `include_dirs`), and there is no `lib_dirs` key (use `build.c_flags: ["-L..."]` or `build.pkg_config`).
 - **Builtin spelling:** `@target_pointer_width()` (not `@target_ptr_width()`), and `@type_of(expr)` evaluates to a `str`, not a first-class type.
 - **`std.sync` linking:** `std/sync.tnc` has no `#link` pragma; add `links: ["pthread"]` in `tinoc.tncc` on targets where pthreads are separate from libc.

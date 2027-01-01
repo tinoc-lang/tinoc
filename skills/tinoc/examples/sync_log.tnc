@@ -1,0 +1,52 @@
+//! Concurrency (`std.sync`) and structured logging (`std.log`) recipe.
+
+import std.io;
+import std.log;
+import std.sync;
+
+#test "mutex, atomic i64, and atomic bool"
+proc test_sync_primitives(): void {
+    mut m = sync.Mutex.init() catch {
+        @assert(false);
+        return;
+    };
+    defer m.deinit();
+
+    m.lock();
+    m.unlock();
+
+    mut counter = sync.AtomicI64.init(10) catch {
+        @assert(false);
+        return;
+    };
+    defer counter.deinit();
+
+    @assert_eq(counter.fetch_add(5), @cast(i64, 10));
+    @assert_eq(counter.load(), @cast(i64, 15));
+    @assert(counter.compare_exchange(15, 42));
+    @assert_eq(counter.load(), @cast(i64, 42));
+
+    mut flag = sync.AtomicBool.init(false) catch {
+        @assert(false);
+        return;
+    };
+    defer flag.deinit();
+
+    @assert(!flag.swap(true));
+    @assert(flag.load());
+}
+
+#test "structured logger level filtering"
+proc test_logger_levels(): void {
+    let lg = log.Logger.stderr_logger().with_level(log.Level.Warn).with_prefix("demo").with_color(false);
+    @assert(!lg.enabled(log.Level.Info));
+    @assert(lg.enabled(log.Level.Warn));
+    @assert(lg.enabled(log.Level.Error));
+}
+
+proc main(): c_int {
+    let lg = log.Logger.stderr_logger().with_level(log.Level.Info).with_prefix("sync_log").with_color(false);
+    lg.infof("logger ready (level={})", @enum_name(log.Level.Info));
+    io.println("sync_log ok");
+    return 0;
+}

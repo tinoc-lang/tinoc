@@ -15,9 +15,11 @@ typedef struct
     bool test_all_mods; // include `#test` procs from imported non-std modules
     bool test_include_std; // include `#test` procs from imported std modules
     bool test_only_fail;   // only print failing `#test` cases
-    Str  test_suite_name;  // Display path shown in `tinoc[TEST]: <suite>`
-    Str  test_filter;      // Optional substring filter on test name
-    bool use_color;        // Emit ANSI colors matching Tinoc CLI theme
+    Str  test_suite_name;      // Display path shown in `tinoc[TEST]: <suite>`
+    Str  test_filter;          // Optional substring filter on test name
+    bool use_color;            // Emit ANSI colors matching Tinoc CLI theme
+    bool test_json;            // Emit structured JSON test results on stdout
+    bool test_json_suite_only; // Omit top-level version/command envelope (dir mode)
 } CodegenOpts;
 
 // Emits a complete C source program for `prog` into `arena`.

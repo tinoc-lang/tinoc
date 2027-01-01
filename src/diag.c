@@ -1385,6 +1385,38 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         title = diag->primary_msg;
     }
 
+    (void)snprintf(cap->title, sizeof(cap->title), "%s", title);
+    if (diag->primary_msg != nullptr && diag->primary_msg[0] != '\0')
+    {
+        (void)snprintf(
+            cap->primary_msg,
+            sizeof(cap->primary_msg),
+            "%s",
+            diag->primary_msg
+        );
+    }
+    if (diag->found != nullptr && diag->found[0] != '\0')
+    {
+        (void)snprintf(cap->found, sizeof(cap->found), "%s", diag->found);
+    }
+    if (diag->expected != nullptr && diag->expected[0] != '\0')
+    {
+        (void)snprintf(
+            cap->expected,
+            sizeof(cap->expected),
+            "%s",
+            diag->expected
+        );
+    }
+    if (diag->note != nullptr && diag->note[0] != '\0')
+    {
+        (void)snprintf(cap->note, sizeof(cap->note), "%s", diag->note);
+    }
+    if (diag->help != nullptr && diag->help[0] != '\0')
+    {
+        (void)snprintf(cap->help, sizeof(cap->help), "%s", diag->help);
+    }
+
     usize pos = 0;
     int   n   = snprintf(
         cap->message,
@@ -1538,6 +1570,7 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
         {
             c1 = c0 + 1;
         }
+        cap->has_span = true;
         cap->line     = l0;
         cap->col      = c0;
         cap->end_line = l1;
@@ -2167,4 +2200,266 @@ const char *diag_find_closest_cstr(
     }
 
     return best;
+}
+
+const char *diag_stage_str(DiagStage stage)
+{
+    return stage_name(stage);
+}
+
+const char *diag_severity_str(DiagSeverity sev)
+{
+    switch (sev)
+    {
+    case DIAG_SEV_WARN:
+        return "warning";
+    case DIAG_SEV_INFO:
+        return "info";
+    case DIAG_SEV_HINT:
+        return "hint";
+    case DIAG_SEV_ERROR:
+    default:
+        return "error";
+    }
+}
+
+void diag_write_json_str_n(FILE *out, const char *s, usize len)
+{
+    (void)fputc('"', out);
+    if (s != nullptr)
+    {
+        const unsigned char *p = (const unsigned char *)s;
+        usize                i = 0;
+        while (i < len)
+        {
+            unsigned char ch = p[i];
+            switch (ch)
+            {
+            case '"':
+                (void)fputs("\\\"", out);
+                i++;
+                break;
+            case '\\':
+                (void)fputs("\\\\", out);
+                i++;
+                break;
+            case '\b':
+                (void)fputs("\\b", out);
+                i++;
+                break;
+            case '\f':
+                (void)fputs("\\f", out);
+                i++;
+                break;
+            case '\n':
+                (void)fputs("\\n", out);
+                i++;
+                break;
+            case '\r':
+                (void)fputs("\\r", out);
+                i++;
+                break;
+            case '\t':
+                (void)fputs("\\t", out);
+                i++;
+                break;
+            default:
+                if (ch < 0x20U || ch == 0x7FU)
+                {
+                    (void)fprintf(out, "\\u%04x", (unsigned int)ch);
+                    i++;
+                }
+                else if (ch < 0x80U)
+                {
+                    (void)fputc((int)ch, out);
+                    i++;
+                }
+                else
+                {
+                    usize seq_len = 0;
+                    if ((ch & 0xE0U) == 0xC0U && i + 1 < len &&
+                        ch >= 0xC2U && (p[i + 1] & 0xC0U) == 0x80U)
+                    {
+                        seq_len = 2;
+                    }
+                    else if ((ch & 0xF0U) == 0xE0U && i + 2 < len &&
+                             (p[i + 1] & 0xC0U) == 0x80U &&
+                             (p[i + 2] & 0xC0U) == 0x80U &&
+                             !(ch == 0xE0U && p[i + 1] < 0xA0U) &&
+                             !(ch == 0xEDU && p[i + 1] >= 0xA0U))
+                    {
+                        seq_len = 3;
+                    }
+                    else if ((ch & 0xF8U) == 0xF0U && i + 3 < len &&
+                             ch <= 0xF4U &&
+                             (p[i + 1] & 0xC0U) == 0x80U &&
+                             (p[i + 2] & 0xC0U) == 0x80U &&
+                             (p[i + 3] & 0xC0U) == 0x80U &&
+                             !(ch == 0xF0U && p[i + 1] < 0x90U) &&
+                             !(ch == 0xF4U && p[i + 1] >= 0x90U))
+                    {
+                        seq_len = 4;
+                    }
+                    if (seq_len > 0)
+                    {
+                        (void)fwrite(p + i, 1, seq_len, out);
+                        i += seq_len;
+                    }
+                    else
+                    {
+                        (void)fprintf(out, "\\u%04x", (unsigned int)ch);
+                        i++;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    (void)fputc('"', out);
+}
+
+void diag_write_json_str(FILE *out, const char *s)
+{
+    diag_write_json_str_n(out, s, s != nullptr ? strlen(s) : 0);
+}
+
+void diag_print_json_items(FILE *out, const DiagList *list)
+{
+    (void)fputc('[', out);
+    if (list != nullptr)
+    {
+        for (usize i = 0; i < list->count; i++)
+        {
+            const DiagCapture *cap = &list->items[i];
+            if (i > 0)
+            {
+                (void)fputc(',', out);
+            }
+            (void)fputs("{\"stage\":", out);
+            diag_write_json_str(out, diag_stage_str(cap->stage));
+            (void)fputs(",\"severity\":", out);
+            diag_write_json_str(out, diag_severity_str(cap->severity));
+            if (cap->code[0] != '\0')
+            {
+                (void)fputs(",\"code\":", out);
+                diag_write_json_str(out, cap->code);
+            }
+            (void)fputs(",\"path\":", out);
+            diag_write_json_str(out, cap->path);
+            u32 l1  = cap->has_span ? (cap->line + 1U) : 0U;
+            u32 c1  = cap->has_span ? (cap->col + 1U) : 0U;
+            u32 el1 = cap->has_span ? (cap->end_line + 1U) : 0U;
+            u32 ec1 = cap->has_span ? (cap->end_col + 1U) : 0U;
+            (void)fprintf(
+                out,
+                ",\"line\":%u,\"col\":%u,\"end_line\":%u,\"end_col\":%u",
+                l1,
+                c1,
+                el1,
+                ec1
+            );
+            (void)fputs(",\"title\":", out);
+            diag_write_json_str(out, cap->title);
+            (void)fputs(",\"message\":", out);
+            diag_write_json_str(out, cap->message);
+            if (cap->primary_msg[0] != '\0')
+            {
+                (void)fputs(",\"primary_message\":", out);
+                diag_write_json_str(out, cap->primary_msg);
+            }
+            if (cap->found[0] != '\0')
+            {
+                (void)fputs(",\"found\":", out);
+                diag_write_json_str(out, cap->found);
+            }
+            if (cap->expected[0] != '\0')
+            {
+                (void)fputs(",\"expected\":", out);
+                diag_write_json_str(out, cap->expected);
+            }
+            if (cap->note[0] != '\0')
+            {
+                (void)fputs(",\"note\":", out);
+                diag_write_json_str(out, cap->note);
+            }
+            if (cap->help[0] != '\0')
+            {
+                (void)fputs(",\"help\":", out);
+                diag_write_json_str(out, cap->help);
+            }
+            if (cap->has_fix)
+            {
+                u32 fl1 = (cap->has_span || cap->fix_line > 0U)
+                              ? (cap->fix_line + 1U)
+                              : 0U;
+                (void)fprintf(out, ",\"fix_line\":%u", fl1);
+                (void)fputs(",\"fix_text\":", out);
+                diag_write_json_str(out, cap->fix_text);
+            }
+            if (cap->has_secondary)
+            {
+                (void)fputs(",\"secondary\":{\"path\":", out);
+                diag_write_json_str(out, cap->sec_path);
+                (void)fprintf(
+                    out,
+                    ",\"line\":%u,\"col\":%u,\"end_line\":%u,\"end_col\":%u",
+                    cap->sec_line + 1U,
+                    cap->sec_col + 1U,
+                    cap->sec_end_line + 1U,
+                    cap->sec_end_col + 1U
+                );
+                if (cap->sec_message[0] != '\0')
+                {
+                    (void)fputs(",\"message\":", out);
+                    diag_write_json_str(out, cap->sec_message);
+                }
+                (void)fputc('}', out);
+            }
+            (void)fputc('}', out);
+        }
+    }
+    (void)fputc(']', out);
+}
+
+void diag_print_json_list(
+    FILE           *out,
+    const char     *command,
+    const char     *file,
+    const DiagList *list,
+    bool            ok
+)
+{
+    usize err_cnt  = 0;
+    usize warn_cnt = 0;
+    if (list != nullptr)
+    {
+        for (usize i = 0; i < list->count; i++)
+        {
+            if (list->items[i].severity == DIAG_SEV_WARN)
+            {
+                warn_cnt++;
+            }
+            else if (list->items[i].severity == DIAG_SEV_ERROR ||
+                     list->items[i].severity == 0)
+            {
+                err_cnt++;
+            }
+        }
+    }
+    (void)fputs("{\"version\":", out);
+    diag_write_json_str(out, TINOC_VERSION);
+    (void)fputs(",\"command\":", out);
+    diag_write_json_str(out, command != nullptr ? command : "check");
+    (void)fprintf(out, ",\"ok\":%s,\"file\":", ok ? "true" : "false");
+    diag_write_json_str(out, file != nullptr ? file : "");
+    (void)fprintf(
+        out,
+        ",\"error_count\":%zu,\"warning_count\":%zu,\"truncated\":%s,"
+        "\"diagnostics\":",
+        err_cnt,
+        warn_cnt,
+        (list != nullptr && list->truncated) ? "true" : "false"
+    );
+    diag_print_json_items(out, list);
+    (void)fputs("}\n", out);
 }

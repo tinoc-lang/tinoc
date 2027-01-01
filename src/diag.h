@@ -4,6 +4,7 @@
 #pragma once
 
 #include <setjmp.h>
+#include <stdio.h>
 
 #include "types.h"
 
@@ -61,6 +62,7 @@ typedef struct
 typedef struct
 {
     bool         has_error;
+    bool         has_span;
     DiagStage    stage;
     DiagSeverity severity;
     u32          tags;
@@ -70,6 +72,12 @@ typedef struct
     u32          end_line; // 0-based LSP end line
     u32          end_col;  // 0-based UTF-16 end column
     char         path[512];
+    char         title[256];
+    char         primary_msg[512];
+    char         found[256];
+    char         expected[256];
+    char         note[512];
+    char         help[512];
     char         message[1024];
     bool         has_secondary;
     u32          sec_line;     // 0-based LSP secondary line
@@ -176,4 +184,18 @@ NODISCARD const char *diag_find_closest_cstr(
     const char *const *candidates,
     usize              count,
     u32                max_dist
+);
+
+// Structured JSON formatting helpers for CLI `--json` output.
+const char *diag_stage_str(DiagStage stage);
+const char *diag_severity_str(DiagSeverity sev);
+void        diag_write_json_str(FILE *out, const char *s);
+void        diag_write_json_str_n(FILE *out, const char *s, usize len);
+void        diag_print_json_items(FILE *out, const DiagList *list);
+void        diag_print_json_list(
+    FILE           *out,
+    const char     *command,
+    const char     *file,
+    const DiagList *list,
+    bool            ok
 );

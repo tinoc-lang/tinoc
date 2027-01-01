@@ -38,7 +38,7 @@ proc test_json_roundtrip(): void {
 }
 
 proc main(argc: c_int, argv: [*]c_str): c_int {
-    mut args = os.args(@cast(i32, argc), @cast([*][*]u8, argv));
+    mut args = os.args(argc, argv);
     defer args.deinit();
 
     io.printlnf("cli_json: {} arg(s)", args.len());

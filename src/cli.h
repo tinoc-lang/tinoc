@@ -23,6 +23,7 @@ typedef enum
     CMD_PKG,      // tinoc pkg <add|remove|list> ...
     CMD_TARGET,   // tinoc target <list|add|remove|dir> [triple]
     CMD_CLEAN,    // tinoc clean [--all]
+    CMD_GUIDE,    // tinoc guide [topic|list|search <q>|--all] [--json] [--plain]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -109,6 +110,7 @@ typedef struct
     const char       *pkg_branch;
     const char       *pkg_rev;
     usize             fmt_path_count;
+    usize             guide_arg_count;
     char            **run_argv;
     StrVec            eff_profile_c_flags;
     StrVec            active_features;
@@ -121,6 +123,7 @@ typedef struct
     StrVec            config_fmt_ignore;
     const char       *cli_feature_specs[64];
     const char       *fmt_paths[256];
+    const char       *guide_args[16];
     CliCmd            cmd;
     BuildProfile      profile;
     TnccOptLevel      eff_opt;
@@ -164,6 +167,8 @@ typedef struct
     bool              config_lib_emit_header;
     bool              pkg_workspace;
     bool              offline;
+    bool              json;  // --json (structured JSON output)
+    bool              plain; // --plain (disable ANSI color in guide)
 } BuildPlan;
 
 typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);

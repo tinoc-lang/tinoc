@@ -19,7 +19,7 @@ Meaningful. Accurate. Small. Performance.
 - **Explicit code**: Nothing happens behind your back. Mutable borrows use `&mut`, reference dereferencing uses `.&`, and raw pointer dereferencing uses `.*`.
 - **Procedural**: `struct` holds plain data, and standalone `proc` functions work on that data (`p1` and `p2` are Procedural Programming; Data-Driven Procedural Programming arrives in `p3`).
 - **Direct C interop**: You can call C functions directly using `extern <header>` blocks.
-- **One binary**: The compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), and package manager (`tinoc pkg`) are all in one tool.
+- **One binary**: The compiler, formatter (`tinoc fmt`), test runner (`tinoc test`), language server (`tinoc lsp`), package manager (`tinoc pkg`), sysroot manager (`tinoc target`), and offline guide (`tinoc guide`) are all in one tool.
 
 ## Install
 
@@ -184,14 +184,16 @@ tinoc pkg remove json
 
 - `tinoc new <name> [--bin|--lib]` — create a new project folder
 - `tinoc init [--bin|--lib]` — add `tinoc.tncc` to the current folder
-- `tinoc build [--release|--fast]` — compile to a native binary
-- `tinoc run [file] [-- args]` — build (or JIT) and run
-- `tinoc test [--all] [--include-std] [--only-fail] [--filter <str>]` — run `#test` functions (`--all` includes imported non-`std` modules; `--include-std` includes imported `std` modules; `--only-fail` hides passing cases)
-- `tinoc check [file]` — check syntax and types without building
-- `tinoc emit [file] [-o out.c]` — output the generated C11 file
-- `tinoc fmt [paths] [--check]` — format `.tnc` files
-- `tinoc pkg <add|remove|update|sync|list>` — manage dependencies
-- `tinoc lsp` — start the language server
+- `tinoc build [--release|--fast] [--features <a,b>] [--c11|--c23] [-j <N>] [--timings]` — compile to a native binary or library (`--lib`, `--static`/`--shared`, `--emit-header`)
+- `tinoc run [file] [-- args]` — build (or JIT via built-in `libtcc`) and run
+- `tinoc test [path] [--json] [--all] [--include-std] [--only-fail] [--filter <str>]` — run `#test` functions (`--json` emits structured JSON on `stdout`)
+- `tinoc check [file] [--json]` — check syntax and types without building (`--json` emits structured diagnostics on `stdout`)
+- `tinoc emit [file] [-o out.c]` / `tinoc -e "<code>"` — output generated C11/C23 source
+- `tinoc fmt [paths] [--check | --stdin]` — format `.tnc` files (`--style=modern|classic`)
+- `tinoc pkg <add|remove|update|sync|list|tree|vendor>` — manage dependencies
+- `tinoc target <list|add|remove|dir>` — manage cross-compilation sysroots
+- `tinoc lsp` — start the language server over stdio
+- `tinoc guide [topic|list|search <q>|--all] [--json] [--plain]` — read embedded offline language & stdlib guide cards
 - `tinoc clean [--all]` — delete `tinoc-out/` (and `.tinoc/` with `--all`)
 
 ## Running Tests
@@ -201,23 +203,29 @@ tinoc pkg remove json
 ./test.sh
 sh tests/test_module_system.sh
 sh tests/test_project_pkg.sh
+sh tests/test_p0_p2_regression.sh
 python3 tests/test_lsp.py --bin ./out/tinoc
+python3 tests/test_lsp_all.py --bin ./out/tinoc
 python3 tests/test_lsp_comprehensive.py --bin ./out/tinoc
 ```
 
 ## AI Coding Agents
 
-This repository ships a verified Agent Skill at [`skills/tinoc/SKILL.md`](skills/tinoc/SKILL.md) (plus `skills/tinoc/references/`, runnable `skills/tinoc/examples/`, and repo-level `AGENTS.md` / `CLAUDE.md`) for Claude Code, Cursor, OpenCode, Codex, and Gemini.
+Tinoc is built to be agent-friendly out of the box — offline, deterministic, and machine-readable:
+
+- **Embedded offline guide:** run `tinoc guide agent` (or `tinoc guide list --json` / `tinoc guide search <query>`) anywhere, with zero network access.
+- **Structured JSON tooling:** run `tinoc check --json <file>` and `tinoc test --json [path]` for typed diagnostics and test results on `stdout`.
+- **Repository skill & index:** see [`llms.txt`](llms.txt), [`skills/tinoc/SKILL.md`](skills/tinoc/SKILL.md) (with `references/` and compiler-tested `examples/`), and [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md).
 
 Paste this into your coding agent to get started:
 
 ```text
-Install Tinoc from https://github.com/tinoc-lang/tinoc and read skills/tinoc/SKILL.md before writing any Tinoc code.
+Install Tinoc from https://github.com/tinoc-lang/tinoc, run `tinoc guide agent`, and read skills/tinoc/SKILL.md before writing any Tinoc code.
 ```
 
 ## Standard Library & Docs
 
-- **Standard Library (`std/`)**: Covers I/O, formatting, strings, UTF-8, slices, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS, time, math, terminal, and testing. See [std/README.md](std/README.md) for the full module map.
+- **Standard Library (`std/`)**: 49 modules covering I/O (`BufReader`), formatting, strings, UTF-8, slices, paths, allocators (`Arena`, `FixedBufferAllocator`, `PoolAllocator`, `TrackingAllocator`), collections (`Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`), files, OS (`exec_argv`), time, math, hashing, PRNG, terminal, encoding (`hex`, `base64`, `url`), crypto (`sha256`, `sha1`, `hmac`, `random`), JSON (DOM + streaming + reflection `encode`), networking (`tcp`, `udp`), HTTP/1.1, concurrency (`sync`), structured logging (`log`), and testing. See [std/README.md](std/README.md) for the full module map.
 - **Examples (`examples/`)**: Runnable `.tnc` programs showing C interop, allocators, file I/O, and a full multi-file CLI project in [`examples/tstat/`](examples/tstat/README.md).
 - **Brand & Media Kit (`assets/`)**: Official logos, icons, README banners, social preview card, and color guidelines in [`assets/BRAND.md`](assets/BRAND.md).
 
@@ -227,7 +235,7 @@ The compiler is a small C23 codebase with zero external dependencies, compiled a
 
 - **Base layer**: `types.h`, `arena.h`, `vec.h`, `str.h`, `map.h`, `term.h`
 - **Pipeline**: `lexer.c` -> `parser.c` -> `sema.c` -> `codegen.c` (with `type.c` and `diag.c`)
-- **Tooling**: `cli.c` (CLI, module loader, cache, `libtcc` JIT), `fmt.c`, `tncc.c`, `lsp.c`
+- **Tooling**: `cli.c` (CLI, module loader, cache, `libtcc` JIT), `guide.c` (`guide_data.h`), `fmt.c`, `tncc.c`, `lsp.c`
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full file map, build commands, and doc style guide.
 

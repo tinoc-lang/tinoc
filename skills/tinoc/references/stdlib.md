@@ -26,7 +26,7 @@ Source-verified against `std/*.tnc` and `std/*/*.tnc` (`std.STD_VERSION == "beta
 ### `std.option.Option($T)`
 - Constructors: `Option($T).some(val)`, `Option($T).none()`, `Option($T).from_ptr(ptr: *$T)`
 - Methods: `is_some()`, `is_none()`, `unwrap()`, `unwrap_or(default)`, `or_else(f)`, `and_then(f)`, `map(f)`, `filter(pred)`, `replace(val)`, `take()`, `clear()`, `eq(other)`.
-- **Caveat:** There is **NO `.expect()` method** on `Option($T)` (despite `std/README.md` mentioning it).
+- **Caveat:** There is **NO `.expect()` method** on `Option($T)`.
 
 ### `std.collections`
 Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. All require **`defer x.deinit();`**.
@@ -34,12 +34,12 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 | Type | Custom `Allocator`? | Key Operations |
 |---|---|---|
 | `Vec($T)` | Yes: `init_in(alloc)`, `with_capacity_in(alloc, cap)` | `init()`, `with_capacity(n)`, `push`, `pop(): Option($T)`, `get(i)`, `set(i, v)`, `len()`, `is_empty()`, `as_slice(): []$T`, `as_mut_slice(): []mut $T`, `clear()`, `deinit()` |
-| `String` | Yes: `init_in(alloc)`, `with_capacity_in(alloc, cap)` | `init()`, `from_str(s)`, `push_byte`, `push_str`, `as_str(): str`, `as_cstr(): c_str`, `len()`, `is_empty()`, `clear()`, `deinit()` |
+| `String` | Yes: `init_in(alloc)`, `with_capacity_in(alloc, cap)` | `init()`, `from_str(s)`, `push_byte`, `push_str`, `as_str(): str`, `as_cstr(): [*]u8`, `len()`, `is_empty()`, `clear()`, `deinit()` |
 | `HashMap($K, $V)` | No (default heap) | `init()`, `put(k, v)`, `get(k): Option($V)`, `get_ptr(k): *mut $V`, `contains(k)`, `remove(k)`, `len()`, `clear()`, `deinit()` |
 | `HashSet($T)` | No (default heap) | `init()`, `insert(v)`, `contains(v)`, `remove(v)`, `union_with(&HashSet($T))`, `intersect(&HashSet($T))`, `difference(&HashSet($T))`, `len()`, `deinit()` |
 | `Deque($T)` | No (default heap) | `init()`, `push_front`, `push_back`, `pop_front`, `pop_back`, `len()`, `deinit()` |
-| `BitSet` | No (default heap) | `init()`, `set(i)`, `clear_bit(i)`, `test(i)`, `count()`, `deinit()` |
-| `StrPool` | No (default heap) | String interning pool; `init()`, `intern(s): str`, `deinit()` |
+| `BitSet` | No (default heap) | `init()`, `set(i)`, `clear(idx: usize)`, `test(i)`, `count_ones(): usize`, `deinit()` |
+| `StrPool` | No (default heap) | String interning pool; `init()`, `intern(s: str): u32`, `deinit()` |
 
 ---
 
@@ -64,7 +64,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 - Error: `IoErr { ReadFailed, WriteFailed, InvalidFd }`.
 - Variadic infallible printers: `print`, `println`, `newline`, `eprint`, `eprintln`, `fprint`, `fprintln`, `printf`, `printlnf`, `eprintf`, `eprintlnf`, `fprintf`, `fprintlnf`.
 - Fallible printers: `try_fprint`, `try_fprintln`, `try_fprintf`, `try_fprintlnf`.
-- FD I/O: `write_all`, `write_str`, `read_some`, `read_all(): IoErr!String`, `read_line(): IoErr!Option(String)`, `read_line_fd(fd)`, `flush()`.
+- FD I/O: `write_all`, `write_str`, `read_some`, `read_all(fd: i32): IoErr!String`, `read_line(): IoErr!Option(String)`, `read_line_fd(fd)`, `flush()`.
 - Buffered: `BufReader.init(fd)` + `r.read_line(): IoErr!Option(String)` (4 KiB buffer).
 
 ### `std.fs`
@@ -79,8 +79,8 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 ### `std.os`
 - Error: `OsErr { EnvFailed, GetCwdFailed, ChdirFailed, SpawnFailed }`.
 - Env: `env(name): Option(str)` (borrowed from `getenv`), `env_alloc(name, alloc): Option(String)`, `env_or(name, fallback)`, `has_env`, `set_env`, `unset_env`.
-- Process: `args(argc: i32, argv: [*][*]u8): Vec(str)` (call from `main(argc: c_int, argv: [*]c_str)` as `os.args(@cast(i32, argc), @cast([*][*]u8, argv))`, `defer args.deinit()`), `cwd(): OsErr!String`, `chdir(p)`, `temp_dir()`, `pid()`, `exit(code)`, `abort()`.
-- Exec: `run(cmd): i32` (`/bin/sh -c`), `exec_argv(argv: []str): OsErr!i32` / `spawn(argv)` (no shell), `run_capture(cmd): OsErr!CmdResult` (stdout only; `defer res.deinit()`, `res.ok()`).
+- Process: `args(argc: c_int, argv: [*]c_str): Vec(str)` (call directly from `main(argc: c_int, argv: [*]c_str)` as `os.args(argc, argv)`, `defer args.deinit()`), `cwd(): OsErr!String`, `chdir(p)`, `temp_dir()`, `pid()`, `exit(code)`, `abort()`.
+- Exec: `run(cmd): i32` (`/bin/sh -c`), `exec_argv_capture(argv: []str): OsErr!ExecCaptureResult`, `exec_argv(argv: []str): OsErr!i32` / `spawn(argv)` (no shell), `run_capture(cmd): OsErr!CmdResult` (stdout only; `defer res.deinit()`, `res.ok()`).
 
 ### `std.time`
 - `Duration`: `zero`, `from_ns/us/ms/secs`, `as_ns/us/ms/secs/secs_f64`, `add`, `sub`, `mul`, `eq`, `lt`.
@@ -110,7 +110,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 ### `std.log`
 - `Level`: `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Off` (`to_str()`, `short_str()`, `Level.from_str(s)`).
 - `Logger`: `stderr_logger()`, `stdout_logger()`, `fd_logger(fd)`; builders `with_level`, `with_color`, `with_time`, `with_prefix`; methods `trace/debug/info/warn/err` and `tracef/debugf/infof/warnf/errf`.
-- Global logger (not mutex-protected): `set_level`, `set_color`, `set_time`, `set_prefix`, `set_fd`, plus `trace..err` and `tracef..errf`.
+- Global logger (thread-safe via `pthread_once` + mutex): `set_level`, `set_color`, `set_time`, `set_prefix`, `set_fd`, plus `trace..err` and `tracef..errf`.
 
 ---
 
@@ -128,7 +128,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
   - Parse: `json.parse(&mut arena, src): JsonErr!JsonValue`, `parse_with_depth(&mut arena, src, max_depth)`.
     - **Ownership caveat:** Unescaped strings are zero-copy slices into `src` (`src` must outlive `JsonValue`); escaped strings, arrays, and objects live in `arena` (`defer arena.destroy()`).
   - Inspect `JsonValue`: `is_null/bool/int/float/number/str/array/object`, `as_bool/i64/f64/str/array/object`, `len()`, `at(i)`, `get(key)`, `has(key)`, `get_str/get_i64/get_f64/get_bool`.
-    - **Caveat:** `get_array` and `get_object` do **not** exist on `JsonValue` (despite `std/README.md`). Use `v.get("k").unwrap().as_array()` / `.as_object()`.
+    - **Caveat:** `get_array` and `get_object` do **not** exist on `JsonValue`. Use `v.get("k").unwrap().as_array()` / `.as_object()`.
   - Write / Serialize: `stringify(v): String`, `stringify_pretty(v, indent): String`, streaming `JsonWriter` (`init()` / `init_in(alloc)` / `deinit()`), and reflection encoder `json.encode(val: $T): String` / `encode_into(&mut dst, val)`.
 
 ---

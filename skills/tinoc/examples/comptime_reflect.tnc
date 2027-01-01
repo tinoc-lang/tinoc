@@ -1,0 +1,62 @@
+//! Compile-time reflection, `when`, generics, and struct JSON encoding in Tinoc.
+
+import std.collections : String;
+import std.io;
+import std.json;
+import std.string as str_util;
+
+enum Role {
+    Admin,
+    Member,
+}
+
+pub struct User {
+    pub id: i32;
+    pub name: str;
+    pub active: bool;
+}
+
+proc count_fields($T): usize {
+    mut n: usize = 0;
+    when for @fields_of($T) -> f {
+        let _ = f.name;
+        n += 1;
+    }
+    return n;
+}
+
+proc is_numeric_type($T): bool {
+    when @is_int($T) or @is_float($T) {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+#test "comptime field reflection and type predicates"
+proc test_comptime_reflect(): void {
+    @assert_eq(count_fields(User), @cast(usize, 3));
+    @assert(is_numeric_type(i64));
+    @assert(is_numeric_type(f64));
+    @assert(!is_numeric_type(str));
+    @assert(str_util.eq(@type_name(User), "User"));
+    @assert(str_util.eq(@enum_name(Role.Admin), "Admin"));
+}
+
+#test "reflection-driven json.encode"
+proc test_json_encode_struct(): void {
+    let u: User = .{ .id = 7, .name = "ada", .active = true };
+    mut out: String = json.encode(u);
+    defer out.deinit();
+    @assert(str_util.contains(out.as_str(), "\"id\":7"));
+    @assert(str_util.contains(out.as_str(), "\"name\":\"ada\""));
+    @assert(str_util.contains(out.as_str(), "\"active\":true"));
+}
+
+proc main(): c_int {
+    let u: User = .{ .id = 1, .name = "tinoc", .active = true };
+    mut out: String = json.encode(u);
+    defer out.deinit();
+    io.printlnf("type={} fields={} json={}", @type_name(User), count_fields(User), out.as_str());
+    return 0;
+}

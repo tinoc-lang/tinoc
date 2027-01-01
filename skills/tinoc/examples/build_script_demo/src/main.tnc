@@ -1,0 +1,26 @@
+//! Entry point for `build_script_demo`.
+//! `build.tnc` emits `tinoc:feature=generated_config` before `build`, `run`, and `test`.
+
+import std.io;
+
+proc has_generated_config(): bool {
+    when @has_feature("generated_config") {
+        return true;
+    } else {
+        return false;
+    }
+}
+
+#test "build.tnc activates generated_config feature"
+proc test_build_script_feature(): void {
+    @assert(has_generated_config());
+}
+
+proc main(): c_int {
+    if has_generated_config() {
+        io.println("build.tnc feature active: generated_config");
+    } else {
+        io.println("build.tnc skipped (--no-build-script)");
+    }
+    return 0;
+}

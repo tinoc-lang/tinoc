@@ -1,0 +1,74 @@
+//! Networking (`std.net`) and HTTP/1.1 (`std.http`) recipe with self-contained loopback tests.
+
+import std.collections : String;
+import std.http;
+import std.io;
+import std.net;
+import std.string as str_util;
+
+#test "http url parsing and headers"
+proc test_http_url_and_headers(): void {
+    let u = http.Url.parse("http://127.0.0.1:8080/api/items?limit=10") catch {
+        @assert(false);
+        return;
+    };
+    @assert(str_util.eq(u.scheme, "http"));
+    @assert(str_util.eq(u.host, "127.0.0.1"));
+    @assert_eq(u.effective_port(), @cast(u16, 8080));
+    @assert(str_util.eq(u.path, "/api/items"));
+    @assert(str_util.eq(u.query, "limit=10"));
+
+    mut h = http.Headers.init();
+    defer h.deinit();
+    h.set("Content-Type", "application/json");
+    let ct = h.get("content-type");
+    @assert(ct.is_some());
+    @assert(str_util.eq(ct.unwrap(), "application/json"));
+}
+
+#test "tcp loopback listener and stream"
+proc test_tcp_loopback(): void {
+    mut listener = net.TcpListener.bind("127.0.0.1", 0) catch {
+        @assert(false);
+        return;
+    };
+    defer listener.close();
+
+    let port: u16 = listener.local_port() catch {
+        @assert(false);
+        return;
+    };
+    @assert(port > 0);
+
+    mut client = net.TcpStream.connect("127.0.0.1", port) catch {
+        @assert(false);
+        return;
+    };
+    defer client.close();
+
+    mut server = listener.accept() catch {
+        @assert(false);
+        return;
+    };
+    defer server.close();
+
+    client.write_str("ping") catch {
+        @assert(false);
+        return;
+    };
+    mut buf: [16]u8 = [];
+    let n: usize = server.read(buf[0..16]) catch {
+        @assert(false);
+        return;
+    };
+    @assert_eq(n, @cast(usize, 4));
+    @assert(str_util.eq(@cast(str, buf[0..n]), "ping"));
+}
+
+proc main(): c_int {
+    let addr = net.Ipv4Addr.localhost();
+    mut s: String = addr.to_string();
+    defer s.deinit();
+    io.printlnf("loopback={}", s.as_str());
+    return 0;
+}
