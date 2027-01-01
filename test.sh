@@ -2726,6 +2726,68 @@ else
     failed=$((failed + 1))
 fi
 
+doc_tncc_ok=0
+rm -rf "$TMP_DIR/doc_tncc_proj"
+mkdir -p "$TMP_DIR/doc_tncc_proj/src" "$TMP_DIR/doc_tncc_proj/examples"
+cat > "$TMP_DIR/doc_tncc_proj/tinoc.tncc" << 'DOC_TNCC_EOF'
+{
+    package: {
+        name: "tinocord",
+        version: "0.4.2",
+        kind: "lib",
+        entry: "src/mod.tnc",
+        description: "Discord API v10 library for Tinoc.",
+        license: "MIT",
+    },
+    features: {
+        gateway: [],
+    },
+}
+DOC_TNCC_EOF
+cat > "$TMP_DIR/doc_tncc_proj/src/mod.tnc" << 'DOC_TNCC_EOF'
+//! Root docs for tinocord.
+
+/// API version.
+pub const API_VERSION: i32 = 10;
+DOC_TNCC_EOF
+cat > "$TMP_DIR/doc_tncc_proj/src/cdn.tnc" << 'DOC_TNCC_EOF'
+//! CDN asset URL helpers.
+
+/// Returns avatar path.
+pub proc avatar_url(hash: str): str {
+    return hash;
+}
+DOC_TNCC_EOF
+cat > "$TMP_DIR/doc_tncc_proj/examples/demo.tnc" << 'DOC_TNCC_EOF'
+//! Ignored example.
+pub proc demo(): void {}
+DOC_TNCC_EOF
+(cd "$TMP_DIR/doc_tncc_proj" && "$TINOC_ABS" doc . --json > "../doc_tncc.json" 2>/dev/null) || doc_tncc_ok=1
+(cd "$TMP_DIR/doc_tncc_proj" && "$TINOC_ABS" doc . --html >/dev/null 2>&1) || doc_tncc_ok=1
+python3 -c '
+import json, re, sys
+from pathlib import Path
+j = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert j["ok"] and j["target"] == "tinocord"
+assert j["package"]["name"] == "tinocord" and j["package"]["version"] == "0.4.2"
+assert [m["id"] for m in j["modules"]] == ["tinocord", "tinocord.cdn"]
+h = Path(sys.argv[2]).read_text(encoding="utf-8")
+m = re.search(r"const DOC_DATA = (\{.*?\});\n", h, re.S)
+assert m
+d = json.loads(m.group(1))
+assert d["title"] == "tinocord" and d["version"] == "0.4.2" and d["kind"] == "Library"
+assert d["root_mod_id"] == "tinocord" and d["license"] == "MIT"
+assert [x["id"] for x in d["modules"]] == ["tinocord", "tinocord.cdn"]
+assert "@media(hover:none){.copy-btn{opacity:0.85;}}" in h
+' "$TMP_DIR/doc_tncc.json" "$TMP_DIR/doc_tncc_proj/tinoc-out/doc.html" || doc_tncc_ok=1
+if [ "$doc_tncc_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %stinoc.tncc metadata + clean module IDs%s\n" "$C_GREEN" "$C_RESET" "doc_project_tncc_meta" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(tinoc.tncc doc metadata or module IDs failed)%s\n" "$C_RED" "$C_RESET" "doc_project_tncc_meta" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
 # 5g. Phase 2 M1/M3/M4 (--json parity, error codes + explain, inspect)
 printf "\n%stinoc%s %s▸%s Phase 2 CLI (--json parity, explain, inspect)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"
