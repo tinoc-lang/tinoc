@@ -3,6 +3,8 @@ set -eu
 
 CC="${CC:-clang}"
 TINOC="${TINOC:-./out/tinoc}"
+TINOC_STD="${TINOC_STD:-$PWD/std}"
+export TINOC_STD
 TMP_DIR="./out/test_tmp"
 BUILD_MODE=""
 SKIP_BUILD=0
