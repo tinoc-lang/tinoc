@@ -7,6 +7,7 @@
 #include "arena.h"
 #include "codegen.h"
 #include "diag.h"
+#include "doc.h"
 #include "fmt.h"
 #include "lexer.h"
 #include "lsp.h"
@@ -1103,6 +1104,13 @@ static void print_help(void)
     );
     help_row(
         t,
+        false,
+        t.bold,
+        "doc [target]",
+        "offline API docs (std|std.<mod>|<file>|.|search) [--json|--md|--html]"
+    );
+    help_row(
+        t,
         true,
         t.bold,
         "-e \"<code>\"",
@@ -1300,14 +1308,14 @@ static void print_help(void)
         false,
         t.yellow,
         "--json",
-        "check/test/guide: emit structured JSON on stdout"
+        "check/test/guide/doc: emit structured JSON on stdout"
     );
     help_row(
         t,
         false,
         t.yellow,
         "--plain",
-        "guide: disable ANSI colors and box framing"
+        "guide/doc: disable ANSI colors and box framing"
     );
     help_row(
         t,
@@ -1391,6 +1399,7 @@ static bool parse_subcommand_name(const char *s, CliCmd *out)
     if (strcmp(s, "target") == 0) { *out = CMD_TARGET; return true; }
     if (strcmp(s, "clean") == 0) { *out = CMD_CLEAN; return true; }
     if (strcmp(s, "guide") == 0) { *out = CMD_GUIDE; return true; }
+    if (strcmp(s, "doc") == 0) { *out = CMD_DOC; return true; }
     if (strcmp(s, "version") == 0) { *out = CMD_VERSION; return true; }
     return false;
 }
@@ -1424,6 +1433,11 @@ static void print_subcommand_help(CliCmd target, bool plain)
     if (target == CMD_GUIDE)
     {
         guide_print_help(plain);
+        return;
+    }
+    if (target == CMD_DOC)
+    {
+        doc_print_help(plain);
         return;
     }
 
@@ -1549,6 +1563,7 @@ static void print_subcommand_help(CliCmd target, bool plain)
             break;
         case CMD_HELP:
         case CMD_GUIDE:
+        case CMD_DOC:
             print_help();
             break;
     }
@@ -1840,6 +1855,11 @@ static BuildPlan parse_cli(int argc, char **argv)
     else if (strcmp(argv[1], "guide") == 0)
     {
         plan.cmd = CMD_GUIDE;
+        idx      = 2;
+    }
+    else if (strcmp(argv[1], "doc") == 0)
+    {
+        plan.cmd = CMD_DOC;
         idx      = 2;
     }
     else if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 ||
@@ -2356,6 +2376,35 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.plain = true;
             continue;
         }
+        if (strcmp(arg, "--private") == 0)
+        {
+            plan.doc_private = true;
+            continue;
+        }
+        if (strcmp(arg, "--md") == 0)
+        {
+            plan.doc_md = true;
+            continue;
+        }
+        if (strcmp(arg, "--html") == 0)
+        {
+            plan.doc_html = true;
+            continue;
+        }
+        if (strcmp(arg, "--symbol") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected symbol name after '--symbol'");
+            }
+            plan.doc_symbol = argv[++i];
+            continue;
+        }
+        if (strncmp(arg, "--symbol=", 9) == 0)
+        {
+            plan.doc_symbol = arg + 9;
+            continue;
+        }
 
         if (strcmp(arg, "--c11") == 0)
         {
@@ -2466,6 +2515,15 @@ static BuildPlan parse_cli(int argc, char **argv)
                 continue;
             }
             diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc guide'");
+        }
+        if (plan.cmd == CMD_DOC)
+        {
+            if (plan.doc_arg_count < 16)
+            {
+                plan.doc_args[plan.doc_arg_count++] = arg;
+                continue;
+            }
+            diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc doc'");
         }
         if (plan.cmd == CMD_FMT)
         {
@@ -16005,6 +16063,51 @@ static int run_target_command(const BuildPlan *plan)
     return 0;
 }
 
+static int run_doc_command(const BuildPlan *plan)
+{
+    if (plan->doc_arg_count >= 1 && strcmp(plan->doc_args[0], "help") == 0)
+    {
+        doc_print_help(plan->plain);
+        return 0;
+    }
+    Arena       std_arena = arena_create(kb(16));
+    const char *std_dir   = tinoc_resolve_std_path(&std_arena, plan);
+    DocOptions  opts      = {
+        .target          = nullptr,
+        .symbol          = plan->doc_symbol,
+        .search_query    = nullptr,
+        .std_dir         = std_dir,
+        .out_path        = plan->out_path,
+        .include_private = plan->doc_private,
+        .json            = plan->json,
+        .md              = plan->doc_md,
+        .html            = plan->doc_html,
+        .plain           = plan->plain,
+    };
+    StrBuilder qsb = { .arena = &std_arena };
+    if (plan->doc_arg_count >= 1 && strcmp(plan->doc_args[0], "search") == 0)
+    {
+        if (plan->doc_arg_count < 2)
+        {
+            arena_destroy(&std_arena);
+            diag_fatal(DIAG_BUILD, "expected search query after 'tinoc doc search'");
+        }
+        for (usize qi = 1; qi < plan->doc_arg_count; qi++)
+        {
+            if (qi > 1) sb_append_char(&qsb, ' ');
+            sb_append_cstr(&qsb, plan->doc_args[qi]);
+        }
+        opts.search_query = qsb.items;
+    }
+    else if (plan->doc_arg_count >= 1)
+    {
+        opts.target = plan->doc_args[0];
+    }
+    int rc = doc_run(&opts);
+    arena_destroy(&std_arena);
+    return rc;
+}
+
 int tinoc_cli_main(int argc, char **argv)
 {
     BuildPlan plan = parse_cli(argc, argv);
@@ -16039,6 +16142,11 @@ int tinoc_cli_main(int argc, char **argv)
     if (plan.cmd == CMD_GUIDE)
     {
         return run_guide_command(&plan);
+    }
+
+    if (plan.cmd == CMD_DOC)
+    {
+        return run_doc_command(&plan);
     }
 
     if (plan.json && plan.cmd != CMD_CHECK && plan.cmd != CMD_TEST)

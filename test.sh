@@ -2398,7 +2398,7 @@ cp "$JDIR/test_fail.tnc" "$JDIR/dir_mix/b_test.tnc"
 cp "$JDIR/dir_ok/a_test.tnc" "$JDIR/dir_err/a_test.tnc"
 cp "$JDIR/test_bad_compile.tnc" "$JDIR/dir_err/b_bad.tnc"
 
-run_cli_expect "json_flag_in_help" 0 "check/test/guide: emit structured JSON" --help
+run_cli_expect "json_flag_in_help" 0 "check/test/guide/doc: emit structured JSON" --help
 run_json_check "check_json_ok"          0 "d['command'] == 'check' and d['ok'] is True and d['error_count'] == 0 and d['warning_count'] == 0 and d['diagnostics'] == [] and err == ''" check --json "$JDIR/ok.tnc"
 run_json_check "check_json_eval_ok"     0 "d['ok'] is True and d['file'] == '<eval>' and d['error_count'] == 0 and err == ''" check --json -e "proc main(): i32 { return 0; }"
 run_json_check "check_json_version"     0 "d['version'] == 'beta-v1.0-p1' and d['truncated'] is False" check --json "$JDIR/ok.tnc"
@@ -2646,6 +2646,71 @@ run_cli_expect "cli_version_help_subcmd"    0 "tinoc[VERSION]:"         version 
 run_cli_expect "cli_global_help_synced"     0 "no-build-script"         help
 run_cli_expect "cli_global_help_tip"        0 "tinoc help <command>"    help
 run_cli_expect "cli_plain_rejected_build"   1 "only supported for 'guide'" build --plain
+
+# 5b. Offline API Documentation (tinoc doc)
+printf "\n%stinoc%s %s▸%s tinoc doc (CLI, --json, --md, --html)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+run_cli_expect "doc_help_subcmd"           0 "tinoc[DOC]:"              doc help
+run_cli_expect "doc_help_flag_h"           0 "tinoc[DOC]:"              doc -h
+run_cli_expect "doc_help_flag_long"        0 "tinoc[DOC]:"              doc --help
+run_cli_expect "doc_help_routing"          0 "tinoc[DOC]:"              help doc
+run_cli_expect "doc_std_list"              0 "std.mem"                  doc std --plain
+run_cli_expect "doc_std_mem"               0 "Arena"                    doc std.mem --plain
+run_cli_expect "doc_std_vec"               0 'Vec($T)'                  doc std.collections.vec --plain
+run_cli_expect "doc_symbol_arena"          0 "Methods ("                doc std.mem --symbol Arena --plain
+run_cli_expect "doc_symbol_ci"             0 "struct std.mem.Arena"     doc std.mem --symbol arena --plain
+run_cli_expect "doc_search_hashmap"        0 "std.collections.hash_map" doc search HashMap --plain
+run_cli_expect "doc_md_module"             0 "# Module \`std.mem\`"     doc std.mem --md
+run_cli_expect "doc_md_symbol"             0 "## Methods"               doc std.mem --symbol Arena --md
+run_cli_expect "doc_missing_mod_err"       1 "error[DOC]:"              doc std.no_such_module_404
+run_cli_expect "doc_missing_sym_err"       1 "error[DOC]:"              doc std.mem --symbol NoSuchSym404
+
+cat > "$TMP_DIR/doc_sample.tnc" << 'EOF'
+//! Sample module for tinoc doc tests.
+
+/// A public counter struct.
+pub struct Counter {
+    pub value: i32;
+}
+
+/// Increments the counter.
+pub proc (c: &mut Counter) inc(): void {
+    c.value += 1;
+}
+
+/// Private helper proc.
+proc secret_helper(): i32 {
+    return 42;
+}
+EOF
+run_cli_expect "doc_single_file_pub"       0 "Counter"                  doc "$TMP_DIR/doc_sample.tnc" --plain
+run_cli_expect "doc_single_file_private"   0 "secret_helper"            doc "$TMP_DIR/doc_sample.tnc" --private --plain
+
+doc_json_ok=0
+"$TINOC" doc std --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='doc' and d['ok'] and d['mode']=='list' and d['count']>=40" || doc_json_ok=1
+"$TINOC" doc std.mem --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='module' and d['module']['id']=='std.mem' and len(d['module']['symbols'])>=10" || doc_json_ok=1
+"$TINOC" doc std.mem --symbol Arena --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='symbol' and d['symbol']['name']=='Arena' and len(d['symbol']['methods'])>=10" || doc_json_ok=1
+"$TINOC" doc search HashMap --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='search' and d['count']>=5" || doc_json_ok=1
+"$TINOC" doc std.no_such_mod_404 --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='doc' and d['ok'] is False and 'error' in d" || doc_json_ok=1
+if [ "$doc_json_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %slist/module/symbol/search/error JSON valid%s\n" "$C_GREEN" "$C_RESET" "doc_json_schemas" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(doc --json schema validation failed)%s\n" "$C_RED" "$C_RESET" "doc_json_schemas" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+doc_html_out="$TMP_DIR/tinoc_doc_test.html"
+doc_html_ok=0
+"$TINOC" doc std --html -o "$doc_html_out" >/dev/null 2>&1 || doc_html_ok=1
+python3 -c 'import sys; from pathlib import Path; s=Path(sys.argv[1]).read_text(encoding="utf-8"); assert "<!DOCTYPE html>" in s and "const DOC_DATA =" in s and "std.mem" in s and "ayu" in s and "cppref-grid" in s' "$doc_html_out" || doc_html_ok=1
+if [ "$doc_html_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %soffline HTML generated (Rustdoc+cppref)%s\n" "$C_GREEN" "$C_RESET" "doc_html_offline" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(doc --html generation failed)%s\n" "$C_RED" "$C_RESET" "doc_html_offline" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
 
 # 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"

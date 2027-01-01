@@ -1,0 +1,2874 @@
+// doc.c — Offline API documentation generator (`tinoc doc`).
+// Extracts `//!` module docs and `///` declaration docs directly from the
+// Tinoc parser AST and renders Terminal, JSON (`--json`), Markdown (`--md`),
+// and single-file offline HTML (`--html`, Rustdoc + cppreference layout).
+
+#include "doc.h"
+#include "arena.h"
+#include "diag.h"
+#include "lexer.h"
+#include "parser.h"
+#include "str.h"
+#include "term.h"
+#include "types.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#ifdef _WIN32
+#define DOC_STDOUT_FD 1
+#define DOC_STDERR_FD 2
+#else
+#include <unistd.h>
+#define DOC_STDOUT_FD STDOUT_FILENO
+#define DOC_STDERR_FD STDERR_FILENO
+#endif
+
+// === Theme ===
+
+typedef struct
+{
+    const char *bold;
+    const char *red;
+    const char *green;
+    const char *yellow;
+    const char *cyan;
+    const char *dim;
+    const char *reset;
+} DocTheme;
+
+static DocTheme doc_theme(bool use_color)
+{
+    return (DocTheme){
+        .bold   = term_code(use_color, ANSI_BOLD),
+        .red    = term_code(use_color, ANSI_RED),
+        .green  = term_code(use_color, ANSI_GREEN),
+        .yellow = term_code(use_color, ANSI_YELLOW),
+        .cyan   = term_code(use_color, ANSI_CYAN),
+        .dim    = term_code(use_color, ANSI_DIM),
+        .reset  = term_code(use_color, ANSI_RESET),
+    };
+}
+
+// === String & Path Helpers ===
+
+static char doc_ascii_lower(char c)
+{
+    unsigned char uc = (unsigned char)c;
+    if (uc >= 'A' && uc <= 'Z')
+    {
+        return (char)(uc + ('a' - 'A'));
+    }
+    return c;
+}
+
+static bool doc_streq_ci(const char *a, usize alen, const char *b, usize blen)
+{
+    if (alen != blen)
+    {
+        return false;
+    }
+    for (usize i = 0; i < alen; i++)
+    {
+        if (doc_ascii_lower(a[i]) != doc_ascii_lower(b[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool doc_starts_with_ci(const char *hay, usize hlen, const char *pre, usize plen)
+{
+    if (plen > hlen)
+    {
+        return false;
+    }
+    return doc_streq_ci(hay, plen, pre, plen);
+}
+
+static bool doc_contains_ci(const char *hay, usize hlen, const char *needle, usize nlen)
+{
+    if (nlen == 0)
+    {
+        return true;
+    }
+    if (nlen > hlen)
+    {
+        return false;
+    }
+    usize limit = hlen - nlen;
+    for (usize i = 0; i <= limit; i++)
+    {
+        usize j = 0;
+        while (j < nlen && doc_ascii_lower(hay[i + j]) == doc_ascii_lower(needle[j]))
+        {
+            j++;
+        }
+        if (j == nlen)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool doc_path_is_dir(const char *path)
+{
+    struct stat st;
+    if (path == nullptr || stat(path, &st) != 0)
+    {
+        return false;
+    }
+    return S_ISDIR(st.st_mode);
+}
+
+static bool doc_path_is_file(const char *path)
+{
+    struct stat st;
+    if (path == nullptr || stat(path, &st) != 0)
+    {
+        return false;
+    }
+    return !S_ISDIR(st.st_mode);
+}
+
+static char *doc_arena_strdup(Arena *arena, const char *s)
+{
+    if (s == nullptr)
+    {
+        return arena_alloc(arena, 1);
+    }
+    usize len = strlen(s);
+    char *dst = (char *)arena_alloc(arena, len + 1);
+    memcpy(dst, s, len + 1);
+    return dst;
+}
+
+static Str doc_sb_to_str(Arena *arena, const StrBuilder *sb)
+{
+    if (sb->len == 0 || sb->items == nullptr)
+    {
+        return STR_EMPTY;
+    }
+    char *dst = (char *)arena_alloc(arena, sb->len + 1);
+    memcpy(dst, sb->items, sb->len);
+    dst[sb->len] = '\0';
+    return str_from_parts(dst, sb->len);
+}
+
+static char *doc_read_entire_file(Arena *arena, const char *path, usize *out_len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (fp == nullptr)
+    {
+        return nullptr;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+    long sz = ftell(fp);
+    if (sz < 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0)
+    {
+        (void)fclose(fp);
+        return nullptr;
+    }
+    usize ulen = (usize)sz;
+    char *buf  = (char *)arena_alloc(arena, ulen + 1);
+    if (ulen > 0)
+    {
+        usize nread = fread(buf, 1, ulen, fp);
+        buf[nread]  = '\0';
+        if (out_len != nullptr)
+        {
+            *out_len = nread;
+        }
+    }
+    else
+    {
+        buf[0] = '\0';
+        if (out_len != nullptr)
+        {
+            *out_len = 0;
+        }
+    }
+    (void)fclose(fp);
+    return buf;
+}
+
+static u32 doc_line_of(const char *src, const char *loc)
+{
+    if (src == nullptr || loc == nullptr || loc < src)
+    {
+        return 1;
+    }
+    u32 line = 1;
+    for (const char *p = src; p < loc && *p != '\0'; p++)
+    {
+        if (*p == '\n')
+        {
+            line++;
+        }
+    }
+    return line;
+}
+
+// Extracts up to `max_lines` source lines starting at `start_line` as
+// `"12:pub struct Foo {\n13:    ...\n"` for the HTML `[src]` drawer.
+static Str doc_extract_source_snippet(
+    Arena      *arena,
+    const char *src,
+    u32         start_line,
+    u32         max_lines
+)
+{
+    if (src == nullptr || start_line == 0 || max_lines == 0)
+    {
+        return STR_EMPTY;
+    }
+    const char *p    = src;
+    u32         cur  = 1;
+    while (*p != '\0' && cur < start_line)
+    {
+        if (*p == '\n')
+        {
+            cur++;
+        }
+        p++;
+    }
+    if (*p == '\0')
+    {
+        return STR_EMPTY;
+    }
+
+    StrBuilder sb    = { .arena = arena };
+    u32        count = 0;
+    int        depth = 0;
+    bool       saw_brace = false;
+    while (*p != '\0' && count < max_lines)
+    {
+        const char *line_start = p;
+        while (*p != '\0' && *p != '\n' && *p != '\r')
+        {
+            if (*p == '{')
+            {
+                depth++;
+                saw_brace = true;
+            }
+            else if (*p == '}')
+            {
+                depth--;
+            }
+            p++;
+        }
+        usize line_len = (usize)(p - line_start);
+        if (count > 0)
+        {
+            sb_append_char(&sb, '\n');
+        }
+        sb_append_fmt(&sb, "%u:", cur);
+        sb_append_bytes(&sb, line_start, line_len);
+        if (*p == '\r')
+        {
+            p++;
+        }
+        if (*p == '\n')
+        {
+            p++;
+            cur++;
+        }
+        count++;
+        if (saw_brace && depth <= 0)
+        {
+            break;
+        }
+    }
+    return doc_sb_to_str(arena, &sb);
+}
+
+// Returns the first non-empty line (trimmed) of a doc string.
+static Str doc_first_line(Str doc)
+{
+    Str s = str_trim(doc);
+    if (s.len == 0)
+    {
+        return STR_EMPTY;
+    }
+    usize i = 0;
+    while (i < s.len && s.ptr[i] != '\n' && s.ptr[i] != '\r')
+    {
+        i++;
+    }
+    return str_trim(str_take(s, i));
+}
+
+static const char *doc_vis_str(Visibility vis)
+{
+    switch (vis)
+    {
+        case VIS_PUB: return "pub";
+        case VIS_PKG: return "pkg";
+        case VIS_PRIVATE: return "private";
+    }
+    return "private";
+}
+
+// === AST Signature & TypeExpr Pretty-Printer ===
+
+static void doc_fmt_type_expr(StrBuilder *sb, const TypeExpr *te);
+static void doc_fmt_expr_short(StrBuilder *sb, const Node *n);
+
+static void doc_fmt_gen_params(StrBuilder *sb, const GenericParam *gp)
+{
+    if (gp == nullptr)
+    {
+        return;
+    }
+    sb_append_char(sb, '(');
+    bool first = true;
+    for (const GenericParam *p = gp; p != nullptr; p = p->next)
+    {
+        if (!first)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        first = false;
+        sb_append_char(sb, '$');
+        sb_append_str(sb, p->name);
+        if (p->is_const && p->type_expr != nullptr)
+        {
+            sb_append_cstr(sb, ": ");
+            doc_fmt_type_expr(sb, p->type_expr);
+        }
+        if (p->default_type != nullptr)
+        {
+            sb_append_cstr(sb, " = ");
+            doc_fmt_type_expr(sb, p->default_type);
+        }
+        else if (p->default_expr != nullptr)
+        {
+            sb_append_cstr(sb, " = ");
+            doc_fmt_expr_short(sb, p->default_expr);
+        }
+    }
+    sb_append_char(sb, ')');
+}
+
+static void doc_fmt_expr_short(StrBuilder *sb, const Node *n)
+{
+    if (n == nullptr)
+    {
+        return;
+    }
+    switch (n->kind)
+    {
+        case ND_NUM:
+            sb_append_fmt(sb, "%lld", (long long)n->val);
+            break;
+        case ND_FLOAT:
+            sb_append_fmt(sb, "%g", n->fval);
+            break;
+        case ND_BOOL:
+            sb_append_cstr(sb, n->bool_val ? "true" : "false");
+            break;
+        case ND_NULL:
+            sb_append_cstr(sb, "nullptr");
+            break;
+        case ND_STR:
+            sb_append_char(sb, '"');
+            sb_append_str(sb, n->str);
+            sb_append_char(sb, '"');
+            break;
+        case ND_IDENT:
+            sb_append_str(sb, n->name);
+            break;
+        case ND_GENERIC_VAL:
+            sb_append_char(sb, '$');
+            sb_append_str(sb, n->name);
+            break;
+        case ND_NEG:
+            sb_append_char(sb, '-');
+            doc_fmt_expr_short(sb, n->lhs);
+            break;
+        case ND_ADD:
+        case ND_SUB:
+        case ND_MUL:
+        case ND_DIV:
+        case ND_SHL:
+        case ND_SHR:
+            doc_fmt_expr_short(sb, n->lhs);
+            if (n->kind == ND_ADD) sb_append_cstr(sb, " + ");
+            else if (n->kind == ND_SUB) sb_append_cstr(sb, " - ");
+            else if (n->kind == ND_MUL) sb_append_cstr(sb, " * ");
+            else if (n->kind == ND_DIV) sb_append_cstr(sb, " / ");
+            else if (n->kind == ND_SHL) sb_append_cstr(sb, " << ");
+            else sb_append_cstr(sb, " >> ");
+            doc_fmt_expr_short(sb, n->rhs);
+            break;
+        case ND_FIELD:
+            doc_fmt_expr_short(sb, n->lhs);
+            sb_append_char(sb, '.');
+            sb_append_str(sb, n->name);
+            break;
+        default:
+            sb_append_cstr(sb, "...");
+            break;
+    }
+}
+
+static void doc_fmt_param_list(StrBuilder *sb, const Param *params, bool is_variadic)
+{
+    bool first = true;
+    for (const Param *p = params; p != nullptr; p = p->next)
+    {
+        if (!first)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        first = false;
+        if (p->is_type_param)
+        {
+            sb_append_char(sb, '$');
+            sb_append_str(sb, p->name);
+        }
+        else if (p->is_const_param)
+        {
+            sb_append_char(sb, '$');
+            sb_append_str(sb, p->name);
+            if (p->type_expr != nullptr)
+            {
+                sb_append_cstr(sb, ": ");
+                doc_fmt_type_expr(sb, p->type_expr);
+            }
+        }
+        else if (p->is_pack)
+        {
+            sb_append_str(sb, p->name);
+            sb_append_cstr(sb, ": ...$");
+            if (p->type_expr != nullptr)
+            {
+                sb_append_str(sb, p->type_expr->name);
+            }
+            else
+            {
+                sb_append_cstr(sb, "Args");
+            }
+        }
+        else
+        {
+            if (p->name.len > 0)
+            {
+                sb_append_str(sb, p->name);
+                sb_append_cstr(sb, ": ");
+            }
+            doc_fmt_type_expr(sb, p->type_expr);
+        }
+    }
+    if (is_variadic)
+    {
+        if (!first)
+        {
+            sb_append_cstr(sb, ", ");
+        }
+        sb_append_cstr(sb, "...");
+    }
+}
+
+static void doc_fmt_type_expr(StrBuilder *sb, const TypeExpr *te)
+{
+    if (te == nullptr)
+    {
+        sb_append_cstr(sb, "void");
+        return;
+    }
+    switch (te->kind)
+    {
+        case TYE_NAME:
+            if (te->mod_name.len > 0)
+            {
+                sb_append_str(sb, te->mod_name);
+                sb_append_char(sb, '.');
+            }
+            sb_append_str(sb, te->name);
+            break;
+        case TYE_PTR:
+            sb_append_cstr(sb, te->is_mut ? "*mut " : "*");
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_MPTR:
+            sb_append_cstr(sb, te->is_mut ? "[*]mut " : "[*]");
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_REF:
+            sb_append_cstr(sb, te->is_mut ? "&mut " : "&");
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_ARRAY:
+            sb_append_char(sb, '[');
+            doc_fmt_expr_short(sb, te->len_expr);
+            sb_append_char(sb, ']');
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_SLICE:
+            sb_append_cstr(sb, te->is_mut ? "[]mut " : "[]");
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_ERR_UNION:
+            doc_fmt_type_expr(sb, te->err_type);
+            sb_append_char(sb, '!');
+            doc_fmt_type_expr(sb, te->inner);
+            break;
+        case TYE_FN:
+            sb_append_cstr(sb, "proc(");
+            doc_fmt_param_list(sb, te->params, te->is_variadic);
+            sb_append_char(sb, ')');
+            if (te->inner != nullptr)
+            {
+                sb_append_cstr(sb, ": ");
+                doc_fmt_type_expr(sb, te->inner);
+            }
+            break;
+        case TYE_GENERIC_PARAM:
+            sb_append_char(sb, '$');
+            sb_append_str(sb, te->name);
+            break;
+        case TYE_GENERIC_INST:
+            if (te->mod_name.len > 0)
+            {
+                sb_append_str(sb, te->mod_name);
+                sb_append_char(sb, '.');
+            }
+            sb_append_str(sb, te->name);
+            sb_append_char(sb, '(');
+            {
+                bool first = true;
+                for (const TypeArg *a = te->type_args; a != nullptr; a = a->next)
+                {
+                    if (!first)
+                    {
+                        sb_append_cstr(sb, ", ");
+                    }
+                    first = false;
+                    if (a->type_expr != nullptr)
+                    {
+                        doc_fmt_type_expr(sb, a->type_expr);
+                    }
+                    else if (a->expr != nullptr)
+                    {
+                        doc_fmt_expr_short(sb, a->expr);
+                    }
+                }
+            }
+            sb_append_char(sb, ')');
+            break;
+    }
+}
+
+static Str doc_fmt_proc_sig(Arena *arena, const Proc *p)
+{
+    StrBuilder sb = { .arena = arena };
+    if (p->vis == VIS_PUB)
+    {
+        sb_append_cstr(&sb, "pub ");
+    }
+    else if (p->vis == VIS_PKG)
+    {
+        sb_append_cstr(&sb, "pkg ");
+    }
+    if (p->is_extern)
+    {
+        sb_append_cstr(&sb, "extern ");
+    }
+    sb_append_cstr(&sb, "proc ");
+    if (p->is_assoc && p->owner_name.len > 0)
+    {
+        if (p->recv_kind != RECV_NONE && p->params != nullptr)
+        {
+            sb_append_char(&sb, '(');
+            sb_append_str(&sb, p->params->name);
+            sb_append_cstr(&sb, ": ");
+            doc_fmt_type_expr(&sb, p->params->type_expr);
+            sb_append_cstr(&sb, ") ");
+            sb_append_str(&sb, p->name);
+            sb_append_char(&sb, '(');
+            doc_fmt_param_list(&sb, p->params->next, p->is_variadic);
+            sb_append_char(&sb, ')');
+        }
+        else
+        {
+            sb_append_str(&sb, p->owner_name);
+            doc_fmt_gen_params(&sb, p->owner_gen_params);
+            sb_append_char(&sb, '.');
+            sb_append_str(&sb, p->name);
+            sb_append_char(&sb, '(');
+            doc_fmt_param_list(&sb, p->params, p->is_variadic);
+            sb_append_char(&sb, ')');
+        }
+    }
+    else
+    {
+        sb_append_str(&sb, p->name);
+        sb_append_char(&sb, '(');
+        doc_fmt_param_list(&sb, p->params, p->is_variadic);
+        sb_append_char(&sb, ')');
+    }
+    if (p->ret_type_expr != nullptr)
+    {
+        sb_append_cstr(&sb, ": ");
+        doc_fmt_type_expr(&sb, p->ret_type_expr);
+    }
+    return doc_sb_to_str(arena, &sb);
+}
+
+static Str doc_fmt_struct_decl(Arena *arena, const StructDecl *sd, bool include_private)
+{
+    StrBuilder sb = { .arena = arena };
+    if (sd->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+    else if (sd->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    sb_append_cstr(&sb, sd->is_union ? "union " : "struct ");
+    sb_append_str(&sb, sd->name);
+    doc_fmt_gen_params(&sb, sd->gen_params);
+    if (sd->is_opaque)
+    {
+        sb_append_char(&sb, ';');
+        return doc_sb_to_str(arena, &sb);
+    }
+    sb_append_cstr(&sb, " {\n");
+    bool has_hidden = false;
+    for (const FieldDecl *f = sd->fields; f != nullptr; f = f->next)
+    {
+        if (!include_private && f->vis != VIS_PUB)
+        {
+            has_hidden = true;
+            continue;
+        }
+        sb_append_cstr(&sb, "    ");
+        if (f->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+        else if (f->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+        sb_append_str(&sb, f->name);
+        sb_append_cstr(&sb, ": ");
+        doc_fmt_type_expr(&sb, f->type_expr);
+        sb_append_cstr(&sb, ",\n");
+    }
+    if (has_hidden)
+    {
+        sb_append_cstr(&sb, "    /* private fields */\n");
+    }
+    sb_append_char(&sb, '}');
+    return doc_sb_to_str(arena, &sb);
+}
+
+static Str doc_fmt_enum_decl(Arena *arena, const EnumDecl *ed)
+{
+    StrBuilder sb = { .arena = arena };
+    if (ed->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+    else if (ed->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    sb_append_cstr(&sb, "enum ");
+    sb_append_str(&sb, ed->name);
+    doc_fmt_gen_params(&sb, ed->gen_params);
+    if (ed->is_error)
+    {
+        sb_append_cstr(&sb, " : error");
+    }
+    else if (ed->backing_type != nullptr)
+    {
+        sb_append_cstr(&sb, " : ");
+        doc_fmt_type_expr(&sb, ed->backing_type);
+    }
+    sb_append_cstr(&sb, " {\n");
+    for (const VariantDecl *v = ed->variants; v != nullptr; v = v->next)
+    {
+        sb_append_cstr(&sb, "    ");
+        sb_append_str(&sb, v->name);
+        if (v->init != nullptr)
+        {
+            sb_append_cstr(&sb, " = ");
+            doc_fmt_expr_short(&sb, v->init);
+        }
+        sb_append_cstr(&sb, ",\n");
+    }
+    sb_append_char(&sb, '}');
+    return doc_sb_to_str(arena, &sb);
+}
+
+static Str doc_fmt_alias_decl(Arena *arena, const TypeAliasDecl *ad)
+{
+    StrBuilder sb = { .arena = arena };
+    if (ad->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+    else if (ad->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    sb_append_cstr(&sb, "type ");
+    sb_append_str(&sb, ad->name);
+    doc_fmt_gen_params(&sb, ad->gen_params);
+    sb_append_cstr(&sb, " = ");
+    doc_fmt_type_expr(&sb, ad->target);
+    sb_append_char(&sb, ';');
+    return doc_sb_to_str(arena, &sb);
+}
+
+static Str doc_fmt_global_decl(Arena *arena, const Node *g, Str *out_type, Str *out_val)
+{
+    StrBuilder sb = { .arena = arena };
+    if (g->vis == VIS_PUB) sb_append_cstr(&sb, "pub ");
+    else if (g->vis == VIS_PKG) sb_append_cstr(&sb, "pkg ");
+    if (g->is_const) sb_append_cstr(&sb, "const ");
+    else if (g->is_mut) sb_append_cstr(&sb, "mut ");
+    else sb_append_cstr(&sb, "let ");
+    sb_append_str(&sb, g->name);
+    doc_fmt_gen_params(&sb, g->gen_params);
+    if (g->type_expr != nullptr)
+    {
+        StrBuilder tsb = { .arena = arena };
+        doc_fmt_type_expr(&tsb, g->type_expr);
+        *out_type = doc_sb_to_str(arena, &tsb);
+        sb_append_cstr(&sb, ": ");
+        sb_append_str(&sb, *out_type);
+    }
+    else
+    {
+        *out_type = STR_EMPTY;
+    }
+    if (g->init != nullptr)
+    {
+        StrBuilder vsb = { .arena = arena };
+        doc_fmt_expr_short(&vsb, g->init);
+        *out_val = doc_sb_to_str(arena, &vsb);
+        sb_append_cstr(&sb, " = ");
+        sb_append_str(&sb, *out_val);
+    }
+    else
+    {
+        *out_val = STR_EMPTY;
+    }
+    sb_append_char(&sb, ';');
+    return doc_sb_to_str(arena, &sb);
+}
+
+// === Doc Data Model ===
+
+typedef enum
+{
+    DOC_SYM_STRUCT = 0,
+    DOC_SYM_UNION,
+    DOC_SYM_ENUM,
+    DOC_SYM_ALIAS,
+    DOC_SYM_CONST,
+    DOC_SYM_PROC,
+} DocSymKind;
+
+static const char *doc_sym_kind_str(DocSymKind k)
+{
+    switch (k)
+    {
+        case DOC_SYM_STRUCT: return "struct";
+        case DOC_SYM_UNION: return "union";
+        case DOC_SYM_ENUM: return "enum";
+        case DOC_SYM_ALIAS: return "type";
+        case DOC_SYM_CONST: return "const";
+        case DOC_SYM_PROC: return "proc";
+    }
+    return "symbol";
+}
+
+typedef struct
+{
+    Str        name;
+    Str        type_str;
+    Str        doc;
+    Visibility vis;
+    u32        line;
+} DocField;
+
+typedef struct
+{
+    Str name;
+    Str val_str;
+    Str doc;
+    u32 line;
+} DocVariant;
+
+typedef struct
+{
+    Str        name;
+    Str        owner;
+    Str        sig;
+    Str        doc;
+    Str        short_doc;
+    Visibility vis;
+    bool       is_static; // associated proc without receiver (e.g. Arena.init)
+    u32        line;
+} DocMethod;
+
+typedef struct
+{
+    DocSymKind  kind;
+    Str         name;
+    Str         full_name; // includes ($T) if generic
+    Str         sig;       // concise 1-line signature
+    Str         decl;      // multi-line declaration block
+    Str         type_str;  // for constants
+    Str         val_str;   // for constants
+    Str         doc;
+    Str         short_doc;
+    Str         source_snippet;
+    Visibility  vis;
+    bool        is_error;
+    bool        is_opaque;
+    u32         line;
+    DocField   *fields;
+    usize       field_count;
+    DocVariant *variants;
+    usize       variant_count;
+    DocMethod  *methods;
+    usize       method_count;
+} DocSymbol;
+
+typedef struct
+{
+    Str        id;        // e.g. "std.mem", "std.collections.vec"
+    Str        file_path; // e.g. "std/mem.tnc"
+    Str        doc;       // module `//!` doc
+    Str        short_doc; // first line of module doc
+    DocSymbol *symbols;
+    usize      symbol_count;
+    usize      struct_count;
+    usize      enum_count;
+    usize      alias_count;
+    usize      const_count;
+    usize      proc_count;
+} DocModule;
+
+typedef struct
+{
+    char *abs_path;
+    char *display_path;
+    char *mod_id;
+} DocFileEntry;
+
+typedef struct
+{
+    DocFileEntry *items;
+    usize         count;
+    usize         cap;
+} DocFileList;
+
+static void doc_file_list_push(DocFileList *list, char *abs_p, char *disp_p, char *id)
+{
+    if (list->count >= list->cap)
+    {
+        usize         ncap = list->cap == 0 ? 32 : list->cap * 2;
+        DocFileEntry *nmem = (DocFileEntry *)realloc(list->items, ncap * sizeof(DocFileEntry));
+        if (nmem == nullptr)
+        {
+            return;
+        }
+        list->items = nmem;
+        list->cap   = ncap;
+    }
+    list->items[list->count++] = (DocFileEntry){
+        .abs_path     = abs_p,
+        .display_path = disp_p,
+        .mod_id       = id,
+    };
+}
+
+static int doc_file_entry_cmp(const void *a, const void *b)
+{
+    const DocFileEntry *ea = (const DocFileEntry *)a;
+    const DocFileEntry *eb = (const DocFileEntry *)b;
+    return strcmp(ea->mod_id, eb->mod_id);
+}
+
+static bool doc_skip_dir_name(const char *name)
+{
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
+           strcmp(name, ".git") == 0 || strcmp(name, ".tinoc") == 0 ||
+           strcmp(name, "out") == 0 || strcmp(name, "vendor") == 0 ||
+           strcmp(name, "third_party") == 0 || strcmp(name, "node_modules") == 0;
+}
+
+static void doc_collect_dir(
+    Arena       *arena,
+    DocFileList *out,
+    const char  *abs_dir,
+    const char  *disp_prefix,
+    const char  *mod_prefix
+)
+{
+    DIR *dp = opendir(abs_dir);
+    if (dp == nullptr)
+    {
+        return;
+    }
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dp)) != nullptr)
+    {
+        const char *name = ent->d_name;
+        if (doc_skip_dir_name(name))
+        {
+            continue;
+        }
+        StrBuilder abs_sb = { .arena = arena };
+        sb_append_fmt(&abs_sb, "%s/%s", abs_dir, name);
+        char *child_abs = doc_arena_strdup(arena, abs_sb.items);
+
+        StrBuilder disp_sb = { .arena = arena };
+        if (disp_prefix != nullptr && disp_prefix[0] != '\0')
+        {
+            sb_append_fmt(&disp_sb, "%s/%s", disp_prefix, name);
+        }
+        else
+        {
+            sb_append_cstr(&disp_sb, name);
+        }
+        char *child_disp = doc_arena_strdup(arena, disp_sb.items);
+
+        if (doc_path_is_dir(child_abs))
+        {
+            StrBuilder mod_sb = { .arena = arena };
+            if (mod_prefix != nullptr && mod_prefix[0] != '\0')
+            {
+                sb_append_fmt(&mod_sb, "%s.%s", mod_prefix, name);
+            }
+            else
+            {
+                sb_append_cstr(&mod_sb, name);
+            }
+            char *child_mod = doc_arena_strdup(arena, mod_sb.items);
+            doc_collect_dir(arena, out, child_abs, child_disp, child_mod);
+        }
+        else
+        {
+            usize nlen = strlen(name);
+            if (nlen > 4 && strcmp(name + nlen - 4, ".tnc") == 0)
+            {
+                usize      stem_len = nlen - 4;
+                StrBuilder mod_sb   = { .arena = arena };
+                if (stem_len == 3 && memcmp(name, "mod", 3) == 0 &&
+                    mod_prefix != nullptr && mod_prefix[0] != '\0')
+                {
+                    sb_append_cstr(&mod_sb, mod_prefix);
+                }
+                else
+                {
+                    if (mod_prefix != nullptr && mod_prefix[0] != '\0')
+                    {
+                        sb_append_cstr(&mod_sb, mod_prefix);
+                        sb_append_char(&mod_sb, '.');
+                    }
+                    sb_append_bytes(&mod_sb, name, stem_len);
+                }
+                char *mod_id = doc_arena_strdup(arena, mod_sb.items);
+                doc_file_list_push(out, child_abs, child_disp, mod_id);
+            }
+        }
+    }
+    (void)closedir(dp);
+}
+
+// === Module Parser ===
+
+static bool doc_parse_module(
+    Arena      *arena,
+    const char *abs_path,
+    const char *display_path,
+    const char *mod_id,
+    bool        include_private,
+    DocModule  *out
+)
+{
+    memset(out, 0, sizeof(*out));
+    out->id        = str_from_cstr(doc_arena_strdup(arena, mod_id));
+    out->file_path = str_from_cstr(doc_arena_strdup(arena, display_path));
+
+    usize src_len = 0;
+    char *src     = doc_read_entire_file(arena, abs_path, &src_len);
+    if (src == nullptr)
+    {
+        return false;
+    }
+
+    Program prog = {};
+    jmp_buf trap;
+    diag_suppress_begin();
+    diag_trap_begin(&trap, nullptr);
+    diag_set_source(display_path, src);
+    bool parsed_ok = false;
+    if (setjmp(trap) == 0)
+    {
+        Token *tok = lexme(arena, src);
+        prog       = parse(arena, tok);
+        parsed_ok  = true;
+    }
+    diag_trap_end();
+    diag_suppress_end();
+
+    if (!parsed_ok)
+    {
+        return false;
+    }
+
+    out->doc       = str_trim(prog.doc);
+    out->short_doc = doc_first_line(out->doc);
+
+    // Count symbols first so we allocate a flat arena array cleanly.
+    usize sym_cap = 0;
+    for (const StructDecl *sd = prog.structs; sd != nullptr; sd = sd->next)
+    {
+        if (sd->is_header_extern) continue;
+        if (!include_private && sd->vis != VIS_PUB) continue;
+        sym_cap++;
+    }
+    for (const EnumDecl *ed = prog.enums; ed != nullptr; ed = ed->next)
+    {
+        if (!include_private && ed->vis != VIS_PUB) continue;
+        sym_cap++;
+    }
+    for (const TypeAliasDecl *ad = prog.aliases; ad != nullptr; ad = ad->next)
+    {
+        if (!include_private && ad->vis != VIS_PUB) continue;
+        sym_cap++;
+    }
+    for (const Node *g = prog.globals; g != nullptr; g = g->next)
+    {
+        if (g->kind != ND_VAR_DECL || g->is_header_extern) continue;
+        if (!include_private && g->vis != VIS_PUB) continue;
+        sym_cap++;
+    }
+    for (const Proc *p = prog.procs; p != nullptr; p = p->next)
+    {
+        if (p->is_test || p->is_header_extern) continue;
+        if (!include_private && p->vis != VIS_PUB) continue;
+        sym_cap++;
+    }
+
+    DocSymbol *syms = sym_cap > 0
+                          ? (DocSymbol *)arena_alloc(arena, sym_cap * sizeof(DocSymbol))
+                          : nullptr;
+    usize sym_count = 0;
+
+    // 1. Structs & Unions
+    for (const StructDecl *sd = prog.structs; sd != nullptr; sd = sd->next)
+    {
+        if (sd->is_header_extern) continue;
+        if (!include_private && sd->vis != VIS_PUB) continue;
+        DocSymbol *sym = &syms[sym_count++];
+        memset(sym, 0, sizeof(*sym));
+        sym->kind      = sd->is_union ? DOC_SYM_UNION : DOC_SYM_STRUCT;
+        sym->name      = sd->name;
+        sym->vis       = sd->vis;
+        sym->is_opaque = sd->is_opaque;
+        sym->line      = doc_line_of(src, sd->span.loc);
+        sym->doc       = str_trim(sd->doc);
+        sym->short_doc = doc_first_line(sym->doc);
+
+        StrBuilder fn_sb = { .arena = arena };
+        sb_append_str(&fn_sb, sd->name);
+        doc_fmt_gen_params(&fn_sb, sd->gen_params);
+        sym->full_name = doc_sb_to_str(arena, &fn_sb);
+
+        StrBuilder sig_sb = { .arena = arena };
+        if (sd->vis == VIS_PUB) sb_append_cstr(&sig_sb, "pub ");
+        else if (sd->vis == VIS_PKG) sb_append_cstr(&sig_sb, "pkg ");
+        sb_append_cstr(&sig_sb, sd->is_union ? "union " : "struct ");
+        sb_append_str(&sig_sb, sym->full_name);
+        sym->sig            = doc_sb_to_str(arena, &sig_sb);
+        sym->decl           = doc_fmt_struct_decl(arena, sd, include_private);
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 24);
+
+        usize fcount = 0;
+        for (const FieldDecl *f = sd->fields; f != nullptr; f = f->next)
+        {
+            if (!include_private && f->vis != VIS_PUB) continue;
+            fcount++;
+        }
+        if (fcount > 0)
+        {
+            sym->fields = (DocField *)arena_alloc(arena, fcount * sizeof(DocField));
+            usize fi    = 0;
+            for (const FieldDecl *f = sd->fields; f != nullptr; f = f->next)
+            {
+                if (!include_private && f->vis != VIS_PUB) continue;
+                StrBuilder tsb = { .arena = arena };
+                doc_fmt_type_expr(&tsb, f->type_expr);
+                sym->fields[fi++] = (DocField){
+                    .name     = f->name,
+                    .type_str = doc_sb_to_str(arena, &tsb),
+                    .doc      = str_trim(f->doc),
+                    .vis      = f->vis,
+                    .line     = doc_line_of(src, f->span.loc),
+                };
+            }
+            sym->field_count = fi;
+        }
+        out->struct_count++;
+    }
+
+    // 2. Enums
+    for (const EnumDecl *ed = prog.enums; ed != nullptr; ed = ed->next)
+    {
+        if (!include_private && ed->vis != VIS_PUB) continue;
+        DocSymbol *sym = &syms[sym_count++];
+        memset(sym, 0, sizeof(*sym));
+        sym->kind      = DOC_SYM_ENUM;
+        sym->name      = ed->name;
+        sym->vis       = ed->vis;
+        sym->is_error  = ed->is_error;
+        sym->line      = doc_line_of(src, ed->span.loc);
+        sym->doc       = str_trim(ed->doc);
+        sym->short_doc = doc_first_line(sym->doc);
+
+        StrBuilder fn_sb = { .arena = arena };
+        sb_append_str(&fn_sb, ed->name);
+        doc_fmt_gen_params(&fn_sb, ed->gen_params);
+        sym->full_name = doc_sb_to_str(arena, &fn_sb);
+
+        StrBuilder sig_sb = { .arena = arena };
+        if (ed->vis == VIS_PUB) sb_append_cstr(&sig_sb, "pub ");
+        else if (ed->vis == VIS_PKG) sb_append_cstr(&sig_sb, "pkg ");
+        sb_append_cstr(&sig_sb, "enum ");
+        sb_append_str(&sig_sb, sym->full_name);
+        if (ed->is_error) sb_append_cstr(&sig_sb, " : error");
+        sym->sig            = doc_sb_to_str(arena, &sig_sb);
+        sym->decl           = doc_fmt_enum_decl(arena, ed);
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 24);
+
+        usize vcount = 0;
+        for (const VariantDecl *v = ed->variants; v != nullptr; v = v->next)
+        {
+            vcount++;
+        }
+        if (vcount > 0)
+        {
+            sym->variants = (DocVariant *)arena_alloc(arena, vcount * sizeof(DocVariant));
+            usize vi      = 0;
+            for (const VariantDecl *v = ed->variants; v != nullptr; v = v->next)
+            {
+                Str val_s = STR_EMPTY;
+                if (v->init != nullptr)
+                {
+                    StrBuilder vsb = { .arena = arena };
+                    doc_fmt_expr_short(&vsb, v->init);
+                    val_s = doc_sb_to_str(arena, &vsb);
+                }
+                sym->variants[vi++] = (DocVariant){
+                    .name    = v->name,
+                    .val_str = val_s,
+                    .doc     = str_trim(v->doc),
+                    .line    = doc_line_of(src, v->span.loc),
+                };
+            }
+            sym->variant_count = vi;
+        }
+        out->enum_count++;
+    }
+
+    // 3. Type Aliases
+    for (const TypeAliasDecl *ad = prog.aliases; ad != nullptr; ad = ad->next)
+    {
+        if (!include_private && ad->vis != VIS_PUB) continue;
+        DocSymbol *sym = &syms[sym_count++];
+        memset(sym, 0, sizeof(*sym));
+        sym->kind      = DOC_SYM_ALIAS;
+        sym->name      = ad->name;
+        sym->vis       = ad->vis;
+        sym->line      = doc_line_of(src, ad->span.loc);
+        sym->doc       = str_trim(ad->doc);
+        sym->short_doc = doc_first_line(sym->doc);
+
+        StrBuilder fn_sb = { .arena = arena };
+        sb_append_str(&fn_sb, ad->name);
+        doc_fmt_gen_params(&fn_sb, ad->gen_params);
+        sym->full_name      = doc_sb_to_str(arena, &fn_sb);
+        sym->decl           = doc_fmt_alias_decl(arena, ad);
+        sym->sig            = sym->decl;
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 4);
+        out->alias_count++;
+    }
+
+    // 4. Constants & Globals
+    for (const Node *g = prog.globals; g != nullptr; g = g->next)
+    {
+        if (g->kind != ND_VAR_DECL || g->is_header_extern) continue;
+        if (!include_private && g->vis != VIS_PUB) continue;
+        DocSymbol *sym = &syms[sym_count++];
+        memset(sym, 0, sizeof(*sym));
+        sym->kind      = DOC_SYM_CONST;
+        sym->name      = g->name;
+        sym->full_name = g->name;
+        sym->vis       = g->vis;
+        sym->line      = doc_line_of(src, g->span.loc);
+        sym->doc       = str_trim(g->doc);
+        sym->short_doc = doc_first_line(sym->doc);
+        sym->decl      = doc_fmt_global_decl(arena, g, &sym->type_str, &sym->val_str);
+        sym->sig       = sym->decl;
+        out->const_count++;
+    }
+
+    // 5. Attach methods to owning Struct/Enum; keep free procs (or orphan assoc procs) as DOC_SYM_PROC.
+    usize nominal_end = sym_count;
+    for (usize si = 0; si < nominal_end; si++)
+    {
+        DocSymbol *owner_sym = &syms[si];
+        if (owner_sym->kind != DOC_SYM_STRUCT && owner_sym->kind != DOC_SYM_UNION &&
+            owner_sym->kind != DOC_SYM_ENUM)
+        {
+            continue;
+        }
+        usize mcount = 0;
+        for (const Proc *p = prog.procs; p != nullptr; p = p->next)
+        {
+            if (p->is_test || p->is_header_extern) continue;
+            if (!include_private && p->vis != VIS_PUB) continue;
+            if (p->is_assoc && str_eq(p->owner_name, owner_sym->name))
+            {
+                mcount++;
+            }
+        }
+        if (mcount > 0)
+        {
+            owner_sym->methods = (DocMethod *)arena_alloc(arena, mcount * sizeof(DocMethod));
+            usize mi           = 0;
+            for (const Proc *p = prog.procs; p != nullptr; p = p->next)
+            {
+                if (p->is_test || p->is_header_extern) continue;
+                if (!include_private && p->vis != VIS_PUB) continue;
+                if (p->is_assoc && str_eq(p->owner_name, owner_sym->name))
+                {
+                    Str doc_s = str_trim(p->doc);
+                    owner_sym->methods[mi++] = (DocMethod){
+                        .name      = p->name,
+                        .owner     = p->owner_name,
+                        .sig       = doc_fmt_proc_sig(arena, p),
+                        .doc       = doc_s,
+                        .short_doc = doc_first_line(doc_s),
+                        .vis       = p->vis,
+                        .is_static = (p->recv_kind == RECV_NONE),
+                        .line      = doc_line_of(src, p->span.loc),
+                    };
+                }
+            }
+            owner_sym->method_count = mi;
+        }
+    }
+
+    for (const Proc *p = prog.procs; p != nullptr; p = p->next)
+    {
+        if (p->is_test || p->is_header_extern) continue;
+        if (!include_private && p->vis != VIS_PUB) continue;
+
+        bool attached = false;
+        if (p->is_assoc && p->owner_name.len > 0)
+        {
+            for (usize si = 0; si < nominal_end; si++)
+            {
+                if ((syms[si].kind == DOC_SYM_STRUCT || syms[si].kind == DOC_SYM_UNION ||
+                     syms[si].kind == DOC_SYM_ENUM) &&
+                    str_eq(syms[si].name, p->owner_name))
+                {
+                    attached = true;
+                    break;
+                }
+            }
+        }
+        if (attached)
+        {
+            continue;
+        }
+
+        DocSymbol *sym = &syms[sym_count++];
+        memset(sym, 0, sizeof(*sym));
+        sym->kind = DOC_SYM_PROC;
+        if (p->is_assoc && p->owner_name.len > 0)
+        {
+            StrBuilder nb = { .arena = arena };
+            sb_append_str(&nb, p->owner_name);
+            sb_append_char(&nb, '.');
+            sb_append_str(&nb, p->name);
+            sym->name = doc_sb_to_str(arena, &nb);
+        }
+        else
+        {
+            sym->name = p->name;
+        }
+        sym->full_name      = sym->name;
+        sym->vis            = p->vis;
+        sym->line           = doc_line_of(src, p->span.loc);
+        sym->doc            = str_trim(p->doc);
+        sym->short_doc      = doc_first_line(sym->doc);
+        sym->sig            = doc_fmt_proc_sig(arena, p);
+        sym->decl           = sym->sig;
+        sym->source_snippet = doc_extract_source_snippet(arena, src, sym->line, 12);
+        out->proc_count++;
+    }
+
+    out->symbols      = syms;
+    out->symbol_count = sym_count;
+    return true;
+}
+
+// === Search ===
+
+typedef struct
+{
+    const char *kind;
+    Str         mod_id;
+    Str         file_path;
+    Str         name;
+    Str         sig;
+    Str         doc;
+    u32         line;
+    int         score;
+} DocSearchMatch;
+
+static int doc_search_match_cmp(const void *a, const void *b)
+{
+    const DocSearchMatch *ma = (const DocSearchMatch *)a;
+    const DocSearchMatch *mb = (const DocSearchMatch *)b;
+    if (ma->score != mb->score)
+    {
+        return mb->score - ma->score;
+    }
+    int mc = strncmp(ma->mod_id.ptr, mb->mod_id.ptr, MIN(ma->mod_id.len, mb->mod_id.len));
+    if (mc != 0)
+    {
+        return mc;
+    }
+    return strncmp(ma->name.ptr, mb->name.ptr, MIN(ma->name.len, mb->name.len));
+}
+
+static int doc_match_score(Str name, Str doc, const char *q, usize qlen)
+{
+    if (doc_streq_ci(name.ptr, name.len, q, qlen)) return 100;
+    if (doc_starts_with_ci(name.ptr, name.len, q, qlen)) return 80;
+    if (doc_contains_ci(name.ptr, name.len, q, qlen)) return 60;
+    if (doc_contains_ci(doc.ptr, doc.len, q, qlen)) return 30;
+    return 0;
+}
+
+// === JSON Helpers (safe for both --json and embedded <script> in --html) ===
+
+static void doc_write_json_str_safe(FILE *out, const char *s, usize len, bool html_script)
+{
+    if (!html_script)
+    {
+        diag_write_json_str_n(out, s, len);
+        return;
+    }
+    (void)fputc('"', out);
+    for (usize i = 0; i < len; i++)
+    {
+        unsigned char c = (unsigned char)s[i];
+        switch (c)
+        {
+            case '"':  (void)fputs("\\\"", out); break;
+            case '\\': (void)fputs("\\\\", out); break;
+            case '\b': (void)fputs("\\b", out); break;
+            case '\f': (void)fputs("\\f", out); break;
+            case '\n': (void)fputs("\\n", out); break;
+            case '\r': (void)fputs("\\r", out); break;
+            case '\t': (void)fputs("\\t", out); break;
+            case '/':
+                if (i > 0 && s[i - 1] == '<')
+                {
+                    (void)fputs("\\/", out);
+                }
+                else
+                {
+                    (void)fputc('/', out);
+                }
+                break;
+            default:
+                if (c < 0x20)
+                {
+                    (void)fprintf(out, "\\u%04x", (unsigned int)c);
+                }
+                else
+                {
+                    (void)fputc((int)c, out);
+                }
+                break;
+        }
+    }
+    (void)fputc('"', out);
+}
+
+static void doc_write_json_symbol(FILE *out, const DocSymbol *sym, bool html_script)
+{
+    (void)fputs("{\"kind\":", out);
+    const char *ks = doc_sym_kind_str(sym->kind);
+    doc_write_json_str_safe(out, ks, strlen(ks), html_script);
+    (void)fputs(",\"name\":", out);
+    doc_write_json_str_safe(out, sym->name.ptr, sym->name.len, html_script);
+    (void)fputs(",\"full_name\":", out);
+    doc_write_json_str_safe(out, sym->full_name.ptr, sym->full_name.len, html_script);
+    (void)fputs(",\"visibility\":", out);
+    const char *vs = doc_vis_str(sym->vis);
+    doc_write_json_str_safe(out, vs, strlen(vs), html_script);
+    (void)fprintf(out, ",\"line\":%u", sym->line);
+    if (sym->is_error) (void)fputs(",\"is_error\":true", out);
+    if (sym->is_opaque) (void)fputs(",\"is_opaque\":true", out);
+    (void)fputs(",\"signature\":", out);
+    doc_write_json_str_safe(out, sym->sig.ptr, sym->sig.len, html_script);
+    (void)fputs(",\"decl\":", out);
+    doc_write_json_str_safe(out, sym->decl.ptr, sym->decl.len, html_script);
+    if (sym->type_str.len > 0)
+    {
+        (void)fputs(",\"type\":", out);
+        doc_write_json_str_safe(out, sym->type_str.ptr, sym->type_str.len, html_script);
+    }
+    if (sym->val_str.len > 0)
+    {
+        (void)fputs(",\"value\":", out);
+        doc_write_json_str_safe(out, sym->val_str.ptr, sym->val_str.len, html_script);
+    }
+    (void)fputs(",\"doc\":", out);
+    doc_write_json_str_safe(out, sym->doc.ptr, sym->doc.len, html_script);
+    (void)fputs(",\"short_doc\":", out);
+    doc_write_json_str_safe(out, sym->short_doc.ptr, sym->short_doc.len, html_script);
+    if (html_script && sym->source_snippet.len > 0)
+    {
+        (void)fputs(",\"source\":", out);
+        doc_write_json_str_safe(out, sym->source_snippet.ptr, sym->source_snippet.len, html_script);
+    }
+    if (sym->field_count > 0)
+    {
+        (void)fputs(",\"fields\":[", out);
+        for (usize i = 0; i < sym->field_count; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            const DocField *f = &sym->fields[i];
+            (void)fputs("{\"name\":", out);
+            doc_write_json_str_safe(out, f->name.ptr, f->name.len, html_script);
+            (void)fputs(",\"type\":", out);
+            doc_write_json_str_safe(out, f->type_str.ptr, f->type_str.len, html_script);
+            (void)fputs(",\"doc\":", out);
+            doc_write_json_str_safe(out, f->doc.ptr, f->doc.len, html_script);
+            (void)fprintf(out, ",\"line\":%u}", f->line);
+        }
+        (void)fputc(']', out);
+    }
+    if (sym->variant_count > 0)
+    {
+        (void)fputs(",\"variants\":[", out);
+        for (usize i = 0; i < sym->variant_count; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            const DocVariant *v = &sym->variants[i];
+            (void)fputs("{\"name\":", out);
+            doc_write_json_str_safe(out, v->name.ptr, v->name.len, html_script);
+            if (v->val_str.len > 0)
+            {
+                (void)fputs(",\"value\":", out);
+                doc_write_json_str_safe(out, v->val_str.ptr, v->val_str.len, html_script);
+            }
+            (void)fputs(",\"doc\":", out);
+            doc_write_json_str_safe(out, v->doc.ptr, v->doc.len, html_script);
+            (void)fprintf(out, ",\"line\":%u}", v->line);
+        }
+        (void)fputc(']', out);
+    }
+    if (sym->method_count > 0)
+    {
+        (void)fputs(",\"methods\":[", out);
+        for (usize i = 0; i < sym->method_count; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            const DocMethod *m = &sym->methods[i];
+            (void)fputs("{\"name\":", out);
+            doc_write_json_str_safe(out, m->name.ptr, m->name.len, html_script);
+            (void)fputs(",\"signature\":", out);
+            doc_write_json_str_safe(out, m->sig.ptr, m->sig.len, html_script);
+            (void)fputs(",\"doc\":", out);
+            doc_write_json_str_safe(out, m->doc.ptr, m->doc.len, html_script);
+            (void)fputs(",\"short_doc\":", out);
+            doc_write_json_str_safe(out, m->short_doc.ptr, m->short_doc.len, html_script);
+            (void)fprintf(out, ",\"is_static\":%s,\"line\":%u}", m->is_static ? "true" : "false", m->line);
+        }
+        (void)fputc(']', out);
+    }
+    (void)fputc('}', out);
+}
+
+static void doc_write_json_module(FILE *out, const DocModule *mod, bool full, bool html_script)
+{
+    (void)fputs("{\"id\":", out);
+    doc_write_json_str_safe(out, mod->id.ptr, mod->id.len, html_script);
+    (void)fputs(",\"file\":", out);
+    doc_write_json_str_safe(out, mod->file_path.ptr, mod->file_path.len, html_script);
+    (void)fputs(",\"doc\":", out);
+    doc_write_json_str_safe(out, mod->doc.ptr, mod->doc.len, html_script);
+    (void)fputs(",\"short_doc\":", out);
+    doc_write_json_str_safe(out, mod->short_doc.ptr, mod->short_doc.len, html_script);
+    (void)fprintf(
+        out,
+        ",\"counts\":{\"structs\":%zu,\"enums\":%zu,\"aliases\":%zu,\"constants\":%zu,\"procs\":%zu}",
+        mod->struct_count,
+        mod->enum_count,
+        mod->alias_count,
+        mod->const_count,
+        mod->proc_count
+    );
+    if (full)
+    {
+        (void)fputs(",\"symbols\":[", out);
+        for (usize i = 0; i < mod->symbol_count; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            doc_write_json_symbol(out, &mod->symbols[i], html_script);
+        }
+        (void)fputc(']', out);
+    }
+    (void)fputc('}', out);
+}
+
+// === Terminal Renderers ===
+
+static void doc_print_indented_doc(FILE *out, Str doc, const char *prefix, DocTheme t)
+{
+    if (doc.len == 0)
+    {
+        return;
+    }
+    usize i = 0;
+    while (i < doc.len)
+    {
+        usize start = i;
+        while (i < doc.len && doc.ptr[i] != '\n')
+        {
+            i++;
+        }
+        usize len = i - start;
+        if (len > 0 && doc.ptr[start + len - 1] == '\r')
+        {
+            len--;
+        }
+        (void)fprintf(out, "%s%s%.*s%s\n", prefix, t.dim, (int)len, doc.ptr + start, t.reset);
+        if (i < doc.len && doc.ptr[i] == '\n')
+        {
+            i++;
+        }
+    }
+}
+
+static void doc_render_term_list(FILE *out, const DocModule *mods, usize count, const char *title, DocTheme t)
+{
+    (void)fprintf(
+        out,
+        "%s%stinoc[DOC]%s%s: %s (%zu modules)%s\n",
+        t.bold, t.cyan, t.reset, t.bold, title, count, t.reset
+    );
+    for (usize i = 0; i < count; i++)
+    {
+        bool        is_last = (i + 1 == count);
+        const char *branch  = is_last ? "╰─" : "├─";
+        (void)fprintf(
+            out,
+            "  %s%s%s %s%-24.*s%s %s%.*s%s\n",
+            t.dim, branch, t.reset,
+            t.yellow, STR_ARG(mods[i].id), t.reset,
+            t.dim, STR_ARG(mods[i].short_doc), t.reset
+        );
+    }
+}
+
+static void doc_render_term_symbol(
+    FILE            *out,
+    const DocModule *mod,
+    const DocSymbol *sym,
+    DocTheme         t
+)
+{
+    (void)fprintf(
+        out,
+        "%s%stinoc[DOC]%s%s: %s %.*s.%.*s%s  %s(%.*s:%u)%s\n",
+        t.bold, t.cyan, t.reset, t.bold,
+        doc_sym_kind_str(sym->kind),
+        STR_ARG(mod->id), STR_ARG(sym->full_name), t.reset,
+        t.dim, STR_ARG(mod->file_path), sym->line, t.reset
+    );
+    (void)fprintf(out, "\n%s%.*s%s\n", t.green, STR_ARG(sym->decl), t.reset);
+    if (sym->doc.len > 0)
+    {
+        (void)fputc('\n', out);
+        doc_print_indented_doc(out, sym->doc, "  ", t);
+    }
+    if (sym->field_count > 0)
+    {
+        (void)fprintf(out, "\n%sFields%s\n", t.bold, t.reset);
+        for (usize i = 0; i < sym->field_count; i++)
+        {
+            const DocField *f      = &sym->fields[i];
+            const char     *branch = (i + 1 == sym->field_count) ? "╰─" : "├─";
+            (void)fprintf(
+                out,
+                "  %s%s%s %s%.*s%s: %s%.*s%s",
+                t.dim, branch, t.reset,
+                t.bold, STR_ARG(f->name), t.reset,
+                t.cyan, STR_ARG(f->type_str), t.reset
+            );
+            Str fd = doc_first_line(f->doc);
+            if (fd.len > 0)
+            {
+                (void)fprintf(out, "  %s— %.*s%s", t.dim, STR_ARG(fd), t.reset);
+            }
+            (void)fputc('\n', out);
+        }
+    }
+    if (sym->variant_count > 0)
+    {
+        (void)fprintf(out, "\n%sVariants%s\n", t.bold, t.reset);
+        for (usize i = 0; i < sym->variant_count; i++)
+        {
+            const DocVariant *v      = &sym->variants[i];
+            const char       *branch = (i + 1 == sym->variant_count) ? "╰─" : "├─";
+            (void)fprintf(
+                out,
+                "  %s%s%s %s%.*s.%.*s%s",
+                t.dim, branch, t.reset,
+                t.green, STR_ARG(sym->name), STR_ARG(v->name), t.reset
+            );
+            if (v->val_str.len > 0)
+            {
+                (void)fprintf(out, " = %.*s", STR_ARG(v->val_str));
+            }
+            Str vd = doc_first_line(v->doc);
+            if (vd.len > 0)
+            {
+                (void)fprintf(out, "  %s— %.*s%s", t.dim, STR_ARG(vd), t.reset);
+            }
+            (void)fputc('\n', out);
+        }
+    }
+    if (sym->method_count > 0)
+    {
+        (void)fprintf(out, "\n%sMethods (%zu)%s\n", t.bold, sym->method_count, t.reset);
+        for (usize i = 0; i < sym->method_count; i++)
+        {
+            const DocMethod *m      = &sym->methods[i];
+            const char      *branch = (i + 1 == sym->method_count) ? "╰─" : "├─";
+            (void)fprintf(
+                out,
+                "  %s%s%s %s%.*s%s  %s(line %u)%s\n",
+                t.dim, branch, t.reset,
+                t.yellow, STR_ARG(m->sig), t.reset,
+                t.dim, m->line, t.reset
+            );
+            if (m->short_doc.len > 0)
+            {
+                const char *cont = (i + 1 == sym->method_count) ? "     " : "  │  ";
+                (void)fprintf(out, "%s%s%.*s%s\n", cont, t.dim, STR_ARG(m->short_doc), t.reset);
+            }
+        }
+    }
+}
+
+static void doc_render_term_module(FILE *out, const DocModule *mod, DocTheme t)
+{
+    (void)fprintf(
+        out,
+        "%s%stinoc[DOC]%s%s: module %.*s%s  %s(%.*s)%s\n",
+        t.bold, t.cyan, t.reset, t.bold,
+        STR_ARG(mod->id), t.reset,
+        t.dim, STR_ARG(mod->file_path), t.reset
+    );
+    if (mod->doc.len > 0)
+    {
+        (void)fputc('\n', out);
+        doc_print_indented_doc(out, mod->doc, "  ", t);
+    }
+
+    const DocSymKind order[6]  = {
+        DOC_SYM_STRUCT, DOC_SYM_UNION, DOC_SYM_ENUM,
+        DOC_SYM_ALIAS, DOC_SYM_CONST, DOC_SYM_PROC
+    };
+    const char *labels[6] = {
+        "Structs", "Unions", "Enums", "Type Aliases", "Constants", "Procedures"
+    };
+
+    for (int oi = 0; oi < 6; oi++)
+    {
+        usize cnt = 0;
+        for (usize i = 0; i < mod->symbol_count; i++)
+        {
+            if (mod->symbols[i].kind == order[oi]) cnt++;
+        }
+        if (cnt == 0) continue;
+
+        (void)fprintf(out, "\n%s%s%s\n", t.bold, labels[oi], t.reset);
+        usize seen = 0;
+        for (usize i = 0; i < mod->symbol_count; i++)
+        {
+            const DocSymbol *sym = &mod->symbols[i];
+            if (sym->kind != order[oi]) continue;
+            seen++;
+            const char *branch = (seen == cnt) ? "╰─" : "├─";
+            const char *col    = (sym->kind == DOC_SYM_ENUM) ? t.green
+                               : (sym->kind == DOC_SYM_PROC) ? t.yellow
+                                                             : t.cyan;
+            if (sym->kind == DOC_SYM_PROC || sym->kind == DOC_SYM_CONST || sym->kind == DOC_SYM_ALIAS)
+            {
+                (void)fprintf(
+                    out,
+                    "  %s%s%s %s%.*s%s\n",
+                    t.dim, branch, t.reset, col, STR_ARG(sym->sig), t.reset
+                );
+                if (sym->short_doc.len > 0)
+                {
+                    const char *cont = (seen == cnt) ? "     " : "  │  ";
+                    (void)fprintf(out, "%s%s%.*s%s\n", cont, t.dim, STR_ARG(sym->short_doc), t.reset);
+                }
+            }
+            else
+            {
+                (void)fprintf(
+                    out,
+                    "  %s%s%s %s%-22.*s%s %s%.*s%s",
+                    t.dim, branch, t.reset,
+                    col, STR_ARG(sym->full_name), t.reset,
+                    t.dim, STR_ARG(sym->short_doc), t.reset
+                );
+                if (sym->method_count > 0)
+                {
+                    (void)fprintf(out, " %s[%zu methods]%s", t.dim, sym->method_count, t.reset);
+                }
+                (void)fputc('\n', out);
+            }
+        }
+    }
+}
+
+static void doc_render_term_search(
+    FILE                 *out,
+    const char           *query,
+    const DocSearchMatch *matches,
+    usize                 count,
+    DocTheme              t
+)
+{
+    (void)fprintf(
+        out,
+        "%s%stinoc[DOC]%s%s: search \"%s\" (%zu matches)%s\n",
+        t.bold, t.cyan, t.reset, t.bold, query, count, t.reset
+    );
+    usize limit = count > 50 ? 50 : count;
+    for (usize i = 0; i < limit; i++)
+    {
+        const DocSearchMatch *m      = &matches[i];
+        const char           *branch = (i + 1 == limit) ? "╰─" : "├─";
+        (void)fprintf(
+            out,
+            "  %s%s%s %s[%-6s]%s %s%.*s%s.%s%.*s%s  %s(%.*s:%u)%s\n",
+            t.dim, branch, t.reset,
+            t.cyan, m->kind, t.reset,
+            t.dim, STR_ARG(m->mod_id), t.reset,
+            t.bold, STR_ARG(m->name), t.reset,
+            t.dim, STR_ARG(m->file_path), m->line, t.reset
+        );
+        Str sd = doc_first_line(m->doc);
+        if (sd.len > 0)
+        {
+            const char *cont = (i + 1 == limit) ? "     " : "  │  ";
+            (void)fprintf(out, "%s%s%.*s%s\n", cont, t.dim, STR_ARG(sd), t.reset);
+        }
+    }
+}
+
+// === Markdown Renderers ===
+
+static void doc_render_md_list(FILE *out, const DocModule *mods, usize count, const char *title)
+{
+    (void)fprintf(out, "# %s\n\n| Module | File | Summary |\n| --- | --- | --- |\n", title);
+    for (usize i = 0; i < count; i++)
+    {
+        (void)fprintf(
+            out,
+            "| `%.*s` | `%.*s` | %.*s |\n",
+            STR_ARG(mods[i].id),
+            STR_ARG(mods[i].file_path),
+            STR_ARG(mods[i].short_doc)
+        );
+    }
+}
+
+static void doc_render_md_symbol(FILE *out, const DocModule *mod, const DocSymbol *sym)
+{
+    (void)fprintf(
+        out,
+        "# `%s %.*s.%.*s`\n\nDefined in `%.*s:%u`\n\n```tinoc\n%.*s\n```\n",
+        doc_sym_kind_str(sym->kind),
+        STR_ARG(mod->id), STR_ARG(sym->full_name),
+        STR_ARG(mod->file_path), sym->line,
+        STR_ARG(sym->decl)
+    );
+    if (sym->doc.len > 0)
+    {
+        (void)fprintf(out, "\n%.*s\n", STR_ARG(sym->doc));
+    }
+    if (sym->field_count > 0)
+    {
+        (void)fputs("\n## Fields\n\n| Field | Type | Description |\n| --- | --- | --- |\n", out);
+        for (usize i = 0; i < sym->field_count; i++)
+        {
+            Str fd = doc_first_line(sym->fields[i].doc);
+            (void)fprintf(
+                out,
+                "| `%.*s` | `%.*s` | %.*s |\n",
+                STR_ARG(sym->fields[i].name),
+                STR_ARG(sym->fields[i].type_str),
+                STR_ARG(fd)
+            );
+        }
+    }
+    if (sym->variant_count > 0)
+    {
+        (void)fputs("\n## Variants\n\n| Variant | Description |\n| --- | --- |\n", out);
+        for (usize i = 0; i < sym->variant_count; i++)
+        {
+            Str vd = doc_first_line(sym->variants[i].doc);
+            (void)fprintf(
+                out,
+                "| `%.*s.%.*s` | %.*s |\n",
+                STR_ARG(sym->name),
+                STR_ARG(sym->variants[i].name),
+                STR_ARG(vd)
+            );
+        }
+    }
+    if (sym->method_count > 0)
+    {
+        (void)fputs("\n## Methods\n", out);
+        for (usize i = 0; i < sym->method_count; i++)
+        {
+            const DocMethod *m = &sym->methods[i];
+            (void)fprintf(
+                out,
+                "\n### `%.*s`\n\n```tinoc\n%.*s\n```\n",
+                STR_ARG(m->name),
+                STR_ARG(m->sig)
+            );
+            if (m->doc.len > 0)
+            {
+                (void)fprintf(out, "\n%.*s\n", STR_ARG(m->doc));
+            }
+        }
+    }
+}
+
+static void doc_render_md_module(FILE *out, const DocModule *mod)
+{
+    (void)fprintf(
+        out,
+        "# Module `%.*s`\n\nSource: `%.*s`\n\n```tinoc\nimport %.*s;\n```\n",
+        STR_ARG(mod->id), STR_ARG(mod->file_path), STR_ARG(mod->id)
+    );
+    if (mod->doc.len > 0)
+    {
+        (void)fprintf(out, "\n%.*s\n", STR_ARG(mod->doc));
+    }
+
+    const DocSymKind order[6]  = {
+        DOC_SYM_STRUCT, DOC_SYM_UNION, DOC_SYM_ENUM,
+        DOC_SYM_ALIAS, DOC_SYM_CONST, DOC_SYM_PROC
+    };
+    const char *labels[6] = {
+        "Structs", "Unions", "Enums", "Type Aliases", "Constants", "Procedures"
+    };
+    for (int oi = 0; oi < 6; oi++)
+    {
+        bool any = false;
+        for (usize i = 0; i < mod->symbol_count; i++)
+        {
+            if (mod->symbols[i].kind == order[oi]) { any = true; break; }
+        }
+        if (!any) continue;
+        (void)fprintf(out, "\n## %s\n", labels[oi]);
+        for (usize i = 0; i < mod->symbol_count; i++)
+        {
+            const DocSymbol *sym = &mod->symbols[i];
+            if (sym->kind != order[oi]) continue;
+            (void)fprintf(out, "\n### `%.*s`\n\n```tinoc\n%.*s\n```\n", STR_ARG(sym->full_name), STR_ARG(sym->decl));
+            if (sym->doc.len > 0)
+            {
+                (void)fprintf(out, "\n%.*s\n", STR_ARG(sym->doc));
+            }
+            if (sym->method_count > 0)
+            {
+                (void)fputs("\nMethods:\n", out);
+                for (usize mi = 0; mi < sym->method_count; mi++)
+                {
+                    (void)fprintf(out, "- `%.*s`", STR_ARG(sym->methods[mi].sig));
+                    if (sym->methods[mi].short_doc.len > 0)
+                    {
+                        (void)fprintf(out, " — %.*s", STR_ARG(sym->methods[mi].short_doc));
+                    }
+                    (void)fputc('\n', out);
+                }
+            }
+        }
+    }
+}
+
+static void doc_render_md_search(FILE *out, const char *query, const DocSearchMatch *matches, usize count)
+{
+    (void)fprintf(out, "# Search: `%s` (%zu matches)\n\n| Kind | Symbol | Location | Summary |\n| --- | --- | --- | --- |\n", query, count);
+    usize limit = count > 50 ? 50 : count;
+    for (usize i = 0; i < limit; i++)
+    {
+        Str sd = doc_first_line(matches[i].doc);
+        (void)fprintf(
+            out,
+            "| %s | `%.*s.%.*s` | `%.*s:%u` | %.*s |\n",
+            matches[i].kind,
+            STR_ARG(matches[i].mod_id),
+            STR_ARG(matches[i].name),
+            STR_ARG(matches[i].file_path),
+            matches[i].line,
+            STR_ARG(sd)
+        );
+    }
+}
+
+// === Self-Contained Offline HTML Renderer (Approved Rustdoc + cppreference v3) ===
+
+static const char *const DOC_HTML_HEAD_PARTS[] = {
+    "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
+    "<title>tinoc doc</title>\n<style>\n"
+    ":root{\n"
+    "  --bg:#ffffff;--sidebar-bg:#f5f5f5;--code-bg:#f5f5f5;--header-bg:#f0f0f0;--hover-bg:#eaeaea;\n"
+    "  --border:#e0e0e0;--border-strong:#c8c8c8;--text:#1c1c1c;--text-muted:#595959;--text-faint:#767676;\n"
+    "  --link:#3873ad;--link-hover:#1d4e89;\n"
+    "  --c-mod:#8a5600;--c-struct:#0d6a7a;--c-enum:#2a7832;--c-proc:#a3361c;--c-const:#5e478c;\n"
+    "  --syn-kw:#8959a8;--syn-ty:#0d6a7a;--syn-fn:#a3361c;--syn-str:#2a7832;--syn-num:#b05a00;--syn-cmt:#757575;\n"
+    "  --sans:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;\n"
+    "  --mono:ui-monospace,SFMono-Regular,\"SF Mono\",Menlo,Consolas,monospace;\n"
+    "  --sidebar-w:230px;\n"
+    "}\n"
+    "[data-theme=\"dark\"]{\n"
+    "  --bg:#262626;--sidebar-bg:#2f2f2f;--code-bg:#1e1e1e;--header-bg:#323232;--hover-bg:#3a3a3a;\n"
+    "  --border:#424242;--border-strong:#555555;--text:#dddddd;--text-muted:#a6a6a6;--text-faint:#888888;\n"
+    "  --link:#7cb7ff;--link-hover:#a8d0ff;\n"
+    "  --c-mod:#e3a84f;--c-struct:#56c2d6;--c-enum:#7ec77e;--c-proc:#e8836b;--c-const:#b89ee6;\n"
+    "  --syn-kw:#cc99cd;--syn-ty:#56c2d6;--syn-fn:#e8836b;--syn-str:#7ec77e;--syn-num:#e3a84f;--syn-cmt:#8c8c8c;\n"
+    "}\n"
+    "[data-theme=\"ayu\"]{\n"
+    "  --bg:#0f1419;--sidebar-bg:#14191f;--code-bg:#191f26;--header-bg:#191f26;--hover-bg:#1f262e;\n"
+    "  --border:#252c35;--border-strong:#36404d;--text:#c5c5c5;--text-muted:#8a9199;--text-faint:#5c6773;\n"
+    "  --link:#39bae6;--link-hover:#73d0ff;\n"
+    "  --c-mod:#ffb454;--c-struct:#59c2ff;--c-enum:#aad94c;--c-proc:#f29668;--c-const:#d2a6ff;\n"
+    "  --syn-kw:#ff8f40;--syn-ty:#59c2ff;--syn-fn:#ffb454;--syn-str:#aad94c;--syn-num:#d2a6ff;--syn-cmt:#5c6773;\n"
+    "}\n",
+
+    "*,*::before,*::after{box-sizing:border-box;}\n"
+    "html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:var(--sans);font-size:15px;line-height:1.58;-webkit-font-smoothing:antialiased;}\n"
+    "a{color:var(--link);text-decoration:none;}a:hover{color:var(--link-hover);text-decoration:underline;}\n"
+    "code,pre{font-family:var(--mono);}\n"
+    ".k-mod{color:var(--c-mod);}.k-struct{color:var(--c-struct);}.k-enum{color:var(--c-enum);}.k-proc{color:var(--c-proc);}.k-const{color:var(--c-const);}\n"
+    ".layout{display:flex;min-height:100vh;}\n"
+    ".sidebar{width:var(--sidebar-w);flex-shrink:0;background:var(--sidebar-bg);border-right:1px solid var(--border);position:sticky;top:0;height:100vh;overflow-y:auto;padding:18px 14px 36px;font-size:13.5px;}\n"
+    ".sb-brand{display:flex;align-items:baseline;justify-content:space-between;padding-bottom:12px;margin-bottom:12px;border-bottom:1px solid var(--border);}\n"
+    ".sb-logo{font-family:var(--mono);font-size:16px;font-weight:700;color:var(--text);letter-spacing:-0.02em;}\n"
+    ".sb-logo:hover{text-decoration:none;color:var(--link);}\n"
+    ".sb-ver{font-family:var(--mono);font-size:11px;color:var(--text-faint);}\n"
+    ".sb-location{font-family:var(--mono);font-size:13px;font-weight:600;padding:5px 8px;margin-bottom:14px;border:1px solid var(--border);background:var(--bg);color:var(--text);word-break:break-word;}\n"
+    ".sb-heading{font-size:12px;font-weight:600;color:var(--text-muted);margin:14px 0 5px;padding-bottom:2px;border-bottom:1px solid var(--border);}\n"
+    ".sb-list{list-style:none;margin:0;padding:0;}\n"
+    ".sb-list li a{display:block;padding:2.5px 6px;font-family:var(--mono);font-size:12.5px;border-radius:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}\n"
+    ".sb-list li a:hover{background:var(--hover-bg);text-decoration:none;}\n"
+    ".sb-list li a.current{background:var(--bg);font-weight:600;}\n"
+    ".main-wrap{flex:1;min-width:0;padding:14px 36px 64px;max-width:960px;}\n"
+    ".sub-nav{display:flex;align-items:center;gap:10px;margin-bottom:20px;}\n"
+    ".mobile-menu-btn{display:none;background:var(--sidebar-bg);border:1px solid var(--border-strong);color:var(--text);font-family:var(--mono);font-size:12px;padding:5px 9px;cursor:pointer;}\n",
+
+    ".search-box{position:relative;flex:1;}\n"
+    ".search-input{width:100%;height:34px;padding:0 12px;font-family:var(--sans);font-size:13.5px;color:var(--text);background:var(--bg);border:1px solid var(--border-strong);border-radius:2px;outline:none;}\n"
+    ".search-input:focus{border-color:var(--link);}.search-input::placeholder{color:var(--text-faint);}\n"
+    ".search-results{display:none;position:absolute;top:calc(100% + 2px);left:0;right:0;max-height:380px;overflow-y:auto;background:var(--bg);border:1px solid var(--border-strong);box-shadow:0 6px 20px rgba(0,0,0,0.14);z-index:60;}\n"
+    ".search-results.open{display:block;}\n"
+    ".sr-row{display:grid;grid-template-columns:230px minmax(0,1fr);gap:12px;padding:6px 12px;border-bottom:1px solid var(--border);cursor:pointer;font-size:13px;align-items:baseline;}\n"
+    ".sr-row:last-child{border-bottom:none;}.sr-row:hover,.sr-row.active{background:var(--hover-bg);}\n"
+    ".sr-name{font-family:var(--mono);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}\n"
+    ".sr-desc{color:var(--text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}\n"
+    ".sr-empty{padding:10px 12px;color:var(--text-muted);font-size:13px;}\n"
+    ".theme-switch{display:flex;align-items:center;border:1px solid var(--border-strong);border-radius:2px;overflow:hidden;flex-shrink:0;}\n"
+    ".theme-opt{background:var(--bg);border:none;border-right:1px solid var(--border);color:var(--text-muted);font-family:var(--mono);font-size:11.5px;padding:6px 9px;cursor:pointer;}\n"
+    ".theme-opt:last-child{border-right:none;}.theme-opt:hover{background:var(--hover-bg);color:var(--text);}\n"
+    ".theme-opt.active{background:var(--header-bg);color:var(--text);font-weight:600;}\n"
+    ".main-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;margin-bottom:14px;border-bottom:1px solid var(--border);flex-wrap:wrap;}\n"
+    ".main-heading h1{margin:0;font-size:23px;font-weight:600;line-height:1.3;letter-spacing:-0.015em;}\n"
+    ".heading-kind{font-weight:400;color:var(--text-muted);margin-right:6px;}\n"
+    ".heading-path{font-family:var(--mono);font-size:21px;}\n"
+    ".heading-actions{font-family:var(--mono);font-size:12px;color:var(--text-muted);display:flex;align-items:center;gap:10px;}\n"
+    ".action-link{background:none;border:none;color:var(--link);font-family:var(--mono);font-size:12px;padding:0;cursor:pointer;}\n"
+    ".action-link:hover{text-decoration:underline;}\n"
+    ".defined-in{font-family:var(--mono);font-size:12px;color:var(--text-muted);margin:-8px 0 14px;}\n",
+
+    ".decl-pre{background:var(--code-bg);border:1px solid var(--border);padding:12px 15px;margin:0 0 16px;font-size:13.5px;line-height:1.55;overflow-x:auto;}\n"
+    ".src-drawer{display:none;background:var(--code-bg);border:1px solid var(--border);margin:-8px 0 16px;padding:10px 14px;font-size:12.5px;line-height:1.5;overflow-x:auto;}\n"
+    ".src-drawer.open{display:block;}\n"
+    ".src-line-num{display:inline-block;width:36px;color:var(--text-faint);user-select:none;text-align:right;padding-right:12px;}\n"
+    ".docblock p{margin:0 0 12px;max-width:74ch;white-space:pre-line;}\n"
+    ".docblock code,.item-desc code{font-size:13px;background:var(--code-bg);padding:1px 4px;border-radius:2px;}\n"
+    "h2.section-header{font-size:18px;font-weight:600;margin:26px 0 10px;padding-bottom:4px;border-bottom:1px solid var(--border);}\n"
+    ".cppref-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 26px;margin-top:16px;}\n"
+    ".cppref-col-group{margin-bottom:16px;break-inside:avoid;}\n"
+    ".cppref-group-title{font-size:13px;font-weight:700;color:var(--text);padding-bottom:3px;margin:0 0 6px;border-bottom:1px solid var(--border);}\n"
+    ".cppref-mod-list{list-style:none;margin:0;padding:0;font-size:13px;}\n"
+    ".cppref-mod-list li{padding:2px 0;line-height:1.45;}\n"
+    ".cppref-mod-list a{font-family:var(--mono);font-size:12.5px;}\n"
+    ".cppref-mod-note{color:var(--text-muted);font-size:12px;margin-left:4px;}\n"
+    ".item-table{width:100%;border-collapse:collapse;margin:0 0 18px;}\n"
+    ".item-table td{padding:5px 0;vertical-align:top;border-bottom:1px solid var(--border);}\n"
+    ".item-table tr:last-child td{border-bottom:none;}\n"
+    ".item-name{width:30%;padding-right:18px !important;font-family:var(--mono);font-size:13.5px;font-weight:500;white-space:nowrap;}\n"
+    ".item-type{width:24%;padding-right:14px !important;font-family:var(--mono);font-size:13px;color:var(--c-struct);}\n"
+    ".item-desc{color:var(--text-muted);font-size:14px;}\n"
+    ,
+    ".impl-header{background:var(--header-bg);border-top:1px solid var(--border);border-bottom:1px solid var(--border);padding:6px 12px;margin:18px 0 10px;font-family:var(--mono);font-size:13.5px;font-weight:600;display:flex;justify-content:space-between;align-items:center;}\n"
+    ".impl-group-note{font-family:var(--sans);font-weight:400;font-size:12.5px;color:var(--text-muted);}\n"
+    ".method-item{margin:0 0 14px;padding-left:14px;}\n"
+    ".method-sig-bar{display:flex;align-items:baseline;justify-content:space-between;gap:10px;padding:4px 0;font-family:var(--mono);font-size:13.5px;line-height:1.5;}\n"
+    ".method-sig-left{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap;}\n"
+    ".collapse-btn{background:none;border:none;color:var(--text-faint);font-family:var(--mono);font-size:12px;padding:0;cursor:pointer;flex-shrink:0;}\n"
+    ".collapse-btn:hover{color:var(--text);}\n"
+    ".method-body{padding:4px 0 6px 26px;color:var(--text);font-size:14px;}\n"
+    ".method-item.collapsed .method-body{display:none;}\n"
+    ".hl-kw{color:var(--syn-kw);font-weight:500;}.hl-ty{color:var(--syn-ty);}.hl-fn{color:var(--syn-fn);}.hl-str{color:var(--syn-str);}.hl-num{color:var(--syn-num);}.hl-cmt{color:var(--syn-cmt);font-style:italic;}\n"
+    ".footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--border);font-family:var(--mono);font-size:12px;color:var(--text-faint);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;}\n"
+    ".backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,0.35);z-index:30;}.backdrop.open{display:block;}\n"
+    "@media(max-width:900px){.cppref-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}\n"
+    "@media(max-width:780px){.mobile-menu-btn{display:inline-block;}.sidebar{position:fixed;left:0;top:0;bottom:0;z-index:40;transform:translateX(-100%);transition:transform 0.16s ease;}.sidebar.open{transform:translateX(0);}.main-wrap{padding:12px 16px 48px;}.cppref-grid{grid-template-columns:1fr;}.item-name,.item-type,.item-desc{display:block;width:auto;white-space:normal;}.sr-row{grid-template-columns:1fr;gap:2px;}}\n"
+    "</style>\n</head>\n<body>\n"
+    "<div id=\"backdrop\" class=\"backdrop\"></div>\n"
+    "<div class=\"layout\">\n"
+    "  <aside id=\"sidebar\" class=\"sidebar\" aria-label=\"Documentation sidebar\"></aside>\n"
+    "  <div class=\"main-wrap\">\n"
+    "    <nav class=\"sub-nav\" aria-label=\"Search and theme\">\n"
+    "      <button id=\"menuBtn\" class=\"mobile-menu-btn\" type=\"button\">Menu</button>\n"
+    "      <div class=\"search-box\">\n"
+    "        <input id=\"searchInput\" class=\"search-input\" type=\"search\" placeholder=\"Click or press 'S' or '/' to search...\" autocomplete=\"off\" spellcheck=\"false\" />\n"
+    "        <div id=\"searchResults\" class=\"search-results\" role=\"listbox\"></div>\n"
+    "      </div>\n"
+    "      <div class=\"theme-switch\" role=\"group\" aria-label=\"Theme\">\n"
+    "        <button type=\"button\" class=\"theme-opt active\" data-set-theme=\"light\">Light</button>\n"
+    "        <button type=\"button\" class=\"theme-opt\" data-set-theme=\"dark\">Dark</button>\n"
+    "        <button type=\"button\" class=\"theme-opt\" data-set-theme=\"ayu\">Ayu</button>\n"
+    "      </div>\n"
+    "    </nav>\n"
+    "    <main id=\"content\"></main>\n"
+    "  </div>\n"
+    "</div>\n<script>\nconst DOC_DATA = "
+};
+
+static const char *const DOC_HTML_JS_PARTS[] = {
+    ";\n(function(){\n\"use strict\";\n"
+    "const MOD_MAP={};const SEARCH_INDEX=[];\n"
+    "DOC_DATA.modules.forEach(function(m){\n"
+    "  MOD_MAP[m.id]=m;\n"
+    "  SEARCH_INDEX.push({kind:\"mod\",cls:\"k-mod\",name:m.id,desc:m.short_doc||m.file,route:\"#/mod/\"+encodeURIComponent(m.id)});\n"
+    "  (m.symbols||[]).forEach(function(s){\n"
+    "    var cls=s.kind===\"enum\"?\"k-enum\":s.kind===\"proc\"?\"k-proc\":(s.kind===\"const\"?\"k-const\":\"k-struct\");\n"
+    "    var route=(s.kind===\"struct\"||s.kind===\"union\"||s.kind===\"enum\")?\"#/sym/\"+encodeURIComponent(m.id)+\"/\"+encodeURIComponent(s.name):\"#/mod/\"+encodeURIComponent(m.id);\n"
+    "    SEARCH_INDEX.push({kind:s.kind,cls:cls,name:m.id+\".\"+s.full_name,desc:s.short_doc||s.signature,route:route});\n"
+    "    (s.methods||[]).forEach(function(mt){\n"
+    "      SEARCH_INDEX.push({kind:\"method\",cls:\"k-proc\",name:s.name+\".\"+mt.name,desc:mt.short_doc||mt.signature,route:\"#/sym/\"+encodeURIComponent(m.id)+\"/\"+encodeURIComponent(s.name)+\"#m-\"+encodeURIComponent(mt.name)});\n"
+    "    });\n"
+    "  });\n"
+    "});\n"
+    "function esc(s){return String(s||\"\").replace(/&/g,\"&amp;\").replace(/</g,\"&lt;\").replace(/>/g,\"&gt;\").replace(/\"/g,\"&quot;\");}\n"
+    "function fmtDoc(s){return esc(s).replace(/`([^`]+)`/g,\"<code>$1</code>\");}\n"
+    "var KWS=new Set([\"pub\",\"pkg\",\"proc\",\"struct\",\"union\",\"enum\",\"type\",\"const\",\"mut\",\"let\",\"import\",\"extern\",\"error\",\"return\",\"if\",\"else\",\"for\",\"while\",\"defer\",\"try\",\"catch\",\"nullptr\",\"true\",\"false\"]);\n"
+    "var TYS=new Set([\"void\",\"bool\",\"i8\",\"i16\",\"i32\",\"i64\",\"u8\",\"u16\",\"u32\",\"u64\",\"usize\",\"isize\",\"f32\",\"f64\",\"str\",\"char\"]);\n"
+    "function hl(code){\n"
+    "  var out=[],i=0,s=String(code||\"\");\n"
+    "  while(i<s.length){\n"
+    "    if(s.slice(i,i+2)===\"//\"){var nl=s.indexOf(\"\\n\",i);if(nl<0)nl=s.length;out.push('<span class=\"hl-cmt\">'+esc(s.slice(i,nl))+\"</span>\");i=nl;continue;}\n"
+    "    if(s.slice(i,i+2)===\"/*\"){var en=s.indexOf(\"*/\",i+2);en=en<0?s.length:en+2;out.push('<span class=\"hl-cmt\">'+esc(s.slice(i,en))+\"</span>\");i=en;continue;}\n"
+    "    if(s[i]==='\"'){var j=i+1;while(j<s.length&&s[j]!=='\"'){if(s[j]==='\\\\')j++;j++;}j=Math.min(j+1,s.length);out.push('<span class=\"hl-str\">'+esc(s.slice(i,j))+\"</span>\");i=j;continue;}\n"
+    "    if(/[0-9]/.test(s[i])&&(i===0||!/[A-Za-z0-9_]/.test(s[i-1]))){var j=i;while(j<s.length&&/[0-9a-fA-FxX_.]/.test(s[j]))j++;out.push('<span class=\"hl-num\">'+esc(s.slice(i,j))+\"</span>\");i=j;continue;}\n"
+    "    if(/[A-Za-z_$]/.test(s[i])){var j=i;while(j<s.length&&/[A-Za-z0-9_$]/.test(s[j]))j++;var w=s.slice(i,j);\n"
+    "      if(KWS.has(w))out.push('<span class=\"hl-kw\">'+esc(w)+\"</span>\");\n"
+    "      else if(TYS.has(w)||w[0]==='$'||/^[A-Z]/.test(w))out.push('<span class=\"hl-ty\">'+esc(w)+\"</span>\");\n"
+    "      else if(s[j]==='(')out.push('<span class=\"hl-fn\">'+esc(w)+\"</span>\");\n"
+    "      else out.push(esc(w));i=j;continue;}\n"
+    "    out.push(esc(s[i]));i++;\n"
+    "  }return out.join(\"\");\n"
+    "}\n",
+
+    "function groupModules(mods){\n"
+    "  var order=[\"Core & Memory\",\"Collections\",\"Strings & Formatting\",\"I/O & Filesystem\",\"Networking & HTTP\",\"Encoding & JSON\",\"Crypto & Hashing\",\"Math & Random\",\"System & Concurrency\",\"Testing & Other\"];\n"
+    "  var buckets={};order.forEach(function(k){buckets[k]=[];});\n"
+    "  mods.forEach(function(m){\n"
+    "    var id=m.id;\n"
+    "    if(id===\"std\"||id===\"std.mem\"||id===\"std.option\"||id===\"std.slice\")buckets[\"Core & Memory\"].push(m);\n"
+    "    else if(id.indexOf(\"std.collections\")===0)buckets[\"Collections\"].push(m);\n"
+    "    else if(id===\"std.string\"||id===\"std.utf8\"||id===\"std.fmt\")buckets[\"Strings & Formatting\"].push(m);\n"
+    "    else if(id===\"std.io\"||id===\"std.fs\"||id===\"std.path\"||id===\"std.term\"||id===\"std.log\")buckets[\"I/O & Filesystem\"].push(m);\n"
+    "    else if(id.indexOf(\"std.net\")===0||id.indexOf(\"std.http\")===0)buckets[\"Networking & HTTP\"].push(m);\n"
+    "    else if(id.indexOf(\"std.encoding\")===0||id.indexOf(\"std.json\")===0)buckets[\"Encoding & JSON\"].push(m);\n"
+    "    else if(id.indexOf(\"std.crypto\")===0||id===\"std.hash\")buckets[\"Crypto & Hashing\"].push(m);\n"
+    "    else if(id===\"std.math\"||id===\"std.rand\")buckets[\"Math & Random\"].push(m);\n"
+    "    else if(id===\"std.os\"||id===\"std.time\"||id===\"std.sync\")buckets[\"System & Concurrency\"].push(m);\n"
+    "    else buckets[\"Testing & Other\"].push(m);\n"
+    "  });\n"
+    "  return order.filter(function(k){return buckets[k].length>0;}).map(function(k){return {name:k,modules:buckets[k]};});\n"
+    "}\n"
+    "var GROUPS=groupModules(DOC_DATA.modules);\n"
+    "var state={view:\"home\",modId:\"\",symName:\"\",allCollapsed:false,srMatches:[],srIdx:0,pendingAnchor:null};\n"
+    "function parseHash(){\n"
+    "  var raw=location.hash||DOC_DATA.initial_route||\"#/home\";\n"
+    "  var p=raw.replace(/^#\\/?/,\"\").split(\"#\");\n"
+    "  state.pendingAnchor=p[1]||null;\n"
+    "  var segs=p[0].split(\"/\");\n"
+    "  if(segs[0]===\"mod\"&&segs[1]&&MOD_MAP[decodeURIComponent(segs[1])]){\n"
+    "    state.view=\"mod\";state.modId=decodeURIComponent(segs[1]);state.symName=\"\";return;\n"
+    "  }\n"
+    "  if(segs[0]===\"sym\"&&segs[1]&&segs[2]&&MOD_MAP[decodeURIComponent(segs[1])]){\n"
+    "    state.view=\"sym\";state.modId=decodeURIComponent(segs[1]);state.symName=decodeURIComponent(segs[2]);return;\n"
+    "  }\n"
+    "  if(DOC_DATA.modules.length===1){state.view=\"mod\";state.modId=DOC_DATA.modules[0].id;state.symName=\"\";return;}\n"
+    "  state.view=\"home\";state.modId=\"\";state.symName=\"\";\n"
+    "}\n"
+    "function navigate(r){if(location.hash===r){parseHash();render();}else location.hash=r;}\n",
+
+    "function renderSidebar(){\n"
+    "  var sb=document.getElementById(\"sidebar\"),out=[];\n"
+    "  out.push('<div class=\"sb-brand\"><a class=\"sb-logo\" href=\"#/home\">tinoc</a><span class=\"sb-ver\">'+esc(DOC_DATA.version)+'</span></div>');\n"
+    "  if(state.view===\"home\"){\n"
+    "    out.push('<div class=\"sb-location\">'+esc(DOC_DATA.title)+'</div>');\n"
+    "    out.push('<div class=\"sb-heading\">Groups</div><ul class=\"sb-list\">');\n"
+    "    GROUPS.forEach(function(g){out.push('<li><a href=\"#/home\" data-scroll-group=\"'+esc(g.name)+'\">'+esc(g.name)+'</a></li>');});\n"
+    "    out.push('</ul><div class=\"sb-heading\">Modules ('+DOC_DATA.modules.length+')</div><ul class=\"sb-list\">');\n"
+    "    DOC_DATA.modules.forEach(function(m){out.push('<li><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a></li>');});\n"
+    "    out.push('</ul>');\n"
+    "  }else if(state.view===\"mod\"){\n"
+    "    var m=MOD_MAP[state.modId];\n"
+    "    out.push('<div class=\"sb-location\">Module '+esc(m.id)+'</div>');\n"
+    "    var secs=[[\"Structs\",[\"struct\",\"union\"],\"k-struct\"],[\"Enums\",[\"enum\"],\"k-enum\"],[\"Aliases\",[\"type\"],\"k-struct\"],[\"Constants\",[\"const\"],\"k-const\"],[\"Procedures\",[\"proc\"],\"k-proc\"]];\n"
+    "    secs.forEach(function(sc){\n"
+    "      var items=(m.symbols||[]).filter(function(s){return sc[1].indexOf(s.kind)>=0;});\n"
+    "      if(!items.length)return;\n"
+    "      out.push('<div class=\"sb-heading\">'+sc[0]+'</div><ul class=\"sb-list\">');\n"
+    "      items.forEach(function(s){\n"
+    "        var href=(s.kind===\"struct\"||s.kind===\"union\"||s.kind===\"enum\")?\"#/sym/\"+encodeURIComponent(m.id)+\"/\"+encodeURIComponent(s.name):\"#/mod/\"+encodeURIComponent(m.id)+\"#s-\"+encodeURIComponent(s.name);\n"
+    "        out.push('<li><a class=\"'+sc[2]+'\" href=\"'+href+'\">'+esc(s.full_name)+'</a></li>');\n"
+    "      });out.push('</ul>');\n"
+    "    });\n"
+    "    if(DOC_DATA.modules.length>1)out.push('<div class=\"sb-heading\">Library</div><ul class=\"sb-list\"><li><a href=\"#/home\">← all modules</a></li></ul>');\n"
+    "  }else{\n"
+    "    var m=MOD_MAP[state.modId];\n"
+    "    var sym=(m.symbols||[]).find(function(s){return s.name===state.symName;});\n"
+    "    out.push('<div class=\"sb-location\">'+esc(sym?sym.full_name:state.symName)+'</div>');\n"
+    "    if(sym&&sym.fields&&sym.fields.length){out.push('<div class=\"sb-heading\">Fields</div><ul class=\"sb-list\"><li><a href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(sym.name)+'#fields\">'+sym.fields.length+' fields</a></li></ul>');}\n"
+    "    if(sym&&sym.variants&&sym.variants.length){out.push('<div class=\"sb-heading\">Variants</div><ul class=\"sb-list\">');sym.variants.forEach(function(v){out.push('<li><a class=\"k-enum\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(sym.name)+'#variants\">'+esc(v.name)+'</a></li>');});out.push('</ul>');}\n"
+    "    if(sym&&sym.methods&&sym.methods.length){out.push('<div class=\"sb-heading\">Methods ('+sym.methods.length+')</div><ul class=\"sb-list\">');sym.methods.forEach(function(mt){out.push('<li><a class=\"k-proc\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(sym.name)+'#m-'+encodeURIComponent(mt.name)+'\">'+esc(mt.name)+'</a></li>');});out.push('</ul>');}\n"
+    "    out.push('<div class=\"sb-heading\">In <a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a></div><ul class=\"sb-list\">');\n"
+    "    (m.symbols||[]).filter(function(s){return s.kind===\"struct\"||s.kind===\"union\"||s.kind===\"enum\";}).forEach(function(s){\n"
+    "      var cls=s.kind===\"enum\"?\"k-enum\":\"k-struct\";var cur=s.name===state.symName?\" current\":\"\";\n"
+    "      out.push('<li><a class=\"'+cls+cur+'\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(s.name)+'\">'+esc(s.full_name)+'</a></li>');\n"
+    "    });\n"
+    "    if(DOC_DATA.modules.length>1)out.push('<li><a href=\"#/home\">← all modules</a></li>');\n"
+    "    out.push('</ul>');\n"
+    "  }\n"
+    "  sb.innerHTML=out.join(\"\");\n"
+    "}\n",
+
+    "function renderHome(){\n"
+    "  var out=[];\n"
+    "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">Library</span><span class=\"heading-path k-mod\">'+esc(DOC_DATA.title)+'</span></h1><div class=\"heading-actions\"><span>'+DOC_DATA.modules.length+' modules</span><span>'+esc(DOC_DATA.version)+'</span></div></div>');\n"
+    "  out.push('<div class=\"docblock\"><p>Generated directly from <code>//!</code> and <code>///</code> comments by <code>tinoc doc --html</code>. Press <code>S</code> or <code>/</code> to search every module, struct, enum, and method offline.</p></div>');\n"
+    "  out.push('<div class=\"cppref-grid\">');\n"
+    "  GROUPS.forEach(function(g){\n"
+    "    out.push('<section class=\"cppref-col-group\" data-group-section=\"'+esc(g.name)+'\"><h2 class=\"cppref-group-title\">'+esc(g.name)+'</h2><ul class=\"cppref-mod-list\">');\n"
+    "    g.modules.forEach(function(m){\n"
+    "      var shortId=m.id.indexOf(\"std.\")===0?m.id.slice(4):m.id;\n"
+    "      out.push('<li><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(shortId)+'</a>'+(m.short_doc?'<span class=\"cppref-mod-note\">— '+fmtDoc(m.short_doc)+'</span>':'')+'</li>');\n"
+    "    });\n"
+    "    out.push('</ul></section>');\n"
+    "  });\n"
+    "  out.push('</div>');return out.join(\"\");\n"
+    "}\n"
+    "function renderMod(modId){\n"
+    "  var m=MOD_MAP[modId],out=[];\n"
+    "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">Module</span><span class=\"heading-path k-mod\">'+esc(m.id)+'</span></h1><div class=\"heading-actions\"><span>'+esc(m.file)+'</span></div></div>');\n"
+    "  out.push('<pre class=\"decl-pre\">'+hl(\"import \"+m.id+\";\")+'</pre>');\n"
+    "  if(m.doc)out.push('<div class=\"docblock\"><p>'+fmtDoc(m.doc)+'</p></div>');\n"
+    "  var syms=m.symbols||[];\n"
+    "  var structs=syms.filter(function(s){return s.kind===\"struct\"||s.kind===\"union\";});\n"
+    "  var enums=syms.filter(function(s){return s.kind===\"enum\";});\n"
+    "  var aliases=syms.filter(function(s){return s.kind===\"type\";});\n"
+    "  var consts=syms.filter(function(s){return s.kind===\"const\";});\n"
+    "  var procs=syms.filter(function(s){return s.kind===\"proc\";});\n"
+    "  if(structs.length){out.push('<h2 class=\"section-header\">Structs</h2><table class=\"item-table\"><tbody>');structs.forEach(function(s){out.push('<tr><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(s.name)+'\">'+esc(s.full_name)+'</a></td><td class=\"item-desc\">'+fmtDoc(s.short_doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(enums.length){out.push('<h2 class=\"section-header\">Enums</h2><table class=\"item-table\"><tbody>');enums.forEach(function(e){out.push('<tr><td class=\"item-name\"><a class=\"k-enum\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(e.name)+'\">'+esc(e.full_name)+'</a></td><td class=\"item-desc\">'+fmtDoc(e.short_doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(aliases.length){out.push('<h2 class=\"section-header\">Type Aliases</h2><table class=\"item-table\"><tbody>');aliases.forEach(function(a){out.push('<tr id=\"s-'+esc(a.name)+'\"><td class=\"item-name k-struct\">'+esc(a.full_name)+'</td><td class=\"item-desc\">'+fmtDoc(a.short_doc)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(a.signature)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(consts.length){out.push('<h2 class=\"section-header\">Constants</h2><table class=\"item-table\"><tbody>');consts.forEach(function(c){out.push('<tr id=\"s-'+esc(c.name)+'\"><td class=\"item-name k-const\">'+esc(c.name)+'</td><td class=\"item-type\">'+esc((c.type||\"\")+(c.value?\" = \"+c.value:\"\"))+'</td><td class=\"item-desc\">'+fmtDoc(c.short_doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(procs.length){out.push('<h2 class=\"section-header\">Procedures</h2><table class=\"item-table\"><tbody>');procs.forEach(function(p){out.push('<tr id=\"s-'+esc(p.name)+'\"><td class=\"item-name k-proc\">'+esc(p.name)+'</td><td class=\"item-desc\">'+fmtDoc(p.doc||p.short_doc)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(p.signature)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
+    "  return out.join(\"\");\n"
+    "}\n",
+
+    "function renderSym(){\n"
+    "  var m=MOD_MAP[state.modId];\n"
+    "  var sym=(m.symbols||[]).find(function(s){return s.name===state.symName;});\n"
+    "  if(!sym)return renderMod(state.modId);\n"
+    "  var isEnum=sym.kind===\"enum\",kindLabel=isEnum?\"Enum\":(sym.kind===\"union\"?\"Union\":\"Struct\"),cls=isEnum?\"k-enum\":\"k-struct\",out=[];\n"
+    "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">'+kindLabel+'</span><span class=\"heading-path\"><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a>.<span class=\"'+cls+'\">'+esc(sym.full_name)+'</span></span></h1><div class=\"heading-actions\">'+(sym.source?'<button type=\"button\" class=\"action-link\" data-toggle-src=\"item-src\">[src]</button>':'')+(sym.methods&&sym.methods.length?'<button type=\"button\" class=\"action-link\" id=\"collapseAllBtn\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button>':'')+'</div></div>');\n"
+    "  out.push('<div class=\"defined-in\">Defined in <code>'+esc(m.file)+':'+sym.line+'</code></div>');\n"
+    "  out.push('<pre class=\"decl-pre\">'+hl(sym.decl)+'</pre>');\n"
+    "  if(sym.source){var sl=sym.source.split(\"\\n\").map(function(ln){var ix=ln.indexOf(\":\");return '<span class=\"src-line-num\">'+esc(ln.slice(0,ix))+'</span>'+hl(ln.slice(ix+1));}).join(\"\\n\");out.push('<pre id=\"item-src\" class=\"src-drawer\">'+sl+'</pre>');}\n"
+    "  if(sym.doc)out.push('<div class=\"docblock\"><p>'+fmtDoc(sym.doc)+'</p></div>');\n"
+    "  if(sym.fields&&sym.fields.length){out.push('<h2 id=\"fields\" class=\"section-header\">Fields</h2><table class=\"item-table\"><tbody>');sym.fields.forEach(function(f){out.push('<tr><td class=\"item-name\">'+esc(f.name)+'</td><td class=\"item-type\">'+esc(f.type)+'</td><td class=\"item-desc\">'+fmtDoc(f.doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(sym.variants&&sym.variants.length){out.push('<h2 id=\"variants\" class=\"section-header\">Variants</h2><table class=\"item-table\"><tbody>');sym.variants.forEach(function(v){out.push('<tr><td class=\"item-name k-enum\">'+esc(sym.name+\".\"+v.name)+(v.value?' = '+esc(v.value):'')+'</td><td class=\"item-desc\">'+fmtDoc(v.doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(sym.methods&&sym.methods.length){\n"
+    "    out.push('<h2 class=\"section-header\">Methods</h2><div class=\"impl-header\"><span>impl '+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+sym.methods.length+' methods</span></div>');\n"
+    "    sym.methods.forEach(function(mt,idx){\n"
+    "      var cc=state.allCollapsed?\" collapsed\":\"\";\n"
+    "      out.push('<div id=\"m-'+esc(mt.name)+'\" class=\"method-item'+cc+'\"><div class=\"method-sig-bar\"><div class=\"method-sig-left\"><button type=\"button\" class=\"collapse-btn\" data-toggle-method=\"m-'+esc(mt.name)+'\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button><span>'+hl(mt.signature)+'</span></div><span class=\"defined-in\" style=\"margin:0\">'+esc(m.file)+':'+mt.line+'</span></div><div class=\"method-body\">'+(mt.doc?'<p style=\"margin:0 0 6px;white-space:pre-line\">'+fmtDoc(mt.doc)+'</p>':'')+'</div></div>');\n"
+    "    });\n"
+    "  }\n"
+    "  return out.join(\"\");\n"
+    "}\n",
+
+    "function render(){\n"
+    "  renderSidebar();\n"
+    "  var el=document.getElementById(\"content\"),html=\"\";\n"
+    "  if(state.view===\"home\"){html=renderHome();document.title=DOC_DATA.title+\" — tinoc doc\";}\n"
+    "  else if(state.view===\"mod\"){html=renderMod(state.modId);document.title=state.modId+\" — tinoc doc\";}\n"
+    "  else{html=renderSym();document.title=state.symName+\" in \"+state.modId+\" — tinoc doc\";}\n"
+    "  el.innerHTML=html+'<footer class=\"footer\"><span>tinoc doc · '+esc(DOC_DATA.version)+'</span><span><a href=\"#/home\">'+esc(DOC_DATA.title)+'</a></span></footer>';\n"
+    "  if(state.pendingAnchor){var t=document.getElementById(state.pendingAnchor);if(t)t.scrollIntoView({behavior:\"smooth\",block:\"start\"});state.pendingAnchor=null;}\n"
+    "  else window.scrollTo(0,0);\n"
+    "}\n"
+    "var si=document.getElementById(\"searchInput\"),sr=document.getElementById(\"searchResults\");\n"
+    "function runSearch(){\n"
+    "  var q=si.value.trim().toLowerCase();\n"
+    "  if(!q){sr.classList.remove(\"open\");state.srMatches=[];return;}\n"
+    "  var ms=SEARCH_INDEX.filter(function(it){return it.name.toLowerCase().indexOf(q)>=0||it.desc.toLowerCase().indexOf(q)>=0;}).slice(0,16);\n"
+    "  state.srMatches=ms;state.srIdx=0;\n"
+    "  if(!ms.length)sr.innerHTML='<div class=\"sr-empty\">No results for \"'+esc(q)+'\"</div>';\n"
+    "  else sr.innerHTML=ms.map(function(m,i){return '<div class=\"sr-row'+(i===0?\" active\":\"\")+'\" data-sr=\"'+i+'\" role=\"option\"><span class=\"sr-name '+m.cls+'\">'+esc(m.name)+'</span><span class=\"sr-desc\">'+esc(m.desc)+'</span></div>';}).join(\"\");\n"
+    "  sr.classList.add(\"open\");\n"
+    "}\n"
+    "function openSr(i){var m=state.srMatches[i];if(!m)return;sr.classList.remove(\"open\");si.value=\"\";si.blur();navigate(m.route);}\n"
+    "si.addEventListener(\"input\",runSearch);\n"
+    "si.addEventListener(\"keydown\",function(e){\n"
+    "  if(!sr.classList.contains(\"open\"))return;\n"
+    "  if(e.key===\"ArrowDown\"){e.preventDefault();if(state.srMatches.length){state.srIdx=(state.srIdx+1)%state.srMatches.length;sr.querySelectorAll(\".sr-row\").forEach(function(el,i){el.classList.toggle(\"active\",i===state.srIdx);});}}\n"
+    "  else if(e.key===\"ArrowUp\"){e.preventDefault();if(state.srMatches.length){state.srIdx=(state.srIdx-1+state.srMatches.length)%state.srMatches.length;sr.querySelectorAll(\".sr-row\").forEach(function(el,i){el.classList.toggle(\"active\",i===state.srIdx);});}}\n"
+    "  else if(e.key===\"Enter\"){e.preventDefault();openSr(state.srIdx);}\n"
+    "  else if(e.key===\"Escape\"){sr.classList.remove(\"open\");si.blur();}\n"
+    "});\n"
+    "sr.addEventListener(\"click\",function(e){var r=e.target.closest(\".sr-row\");if(r)openSr(Number(r.getAttribute(\"data-sr\")));});\n"
+    "document.addEventListener(\"click\",function(e){if(!e.target.closest(\".search-box\"))sr.classList.remove(\"open\");});\n"
+    "document.addEventListener(\"keydown\",function(e){var tag=document.activeElement?document.activeElement.tagName:\"\";if((e.key===\"/\"||e.key===\"s\"||e.key===\"S\")&&tag!==\"INPUT\"&&tag!==\"TEXTAREA\"&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();si.focus();}});\n"
+    ,
+    "document.getElementById(\"content\").addEventListener(\"click\",function(e){\n"
+    "  var sb=e.target.closest(\"[data-toggle-src]\");if(sb){var bx=document.getElementById(sb.getAttribute(\"data-toggle-src\"));if(bx)bx.classList.toggle(\"open\");return;}\n"
+    "  var mb=e.target.closest(\"[data-toggle-method]\");if(mb){var rw=document.getElementById(mb.getAttribute(\"data-toggle-method\"));if(rw){var c=rw.classList.toggle(\"collapsed\");mb.textContent=c?\"[+]\":\"[-]\";}return;}\n"
+    "  if(e.target&&e.target.id===\"collapseAllBtn\"){state.allCollapsed=!state.allCollapsed;render();}\n"
+    "});\n"
+    "var sbEl=document.getElementById(\"sidebar\"),bdEl=document.getElementById(\"backdrop\");\n"
+    "function closeDrawer(){sbEl.classList.remove(\"open\");bdEl.classList.remove(\"open\");}\n"
+    "sbEl.addEventListener(\"click\",function(e){var gl=e.target.closest(\"[data-scroll-group]\");if(gl){e.preventDefault();var sec=document.querySelector('[data-group-section=\"'+gl.getAttribute(\"data-scroll-group\")+'\"]');if(sec)sec.scrollIntoView({behavior:\"smooth\",block:\"start\"});closeDrawer();return;}if(e.target.closest(\"a\"))closeDrawer();});\n"
+    "document.getElementById(\"menuBtn\").addEventListener(\"click\",function(){var o=!sbEl.classList.contains(\"open\");sbEl.classList.toggle(\"open\",o);bdEl.classList.toggle(\"open\",o);});\n"
+    "bdEl.addEventListener(\"click\",closeDrawer);\n"
+    "function applyTheme(t){if(t===\"light\")document.documentElement.removeAttribute(\"data-theme\");else document.documentElement.setAttribute(\"data-theme\",t);document.querySelectorAll(\"[data-set-theme]\").forEach(function(b){b.classList.toggle(\"active\",b.getAttribute(\"data-set-theme\")===t);});try{localStorage.setItem(\"tinoc_doc_theme\",t);}catch(_){}}\n"
+    "document.querySelectorAll(\"[data-set-theme]\").forEach(function(b){b.addEventListener(\"click\",function(){applyTheme(b.getAttribute(\"data-set-theme\"));});});\n"
+    "try{var sv=localStorage.getItem(\"tinoc_doc_theme\");if(sv===\"dark\"||sv===\"ayu\"||sv===\"light\")applyTheme(sv);}catch(_){}\n"
+    "window.addEventListener(\"hashchange\",function(){parseHash();render();});\n"
+    "parseHash();render();\n"
+    "})();\n</script>\n</body>\n</html>\n"
+};
+
+static void doc_render_html(
+    FILE            *out,
+    const DocModule *mods,
+    usize            count,
+    const char      *title,
+    const char      *initial_route
+)
+{
+    usize head_n = sizeof(DOC_HTML_HEAD_PARTS) / sizeof(DOC_HTML_HEAD_PARTS[0]);
+    for (usize i = 0; i < head_n; i++)
+    {
+        (void)fputs(DOC_HTML_HEAD_PARTS[i], out);
+    }
+
+    (void)fputs("{\"title\":", out);
+    doc_write_json_str_safe(out, title, strlen(title), true);
+    (void)fputs(",\"version\":", out);
+    doc_write_json_str_safe(out, TINOC_VERSION, strlen(TINOC_VERSION), true);
+    (void)fputs(",\"initial_route\":", out);
+    doc_write_json_str_safe(out, initial_route, strlen(initial_route), true);
+    (void)fputs(",\"modules\":[", out);
+    for (usize i = 0; i < count; i++)
+    {
+        if (i > 0) (void)fputc(',', out);
+        doc_write_json_module(out, &mods[i], true, true);
+    }
+    (void)fputs("]}", out);
+
+    usize js_n = sizeof(DOC_HTML_JS_PARTS) / sizeof(DOC_HTML_JS_PARTS[0]);
+    for (usize i = 0; i < js_n; i++)
+    {
+        (void)fputs(DOC_HTML_JS_PARTS[i], out);
+    }
+}
+
+// === Help & Error Reporting ===
+
+void doc_print_help(bool plain)
+{
+    bool     use_color = !plain && term_has_color(DOC_STDERR_FD);
+    DocTheme t         = doc_theme(use_color);
+
+    (void)fprintf(
+        stderr,
+        "%s%stinoc[DOC]%s%s: offline API documentation from '//!/' and '///' comments%s\n"
+        "  %susage:%s tinoc doc [std | std.<mod> | <file.tnc> | . | search <query>] [flags]\n",
+        t.bold, t.cyan, t.reset, t.bold, t.reset, t.dim, t.reset
+    );
+
+    (void)fprintf(stderr, "\n%sTargets%s\n", t.bold, t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s list all standard library modules\n", t.dim, t.reset, t.bold, "std", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s show a stdlib module (e.g. std.mem, std.collections.vec)\n", t.dim, t.reset, t.bold, "std.<mod>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s document a single Tinoc source file\n", t.dim, t.reset, t.bold, "<file.tnc>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s document all modules in the current project\n", t.dim, t.reset, t.bold, ".", t.reset);
+    (void)fprintf(stderr, "  %s╰─%s %s%-20s%s search modules, symbols, methods, and docs\n", t.dim, t.reset, t.bold, "search <query>", t.reset);
+
+    (void)fprintf(stderr, "\n%sFlags%s\n", t.bold, t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s drill into a single struct, enum, or proc\n", t.dim, t.reset, t.yellow, "--symbol <name>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s include non-pub declarations\n", t.dim, t.reset, t.yellow, "--private", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit structured JSON (schema_version: 1)\n", t.dim, t.reset, t.yellow, "--json", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit clean Markdown\n", t.dim, t.reset, t.yellow, "--md", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit single-file offline HTML (default: tinoc-doc.html)\n", t.dim, t.reset, t.yellow, "--html", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s write output to <path> (or '-' for stdout)\n", t.dim, t.reset, t.yellow, "-o, --out <path>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s disable ANSI colors\n", t.dim, t.reset, t.yellow, "--plain", t.reset);
+    (void)fprintf(stderr, "  %s╰─%s %s%-20s%s override standard library path ($TINOC_STD)\n", t.dim, t.reset, t.yellow, "-std=<path>", t.reset);
+}
+
+static int doc_fail(const DocOptions *opts, const char *msg)
+{
+    if (opts->json)
+    {
+        (void)fputs("{\"schema_version\":1,\"command\":\"doc\",\"ok\":false,\"error\":", stdout);
+        diag_write_json_str(stdout, msg);
+        (void)fputs("}\n", stdout);
+        return 1;
+    }
+    bool     use_color = !opts->plain && term_has_color(DOC_STDERR_FD);
+    DocTheme t         = doc_theme(use_color);
+    (void)fprintf(stderr, "%s%serror[DOC]%s: %s\n", t.bold, t.red, t.reset, msg);
+    return 1;
+}
+
+static bool doc_resolve_std_module_file(
+    Arena      *arena,
+    const char *std_dir,
+    const char *mod_id,
+    char      **out_abs,
+    char      **out_disp
+)
+{
+    const char *rel = mod_id + 4; // skip "std."
+    StrBuilder  rel_sb = { .arena = arena };
+    for (const char *p = rel; *p != '\0'; p++)
+    {
+        sb_append_char(&rel_sb, *p == '.' ? '/' : *p);
+    }
+
+    StrBuilder abs1 = { .arena = arena };
+    sb_append_fmt(&abs1, "%s/%s.tnc", std_dir, rel_sb.items);
+    if (doc_path_is_file(abs1.items))
+    {
+        StrBuilder d1 = { .arena = arena };
+        sb_append_fmt(&d1, "std/%s.tnc", rel_sb.items);
+        *out_abs  = doc_arena_strdup(arena, abs1.items);
+        *out_disp = doc_arena_strdup(arena, d1.items);
+        return true;
+    }
+
+    StrBuilder abs2 = { .arena = arena };
+    sb_append_fmt(&abs2, "%s/%s/mod.tnc", std_dir, rel_sb.items);
+    if (doc_path_is_file(abs2.items))
+    {
+        StrBuilder d2 = { .arena = arena };
+        sb_append_fmt(&d2, "std/%s/mod.tnc", rel_sb.items);
+        *out_abs  = doc_arena_strdup(arena, abs2.items);
+        *out_disp = doc_arena_strdup(arena, d2.items);
+        return true;
+    }
+    return false;
+}
+
+// === Entry Point ===
+
+int doc_run(const DocOptions *opts)
+{
+    if (opts == nullptr)
+    {
+        return 1;
+    }
+
+    Arena       arena     = arena_create(kb(256));
+    DocFileList file_list = {};
+    const char *target    = opts->target != nullptr ? opts->target : "std";
+    const char *title     = target;
+    bool        is_search = (opts->search_query != nullptr);
+    bool        is_single = false;
+
+    if (is_search)
+    {
+        if (opts->std_dir != nullptr && doc_path_is_dir(opts->std_dir))
+        {
+            doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std");
+        }
+        if (doc_path_is_dir("src"))
+        {
+            doc_collect_dir(&arena, &file_list, "src", "src", "src");
+        }
+        if (file_list.count == 0)
+        {
+            free(file_list.items);
+            arena_destroy(&arena);
+            return doc_fail(opts, "no standard library or project source files found to search");
+        }
+    }
+    else if (strcmp(target, "std") == 0)
+    {
+        if (opts->std_dir == nullptr || !doc_path_is_dir(opts->std_dir))
+        {
+            arena_destroy(&arena);
+            return doc_fail(opts, "could not locate standard library directory (pass -std=<path> or set TINOC_STD)");
+        }
+        doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std");
+        title = "std";
+    }
+    else if (strncmp(target, "std.", 4) == 0)
+    {
+        if (opts->std_dir == nullptr || !doc_path_is_dir(opts->std_dir))
+        {
+            arena_destroy(&arena);
+            return doc_fail(opts, "could not locate standard library directory (pass -std=<path> or set TINOC_STD)");
+        }
+        char *abs_p  = nullptr;
+        char *disp_p = nullptr;
+        if (!doc_resolve_std_module_file(&arena, opts->std_dir, target, &abs_p, &disp_p))
+        {
+            char msg[256];
+            (void)snprintf(msg, sizeof(msg), "standard library module '%s' not found", target);
+            arena_destroy(&arena);
+            return doc_fail(opts, msg);
+        }
+        doc_file_list_push(&file_list, abs_p, disp_p, doc_arena_strdup(&arena, target));
+        is_single = true;
+    }
+    else if (doc_path_is_file(target))
+    {
+        const char *slash = strrchr(target, '/');
+        const char *base  = slash != nullptr ? slash + 1 : target;
+        usize       blen  = strlen(base);
+        if (blen > 4 && strcmp(base + blen - 4, ".tnc") == 0)
+        {
+            blen -= 4;
+        }
+        char *mod_id = (char *)arena_alloc(&arena, blen + 1);
+        memcpy(mod_id, base, blen);
+        mod_id[blen] = '\0';
+        doc_file_list_push(
+            &file_list,
+            doc_arena_strdup(&arena, target),
+            doc_arena_strdup(&arena, target),
+            mod_id
+        );
+        is_single = true;
+    }
+    else if (doc_path_is_dir(target))
+    {
+        StrBuilder src_sub = { .arena = &arena };
+        sb_append_fmt(&src_sub, "%s/src", target);
+        if (doc_path_is_dir(src_sub.items))
+        {
+            doc_collect_dir(&arena, &file_list, src_sub.items, "src", "src");
+        }
+        else
+        {
+            doc_collect_dir(&arena, &file_list, target, strcmp(target, ".") == 0 ? "" : target, "");
+        }
+        title = strcmp(target, ".") == 0 ? "project" : target;
+    }
+    else
+    {
+        char msg[256];
+        (void)snprintf(msg, sizeof(msg), "target '%s' not found (expected 'std', 'std.<mod>', '.', or a .tnc file)", target);
+        arena_destroy(&arena);
+        return doc_fail(opts, msg);
+    }
+
+    if (file_list.count == 0)
+    {
+        free(file_list.items);
+        arena_destroy(&arena);
+        return doc_fail(opts, "no .tnc source files found for target");
+    }
+
+    if (file_list.count > 1)
+    {
+        qsort(file_list.items, file_list.count, sizeof(DocFileEntry), doc_file_entry_cmp);
+    }
+
+    DocModule *mods = (DocModule *)arena_alloc(
+        &arena,
+        file_list.count * sizeof(DocModule)
+    );
+    usize mod_count = 0;
+    for (usize i = 0; i < file_list.count; i++)
+    {
+        if (doc_parse_module(
+                &arena,
+                file_list.items[i].abs_path,
+                file_list.items[i].display_path,
+                file_list.items[i].mod_id,
+                opts->include_private,
+                &mods[mod_count]
+            ))
+        {
+            mod_count++;
+        }
+    }
+    free(file_list.items);
+
+    if (mod_count == 0)
+    {
+        arena_destroy(&arena);
+        return doc_fail(opts, "failed to parse any .tnc source files");
+    }
+
+    // Open output stream if `-o <path>` (or default `tinoc-doc.html` for `--html`).
+    FILE       *out          = stdout;
+    const char *written_path = nullptr;
+    if (opts->html)
+    {
+        const char *hp = opts->out_path != nullptr ? opts->out_path : "tinoc-doc.html";
+        if (strcmp(hp, "-") != 0)
+        {
+            out = fopen(hp, "wb");
+            if (out == nullptr)
+            {
+                char msg[256];
+                (void)snprintf(msg, sizeof(msg), "could not open output file '%s' for writing", hp);
+                arena_destroy(&arena);
+                return doc_fail(opts, msg);
+            }
+            written_path = hp;
+        }
+    }
+    else if (opts->out_path != nullptr && strcmp(opts->out_path, "-") != 0)
+    {
+        out = fopen(opts->out_path, "wb");
+        if (out == nullptr)
+        {
+            char msg[256];
+            (void)snprintf(msg, sizeof(msg), "could not open output file '%s' for writing", opts->out_path);
+            arena_destroy(&arena);
+            return doc_fail(opts, msg);
+        }
+        written_path = opts->out_path;
+    }
+
+    bool     use_color = !opts->plain && out == stdout && term_has_color(DOC_STDOUT_FD);
+    DocTheme t         = doc_theme(use_color);
+    int      rc        = 0;
+
+    if (opts->html)
+    {
+        char initial_route[256] = "#/home";
+        if (opts->symbol != nullptr && mod_count >= 1)
+        {
+            (void)snprintf(
+                initial_route,
+                sizeof(initial_route),
+                "#/sym/%.*s/%s",
+                STR_ARG(mods[0].id),
+                opts->symbol
+            );
+        }
+        else if (is_single && mod_count == 1)
+        {
+            (void)snprintf(initial_route, sizeof(initial_route), "#/mod/%.*s", STR_ARG(mods[0].id));
+        }
+        doc_render_html(out, mods, mod_count, title, initial_route);
+        if (written_path != nullptr)
+        {
+            usize total_syms = 0;
+            for (usize i = 0; i < mod_count; i++) total_syms += mods[i].symbol_count;
+            bool     err_col = !opts->plain && term_has_color(DOC_STDERR_FD);
+            DocTheme et      = doc_theme(err_col);
+            (void)fprintf(
+                stderr,
+                "%s%stinoc[DOC]%s: wrote %s%s%s (%zu %s, %zu symbols)\n",
+                et.bold, et.cyan, et.reset,
+                et.green, written_path, et.reset,
+                mod_count, mod_count == 1 ? "module" : "modules", total_syms
+            );
+        }
+    }
+    else if (is_search)
+    {
+        const char *q    = opts->search_query;
+        usize       qlen = strlen(q);
+        usize       mcap = 64;
+        usize       mcnt = 0;
+        DocSearchMatch *matches = (DocSearchMatch *)malloc(mcap * sizeof(DocSearchMatch));
+
+        for (usize mi = 0; mi < mod_count; mi++)
+        {
+            const DocModule *m  = &mods[mi];
+            int              ms = doc_match_score(m->id, m->doc, q, qlen);
+            if (ms > 0 && matches != nullptr)
+            {
+                if (mcnt >= mcap)
+                {
+                    mcap *= 2;
+                    DocSearchMatch *nm = (DocSearchMatch *)realloc(matches, mcap * sizeof(DocSearchMatch));
+                    if (nm != nullptr) matches = nm;
+                }
+                if (mcnt < mcap)
+                {
+                    matches[mcnt++] = (DocSearchMatch){
+                        .kind      = "module",
+                        .mod_id    = m->id,
+                        .file_path = m->file_path,
+                        .name      = m->id,
+                        .sig       = m->id,
+                        .doc       = m->doc,
+                        .line      = 1,
+                        .score     = ms,
+                    };
+                }
+            }
+            for (usize si = 0; si < m->symbol_count; si++)
+            {
+                const DocSymbol *s  = &m->symbols[si];
+                int              ss = doc_match_score(s->name, s->doc, q, qlen);
+                if (ss > 0 && matches != nullptr)
+                {
+                    if (mcnt >= mcap)
+                    {
+                        mcap *= 2;
+                        DocSearchMatch *nm = (DocSearchMatch *)realloc(matches, mcap * sizeof(DocSearchMatch));
+                        if (nm != nullptr) matches = nm;
+                    }
+                    if (mcnt < mcap)
+                    {
+                        matches[mcnt++] = (DocSearchMatch){
+                            .kind      = doc_sym_kind_str(s->kind),
+                            .mod_id    = m->id,
+                            .file_path = m->file_path,
+                            .name      = s->full_name,
+                            .sig       = s->sig,
+                            .doc       = s->doc,
+                            .line      = s->line,
+                            .score     = ss,
+                        };
+                    }
+                }
+                for (usize k = 0; k < s->method_count; k++)
+                {
+                    const DocMethod *mt = &s->methods[k];
+                    StrBuilder       qn = { .arena = &arena };
+                    sb_append_str(&qn, s->name);
+                    sb_append_char(&qn, '.');
+                    sb_append_str(&qn, mt->name);
+                    Str qname = doc_sb_to_str(&arena, &qn);
+                    int mts   = doc_match_score(mt->name, mt->doc, q, qlen);
+                    int qts   = doc_match_score(qname, STR_EMPTY, q, qlen);
+                    if (qts > mts) mts = qts;
+                    if (mts > 0 && matches != nullptr)
+                    {
+                        if (mcnt >= mcap)
+                        {
+                            mcap *= 2;
+                            DocSearchMatch *nm = (DocSearchMatch *)realloc(matches, mcap * sizeof(DocSearchMatch));
+                            if (nm != nullptr) matches = nm;
+                        }
+                        if (mcnt < mcap)
+                        {
+                            matches[mcnt++] = (DocSearchMatch){
+                                .kind      = "method",
+                                .mod_id    = m->id,
+                                .file_path = m->file_path,
+                                .name      = qname,
+                                .sig       = mt->sig,
+                                .doc       = mt->doc,
+                                .line      = mt->line,
+                                .score     = mts,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        if (mcnt > 1)
+        {
+            qsort(matches, mcnt, sizeof(DocSearchMatch), doc_search_match_cmp);
+        }
+
+        if (opts->json)
+        {
+            (void)fputs("{\"schema_version\":1,\"command\":\"doc\",\"ok\":true,\"mode\":\"search\",\"query\":", out);
+            diag_write_json_str(out, q);
+            (void)fprintf(out, ",\"count\":%zu,\"matches\":[", mcnt);
+            usize limit = mcnt > 100 ? 100 : mcnt;
+            for (usize i = 0; i < limit; i++)
+            {
+                if (i > 0) (void)fputc(',', out);
+                (void)fputs("{\"kind\":", out);
+                diag_write_json_str(out, matches[i].kind);
+                (void)fputs(",\"module\":", out);
+                diag_write_json_str_n(out, matches[i].mod_id.ptr, matches[i].mod_id.len);
+                (void)fputs(",\"name\":", out);
+                diag_write_json_str_n(out, matches[i].name.ptr, matches[i].name.len);
+                (void)fputs(",\"signature\":", out);
+                diag_write_json_str_n(out, matches[i].sig.ptr, matches[i].sig.len);
+                (void)fputs(",\"doc\":", out);
+                diag_write_json_str_n(out, matches[i].doc.ptr, matches[i].doc.len);
+                (void)fputs(",\"file\":", out);
+                diag_write_json_str_n(out, matches[i].file_path.ptr, matches[i].file_path.len);
+                (void)fprintf(out, ",\"line\":%u}", matches[i].line);
+            }
+            (void)fputs("]}\n", out);
+        }
+        else if (opts->md)
+        {
+            doc_render_md_search(out, q, matches, mcnt);
+        }
+        else
+        {
+            doc_render_term_search(out, q, matches, mcnt, t);
+        }
+        free(matches);
+    }
+    else if (opts->symbol != nullptr)
+    {
+        const DocModule *found_mod = nullptr;
+        const DocSymbol *found_sym = nullptr;
+        usize            sym_len   = strlen(opts->symbol);
+
+        for (usize mi = 0; mi < mod_count && found_sym == nullptr; mi++)
+        {
+            for (usize si = 0; si < mods[mi].symbol_count; si++)
+            {
+                if (str_eq_cstr(mods[mi].symbols[si].name, opts->symbol))
+                {
+                    found_mod = &mods[mi];
+                    found_sym = &mods[mi].symbols[si];
+                    break;
+                }
+            }
+        }
+        if (found_sym == nullptr)
+        {
+            for (usize mi = 0; mi < mod_count && found_sym == nullptr; mi++)
+            {
+                for (usize si = 0; si < mods[mi].symbol_count; si++)
+                {
+                    if (doc_streq_ci(mods[mi].symbols[si].name.ptr, mods[mi].symbols[si].name.len, opts->symbol, sym_len))
+                    {
+                        found_mod = &mods[mi];
+                        found_sym = &mods[mi].symbols[si];
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (found_sym == nullptr)
+        {
+            if (out != stdout) (void)fclose(out);
+            char msg[256];
+            (void)snprintf(msg, sizeof(msg), "symbol '%s' not found in '%s'", opts->symbol, target);
+            arena_destroy(&arena);
+            return doc_fail(opts, msg);
+        }
+
+        if (opts->json)
+        {
+            (void)fputs("{\"schema_version\":1,\"command\":\"doc\",\"ok\":true,\"mode\":\"symbol\",\"module\":", out);
+            diag_write_json_str_n(out, found_mod->id.ptr, found_mod->id.len);
+            (void)fputs(",\"file\":", out);
+            diag_write_json_str_n(out, found_mod->file_path.ptr, found_mod->file_path.len);
+            (void)fputs(",\"symbol\":", out);
+            doc_write_json_symbol(out, found_sym, false);
+            (void)fputs("}\n", out);
+        }
+        else if (opts->md)
+        {
+            doc_render_md_symbol(out, found_mod, found_sym);
+        }
+        else
+        {
+            doc_render_term_symbol(out, found_mod, found_sym, t);
+        }
+    }
+    else if (is_single || mod_count == 1)
+    {
+        if (opts->json)
+        {
+            (void)fputs("{\"schema_version\":1,\"command\":\"doc\",\"ok\":true,\"mode\":\"module\",\"module\":", out);
+            doc_write_json_module(out, &mods[0], true, false);
+            (void)fputs("}\n", out);
+        }
+        else if (opts->md)
+        {
+            doc_render_md_module(out, &mods[0]);
+        }
+        else
+        {
+            doc_render_term_module(out, &mods[0], t);
+        }
+    }
+    else
+    {
+        if (opts->json)
+        {
+            (void)fputs("{\"schema_version\":1,\"command\":\"doc\",\"ok\":true,\"mode\":\"list\",\"target\":", out);
+            diag_write_json_str(out, title);
+            (void)fprintf(out, ",\"count\":%zu,\"modules\":[", mod_count);
+            for (usize i = 0; i < mod_count; i++)
+            {
+                if (i > 0) (void)fputc(',', out);
+                doc_write_json_module(out, &mods[i], false, false);
+            }
+            (void)fputs("]}\n", out);
+        }
+        else if (opts->md)
+        {
+            doc_render_md_list(out, mods, mod_count, title);
+        }
+        else
+        {
+            doc_render_term_list(out, mods, mod_count, title, t);
+        }
+    }
+
+    if (out != stdout)
+    {
+        (void)fclose(out);
+    }
+    arena_destroy(&arena);
+    return rc;
+}

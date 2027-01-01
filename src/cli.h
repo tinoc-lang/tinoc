@@ -24,6 +24,7 @@ typedef enum
     CMD_TARGET,   // tinoc target <list|add|remove|dir> [triple]
     CMD_CLEAN,    // tinoc clean [--all]
     CMD_GUIDE,    // tinoc guide [topic|list|search <q>|help|--all] [--json] [--plain]
+    CMD_DOC,      // tinoc doc [std|std.<mod>|<file>|.|search <q>] [--symbol|--private|--json|--md|--html|--plain]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -111,6 +112,8 @@ typedef struct
     const char       *pkg_rev;
     usize             fmt_path_count;
     usize             guide_arg_count;
+    usize             doc_arg_count;
+    const char       *doc_symbol;
     char            **run_argv;
     StrVec            eff_profile_c_flags;
     StrVec            active_features;
@@ -124,6 +127,7 @@ typedef struct
     const char       *cli_feature_specs[64];
     const char       *fmt_paths[256];
     const char       *guide_args[16];
+    const char       *doc_args[16];
     CliCmd            cmd;
     CliCmd            help_target;
     BuildProfile      profile;
@@ -169,7 +173,10 @@ typedef struct
     bool              pkg_workspace;
     bool              offline;
     bool              json;  // --json (structured JSON output)
-    bool              plain; // --plain (disable ANSI color in guide)
+    bool              plain;       // --plain (disable ANSI color in guide/doc)
+    bool              doc_private; // --private (include non-pub decls in doc)
+    bool              doc_md;      // --md (Markdown output in doc)
+    bool              doc_html;    // --html (offline HTML output in doc)
     bool              has_help_target;
 } BuildPlan;
 
