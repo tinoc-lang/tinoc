@@ -192,9 +192,9 @@ struct TypeEntry
     ModInfo     *owner;
     Str          name;
     Span         span;
-    Type        *resolved; // Canonical Type* once resolved
-    ResolveState state;    // 3-state DFS for alias & by-value struct cycles
-    StrMap       methods;  // Associated & receiver procs: name -> Proc*
+    Type        *resolved;   // Canonical Type* once resolved
+    ResolveState state;      // 3-state DFS for alias & by-value struct cycles
+    StrMap       type_procs; // Associated & receiver procs: name -> Proc*
 
     union
     {
@@ -2749,7 +2749,8 @@ static ExportEntry *lookup_mod_export(
         (void)snprintf(
             title_buf,
             sizeof(title_buf),
-            "ambiguous glob-imported symbol '" STR_FMT "' in module '" STR_FMT "'",
+            "ambiguous glob-imported symbol '" STR_FMT "' in module '" STR_FMT
+            "'",
             STR_ARG(name),
             STR_ARG(target->mod->path)
         );
@@ -4224,7 +4225,9 @@ static bool node_refs_tainted(const Node *n, const TaintSet *ts, u32 depth)
                             TaintSet sub = { .count = 0 };
                             taint_add(&sub, pm->name);
                             if (stmt_returns_tainted(
-                                    n->callee->body, &sub, depth + 1
+                                    n->callee->body,
+                                    &sub,
+                                    depth + 1
                                 ))
                             {
                                 return true;
@@ -4388,7 +4391,6 @@ static bool expr_has_local_provenance(Scope *scope, const Node *n)
             return expr_has_local_provenance(scope, n->lhs) ||
                    expr_has_local_provenance(scope, n->rhs);
         case ND_TRY:
-            return expr_has_local_provenance(scope, n->lhs);
         case ND_NEG:
         case ND_BITNOT:
             return expr_has_local_provenance(scope, n->lhs);
@@ -4747,7 +4749,8 @@ static bool expr_is_known_null(Scope *scope, const Node *n)
         Symbol *sym = scope_lookup(scope, n->name);
         return sym != nullptr && sym->is_known_null;
     }
-    if (n->kind == ND_BUILTIN && (n->builtin == BLT_CAST || n->builtin == BLT_BIT_CAST))
+    if (n->kind == ND_BUILTIN &&
+        (n->builtin == BLT_CAST || n->builtin == BLT_BIT_CAST))
     {
         return expr_is_known_null(scope, n->args);
     }
@@ -5980,14 +5983,14 @@ static Type *instantiate_generic_type(
     inst_ed->variants   = vhead.next;
     inst_ed->ty         = inst_ty;
 
-    ModInfo      *saved_mod        = ctx->cur_mod;
-    GenEnv       *saved_env        = ctx->gen_env;
-    LspIndex     *saved_lsp        = g_lsp_index;
-    volatile u32  saved_mono_depth = ctx->mono_depth;
-    volatile u32  saved_active_gen = ctx->active_gen_depth - 1;
-    g_lsp_index                    = nullptr;
-    ctx->cur_mod                   = entry->owner;
-    ctx->gen_env                   = &new_env;
+    ModInfo     *saved_mod        = ctx->cur_mod;
+    GenEnv      *saved_env        = ctx->gen_env;
+    LspIndex    *saved_lsp        = g_lsp_index;
+    volatile u32 saved_mono_depth = ctx->mono_depth;
+    volatile u32 saved_active_gen = ctx->active_gen_depth - 1;
+    g_lsp_index                   = nullptr;
+    ctx->cur_mod                  = entry->owner;
+    ctx->gen_env                  = &new_env;
     ctx->mono_depth++;
     if (diag_is_collecting() || diag_is_suppressed())
     {
@@ -7077,7 +7080,13 @@ static bool eval_const_int_depth_ex(
             }
 
         case ND_POS:
-            return eval_const_int_depth_ex(scope, node->lhs, out, depth + 1, overflowed);
+            return eval_const_int_depth_ex(
+                scope,
+                node->lhs,
+                out,
+                depth + 1,
+                overflowed
+            );
 
         case ND_NEG:
             {
@@ -7477,13 +7486,11 @@ static bool eval_const_int_depth_ex(
                                     (i64)shifted,
                                     node->ty
                                 );
-                                bool sign_flipped =
-                                    (slv > 0 && res < 0) ||
-                                    (slv < 0 && res > 0);
-                                bool bits_lost =
-                                    (rv > 0 &&
-                                     ((mag << (u64)rv) >> (u64)rv) != mag) ||
-                                    ((i64)(res >> (u64)rv) != slv);
+                                bool sign_flipped = (slv > 0 && res < 0) ||
+                                                    (slv < 0 && res > 0);
+                                bool bits_lost = (rv > 0 && ((mag << (u64)rv) >>
+                                                             (u64)rv) != mag) ||
+                                                 ((i64)(res >> (u64)rv) != slv);
                                 if (sign_flipped || bits_lost || res < lo ||
                                     res > hi)
                                 {
@@ -8853,7 +8860,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                         if (te != nullptr)
                         {
                             const Proc *mp = (const Proc *)
-                                strmap_get_ptr(&te->methods, dname);
+                                strmap_get_ptr(&te->type_procs, dname);
                             if (mp != nullptr &&
                                 (mp->vis == VIS_PUB ||
                                  mp->owner_mod_id == ctx->cur_mod->mod->id))
@@ -9007,7 +9014,7 @@ static Type *analyze_builtin(SemaCtx *ctx, Scope *scope, Node *node)
                 }
                 else if (!diag_is_suppressed())
                 {
-                    fprintf(stderr, "warning[SEMA]: %s\n", title_buf);
+                    (void)fprintf(stderr, "warning[SEMA]: %s\n", title_buf);
                 }
                 node->ty = &ty_void;
                 return node->ty;
@@ -10833,19 +10840,19 @@ static TypeEntry *find_owner_entry_for_type(SemaCtx *ctx, const Type *ty)
     return (TypeEntry *)u64map_get_ptr(&ctx->type_to_entry, (u64)(uptr)ty);
 }
 
-static void check_method_visible(
+static void check_type_proc_visible(
     SemaCtx         *ctx,
     const TypeEntry *owner,
-    const Proc      *method,
+    const Proc      *type_proc,
     Span             span
 )
 {
-    if (method->vis == VIS_PUB || owner == nullptr ||
+    if (type_proc->vis == VIS_PUB || owner == nullptr ||
         ctx->cur_mod == owner->owner)
     {
         return;
     }
-    if (method->vis == VIS_PKG &&
+    if (type_proc->vis == VIS_PKG &&
         ctx->cur_mod->mod->pkg == owner->owner->mod->pkg)
     {
         return;
@@ -10854,18 +10861,19 @@ static void check_method_visible(
     (void)snprintf(
         title_buf,
         sizeof(title_buf),
-        "method '" STR_FMT "' on type '" STR_FMT "' is %s",
-        STR_ARG(method->name),
+        "%s '" STR_FMT "' on type '" STR_FMT "' is %s",
+        type_proc->recv_kind != RECV_NONE ? "receiver proc" : "associated proc",
+        STR_ARG(type_proc->name),
         STR_ARG(owner->name),
-        method->vis == VIS_PKG ? "package-private" : "private"
+        type_proc->vis == VIS_PKG ? "package-private" : "private"
     );
     Diag d = {
         .stage         = DIAG_SEMA,
         .title         = title_buf,
         .primary       = span,
-        .primary_msg   = "cannot access non-public method",
-        .secondary     = method->span,
-        .secondary_msg = "method defined here",
+        .primary_msg   = "cannot access non-public proc",
+        .secondary     = type_proc->span,
+        .secondary_msg = "proc defined here",
         .help          = "mark the procedure with 'pub' to expose it across "
                          "modules",
     };
@@ -10970,7 +10978,7 @@ lookup_type_entry_expr(SemaCtx *ctx, Scope *scope, Node *target)
     return nullptr;
 }
 
-static void lsp_record_method_use(
+static void lsp_record_type_proc_use(
     const TypeEntry *owner_e,
     const Proc      *meth,
     const Proc      *inst,
@@ -11253,11 +11261,11 @@ static void bind_owner_gen_env(
     }
 }
 
-static Str make_mono_method_c_name(
+static Str make_mono_type_proc_c_name(
     Arena        *arena,
     u32           mod_id,
     Str           owner_name,
-    Str           method_name,
+    Str           proc_name,
     const GenEnv *env
 )
 {
@@ -11267,7 +11275,7 @@ static Str make_mono_method_c_name(
         "tnc_a%u__" STR_FMT "__" STR_FMT,
         mod_id,
         STR_ARG(owner_name),
-        STR_ARG(method_name)
+        STR_ARG(proc_name)
     );
     for (const GenBind *b = env->binds; b != nullptr; b = b->next)
     {
@@ -11304,7 +11312,7 @@ static Str make_mono_method_c_name(
     return sb_to_str(&cb, arena);
 }
 
-static Proc *finish_mono_method(
+static Proc *finish_mono_type_proc(
     SemaCtx *ctx,
     ModInfo *callee_mod,
     Proc    *tmpl,
@@ -11420,7 +11428,7 @@ static Proc *finish_mono_method(
     ctx->cur_mod = saved_mod;
     ctx->gen_env = saved_env;
 
-    Str mangled = make_mono_method_c_name(
+    Str mangled = make_mono_type_proc_c_name(
         ctx->arena,
         callee_mod->mod->id,
         tmpl->owner_name,
@@ -11433,10 +11441,10 @@ static Proc *finish_mono_method(
         Diag d = {
             .stage         = DIAG_SEMA,
             .primary       = use_span,
-            .primary_msg   = "mangled generic method name exceeds maximum "
+            .primary_msg   = "mangled generic proc name exceeds maximum "
                              "length",
             .secondary     = tmpl->span,
-            .secondary_msg = "generic method declared here",
+            .secondary_msg = "generic proc declared here",
         };
         diag_emit(&d);
     }
@@ -11454,7 +11462,7 @@ static Proc *finish_mono_method(
             .primary       = use_span,
             .primary_msg   = "maximum monomorphized instance limit exceeded",
             .secondary     = tmpl->span,
-            .secondary_msg = "generic method declared here",
+            .secondary_msg = "generic proc declared here",
         };
         diag_emit(&d);
     }
@@ -11637,7 +11645,7 @@ static bool type_expr_all_bound(const TypeExpr *te, const GenEnv *env)
     return true;
 }
 
-static Proc *instantiate_generic_method_call(
+static Proc *instantiate_generic_type_proc_call(
     SemaCtx   *ctx,
     Scope     *scope,
     TypeEntry *owner,
@@ -11654,7 +11662,7 @@ static Proc *instantiate_generic_method_call(
             .primary       = call_node->span,
             .primary_msg   = "maximum generic instantiation depth exceeded",
             .secondary     = tmpl->span,
-            .secondary_msg = "generic method declared here",
+            .secondary_msg = "generic proc declared here",
         };
         diag_emit(&d);
     }
@@ -11668,16 +11676,16 @@ static Proc *instantiate_generic_method_call(
     GenEnv env = { .parent = nullptr, .binds = nullptr };
     bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, call_node->span);
 
-    typedef struct MethodRtArgRef MethodRtArgRef;
+    typedef struct TypeProcRtArgRef TypeProcRtArgRef;
 
-    struct MethodRtArgRef
+    struct TypeProcRtArgRef
     {
-        MethodRtArgRef *next;
-        Node           *node;
+        TypeProcRtArgRef *next;
+        Node             *node;
     };
 
-    MethodRtArgRef  rt_head = {};
-    MethodRtArgRef *rt_cur  = &rt_head;
+    TypeProcRtArgRef  rt_head = {};
+    TypeProcRtArgRef *rt_cur  = &rt_head;
 
     Param *p = tmpl->params;
     Node  *a = call_node->args;
@@ -11836,9 +11844,9 @@ static Proc *instantiate_generic_method_call(
                 );
             }
 
-            MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
-            ref->next           = nullptr;
-            ref->node           = a;
+            TypeProcRtArgRef *ref = arena_push(ctx->arena, TypeProcRtArgRef);
+            ref->next             = nullptr;
+            ref->node             = a;
             rt_cur = rt_cur->next = ref;
         }
 
@@ -11878,10 +11886,10 @@ static Proc *instantiate_generic_method_call(
             pack_tys[pi]  = arg_ty;
             StrBuilder nb = sb_init(ctx->arena);
             sb_append_fmt(&nb, "__tnc_pack_%zu", pi);
-            pack_names[pi]      = sb_to_str(&nb, ctx->arena);
-            MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
-            ref->next           = nullptr;
-            ref->node           = a;
+            pack_names[pi]        = sb_to_str(&nb, ctx->arena);
+            TypeProcRtArgRef *ref = arena_push(ctx->arena, TypeProcRtArgRef);
+            ref->next             = nullptr;
+            ref->node             = a;
             rt_cur = rt_cur->next = ref;
             a                     = next_a;
             pi++;
@@ -11911,9 +11919,9 @@ static Proc *instantiate_generic_method_call(
     {
         Node *next_a = a->next;
         (void)analyze_expr(ctx, scope, a);
-        MethodRtArgRef *ref = arena_push(ctx->arena, MethodRtArgRef);
-        ref->next           = nullptr;
-        ref->node           = a;
+        TypeProcRtArgRef *ref = arena_push(ctx->arena, TypeProcRtArgRef);
+        ref->next             = nullptr;
+        ref->node             = a;
         rt_cur = rt_cur->next = ref;
         a                     = next_a;
     }
@@ -11945,11 +11953,11 @@ static Proc *instantiate_generic_method_call(
     }
 
     Proc *inst =
-        finish_mono_method(ctx, callee_mod, tmpl, &env, call_node->span);
+        finish_mono_type_proc(ctx, callee_mod, tmpl, &env, call_node->span);
 
     Node  new_args_head = {};
     Node *new_args_cur  = &new_args_head;
-    for (MethodRtArgRef *r = rt_head.next; r != nullptr; r = r->next)
+    for (TypeProcRtArgRef *r = rt_head.next; r != nullptr; r = r->next)
     {
         r->node->next = nullptr;
         new_args_cur = new_args_cur->next = r->node;
@@ -11975,7 +11983,7 @@ static Proc *instantiate_generic_method_call(
     return inst;
 }
 
-static Proc *instantiate_generic_method_fn_ptr(
+static Proc *instantiate_generic_type_proc_fn_ptr(
     SemaCtx   *ctx,
     TypeEntry *owner,
     Type      *inst_ty,
@@ -11988,7 +11996,7 @@ static Proc *instantiate_generic_method_fn_ptr(
         Diag d = {
             .stage       = DIAG_SEMA,
             .primary     = use_span,
-            .primary_msg = "cannot take function pointer of generic method "
+            .primary_msg = "cannot take function pointer of generic proc "
                            "without concrete type arguments",
             .help        = "specify generic arguments on the type, e.g. "
                            "'Option(i32).some'",
@@ -12002,8 +12010,8 @@ static Proc *instantiate_generic_method_fn_ptr(
             Diag d = {
                 .stage       = DIAG_SEMA,
                 .primary     = use_span,
-                .primary_msg = "cannot take function pointer of a method with "
-                               "unbound method-level generic parameters",
+                .primary_msg = "cannot take function pointer of a proc with "
+                               "unbound proc-level generic parameters",
             };
             diag_emit(&d);
         }
@@ -12017,7 +12025,7 @@ static Proc *instantiate_generic_method_fn_ptr(
 
     GenEnv env = { .parent = nullptr, .binds = nullptr };
     bind_owner_gen_env(ctx, owner, inst_ty, tmpl, &env, use_span);
-    return finish_mono_method(ctx, callee_mod, tmpl, &env, use_span);
+    return finish_mono_type_proc(ctx, callee_mod, tmpl, &env, use_span);
 }
 
 static Type *eval_generic_const_call(
@@ -13641,13 +13649,13 @@ static Type *analyze_expr_expected_impl(
                                         find_owner_entry_for_type(ctx, et);
                                     Proc *meth = nom_e != nullptr
                                                      ? (Proc *)strmap_get_ptr(
-                                                           &nom_e->methods,
+                                                           &nom_e->type_procs,
                                                            node->name
                                                        )
                                                      : nullptr;
                                     if (meth != nullptr)
                                     {
-                                        check_method_visible(
+                                        check_type_proc_visible(
                                             ctx,
                                             nom_e,
                                             meth,
@@ -13655,7 +13663,7 @@ static Type *analyze_expr_expected_impl(
                                         );
                                         Proc *conc =
                                             meth->is_generic
-                                                ? instantiate_generic_method_fn_ptr(
+                                                ? instantiate_generic_type_proc_fn_ptr(
                                                       ctx,
                                                       nom_e,
                                                       et,
@@ -13663,7 +13671,7 @@ static Type *analyze_expr_expected_impl(
                                                       node->span
                                                   )
                                                 : meth;
-                                        lsp_record_method_use(
+                                        lsp_record_type_proc_use(
                                             nom_e,
                                             meth,
                                             conc,
@@ -13886,13 +13894,13 @@ static Type *analyze_expr_expected_impl(
                                     find_owner_entry_for_type(ctx, et);
                                 Proc *meth = nom_e != nullptr
                                                  ? (Proc *)strmap_get_ptr(
-                                                       &nom_e->methods,
+                                                       &nom_e->type_procs,
                                                        node->name
                                                    )
                                                  : nullptr;
                                 if (meth != nullptr)
                                 {
-                                    check_method_visible(
+                                    check_type_proc_visible(
                                         ctx,
                                         nom_e,
                                         meth,
@@ -13900,7 +13908,7 @@ static Type *analyze_expr_expected_impl(
                                     );
                                     Proc *conc =
                                         meth->is_generic
-                                            ? instantiate_generic_method_fn_ptr(
+                                            ? instantiate_generic_type_proc_fn_ptr(
                                                   ctx,
                                                   nom_e,
                                                   et,
@@ -13908,7 +13916,7 @@ static Type *analyze_expr_expected_impl(
                                                   node->span
                                               )
                                             : meth;
-                                    lsp_record_method_use(
+                                    lsp_record_type_proc_use(
                                         nom_e,
                                         meth,
                                         conc,
@@ -14028,10 +14036,10 @@ static Type *analyze_expr_expected_impl(
                             }
                         }
                         Proc *meth = (Proc *)
-                            strmap_get_ptr(&owner_e->methods, node->name);
+                            strmap_get_ptr(&owner_e->type_procs, node->name);
                         if (meth != nullptr)
                         {
-                            check_method_visible(
+                            check_type_proc_visible(
                                 ctx,
                                 owner_e,
                                 meth,
@@ -14039,7 +14047,7 @@ static Type *analyze_expr_expected_impl(
                             );
                             Proc *conc =
                                 meth->is_generic
-                                    ? instantiate_generic_method_fn_ptr(
+                                    ? instantiate_generic_type_proc_fn_ptr(
                                           ctx,
                                           owner_e,
                                           inst_ty,
@@ -14047,7 +14055,7 @@ static Type *analyze_expr_expected_impl(
                                           node->span
                                       )
                                     : meth;
-                            lsp_record_method_use(
+                            lsp_record_type_proc_use(
                                 owner_e,
                                 meth,
                                 conc,
@@ -14063,7 +14071,7 @@ static Type *analyze_expr_expected_impl(
                         (void)snprintf(
                             title_buf,
                             sizeof(title_buf),
-                            "no associated procedure or method '" STR_FMT
+                            "no associated or receiver proc '" STR_FMT
                             "' on type '" STR_FMT "'",
                             STR_ARG(node->name),
                             STR_ARG(owner_e->name)
@@ -14072,7 +14080,7 @@ static Type *analyze_expr_expected_impl(
                             .stage       = DIAG_SEMA,
                             .title       = title_buf,
                             .primary     = node->span,
-                            .primary_msg = "method not found on type",
+                            .primary_msg = "proc not found on type",
                         };
                         diag_emit(&d);
                     }
@@ -14506,7 +14514,7 @@ static Type *analyze_expr_expected_impl(
                             ))
                         {
                             Proc *meth = (Proc *)strmap_get_ptr(
-                                &owner_e->methods,
+                                &owner_e->type_procs,
                                 node->lhs->name
                             );
                             if (meth == nullptr)
@@ -14515,7 +14523,7 @@ static Type *analyze_expr_expected_impl(
                                 (void)snprintf(
                                     title_buf,
                                     sizeof(title_buf),
-                                    "no associated procedure or method "
+                                    "no associated or receiver proc "
                                     "'" STR_FMT "' on type '" STR_FMT "'",
                                     STR_ARG(node->lhs->name),
                                     STR_ARG(owner_e->name)
@@ -14524,11 +14532,11 @@ static Type *analyze_expr_expected_impl(
                                     .stage       = DIAG_SEMA,
                                     .title       = title_buf,
                                     .primary     = node->lhs->span,
-                                    .primary_msg = "method not found on type",
+                                    .primary_msg = "proc not found on type",
                                 };
                                 diag_emit(&d);
                             }
-                            check_method_visible(
+                            check_type_proc_visible(
                                 ctx,
                                 owner_e,
                                 meth,
@@ -14536,7 +14544,7 @@ static Type *analyze_expr_expected_impl(
                             );
                             if (meth->is_generic)
                             {
-                                Proc *inst = instantiate_generic_method_call(
+                                Proc *inst = instantiate_generic_type_proc_call(
                                     ctx,
                                     scope,
                                     owner_e,
@@ -14545,7 +14553,7 @@ static Type *analyze_expr_expected_impl(
                                     node,
                                     false
                                 );
-                                lsp_record_method_use(
+                                lsp_record_type_proc_use(
                                     owner_e,
                                     meth,
                                     inst,
@@ -14562,7 +14570,7 @@ static Type *analyze_expr_expected_impl(
                         }
                     }
 
-                    // 2c. Value / Receiver dot-call: `x.method(args...)`
+                    // 2c. Value / Receiver dot-call: `x.type_proc(args...)`
                     if (callee == nullptr)
                     {
                         Node *obj_expr = node->lhs->lhs;
@@ -14641,7 +14649,7 @@ static Type *analyze_expr_expected_impl(
                             find_owner_entry_for_type(ctx, nominal_ty);
                         Proc *meth = owner_e != nullptr
                                          ? (Proc *)strmap_get_ptr(
-                                               &owner_e->methods,
+                                               &owner_e->type_procs,
                                                node->lhs->name
                                            )
                                          : nullptr;
@@ -14684,7 +14692,7 @@ static Type *analyze_expr_expected_impl(
                                 diag_emit(&d);
                             }
 
-                            check_method_visible(
+                            check_type_proc_visible(
                                 ctx,
                                 owner_e,
                                 meth,
@@ -14723,7 +14731,8 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call by-value "
-                                                "method directly on a raw "
+                                                "receiver proc directly on a "
+                                                "raw "
                                                 "pointer",
                                             .found    = ty_name(obj_ty),
                                             .expected = ty_name(nominal_ty),
@@ -14744,7 +14753,7 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '&T' receiver "
-                                                "method directly on a "
+                                                "receiver proc directly on a "
                                                 "reference",
                                             .found = ty_name(obj_ty),
                                             .help  = "dereference explicitly "
@@ -14789,7 +14798,8 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '&T' receiver "
-                                                "method directly on a raw "
+                                                "receiver proc directly on a "
+                                                "raw "
                                                 "pointer",
                                             .found = ty_name(obj_ty),
                                             .help  = "dereference explicitly "
@@ -14808,7 +14818,7 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '&mut' receiver "
-                                                "method directly on a "
+                                                "receiver proc directly on a "
                                                 "reference",
                                             .found = ty_name(obj_ty),
                                             .help  = "dereference explicitly "
@@ -14819,16 +14829,15 @@ static Type *analyze_expr_expected_impl(
                                     else if (obj_mode == RECV_REF)
                                     {
                                         Diag d = {
-                                            .stage   = DIAG_TYPE,
-                                            .primary = obj_expr->span,
-                                            .primary_msg =
-                                                "cannot call '&mut' "
-                                                "receiver method on a "
-                                                "shared reference",
-                                            .found     = ty_name(obj_ty),
-                                            .secondary = meth->span,
+                                            .stage       = DIAG_TYPE,
+                                            .primary     = obj_expr->span,
+                                            .primary_msg = "cannot call '&mut' "
+                                                           "receiver proc on a "
+                                                           "shared reference",
+                                            .found       = ty_name(obj_ty),
+                                            .secondary   = meth->span,
                                             .secondary_msg =
-                                                "mutable receiver method "
+                                                "mutable receiver proc "
                                                 "declared here",
                                         };
                                         diag_emit(&d);
@@ -14852,7 +14861,7 @@ static Type *analyze_expr_expected_impl(
                                                 .primary = obj_expr->span,
                                                 .primary_msg =
                                                     "cannot call '&mut' "
-                                                    "receiver method on a "
+                                                    "receiver proc on a "
                                                     "temporary value",
                                             };
                                             diag_emit(&d);
@@ -14864,7 +14873,7 @@ static Type *analyze_expr_expected_impl(
                                                 .primary = obj_expr->span,
                                                 .primary_msg =
                                                     "cannot call '&mut' "
-                                                    "receiver method on an "
+                                                    "receiver proc on an "
                                                     "immutable value",
                                                 .secondary     = decl_sp,
                                                 .secondary_msg = decl_msg,
@@ -14898,7 +14907,7 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '&mut' "
-                                                "receiver method directly "
+                                                "receiver proc directly "
                                                 "on a raw pointer",
                                             .found = ty_name(obj_ty),
                                             .help  = "dereference explicitly "
@@ -14918,11 +14927,13 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '*T' receiver "
-                                                "method directly on a raw "
+                                                "receiver proc directly on a "
+                                                "raw "
                                                 "pointer",
                                             .found = ty_name(obj_ty),
-                                            .help  = "call via UFCS "
-                                                     "'Type.method(ptr, ...)'",
+                                            .help =
+                                                "call via UFCS "
+                                                "'Type.proc_name(ptr, ...)'",
                                         };
                                         diag_emit(&d);
                                     }
@@ -14952,11 +14963,13 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '*mut' receiver "
-                                                "method directly on a raw "
+                                                "receiver proc directly on a "
+                                                "raw "
                                                 "pointer",
                                             .found = ty_name(obj_ty),
-                                            .help  = "call via UFCS "
-                                                     "'Type.method(ptr, ...)'",
+                                            .help =
+                                                "call via UFCS "
+                                                "'Type.proc_name(ptr, ...)'",
                                         };
                                         diag_emit(&d);
                                     }
@@ -14967,7 +14980,7 @@ static Type *analyze_expr_expected_impl(
                                             .primary = obj_expr->span,
                                             .primary_msg =
                                                 "cannot call '*mut' "
-                                                "receiver method on a "
+                                                "receiver proc on a "
                                                 "const raw pointer '*T'",
                                             .found     = ty_name(obj_ty),
                                             .secondary = meth->span,
@@ -15005,7 +15018,7 @@ static Type *analyze_expr_expected_impl(
 
                             if (meth->is_generic)
                             {
-                                Proc *inst = instantiate_generic_method_call(
+                                Proc *inst = instantiate_generic_type_proc_call(
                                     ctx,
                                     scope,
                                     owner_e,
@@ -15014,7 +15027,7 @@ static Type *analyze_expr_expected_impl(
                                     node,
                                     true
                                 );
-                                lsp_record_method_use(
+                                lsp_record_type_proc_use(
                                     owner_e,
                                     meth,
                                     inst,
@@ -15028,7 +15041,7 @@ static Type *analyze_expr_expected_impl(
                                 return node->ty;
                             }
 
-                            // Non-generic receiver method: recv_arg is
+                            // Non-generic receiver proc: recv_arg is
                             // already analyzed, check it and remaining args
                             Param *p = meth->params;
                             Node  *a = node->args;
@@ -15066,7 +15079,7 @@ static Type *analyze_expr_expected_impl(
                                 (void)analyze_expr(ctx, scope, a);
                                 a = a->next;
                             }
-                            lsp_record_method_use(
+                            lsp_record_type_proc_use(
                                 owner_e,
                                 meth,
                                 meth,
@@ -15080,13 +15093,13 @@ static Type *analyze_expr_expected_impl(
                             return node->ty;
                         }
 
-                        // No matching method or TY_FN field: emit clean
+                        // No matching type_proc or TY_FN field: emit clean
                         // diagnostic without re-analyzing `obj_expr`.
                         char title_buf[160] = {};
                         (void)snprintf(
                             title_buf,
                             sizeof(title_buf),
-                            "no method '" STR_FMT "' found on type '%s'",
+                            "no receiver proc '" STR_FMT "' found on type '%s'",
                             STR_ARG(node->lhs->name),
                             ty_name(obj_ty)
                         );
@@ -15094,7 +15107,7 @@ static Type *analyze_expr_expected_impl(
                             .stage       = DIAG_TYPE,
                             .title       = title_buf,
                             .primary     = node->lhs->span,
-                            .primary_msg = "method not found on receiver type",
+                            .primary_msg = "receiver proc not found on type",
                         };
                         diag_emit(&d);
                     }
@@ -16415,7 +16428,8 @@ sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth)
             make_compile_error_inplace(
                 arena,
                 n,
-                "field descriptor only supports '.name', '.index', and '.is_pub'"
+                "field descriptor only supports '.name', '.index', and "
+                "'.is_pub'"
             );
             return;
         }
@@ -16439,7 +16453,8 @@ sub_when_for_node_depth(Arena *arena, Node *n, WhenForSub sub, u32 depth)
                     make_compile_error_inplace(
                         arena,
                         n,
-                        "cannot use compile-time field descriptor as a runtime value"
+                        "cannot use compile-time field descriptor as a runtime "
+                        "value"
                     );
                     return;
                 }
@@ -16746,15 +16761,15 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                 bool init_known_null = !node->is_mut && node->init != nullptr &&
                                        expr_is_known_null(scope, node->init);
                 *sym = (Symbol){
-                    .name          = node->name,
-                    .ty            = ty,
-                    .is_mut        = node->is_mut,
-                    .is_const      = node->is_const,
+                    .name           = node->name,
+                    .ty             = ty,
+                    .is_mut         = node->is_mut,
+                    .is_const       = node->is_const,
                     .is_local_ref   = init_local_ref,
                     .is_known_null  = init_known_null,
                     .from_const_ptr = expr_from_const_ptr(scope, node->init, 0),
-                    .span          = node->span,
-                    .const_init    = node->is_const ? node->init : nullptr,
+                    .span           = node->span,
+                    .const_init     = node->is_const ? node->init : nullptr,
                 };
                 if (node->is_const)
                 {
@@ -16980,11 +16995,8 @@ static void analyze_stmt_impl(SemaCtx *ctx, Scope *scope, Node *node)
                             Symbol *asym = scope_lookup(scope, node->lhs->name);
                             if (asym != nullptr)
                             {
-                                asym->from_const_ptr = expr_from_const_ptr(
-                                    scope,
-                                    node->rhs,
-                                    0
-                                );
+                                asym->from_const_ptr =
+                                    expr_from_const_ptr(scope, node->rhs, 0);
                             }
                         }
                         if (node->rhs != nullptr &&
@@ -18806,12 +18818,8 @@ static GlobalEntry *register_globals(SemaCtx *ctx, ModInfo *mi, Node *globals)
     return head.next;
 }
 
-static Str make_assoc_mangled_name(
-    Arena *arena,
-    u32    mod_id,
-    Str    owner_name,
-    Str    method_name
-)
+static Str
+make_assoc_mangled_name(Arena *arena, u32 mod_id, Str owner_name, Str proc_name)
 {
     StrBuilder sb = sb_init(arena);
     sb_append_fmt(
@@ -18819,7 +18827,7 @@ static Str make_assoc_mangled_name(
         "tnc_a%u__" STR_FMT "__" STR_FMT,
         mod_id,
         STR_ARG(owner_name),
-        STR_ARG(method_name)
+        STR_ARG(proc_name)
     );
     return sb_to_str(&sb, arena);
 }
@@ -18838,7 +18846,7 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             (void)snprintf(
                 title_buf,
                 sizeof(title_buf),
-                "cannot define method '" STR_FMT "' on type '" STR_FMT "'",
+                "cannot define proc '" STR_FMT "' on type '" STR_FMT "'",
                 STR_ARG(fn->name),
                 STR_ARG(fn->owner_name)
             );
@@ -18856,12 +18864,13 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         if (owner->kind == TY_DECL_ALIAS)
         {
             Diag d = {
-                .stage         = DIAG_SEMA,
-                .primary       = fn->owner_span,
-                .primary_msg   = "cannot define methods on a type alias",
-                .secondary     = owner->span,
+                .stage       = DIAG_SEMA,
+                .primary     = fn->owner_span,
+                .primary_msg = "cannot define associated or receiver procs on "
+                               "a type alias",
+                .secondary   = owner->span,
                 .secondary_msg = "type alias declared here",
-                .help          = "define methods on the underlying struct, "
+                .help          = "define procs on the underlying struct, "
                                  "union, or enum instead",
             };
             diag_emit(&d);
@@ -18950,13 +18959,13 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
             }
         }
 
-        Proc *existing = (Proc *)strmap_get_ptr(&owner->methods, fn->name);
+        Proc *existing = (Proc *)strmap_get_ptr(&owner->type_procs, fn->name);
         if (existing != nullptr)
         {
             Diag d = {
                 .stage         = DIAG_SEMA,
                 .primary       = fn->span,
-                .primary_msg   = "duplicate method definition on type",
+                .primary_msg   = "duplicate proc definition on type",
                 .secondary     = existing->span,
                 .secondary_msg = "previously defined here",
             };
@@ -19045,7 +19054,7 @@ static void register_proc_shell(SemaCtx *ctx, ModInfo *mi, Proc *fn)
         fn->is_exported  = is_exported;
         fn->c_name       = c_name;
 
-        strmap_put_ptr(&owner->methods, fn->name, fn);
+        strmap_put_ptr(&owner->type_procs, fn->name, fn);
         return;
     }
 
@@ -19522,7 +19531,7 @@ static void register_type_entry(SemaCtx *ctx, ModInfo *mi, TypeEntry *entry)
         diag_emit(&d);
     }
 
-    entry->methods = strmap_init(ctx->arena);
+    entry->type_procs = strmap_init(ctx->arena);
     strmap_put_ptr(&mi->types, entry->name, entry);
 
     ExportEntry *exp = arena_push(ctx->arena, ExportEntry);
@@ -20490,7 +20499,9 @@ static void bind_imported_export(
                 if (!prev_exp->is_glob_export)
                 {
                     emit_import_conflict_diag(
-                        "re-export", local_name, import_span
+                        "re-export",
+                        local_name,
+                        import_span
                     );
                     return;
                 }

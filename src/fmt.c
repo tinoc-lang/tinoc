@@ -929,8 +929,7 @@ static bool need_space_between(
                 (equal(prev, "[") ||
                  ((equal(prev, "*") || equal(prev, "&")) &&
                   (is_unary_prev(prev2) || prev2_is_cap ||
-                   (tok_is(prev2, "]") &&
-                    !f->last_closed_bracket_is_index)))))
+                   (tok_is(prev2, "]") && !f->last_closed_bracket_is_index)))))
             {
                 return false;
             }
@@ -1291,9 +1290,10 @@ Str tinoc_format_source(
         }
 
         // System header `<stdio.h>` / `<sys/stat.h>`
-        if (equal(tok, "<") && (tok_is(prev, "extern") ||
-                                (f.in_extern_import && tok_is(prev, "import")) ||
-                                current_brace_kind(&f) == BRACE_EXTERN_IMPORT))
+        if (equal(tok, "<") &&
+            (tok_is(prev, "extern") ||
+             (f.in_extern_import && tok_is(prev, "import")) ||
+             current_brace_kind(&f) == BRACE_EXTERN_IMPORT))
         {
             const Token *scan = tok->next;
             while (scan != nullptr && scan->kind != TK_EOF &&
@@ -1420,11 +1420,8 @@ Str tinoc_format_source(
             bool is_idx = false;
             if (!prev_is_cap && prev != nullptr)
             {
-                if (equal(prev, "in"))
-                {
-                    is_idx = false;
-                }
-                else if (equal(prev, ")") && tok_is(tok->next, "]"))
+                if (equal(prev, "in") ||
+                    (equal(prev, ")") && tok_is(tok->next, "]")))
                 {
                     is_idx = false;
                 }

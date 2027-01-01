@@ -27,8 +27,8 @@ Tinoc is a **Procedural Programming (PP)** systems language compiled to C11 (opt
 | `a and b`, `a or b`, `!a` | `a && b`, `a \|\| b` |
 | `r.&` (deref `&T` / `&mut T`) | `*r` / `r.*` |
 | `p.*` (deref `*T` / `*mut T` / `[*]T`) | `*p` / `p.&` |
-| `r.&.method()` (call method on `&T`) | `r.method()` (no auto-deref on `&T`) |
-| `Type.method(p, ...)` (for `(self: *T)`) | `p.method(...)` (dot syntax rejected on `*T`) |
+| `r.&.foo()` (call receiver proc on `&T`) | `r.foo()` (no auto-deref on `&T`) |
+| `Type.foo(p, ...)` (for `(self: *T)`) | `p.foo(...)` (dot syntax rejected on `*T`) |
 | `Vec($T)`, `Option($T)` | `Vec<T>`, `Option<T>`, `?T` |
 | `Option(i32).some(1)` / `.none()` | `Some(1)` / `null` / `none` |
 | `opt.unwrap()` / `opt.unwrap_or(0)` | `opt.expect("msg")` (does not exist) |
@@ -121,11 +121,11 @@ Link native C code/libraries in three ways (combine as needed; details in `refer
 
 ## Pitfalls (Full Catalog in `references/traps.md`)
 
-- **No auto-deref on `&T` methods** (`r.&.foo()`), and **no dot syntax on `*T` receivers** (`Type.foo(p)`).
+- **No auto-deref on `&T` receiver procs** (`r.&.foo()`), and **no dot syntax on `*T` receivers** (`Type.foo(p)`).
 - **`str` is not NUL-terminated**; print slices via `%.*s` with `@cast(c_int, s.len), @cast(c_str, s.ptr)`.
 - **`json.parse` zero-copy strings** borrow directly from input `src` — `src` must outlive `JsonValue`, and `arena.destroy()` frees escaped strings/arrays/objects.
 - **No `tinoc doc` subcommand** and **no standalone `-l` CLI flag**.
-- **Non-existent methods (do not hallucinate):** `Option.expect` (use `unwrap`/`unwrap_or`), `JsonValue.get_array`/`get_object` (use `v.get("k").unwrap().as_array()` / `.as_object()`), and `UdpSocket.connect` (use `send_to`/`recv_from`) do **not** exist in `std/`.
+- **Non-existent procs (do not hallucinate):** `Option.expect` (use `unwrap`/`unwrap_or`), `JsonValue.get_array`/`get_object` (use `v.get("k").unwrap().as_array()` / `.as_object()`), and `UdpSocket.connect` (use `send_to`/`recv_from`) do **not** exist in `std/`.
 
 ---
 

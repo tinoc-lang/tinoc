@@ -949,7 +949,7 @@ proc test_log_43(): void {
     lg.errf("code={}", 500);
 }
 
-// --- Variadic format methods ---
+// --- Variadic format procs ---
 
 #test "log: infof single integer argument"
 proc test_log_44(): void {

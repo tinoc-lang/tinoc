@@ -14,7 +14,8 @@ typedef enum
     CMD_CHECK,    // tinoc check [file.tnc]
     CMD_BUILD,    // tinoc build [file.tnc] [-o out]
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
-    CMD_TEST,     // tinoc test [file_or_dir] [--filter <name>] [--all] [--include-std] [--only-fail] [--json]
+    CMD_TEST,     // tinoc test [file_or_dir] [--filter <name>] [--all]
+                  // [--include-std] [--only-fail] [--json]
     CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
                   // [--stdin]
     CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
@@ -23,10 +24,13 @@ typedef enum
     CMD_PKG,      // tinoc pkg <add|remove|update|sync|list|tree|vendor> ...
     CMD_TARGET,   // tinoc target <list|add|remove|dir> [triple]
     CMD_CLEAN,    // tinoc clean [--all]
-    CMD_GUIDE,    // tinoc guide [topic|list|search <q>|help|--all] [--json] [--plain]
-    CMD_DOC,      // tinoc doc [std|std.<mod>|<file>|.|search <q>] [--symbol|--private|--json|--md|--html|--plain]
+    CMD_GUIDE,    // tinoc guide [topic|list|search <q>|help|--all] [--json]
+                  // [--plain]
+    CMD_DOC,      // tinoc doc [std|std.<mod>|<file>|.|search <q>]
+                  // [--symbol|--private|--json|--md|--html|--plain]
     CMD_EXPLAIN,  // tinoc explain [CODE|list] [--json] [--plain]
-    CMD_INSPECT,  // tinoc inspect <file[:line:col]> [--symbols] [--json] [--plain]
+    CMD_INSPECT,  // tinoc inspect <file[:line:col]> [--symbols] [--json]
+                  // [--plain]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -78,10 +82,10 @@ typedef struct
     const char *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
     const char *workspace_root; // Optional LSP workspace root for imports
-    const char *cc;          // C compiler override (`--cc`, $CC, or "clang")
-    const char *test_filter; // Optional substring filter for `tinoc test`
-    const char *init_name;   // `tinoc init --name <name>`
-    const char *c_std;       // "c23" | "c11" (nullptr = default c11)
+    const char *cc;             // C compiler override (`--cc`, $CC, or "clang")
+    const char *test_filter;    // Optional substring filter for `tinoc test`
+    const char *init_name;      // `tinoc init --name <name>`
+    const char *c_std;          // "c23" | "c11" (nullptr = default c11)
     const char *header_out_path;      // optional --emit-header=<path>
     const char *target_triple;        // --target <triple>
     const char *target_cc_triple;     // normalized clang --target=
@@ -178,14 +182,14 @@ typedef struct
     bool              config_lib_emit_header;
     bool              pkg_workspace;
     bool              offline;
-    bool              json;  // --json (structured JSON output)
+    bool              json;        // --json (structured JSON output)
     bool              plain;       // --plain (disable ANSI color in guide/doc)
     bool              doc_private; // --private (include non-pub decls in doc)
     bool              doc_md;      // --md (Markdown output in doc)
     bool              doc_html;
     bool              doc_open;
     bool              doc_no_readme;
-    bool              inspect_symbols;    // --html (offline HTML output in doc)
+    bool              inspect_symbols; // --html (offline HTML output in doc)
     bool              has_help_target;
 } BuildPlan;
 

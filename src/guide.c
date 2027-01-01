@@ -1,5 +1,6 @@
 // guide.c — Offline embedded reference cards for humans and AI coding agents.
-// Reads static `GUIDE_TOPICS` from `guide_data.h` (zero heap, zero sidecar files).
+// Reads static `GUIDE_TOPICS` from `guide_data.h` (zero heap, zero sidecar
+// files).
 
 #include "guide.h"
 #include "guide_data.h"
@@ -96,7 +97,12 @@ static bool guide_streq_ci_n(const char *a, size_t alen, const char *b)
     return true;
 }
 
-static bool guide_contains_ci(const char *hay, size_t hay_len, const char *needle, size_t needle_len)
+static bool guide_contains_ci(
+    const char *hay,
+    size_t      hay_len,
+    const char *needle,
+    size_t      needle_len
+)
 {
     if (needle_len == 0)
     {
@@ -123,7 +129,8 @@ static bool guide_contains_ci(const char *hay, size_t hay_len, const char *needl
     return false;
 }
 
-static size_t guide_levenshtein_ci(const char *a, size_t alen, const char *b, size_t blen)
+static size_t
+guide_levenshtein_ci(const char *a, size_t alen, const char *b, size_t blen)
 {
     if (alen > 63u)
     {
@@ -200,7 +207,8 @@ static const GuideTopic *guide_find_topic(const char *name)
     return nullptr;
 }
 
-static size_t guide_match_score(const char *name, size_t nlen, const char *cand, size_t clen)
+static size_t
+guide_match_score(const char *name, size_t nlen, const char *cand, size_t clen)
 {
     if (nlen == 0u || clen == 0u)
     {
@@ -231,7 +239,7 @@ static const char *guide_suggest_topic(const char *name)
     for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
     {
         const GuideTopic *t = &GUIDE_TOPICS[i];
-        size_t            d = guide_match_score(name, nlen, t->id, strlen(t->id));
+        size_t d = guide_match_score(name, nlen, t->id, strlen(t->id));
         if (d < best_dist)
         {
             best_dist = d;
@@ -242,8 +250,8 @@ static const char *guide_suggest_topic(const char *name)
         while (*p != '\0')
         {
             const char *comma = strchr(p, ',');
-            size_t      alen  = comma != nullptr ? (size_t)(comma - p) : strlen(p);
-            size_t      ad    = guide_match_score(name, nlen, p, alen);
+            size_t alen = comma != nullptr ? (size_t)(comma - p) : strlen(p);
+            size_t ad   = guide_match_score(name, nlen, p, alen);
             if (ad < best_dist)
             {
                 best_dist = ad;
@@ -282,69 +290,72 @@ static void guide_fprint_json_str(FILE *out, const char *s, size_t len)
         unsigned char c = (unsigned char)s[i];
         switch (c)
         {
-        case '"':
-            (void)fputs("\\\"", out);
-            break;
-        case '\\':
-            (void)fputs("\\\\", out);
-            break;
-        case '\b':
-            (void)fputs("\\b", out);
-            break;
-        case '\f':
-            (void)fputs("\\f", out);
-            break;
-        case '\n':
-            (void)fputs("\\n", out);
-            break;
-        case '\r':
-            (void)fputs("\\r", out);
-            break;
-        case '\t':
-            (void)fputs("\\t", out);
-            break;
-        default:
-            if (c < 0x20u || c == 0x7fu)
-            {
-                (void)fprintf(out, "\\u%04x", (unsigned int)c);
-            }
-            else if (c < 0x80u)
-            {
-                (void)fputc((int)c, out);
-            }
-            else
-            {
-                // Validate UTF-8 sequence; replace invalid bytes with U+FFFD
-                size_t seq = 0u;
-                if ((c & 0xe0u) == 0xc0u && i + 1u < len &&
-                    ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u && c >= 0xc2u)
+            case '"':
+                (void)fputs("\\\"", out);
+                break;
+            case '\\':
+                (void)fputs("\\\\", out);
+                break;
+            case '\b':
+                (void)fputs("\\b", out);
+                break;
+            case '\f':
+                (void)fputs("\\f", out);
+                break;
+            case '\n':
+                (void)fputs("\\n", out);
+                break;
+            case '\r':
+                (void)fputs("\\r", out);
+                break;
+            case '\t':
+                (void)fputs("\\t", out);
+                break;
+            default:
+                if (c < 0x20u || c == 0x7fu)
                 {
-                    seq = 2u;
+                    (void)fprintf(out, "\\u%04x", (unsigned int)c);
                 }
-                else if ((c & 0xf0u) == 0xe0u && i + 2u < len &&
-                         ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u &&
-                         ((unsigned char)s[i + 2u] & 0xc0u) == 0x80u)
+                else if (c < 0x80u)
                 {
-                    seq = 3u;
-                }
-                else if ((c & 0xf8u) == 0xf0u && i + 3u < len && c <= 0xf4u &&
-                         ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u &&
-                         ((unsigned char)s[i + 2u] & 0xc0u) == 0x80u &&
-                         ((unsigned char)s[i + 3u] & 0xc0u) == 0x80u)
-                {
-                    seq = 4u;
-                }
-                if (seq > 0u)
-                {
-                    (void)fwrite(s + i, 1u, seq, out);
-                    i += seq - 1u;
+                    (void)fputc((int)c, out);
                 }
                 else
                 {
-                    (void)fputs("\\ufffd", out);
+                    // Validate UTF-8 sequence; replace invalid bytes with
+                    // U+FFFD
+                    size_t seq = 0u;
+                    if ((c & 0xe0u) == 0xc0u && i + 1u < len &&
+                        ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u &&
+                        c >= 0xc2u)
+                    {
+                        seq = 2u;
+                    }
+                    else if ((c & 0xf0u) == 0xe0u && i + 2u < len &&
+                             ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u &&
+                             ((unsigned char)s[i + 2u] & 0xc0u) == 0x80u)
+                    {
+                        seq = 3u;
+                    }
+                    else if ((c & 0xf8u) == 0xf0u && i + 3u < len &&
+                             c <= 0xf4u &&
+                             ((unsigned char)s[i + 1u] & 0xc0u) == 0x80u &&
+                             ((unsigned char)s[i + 2u] & 0xc0u) == 0x80u &&
+                             ((unsigned char)s[i + 3u] & 0xc0u) == 0x80u)
+                    {
+                        seq = 4u;
+                    }
+                    if (seq > 0u)
+                    {
+                        (void)fwrite(s + i, 1u, seq, out);
+                        i += seq - 1u;
+                    }
+                    else
+                    {
+                        (void)fputs("\\ufffd", out);
+                    }
                 }
-            }
-            break;
+                break;
         }
     }
     (void)fputc('"', out);
@@ -444,16 +455,65 @@ void guide_print_help(bool plain)
     );
 
     guide_section(stderr, t, "subcommands");
-    guide_row(stderr, t, false, t.bold, "(none)", "print 'start' quickstart card + topic index");
-    guide_row(stderr, t, false, t.bold, "<topic>", "show card by id or alias (e.g. memory, errors, std)");
-    guide_row(stderr, t, false, t.bold, "list, ls", "list all topics with summaries and aliases");
-    guide_row(stderr, t, false, t.bold, "search, find <q>", "search all cards (id, aliases, title, summary, body)");
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.bold,
+        "(none)",
+        "print 'start' quickstart card + topic index"
+    );
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.bold,
+        "<topic>",
+        "show card by id or alias (e.g. memory, errors, std)"
+    );
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.bold,
+        "list, ls",
+        "list all topics with summaries and aliases"
+    );
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.bold,
+        "search, find <q>",
+        "search all cards (id, aliases, title, summary, body)"
+    );
     guide_row(stderr, t, true, t.bold, "help", "show this guide help");
 
     guide_section(stderr, t, "flags");
-    guide_row(stderr, t, false, t.yellow, "--all", "print all offline cards sequentially");
-    guide_row(stderr, t, false, t.yellow, "--json", "emit structured JSON on stdout");
-    guide_row(stderr, t, true, t.yellow, "--plain", "disable ANSI colors and box framing");
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.yellow,
+        "--all",
+        "print all offline cards sequentially"
+    );
+    guide_row(
+        stderr,
+        t,
+        false,
+        t.yellow,
+        "--json",
+        "emit structured JSON on stdout"
+    );
+    guide_row(
+        stderr,
+        t,
+        true,
+        t.yellow,
+        "--plain",
+        "disable ANSI colors and box framing"
+    );
 
     guide_section(stderr, t, "topics");
     for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
@@ -499,7 +559,8 @@ static void guide_print_body(const GuideTopic *t, bool use_color)
             (void)fwrite(p, 1u, llen, stdout);
             (void)fputs(ANSI_RESET, stdout);
         }
-        else if (!in_fence && llen >= 3u && p[0] == '#' && p[1] == '#' && p[2] == ' ')
+        else if (!in_fence && llen >= 3u && p[0] == '#' && p[1] == '#' &&
+                 p[2] == ' ')
         {
             (void)fputs(ANSI_BOLD, stdout);
             (void)fwrite(p, 1u, llen, stdout);
@@ -523,7 +584,11 @@ static void guide_print_topic_table(bool use_color, bool plain)
 {
     if (plain)
     {
-        (void)fputs("Topics (run 'tinoc guide <topic>' or 'tinoc guide search <query>')\n", stdout);
+        (void)fputs(
+            "Topics (run 'tinoc guide <topic>' or 'tinoc guide search "
+            "<query>')\n",
+            stdout
+        );
         for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
         {
             const GuideTopic *topic = &GUIDE_TOPICS[i];
@@ -551,7 +616,8 @@ static void guide_print_topic_table(bool use_color, bool plain)
     }
     (void)fprintf(
         stdout,
-        "\n  %shint:%s run 'tinoc guide <topic>', 'tinoc guide search <query>', or 'tinoc guide help'\n",
+        "\n  %shint:%s run 'tinoc guide <topic>', 'tinoc guide search "
+        "<query>', or 'tinoc guide help'\n",
         t.dim,
         t.reset
     );
@@ -682,7 +748,13 @@ static int guide_cmd_all(bool json, bool use_color)
     return guide_finish_stdout();
 }
 
-static int guide_cmd_topic(const char *name, bool include_table, bool json, bool use_color, bool plain)
+static int guide_cmd_topic(
+    const char *name,
+    bool        include_table,
+    bool        json,
+    bool        use_color,
+    bool        plain
+)
 {
     const GuideTopic *t = guide_find_topic(name);
     if (t == nullptr)
@@ -692,7 +764,9 @@ static int guide_cmd_topic(const char *name, bool include_table, bool json, bool
         {
             (void)fputs("{\"version\":", stdout);
             guide_fprint_json_str(stdout, TINOC_VERSION, strlen(TINOC_VERSION));
-            (void)fputs(",\"error\":\"unknown guide topic\",\"topic\":", stdout);
+            (
+                void
+            )fputs(",\"error\":\"unknown guide topic\",\"topic\":", stdout);
             guide_fprint_json_str(stdout, name, strlen(name));
             if (sugg != nullptr)
             {
@@ -729,7 +803,8 @@ static int guide_cmd_topic(const char *name, bool include_table, bool json, bool
         }
         (void)fprintf(
             stderr,
-            "  %s╰─%s %shelp:%s run 'tinoc guide list' to see all %zu topics (or 'tinoc guide help')\n",
+            "  %s╰─%s %shelp:%s run 'tinoc guide list' to see all %zu topics "
+            "(or 'tinoc guide help')\n",
             et.dim,
             et.reset,
             et.cyan,
@@ -766,7 +841,8 @@ static int guide_cmd_topic(const char *name, bool include_table, bool json, bool
     return guide_finish_stdout();
 }
 
-static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bool plain)
+static int
+guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bool plain)
 {
     char   query[256] = {};
     size_t qlen       = 0u;
@@ -819,7 +895,10 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
         {
             (void)fputs("{\"version\":", stdout);
             guide_fprint_json_str(stdout, TINOC_VERSION, strlen(TINOC_VERSION));
-            (void)fputs(",\"error\":\"expected search query after 'guide search'\"}\n", stdout);
+            (void)fputs(
+                ",\"error\":\"expected search query after 'guide search'\"}\n",
+                stdout
+            );
             (void)guide_finish_stdout();
             return 1;
         }
@@ -827,7 +906,8 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
         GuideTheme et        = guide_theme(err_color);
         (void)fprintf(
             stderr,
-            "%s%serror[GUIDE]%s%s: expected search query after 'guide search'%s\n"
+            "%s%serror[GUIDE]%s%s: expected search query after 'guide "
+            "search'%s\n"
             "  %s╰─%s %shelp:%s e.g. 'tinoc guide search Arena'\n",
             et.bold,
             et.red,
@@ -897,7 +977,11 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
                     (void)fputs(",\"title\":", stdout);
                     guide_fprint_json_str(stdout, t->title, strlen(t->title));
                     (void)fputs(",\"line\":0,\"text\":", stdout);
-                    guide_fprint_json_str(stdout, t->summary, strlen(t->summary));
+                    guide_fprint_json_str(
+                        stdout,
+                        t->summary,
+                        strlen(t->summary)
+                    );
                     (void)fputc('}', stdout);
                 }
                 else if (plain)
@@ -940,8 +1024,8 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
 
         while (p < end)
         {
-            const char *nl   = (const char *)memchr(p, '\n', (size_t)(end - p));
-            size_t      llen = nl != nullptr ? (size_t)(nl - p) : (size_t)(end - p);
+            const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+            size_t llen = nl != nullptr ? (size_t)(nl - p) : (size_t)(end - p);
 
             if (guide_contains_ci(p, llen, query, qlen))
             {
@@ -958,8 +1042,14 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
                         (void)fputs("{\"id\":", stdout);
                         guide_fprint_json_str(stdout, t->id, strlen(t->id));
                         (void)fputs(",\"title\":", stdout);
-                        guide_fprint_json_str(stdout, t->title, strlen(t->title));
-                        (void)fprintf(stdout, ",\"line\":%zu,\"text\":", line_no);
+                        guide_fprint_json_str(
+                            stdout,
+                            t->title,
+                            strlen(t->title)
+                        );
+                        (
+                            void
+                        )fprintf(stdout, ",\"line\":%zu,\"text\":", line_no);
                         guide_fprint_json_str(stdout, p, llen);
                         (void)fputc('}', stdout);
                     }
@@ -1031,11 +1121,19 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bo
         {
             (void)fputs("No guide entries matched '", stdout);
             guide_fprint_safe_text(stdout, query);
-            (void)fputs("'. Run 'tinoc guide list' to browse all topics.\n", stdout);
+            (
+                void
+            )fputs("'. Run 'tinoc guide list' to browse all topics.\n", stdout);
         }
         else
         {
-            (void)fprintf(stdout, "  %s╰─%s %sno entries matched '", gt.dim, gt.reset, gt.dim);
+            (void)fprintf(
+                stdout,
+                "  %s╰─%s %sno entries matched '",
+                gt.dim,
+                gt.reset,
+                gt.dim
+            );
             guide_fprint_safe_text(stdout, query);
             (void)fprintf(
                 stdout,
@@ -1065,7 +1163,11 @@ static int guide_extra_arg_error(const char *arg, bool json, bool plain)
     {
         (void)fputs("{\"version\":", stdout);
         guide_fprint_json_str(stdout, TINOC_VERSION, strlen(TINOC_VERSION));
-        (void)fputs(",\"error\":\"unexpected extra argument for 'tinoc guide'\",\"arg\":", stdout);
+        (void)fputs(
+            ",\"error\":\"unexpected extra argument for 'tinoc "
+            "guide'\",\"arg\":",
+            stdout
+        );
         guide_fprint_json_str(stdout, arg, strlen(arg));
         (void)fputs("}\n", stdout);
         (void)guide_finish_stdout();
@@ -1085,7 +1187,8 @@ static int guide_extra_arg_error(const char *arg, bool json, bool plain)
     (void)fprintf(
         stderr,
         "' for 'tinoc guide'%s\n"
-        "  %s╰─%s %shelp:%s use 'tinoc guide <topic>', 'tinoc guide search <query>', or 'tinoc guide help'\n",
+        "  %s╰─%s %shelp:%s use 'tinoc guide <topic>', 'tinoc guide search "
+        "<query>', or 'tinoc guide help'\n",
         et.reset,
         et.dim,
         et.reset,

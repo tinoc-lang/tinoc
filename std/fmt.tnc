@@ -35,7 +35,7 @@ extern <stdlib.h> {
 /// Supports `str`, `String`, `bool`, `char`, signed/unsigned integers, floats,
 /// raw pointers, references (`&T` / `&mut T`), function pointers, `void`,
 /// enums (plain and error), slices, fixed-size arrays, `Option($T)`, custom
-/// `format_into` methods (via `@has_decl`), and any struct (via `@fields_of`).
+/// `format_into` receiver procs (via `@has_decl`), and any struct (via `@fields_of`).
 proc option_has_val(v: $U): bool {
     when $U == bool {
         return v;

@@ -51,7 +51,7 @@ Keep this file concise (`<= 8 KiB`). Do not duplicate the Tinoc language manual 
 
 ## Invariants
 
-1. **Accurate paradigm & roadmap terminology:** Tinoc `p1` (current, `beta-v1.0-p1` -> `v1.0-p1`) and `p2` (self-hosted) are **Procedural Programming (PP)**. **Data-Driven Procedural Programming (DDPP)** is planned for `p3` (`v3.0-p3`). Never describe `p1` or `p2` as already DDPP.
+1. **Accurate paradigm & roadmap terminology:** Tinoc `p1` (current, `beta-v1.0-p1` -> `v1.0-p1`) and `p2` (self-hosted) are **Procedural Programming (PP)**. **Data-Driven Procedural Programming (DDPP)** is planned for `p3` (`v3.0-p3`). Never describe `p1` or `p2` as already DDPP. Tinoc has 3 kinds of procs: **normal procs** (`proc f(...)`), **associated procs** (`proc Type.f(...)`), and **receiver procs** (`proc (self: &Type) f(...)`) — do not call them "methods".
 2. **Zero external compiler dependencies:** `src/` must compile as a clean C23 unity build with `clang` or `gcc` (and optional `libtcc` guarded by `TINOC_HAS_LIBTCC`).
 3. **Verify against source, not docs:** If a `README.md` or book snippet disagrees with `src/lexer.c`, `src/parser.c`, `src/sema.c`, `src/cli.c`, or `std/*.tnc`, trust the code and fix the stale doc.
 4. **Keep `skills/tinoc/` and `docs/guide/` in sync:** Whenever you add/rename a CLI flag, `tinoc.tncc` key, `@builtin`, `#tag`, or `std` API, update `skills/tinoc/` and `docs/guide/` (re-run `python3 scripts/gen_guide.py`), and verify `skills/tinoc/examples/*.tnc`.

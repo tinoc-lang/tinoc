@@ -4,7 +4,7 @@ Memorize this list to avoid 95% of first-turn compile and runtime errors.
 
 ## Syntax & Type System Traps
 1. **`if` and `switch` are statements, not expressions**: write `if c { return 1; } return 2;`, never `return if c { 1 } else { 2 };`.
-2. **Strict `.&` vs `.*` split**: `.&` dereferences `&T`/`&mut T`; `.*` dereferences `*T`/`*mut T`/`[*]T`. Never mix them, and never expect auto-deref on `&T` (`r.&.field`, `r.&.method()`).
+2. **Strict `.&` vs `.*` split**: `.&` dereferences `&T`/`&mut T`; `.*` dereferences `*T`/`*mut T`/`[*]T`. Never mix them, and never expect auto-deref on `&T` (`r.&.field`, `r.&.foo()`).
 3. **No type suffixes on literals**: write `@cast(u32, 10)`, not `10u32`; `@cast(f32, 1.0)`, not `1.0f32`.
 4. **Array vs struct zero-init**: arrays use `mut buf: [64]u8 = [];`; structs use `.{ .x = 1 }` or `{}`.
 5. **Error enums require `: error`**: write `enum MyErr : error { Fail }` and `MyErr!T`. There is no inferred `!T` and no `@cast(MyErr, int)`.

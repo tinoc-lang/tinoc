@@ -930,11 +930,11 @@ pkg import .secret as pkg_secret;
 pub struct PublicBoxA {
     pub x: i32;
 }
-pkg proc (self: PublicBoxA) pkg_method(): i32 {
+pkg proc (self: PublicBoxA) pkg_proc(): i32 {
     return self.x + 10;
 }
-pub proc (self: PublicBoxA) pub_method(): i32 {
-    return self.pkg_method();
+pub proc (self: PublicBoxA) pub_proc(): i32 {
+    return self.pkg_proc();
 }
 
 pkg const PKG_VAL_A: i32 = 55;
@@ -1023,17 +1023,17 @@ proc main(): i32 {
 EOF
 run_proj_ok "same-package pkg const and pkg struct" "$MP/user_app" "same_pkg_const_struct_ok"
 
-# 3.4 Same-package `pkg` method on `pub struct`
+# 3.4 Same-package `pkg` receiver proc on `pub struct`
 cat > "$MP/user_app/src/main.tnc" << 'EOF'
 import std.io;
 import .internal;
 proc main(): i32 {
     let b: internal.UserBox = internal.UserBox { .n = 10 };
-    if b.pkg_bump() == 15 { io.println("same_pkg_method_ok"); }
+    if b.pkg_bump() == 15 { io.println("same_pkg_proc_ok"); }
     return 0;
 }
 EOF
-run_proj_ok "same-package pkg method on pub struct" "$MP/user_app" "same_pkg_method_ok"
+run_proj_ok "same-package pkg receiver proc on pub struct" "$MP/user_app" "same_pkg_proc_ok"
 
 # 3.5 Same-package `pkg import` re-export accessible
 cat > "$MP/user_app/src/main.tnc" << 'EOF'
@@ -1052,7 +1052,7 @@ import std.io;
 import dep_a;
 proc main(): i32 {
     let b: dep_a.PublicBoxA = dep_a.PublicBoxA { .x = 5 };
-    if dep_a.call_internal_a() == 102 and b.pub_method() == 15 {
+    if dep_a.call_internal_a() == 102 and b.pub_proc() == 15 {
         io.println("dep_a_internal_ok");
     }
     return 0;
@@ -1102,15 +1102,15 @@ proc main(): i32 {
 EOF
 check_proj_fail "user cannot access dep_a pkg struct" "$MP/user_app" "package-private"
 
-# 3.11 User CANNOT call `pkg` method on `pub struct` from dep_a
+# 3.11 User CANNOT call `pkg` receiver proc on `pub struct` from dep_a
 cat > "$MP/user_app/src/main.tnc" << 'EOF'
 import dep_a;
 proc main(): i32 {
     let b: dep_a.PublicBoxA = dep_a.PublicBoxA { .x = 1 };
-    return b.pkg_method();
+    return b.pkg_proc();
 }
 EOF
-check_proj_fail "user cannot call dep_a pkg method" "$MP/user_app" "package-private"
+check_proj_fail "user cannot call dep_a pkg receiver proc" "$MP/user_app" "package-private"
 
 # 3.12 User CANNOT access `pkg import` re-export from dep_a
 cat > "$MP/user_app/src/main.tnc" << 'EOF'
@@ -2043,7 +2043,7 @@ proc main(): i32 {
 EOF
 run_tnc_ok "3-level chained aliased namespace re-export" "$CH/t6.tnc" "chain_alias_ok"
 
-# 7.7 4-level chained struct type & method access
+# 7.7 4-level chained struct type & receiver proc access
 cat > "$CH/t7.tnc" << 'EOF'
 import std.io;
 import .m1;
@@ -2053,7 +2053,7 @@ proc main(): i32 {
     return 0;
 }
 EOF
-run_tnc_ok "4-level chained struct type & method" "$CH/t7.tnc" "chain_struct_ok"
+run_tnc_ok "4-level chained struct type & receiver proc" "$CH/t7.tnc" "chain_struct_ok"
 
 # 7.8 4-level chained enum & variant access
 cat > "$CH/t8.tnc" << 'EOF'

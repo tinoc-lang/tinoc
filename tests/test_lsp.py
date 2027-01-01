@@ -5272,15 +5272,15 @@ def test_associated_receiver_completions_and_hover(bin_path: str):
             assert "read_x" not in mv_labels, mv_labels
             assert "new" not in mv_labels, mv_labels
 
-            # Const raw ptr `p.` -> `*` deref only (UFCS required for `*T` methods)
+            # Const raw ptr `p.` -> `*` deref only (UFCS required for `*T` receiver procs)
             p_labels = complete_after("p.")
             assert p_labels == {"*"}, p_labels
 
-            # Mut raw ptr `mp.` -> `*` deref only (UFCS required for `*T`/`*mut T` methods)
+            # Mut raw ptr `mp.` -> `*` deref only (UFCS required for `*T`/`*mut T` receiver procs)
             mp_labels = complete_after("mp.")
             assert mp_labels == {"*"}, mp_labels
 
-            # Type/UFCS `Vec2.` -> associated + all receiver methods, no fields
+            # Type/UFCS `Vec2.` -> associated + all receiver procs, no fields
             t_labels = complete_after("Vec2.")
             assert {"new", "dot", "is_zero", "scale", "read_x", "write_xy"}.issubset(t_labels), t_labels
             assert "x" not in t_labels, t_labels
@@ -5511,7 +5511,7 @@ def test_associated_receiver_def_refs_rename_call_hierarchy(bin_path: str):
             assert len(changes[geo_uri]) == 1, changes
             assert len(changes[main_uri]) == 3, changes
 
-            # 4. Rename collision against field `x` and method `origin` on `Pt`
+            # 4. Rename collision against field `x` and associated proc `origin` on `Pt`
             for bad_name in ("x", "origin"):
                 r_col = c.request(
                     "textDocument/rename",

@@ -22,7 +22,7 @@ proc main(): i32 {
     let dot_fn = geo.Vec2.dot;
     @assert_eq(dot_fn(v, v), 25.0);
 
-    // Calling pub method that internally calls private method
+    // Calling pub receiver proc that internally calls private receiver proc
     @assert_eq(v.sum_via_secret(), 7.0);
 
     // Generic associated + receiver proc via namespace AND selective import

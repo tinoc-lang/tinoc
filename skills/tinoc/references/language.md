@@ -79,9 +79,10 @@ No `c_llong`, `c_ullong`, `c_schar`, `c_uchar`, `c_float`, `c_double`, `c_size`,
 - **Type aliases**: `type Callback = proc(i32): void;`
 
 ### Pointer/Slice/Escape Rules
-- No auto-deref when calling methods on `&T` / `&mut T`: write `r.&.method()`.
-- Calling `v.method()` on an lvalue `v: T` auto-borrows to `&T` (or `&mut T` if `v` is `mut`).
-- Pointer-receiver methods `(self: *T)` / `(self: *mut T)` cannot use dot syntax (`p.foo()` errors); call via UFCS `Type.foo(p, ...)`.
+- Tinoc has 3 kinds of procs: normal procs (`proc foo(...)`), associated procs (`proc Type.new(...)`), and receiver procs (`proc (self: &Type) foo(...)`).
+- No auto-deref when calling receiver procs on `&T` / `&mut T`: write `r.&.foo()`.
+- Calling `v.foo()` on an lvalue `v: T` auto-borrows to `&T` (or `&mut T` if `v` is `mut`).
+- Pointer-receiver procs `(self: *T)` / `(self: *mut T)` cannot use dot syntax (`p.foo()` errors); call via UFCS `Type.foo(p, ...)`.
 - Escaping references or slices to local stack variables are rejected at compile time.
 - Slicing a temporary array or slicing a `c_str` is rejected.
 
@@ -200,7 +201,7 @@ Verified exhaustively against `src/parser.c` and `src/sema.c`.
 | `@is_fn(T)` | `(Type)` | `bool` | Function pointer type. |
 | `@is_void(T)` | `(Type)` | `bool` | `void`. |
 | `@has_field(T, "f")` | `(Type, str)` | `bool` | Visible struct/union fields, or `"len"`/`"ptr"` on `str`/`[N]T`/`[]T`. |
-| `@has_decl(T, "m")` | `(Type, str)` | `bool` | Visible methods on struct/union/enum. |
+| `@has_decl(T, "m")` | `(Type, str)` | `bool` | Visible associated/receiver procs on struct/union/enum. |
 | `@type_of(expr)` | `(expr)` | `str` | Returns type name **string** (not a first-class type). |
 | `@type_name(T)` | `(Type)` | `str` | Comptime type name string. |
 | `@fields_of(T)` | `(Type)` | *(iter)* | Only valid in `when for @fields_of($T) -> f`. |

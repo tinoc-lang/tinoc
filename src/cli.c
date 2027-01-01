@@ -1400,23 +1400,91 @@ static void print_help(void)
 
 static bool parse_subcommand_name(const char *s, CliCmd *out)
 {
-    if (strcmp(s, "build") == 0) { *out = CMD_BUILD; return true; }
-    if (strcmp(s, "run") == 0) { *out = CMD_RUN; return true; }
-    if (strcmp(s, "test") == 0) { *out = CMD_TEST; return true; }
-    if (strcmp(s, "check") == 0) { *out = CMD_CHECK; return true; }
-    if (strcmp(s, "emit") == 0) { *out = CMD_EMIT; return true; }
-    if (strcmp(s, "fmt") == 0) { *out = CMD_FMT; return true; }
-    if (strcmp(s, "lsp") == 0) { *out = CMD_LSP; return true; }
-    if (strcmp(s, "init") == 0) { *out = CMD_INIT; return true; }
-    if (strcmp(s, "new") == 0) { *out = CMD_NEW; return true; }
-    if (strcmp(s, "pkg") == 0) { *out = CMD_PKG; return true; }
-    if (strcmp(s, "target") == 0) { *out = CMD_TARGET; return true; }
-    if (strcmp(s, "clean") == 0) { *out = CMD_CLEAN; return true; }
-    if (strcmp(s, "guide") == 0) { *out = CMD_GUIDE; return true; }
-    if (strcmp(s, "doc") == 0) { *out = CMD_DOC; return true; }
-    if (strcmp(s, "explain") == 0) { *out = CMD_EXPLAIN; return true; }
-    if (strcmp(s, "inspect") == 0) { *out = CMD_INSPECT; return true; }
-    if (strcmp(s, "version") == 0) { *out = CMD_VERSION; return true; }
+    if (strcmp(s, "build") == 0)
+    {
+        *out = CMD_BUILD;
+        return true;
+    }
+    if (strcmp(s, "run") == 0)
+    {
+        *out = CMD_RUN;
+        return true;
+    }
+    if (strcmp(s, "test") == 0)
+    {
+        *out = CMD_TEST;
+        return true;
+    }
+    if (strcmp(s, "check") == 0)
+    {
+        *out = CMD_CHECK;
+        return true;
+    }
+    if (strcmp(s, "emit") == 0)
+    {
+        *out = CMD_EMIT;
+        return true;
+    }
+    if (strcmp(s, "fmt") == 0)
+    {
+        *out = CMD_FMT;
+        return true;
+    }
+    if (strcmp(s, "lsp") == 0)
+    {
+        *out = CMD_LSP;
+        return true;
+    }
+    if (strcmp(s, "init") == 0)
+    {
+        *out = CMD_INIT;
+        return true;
+    }
+    if (strcmp(s, "new") == 0)
+    {
+        *out = CMD_NEW;
+        return true;
+    }
+    if (strcmp(s, "pkg") == 0)
+    {
+        *out = CMD_PKG;
+        return true;
+    }
+    if (strcmp(s, "target") == 0)
+    {
+        *out = CMD_TARGET;
+        return true;
+    }
+    if (strcmp(s, "clean") == 0)
+    {
+        *out = CMD_CLEAN;
+        return true;
+    }
+    if (strcmp(s, "guide") == 0)
+    {
+        *out = CMD_GUIDE;
+        return true;
+    }
+    if (strcmp(s, "doc") == 0)
+    {
+        *out = CMD_DOC;
+        return true;
+    }
+    if (strcmp(s, "explain") == 0)
+    {
+        *out = CMD_EXPLAIN;
+        return true;
+    }
+    if (strcmp(s, "inspect") == 0)
+    {
+        *out = CMD_INSPECT;
+        return true;
+    }
+    if (strcmp(s, "version") == 0)
+    {
+        *out = CMD_VERSION;
+        return true;
+    }
     return false;
 }
 
@@ -1461,144 +1529,664 @@ static void print_subcommand_help(CliCmd target, bool plain)
     switch (target)
     {
         case CMD_NEW:
-            print_subcmd_header(t, "NEW", "create a new Tinoc project directory", "tinoc new <name> [--bin | --lib] [flags]");
+            print_subcmd_header(
+                t,
+                "NEW",
+                "create a new Tinoc project directory",
+                "tinoc new <name> [--bin | --lib] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--bin", "create an executable project (default)");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--bin",
+                "create an executable project (default)"
+            );
             help_row(t, false, t.yellow, "--lib", "create a library project");
-            help_row(t, false, t.yellow, "--name <name>", "override project name in tinoc.tncc");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--name <name>",
+                "override project name in tinoc.tncc"
+            );
             help_row(t, true, t.yellow, "--force", "overwrite existing files");
             break;
         case CMD_INIT:
-            print_subcmd_header(t, "INIT", "initialize tinoc.tncc in current directory", "tinoc init [--bin | --lib] [flags]");
+            print_subcmd_header(
+                t,
+                "INIT",
+                "initialize tinoc.tncc in current directory",
+                "tinoc init [--bin | --lib] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--bin", "initialize an executable project (default)");
-            help_row(t, false, t.yellow, "--lib", "initialize a library project");
-            help_row(t, false, t.yellow, "--name <name>", "override project name (default: directory name)");
-            help_row(t, true, t.yellow, "--force", "overwrite existing tinoc.tncc / entry file");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--bin",
+                "initialize an executable project (default)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--lib",
+                "initialize a library project"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--name <name>",
+                "override project name (default: directory name)"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "--force",
+                "overwrite existing tinoc.tncc / entry file"
+            );
             break;
         case CMD_PKG:
-            print_subcmd_header(t, "PKG", "manage project and workspace dependencies", "tinoc pkg <subcommand> [args] [flags]");
+            print_subcmd_header(
+                t,
+                "PKG",
+                "manage project and workspace dependencies",
+                "tinoc pkg <subcommand> [args] [flags]"
+            );
             help_section(t, "subcommands");
-            help_row(t, false, t.bold, "list, ls", "list declared dependencies (default)");
-            help_row(t, false, t.bold, "add <name>", "add path or git dependency to tinoc.tncc");
-            help_row(t, false, t.bold, "remove, rm <n>", "remove dependency from tinoc.tncc");
-            help_row(t, false, t.bold, "update, up", "update git dependencies and refresh tinoc.lock");
-            help_row(t, false, t.bold, "sync", "sync git dependencies to locked revisions");
-            help_row(t, false, t.bold, "tree", "display resolved dependency tree");
-            help_row(t, true, t.bold, "vendor", "copy git dependencies into vendor/ for offline builds");
+            help_row(
+                t,
+                false,
+                t.bold,
+                "list, ls",
+                "list declared dependencies (default)"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "add <name>",
+                "add path or git dependency to tinoc.tncc"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "remove, rm <n>",
+                "remove dependency from tinoc.tncc"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "update, up",
+                "update git dependencies and refresh tinoc.lock"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "sync",
+                "sync git dependencies to locked revisions"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "tree",
+                "display resolved dependency tree"
+            );
+            help_row(
+                t,
+                true,
+                t.bold,
+                "vendor",
+                "copy git dependencies into vendor/ for offline builds"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--path <dir>", "add local path dependency");
-            help_row(t, false, t.yellow, "--git <url>", "add git repository dependency");
-            help_row(t, false, t.yellow, "--tag <tag>", "pin git dependency to a tag");
-            help_row(t, false, t.yellow, "--branch <name>", "pin git dependency to a branch");
-            help_row(t, false, t.yellow, "--rev <hash>", "pin git dependency to a commit hash");
-            help_row(t, false, t.yellow, "--workspace", "operate on workspace-level dependencies");
-            help_row(t, false, t.yellow, "--offline", "do not fetch from remote git repositories");
-            help_row(t, true, t.yellow, "--json", "emit structured JSON for list/tree on stdout");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--path <dir>",
+                "add local path dependency"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--git <url>",
+                "add git repository dependency"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--tag <tag>",
+                "pin git dependency to a tag"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--branch <name>",
+                "pin git dependency to a branch"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--rev <hash>",
+                "pin git dependency to a commit hash"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--workspace",
+                "operate on workspace-level dependencies"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--offline",
+                "do not fetch from remote git repositories"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "--json",
+                "emit structured JSON for list/tree on stdout"
+            );
             break;
         case CMD_TARGET:
-            print_subcmd_header(t, "TARGET", "manage cross-compilation sysroots", "tinoc target <subcommand> [triple]");
+            print_subcmd_header(
+                t,
+                "TARGET",
+                "manage cross-compilation sysroots",
+                "tinoc target <subcommand> [triple]"
+            );
             help_section(t, "subcommands");
-            help_row(t, false, t.bold, "list, ls", "list built-in targets and install status (default)");
-            help_row(t, false, t.bold, "add, install <t>", "download and install sysroot for target triple");
-            help_row(t, false, t.bold, "remove, rm <t>", "remove an installed target sysroot");
-            help_row(t, true, t.bold, "dir", "print global sysroots directory path");
+            help_row(
+                t,
+                false,
+                t.bold,
+                "list, ls",
+                "list built-in targets and install status (default)"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "add, install <t>",
+                "download and install sysroot for target triple"
+            );
+            help_row(
+                t,
+                false,
+                t.bold,
+                "remove, rm <t>",
+                "remove an installed target sysroot"
+            );
+            help_row(
+                t,
+                true,
+                t.bold,
+                "dir",
+                "print global sysroots directory path"
+            );
             help_section(t, "flags");
-            help_row(t, true, t.yellow, "--json", "emit structured JSON for target list on stdout");
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "--json",
+                "emit structured JSON for target list on stdout"
+            );
             break;
         case CMD_BUILD:
-            print_subcmd_header(t, "BUILD", "compile project or file to native binary or library", "tinoc build [file.tnc] [flags]");
+            print_subcmd_header(
+                t,
+                "BUILD",
+                "compile project or file to native binary or library",
+                "tinoc build [file.tnc] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "-o, --out <path>", "output binary or library path");
-            help_row(t, false, t.yellow, "--debug/--release", "build profile (or --fast / --profile <name>)");
-            help_row(t, false, t.yellow, "--bin / --example", "select named binary or example target");
-            help_row(t, false, t.yellow, "--lib", "build library target (--static | --shared | --emit-header)");
-            help_row(t, false, t.yellow, "-p, --package <n>", "build a specific workspace member");
-            help_row(t, false, t.yellow, "--features <a,b>", "enable features (--no-default-features | --all-features)");
-            help_row(t, false, t.yellow, "--target <triple>", "cross-compile target (--sysroot <dir>)");
-            help_row(t, false, t.yellow, "--cc <compiler>", "override C backend (builtin, $CC, clang) | --c11 / --c23");
-            help_row(t, false, t.yellow, "--no-build-script", "skip running build.tnc");
-            help_row(t, false, t.yellow, "--keep-c", "save generated .c next to output");
-            help_row(t, false, t.yellow, "--no-cache", "bypass .tinoc/ incremental build cache");
-            help_row(t, true, t.yellow, "--json", "emit structured JSON build report on stdout");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-o, --out <path>",
+                "output binary or library path"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--debug/--release",
+                "build profile (or --fast / --profile <name>)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--bin / --example",
+                "select named binary or example target"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--lib",
+                "build library target (--static | --shared | --emit-header)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-p, --package <n>",
+                "build a specific workspace member"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--features <a,b>",
+                "enable features (--no-default-features | --all-features)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--target <triple>",
+                "cross-compile target (--sysroot <dir>)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--cc <compiler>",
+                "override C backend (builtin, $CC, clang) | --c11 / --c23"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--no-build-script",
+                "skip running build.tnc"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--keep-c",
+                "save generated .c next to output"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--no-cache",
+                "bypass .tinoc/ incremental build cache"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "--json",
+                "emit structured JSON build report on stdout"
+            );
             break;
         case CMD_RUN:
-            print_subcmd_header(t, "RUN", "build (or JIT) and execute a Tinoc program", "tinoc run [file.tnc] [flags] [-- program-args...]");
+            print_subcmd_header(
+                t,
+                "RUN",
+                "build (or JIT) and execute a Tinoc program",
+                "tinoc run [file.tnc] [flags] [-- program-args...]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--debug/--release", "build profile (or --fast / --profile <name>)");
-            help_row(t, false, t.yellow, "--bin / --example", "run named binary or example target");
-            help_row(t, false, t.yellow, "-p, --package <n>", "run a specific workspace member");
-            help_row(t, false, t.yellow, "-e \"<code>\"", "run an inline Tinoc snippet");
-            help_row(t, false, t.yellow, "--cc <compiler>", "override C backend (builtin, $CC, clang)");
-            help_row(t, true, t.yellow, "-- <args...>", "pass remaining arguments to the program");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--debug/--release",
+                "build profile (or --fast / --profile <name>)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--bin / --example",
+                "run named binary or example target"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-p, --package <n>",
+                "run a specific workspace member"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-e \"<code>\"",
+                "run an inline Tinoc snippet"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--cc <compiler>",
+                "override C backend (builtin, $CC, clang)"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-- <args...>",
+                "pass remaining arguments to the program"
+            );
             break;
         case CMD_TEST:
-            print_subcmd_header(t, "TEST", "compile and run '#test' procedures", "tinoc test [file_or_dir] [flags]");
+            print_subcmd_header(
+                t,
+                "TEST",
+                "compile and run '#test' procedures",
+                "tinoc test [file_or_dir] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--filter <str>", "run only '#test' procedures matching substring");
-            help_row(t, false, t.yellow, "--json", "emit structured JSON test report on stdout");
-            help_row(t, false, t.yellow, "--all", "include '#test' procs from imported non-std modules");
-            help_row(t, false, t.yellow, "--include-std", "include '#test' procs from imported std modules");
-            help_row(t, false, t.yellow, "--only-fail", "print only failing '#test' cases");
-            help_row(t, true, t.yellow, "-p, --package <n>", "test a specific workspace member");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--filter <str>",
+                "run only '#test' procedures matching substring"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--json",
+                "emit structured JSON test report on stdout"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--all",
+                "include '#test' procs from imported non-std modules"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--include-std",
+                "include '#test' procs from imported std modules"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--only-fail",
+                "print only failing '#test' cases"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-p, --package <n>",
+                "test a specific workspace member"
+            );
             break;
         case CMD_CHECK:
-            print_subcmd_header(t, "CHECK", "lex, parse, and type-check without codegen", "tinoc check [file.tnc] [flags]");
+            print_subcmd_header(
+                t,
+                "CHECK",
+                "lex, parse, and type-check without codegen",
+                "tinoc check [file.tnc] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--json", "emit structured JSON diagnostics on stdout");
-            help_row(t, false, t.yellow, "-e \"<code>\"", "check an inline Tinoc snippet");
-            help_row(t, false, t.yellow, "-p, --package <n>", "check a specific workspace member");
-            help_row(t, true, t.yellow, "-std=<path>", "override standard library path ($TINOC_STD)");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--json",
+                "emit structured JSON diagnostics on stdout"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-e \"<code>\"",
+                "check an inline Tinoc snippet"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-p, --package <n>",
+                "check a specific workspace member"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-std=<path>",
+                "override standard library path ($TINOC_STD)"
+            );
             break;
         case CMD_EMIT:
-            print_subcmd_header(t, "EMIT", "emit generated C11/C23 source code", "tinoc emit [file.tnc] [-o out.c] [flags]");
+            print_subcmd_header(
+                t,
+                "EMIT",
+                "emit generated C11/C23 source code",
+                "tinoc emit [file.tnc] [-o out.c] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "-o, --out <path>", "write generated C to file (default: stdout)");
-            help_row(t, false, t.yellow, "--c11 / --c23", "select generated C standard (default: c11)");
-            help_row(t, false, t.yellow, "--emit-header", "also emit C header (.h) for #export procs");
-            help_row(t, true, t.yellow, "-e \"<code>\"", "emit C for an inline Tinoc snippet");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "-o, --out <path>",
+                "write generated C to file (default: stdout)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--c11 / --c23",
+                "select generated C standard (default: c11)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--emit-header",
+                "also emit C header (.h) for #export procs"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-e \"<code>\"",
+                "emit C for an inline Tinoc snippet"
+            );
             break;
         case CMD_FMT:
-            print_subcmd_header(t, "FMT", "format Tinoc source files", "tinoc fmt [paths...] [flags]");
+            print_subcmd_header(
+                t,
+                "FMT",
+                "format Tinoc source files",
+                "tinoc fmt [paths...] [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--style <mode>", "modern (default, Allman) | classic (K&R)");
-            help_row(t, false, t.yellow, "--modern/--classic", "shorthand for --style=modern / --style=classic");
-            help_row(t, false, t.yellow, "--check", "exit non-zero if any file needs formatting");
-            help_row(t, false, t.yellow, "--stdin", "read source from stdin and write formatted output");
-            help_row(t, true, t.yellow, "--json", "emit structured JSON formatting report on stdout");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--style <mode>",
+                "modern (default, Allman) | classic (K&R)"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--modern/--classic",
+                "shorthand for --style=modern / --style=classic"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--check",
+                "exit non-zero if any file needs formatting"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--stdin",
+                "read source from stdin and write formatted output"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "--json",
+                "emit structured JSON formatting report on stdout"
+            );
             break;
         case CMD_LSP:
-            print_subcmd_header(t, "LSP", "start the Tinoc Language Server over stdio", "tinoc lsp [flags]");
+            print_subcmd_header(
+                t,
+                "LSP",
+                "start the Tinoc Language Server over stdio",
+                "tinoc lsp [flags]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--style <mode>", "formatting style: modern (default) | classic");
-            help_row(t, true, t.yellow, "-std=<path>", "standard library path ($TINOC_STD)");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--style <mode>",
+                "formatting style: modern (default) | classic"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-std=<path>",
+                "standard library path ($TINOC_STD)"
+            );
             break;
         case CMD_CLEAN:
-            print_subcmd_header(t, "CLEAN", "remove build artifacts and caches", "tinoc clean [--all]");
+            print_subcmd_header(
+                t,
+                "CLEAN",
+                "remove build artifacts and caches",
+                "tinoc clean [--all]"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--all", "also wipe .tinoc/ incremental build cache");
-            help_row(t, true, t.yellow, "-q, --quiet", "suppress status output");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--all",
+                "also wipe .tinoc/ incremental build cache"
+            );
+            help_row(
+                t,
+                true,
+                t.yellow,
+                "-q, --quiet",
+                "suppress status output"
+            );
             break;
         case CMD_VERSION:
-            print_subcmd_header(t, "VERSION", "print the Tinoc compiler version", "tinoc version | tinoc -V | tinoc --version");
+            print_subcmd_header(
+                t,
+                "VERSION",
+                "print the Tinoc compiler version",
+                "tinoc version | tinoc -V | tinoc --version"
+            );
             break;
         case CMD_EXPLAIN:
-            print_subcmd_header(t, "EXPLAIN", "offline diagnostic error code reference", "tinoc explain [CODE|list] [flags]");
+            print_subcmd_header(
+                t,
+                "EXPLAIN",
+                "offline diagnostic error code reference",
+                "tinoc explain [CODE|list] [flags]"
+            );
             help_section(t, "subcommands");
-            help_row(t, false, t.bold, "<CODE>", "show why an error occurs with failing & fixed examples (e.g. E0102)");
-            help_row(t, true, t.bold, "list", "list all diagnostic codes (default when no code given)");
+            help_row(
+                t,
+                false,
+                t.bold,
+                "<CODE>",
+                "show why an error occurs with failing & fixed examples (e.g. "
+                "E0102)"
+            );
+            help_row(
+                t,
+                true,
+                t.bold,
+                "list",
+                "list all diagnostic codes (default when no code given)"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--json", "emit structured JSON explanation on stdout");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--json",
+                "emit structured JSON explanation on stdout"
+            );
             help_row(t, true, t.yellow, "--plain", "disable ANSI colors");
             break;
         case CMD_INSPECT:
-            print_subcmd_header(t, "INSPECT", "one-shot semantic symbol and cursor type inspection", "tinoc inspect <file[:line:col]> [flags]");
+            print_subcmd_header(
+                t,
+                "INSPECT",
+                "one-shot semantic symbol and cursor type inspection",
+                "tinoc inspect <file[:line:col]> [flags]"
+            );
             help_section(t, "usage");
-            help_row(t, false, t.bold, "<file> --symbols", "list resolved symbols with inferred types and spans");
-            help_row(t, true, t.bold, "<file>:<line>:<col>", "inspect symbol, type, doc, and definition at 1-based cursor");
+            help_row(
+                t,
+                false,
+                t.bold,
+                "<file> --symbols",
+                "list resolved symbols with inferred types and spans"
+            );
+            help_row(
+                t,
+                true,
+                t.bold,
+                "<file>:<line>:<col>",
+                "inspect symbol, type, doc, and definition at 1-based cursor"
+            );
             help_section(t, "flags");
-            help_row(t, false, t.yellow, "--symbols", "list all symbol definitions in the file");
-            help_row(t, false, t.yellow, "--json", "emit structured JSON output on stdout");
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--symbols",
+                "list all symbol definitions in the file"
+            );
+            help_row(
+                t,
+                false,
+                t.yellow,
+                "--json",
+                "emit structured JSON output on stdout"
+            );
             help_row(t, true, t.yellow, "--plain", "disable ANSI colors");
             break;
         case CMD_HELP:
@@ -1902,8 +2490,8 @@ static BuildPlan parse_cli(int argc, char **argv)
         plan.cmd = CMD_EXPLAIN;
         idx      = 2;
         if (idx < argc &&
-            (strcmp(argv[idx], "help") == 0 || strcmp(argv[idx], "--help") == 0 ||
-             strcmp(argv[idx], "-h") == 0))
+            (strcmp(argv[idx], "help") == 0 ||
+             strcmp(argv[idx], "--help") == 0 || strcmp(argv[idx], "-h") == 0))
         {
             plan.cmd             = CMD_HELP;
             plan.help_target     = CMD_EXPLAIN;
@@ -1916,8 +2504,8 @@ static BuildPlan parse_cli(int argc, char **argv)
         plan.cmd = CMD_INSPECT;
         idx      = 2;
         if (idx < argc &&
-            (strcmp(argv[idx], "help") == 0 || strcmp(argv[idx], "--help") == 0 ||
-             strcmp(argv[idx], "-h") == 0))
+            (strcmp(argv[idx], "help") == 0 ||
+             strcmp(argv[idx], "--help") == 0 || strcmp(argv[idx], "-h") == 0))
         {
             plan.cmd             = CMD_HELP;
             plan.help_target     = CMD_INSPECT;
@@ -1991,7 +2579,10 @@ static BuildPlan parse_cli(int argc, char **argv)
                     }
                     else
                     {
-                        diag_fatal(DIAG_BUILD, "too many arguments for 'tinoc guide'");
+                        diag_fatal(
+                            DIAG_BUILD,
+                            "too many arguments for 'tinoc guide'"
+                        );
                     }
                 }
                 break;
@@ -4132,7 +4723,8 @@ static Token *load_or_lex_module_tokens(
                     st.st_size >= 0 && (u64)st.st_size <= MAX_READ_FILE_BYTES &&
                     (usize)st.st_size <= (USIZE_MAX_VAL - kb(16)) / 4)
                 {
-#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && \
+    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
                     time_t mtime_sec  = st.st_mtimespec.tv_sec;
                     long   mtime_nsec = st.st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
@@ -4799,11 +5391,8 @@ static void tcc_error_cb(void *opaque, const char *msg)
     }
 }
 
-static void apply_libtcc_flag_list(
-    Arena *arena,
-    TCCState *tcc,
-    const StrVec *flags
-)
+static void
+apply_libtcc_flag_list(Arena *arena, TCCState *tcc, const StrVec *flags)
 {
     if (flags == nullptr)
     {
@@ -4998,7 +5587,8 @@ static const char *resolve_tcc_runtime_dir(Arena *arena)
         return env_dir;
     }
 
-    // Check bundled lib/tcc relative to the tinoc executable (<prefix>/bin/tinoc -> <prefix>/lib/tcc)
+    // Check bundled lib/tcc relative to the tinoc executable
+    // (<prefix>/bin/tinoc -> <prefix>/lib/tcc)
     char exe_buf[PATH_MAX] = {};
     bool has_exe           = false;
 #if defined(__linux__)
@@ -5133,8 +5723,6 @@ static void build_with_libtcc(
         tcc_define_symbol(tcc, "TINOC_RELEASE", "1");
     }
 
-
-
     (void)tcc_set_output_type(tcc, TCC_OUTPUT_EXE);
 
     char input_dir[PATH_MAX] = {};
@@ -5158,7 +5746,8 @@ static void build_with_libtcc(
 
     for (usize i = 0; i < plan->config_c_sources.len; i++)
     {
-        const char *cs = arena_push_cstr(arena, plan->config_c_sources.items[i]);
+        const char *cs =
+            arena_push_cstr(arena, plan->config_c_sources.items[i]);
         err_buf.has_err = false;
         err_buf.msg[0]  = '\0';
         if (tcc_add_file(tcc, cs) < 0)
@@ -5340,7 +5929,8 @@ static bool run_with_libtcc_jit(
 
     for (usize i = 0; i < plan->config_c_sources.len; i++)
     {
-        const char *cs = arena_push_cstr(arena, plan->config_c_sources.items[i]);
+        const char *cs =
+            arena_push_cstr(arena, plan->config_c_sources.items[i]);
         err_buf.has_err = false;
         err_buf.msg[0]  = '\0';
         if (tcc_add_file(tcc, cs) < 0)
@@ -5434,7 +6024,8 @@ static u64 hash_stat_meta(u64 h, const char *path, const struct stat *st)
     u64 sz     = (u64)st->st_size;
     u64 mt_sec = (u64)st->st_mtime;
     u64 mt_ns  = 0;
-#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && \
+    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     mt_ns = (u64)st->st_mtimespec.tv_nsec;
 #elif defined(_WIN32)
     mt_ns = 0;
@@ -8822,7 +9413,7 @@ static int run_fmt_command(const BuildPlan *plan)
 
     double   t0        = now_ms();
     Arena    fmt_arena = arena_create(kb(64));
-    FmtStats stats     = {.arena = &fmt_arena};
+    FmtStats stats     = { .arena = &fmt_arena };
 
     if (g_fmt_path_count == 0)
     {
@@ -9006,14 +9597,14 @@ static int run_single_test_file(
     usize           *out_suites_run
 )
 {
-    Arena       arena      = arena_create(mb(64));
-    StageTimes  times      = {};
-    StrVec      link_libs  = {};
-    usize       test_count = 0;
-    Str         c_src      = STR_EMPTY;
-    DiagList    json_diags = {};
-    jmp_buf     json_trap;
-    bool        json_mode  = plan->json;
+    Arena      arena      = arena_create(mb(64));
+    StageTimes times      = {};
+    StrVec     link_libs  = {};
+    usize      test_count = 0;
+    Str        c_src      = STR_EMPTY;
+    DiagList   json_diags = {};
+    jmp_buf    json_trap;
+    bool       json_mode = plan->json;
 
     if (json_mode)
     {
@@ -9036,7 +9627,12 @@ static int run_single_test_file(
             {
                 (*out_suites_run)++;
             }
-            emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+            emit_test_json_error(
+                file_path,
+                json_suite_only,
+                &json_diags,
+                nullptr
+            );
             diag_list_free(&json_diags);
             arena_destroy(&arena);
             return 1;
@@ -9111,7 +9707,12 @@ static int run_single_test_file(
             {
                 (*out_suites_run)++;
             }
-            emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+            emit_test_json_error(
+                file_path,
+                json_suite_only,
+                &json_diags,
+                nullptr
+            );
             diag_list_free(&json_diags);
             arena_destroy(&arena);
             return 1;
@@ -9255,14 +9856,20 @@ static int run_single_test_file(
                         "test suite crashed (signal %d)",
                         sig
                     );
-                    emit_test_json_error(file_path, json_suite_only, nullptr, cbuf);
+                    emit_test_json_error(
+                        file_path,
+                        json_suite_only,
+                        nullptr,
+                        cbuf
+                    );
                 }
                 else
                 {
                     UiTheme ct = ui_theme();
                     (void)fprintf(
                         stderr,
-                        "%s%serror[BUILD]%s%s: test suite '%s' crashed (signal %d)%s\n",
+                        "%s%serror[BUILD]%s%s: test suite '%s' crashed (signal "
+                        "%d)%s\n",
                         ct.bold,
                         ct.red,
                         ct.reset,
@@ -9306,7 +9913,12 @@ static int run_single_test_file(
                 diag_trap_end();
                 diag_collect_end();
                 (void)emitted_comma;
-                emit_test_json_error(file_path, json_suite_only, &json_diags, nullptr);
+                emit_test_json_error(
+                    file_path,
+                    json_suite_only,
+                    &json_diags,
+                    nullptr
+                );
                 diag_list_free(&json_diags);
                 arena_destroy(&arena);
                 return 1;
@@ -9514,12 +10126,19 @@ static int run_test_command(const BuildPlan *plan)
 
     if (!dir_exists(target))
     {
-        return run_single_test_file(plan, target, false, false, nullptr, nullptr);
+        return run_single_test_file(
+            plan,
+            target,
+            false,
+            false,
+            nullptr,
+            nullptr
+        );
     }
 
-    Arena    arena      = arena_create(mb(8));
-    StrVec   files      = {};
-    DiagList dir_diags  = {};
+    Arena    arena     = arena_create(mb(8));
+    StrVec   files     = {};
+    DiagList dir_diags = {};
     jmp_buf  dir_trap;
     if (plan->json)
     {
@@ -13013,9 +13632,9 @@ static void emit_pkg_tree_nodes_json(
         }
 
         const char *src_kind =
-            d->path.len > 0 ? "path"
-                            : (d->workspace ? "workspace"
-                                            : (d->git.len > 0 ? "git" : ""));
+            d->path.len > 0
+                ? "path"
+                : (d->workspace ? "workspace" : (d->git.len > 0 ? "git" : ""));
         Str rev = STR_EMPTY;
         for (const TnccLockEntry *lp = locked; lp != nullptr; lp = lp->next)
         {
@@ -13158,7 +13777,10 @@ static int run_pkg_command(const BuildPlan *plan)
                 tncc_load_file(&arena, plan->project_config_path, &self_cfg);
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"pkg list\",\"ok\":true,\"package\":", stdout);
+            (void)fputs(
+                ",\"command\":\"pkg list\",\"ok\":true,\"package\":",
+                stdout
+            );
             diag_write_json_str(
                 stdout,
                 plan->project_name != nullptr ? plan->project_name : "project"
@@ -13346,7 +13968,9 @@ static int run_pkg_command(const BuildPlan *plan)
         {
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"pkg tree\",\"ok\":true,\"root\":", stdout);
+            (
+                void
+            )fputs(",\"command\":\"pkg tree\",\"ok\":true,\"root\":", stdout);
             diag_write_json_str(
                 stdout,
                 plan->project_name != nullptr ? plan->project_name : "workspace"
@@ -15878,7 +16502,10 @@ static int run_target_command(const BuildPlan *plan)
             );
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"target list\",\"ok\":true,\"host\":", stdout);
+            (void)fputs(
+                ",\"command\":\"target list\",\"ok\":true,\"host\":",
+                stdout
+            );
             diag_write_json_str(stdout, host_buf);
             (void)fputs(",\"sysroot_dir\":", stdout);
             diag_write_json_str(stdout, sr_root);
@@ -15886,7 +16513,7 @@ static int run_target_command(const BuildPlan *plan)
             usize count = sizeof(BUILTIN_TARGETS) / sizeof(BUILTIN_TARGETS[0]);
             for (usize i = 0; i < count; i++)
             {
-                const BuiltinTargetSpec *sp                = &BUILTIN_TARGETS[i];
+                const BuiltinTargetSpec *sp = &BUILTIN_TARGETS[i];
                 char                     dir_buf[PATH_MAX] = {};
                 bool                     installed         = path_fmt_checked(
                                      dir_buf,
@@ -16184,7 +16811,8 @@ static int run_target_command(const BuildPlan *plan)
         {
             (void)fprintf(
                 stderr,
-                "%s%stinoc[TARGET]%s%s: fetching latest stable %s sysroot...%s\n",
+                "%s%stinoc[TARGET]%s%s: fetching latest stable %s "
+                "sysroot...%s\n",
                 t.bold,
                 t.cyan,
                 t.reset,
@@ -16696,21 +17324,21 @@ static int run_doc_command(const BuildPlan *plan)
     Arena       std_arena = arena_create(kb(16));
     const char *std_dir   = tinoc_resolve_std_path(&std_arena, plan);
     DocOptions  opts      = {
-        .target          = nullptr,
-        .symbol          = plan->doc_symbol,
-        .search_query    = nullptr,
-        .std_dir         = std_dir,
-        .out_path        = plan->out_path,
-        .include_private = plan->doc_private,
-        .json            = plan->json,
-        .md              = plan->doc_md,
-        .html            = plan->doc_html,
-        .excludes        = plan->doc_excludes,
-        .exclude_count   = plan->doc_exclude_count,
-        .plain           = plan->plain,
-        .check           = plan->fmt_check,
-        .open_browser    = plan->doc_open,
-        .no_readme       = plan->doc_no_readme,
+              .target          = nullptr,
+              .symbol          = plan->doc_symbol,
+              .search_query    = nullptr,
+              .std_dir         = std_dir,
+              .out_path        = plan->out_path,
+              .include_private = plan->doc_private,
+              .json            = plan->json,
+              .md              = plan->doc_md,
+              .html            = plan->doc_html,
+              .excludes        = plan->doc_excludes,
+              .exclude_count   = plan->doc_exclude_count,
+              .plain           = plan->plain,
+              .check           = plan->fmt_check,
+              .open_browser    = plan->doc_open,
+              .no_readme       = plan->doc_no_readme,
     };
     StrBuilder qsb = { .arena = &std_arena };
     if (plan->doc_arg_count >= 1 && strcmp(plan->doc_args[0], "search") == 0)
@@ -16718,11 +17346,17 @@ static int run_doc_command(const BuildPlan *plan)
         if (plan->doc_arg_count < 2)
         {
             arena_destroy(&std_arena);
-            diag_fatal(DIAG_BUILD, "expected search query after 'tinoc doc search'");
+            diag_fatal(
+                DIAG_BUILD,
+                "expected search query after 'tinoc doc search'"
+            );
         }
         for (usize qi = 1; qi < plan->doc_arg_count; qi++)
         {
-            if (qi > 1) sb_append_char(&qsb, ' ');
+            if (qi > 1)
+            {
+                sb_append_char(&qsb, ' ');
+            }
             sb_append_cstr(&qsb, plan->doc_args[qi]);
         }
         opts.search_query = qsb.items;
@@ -16758,7 +17392,7 @@ static void emit_build_json(
     bool              ok
 )
 {
-    double total = 0.0;
+    double total  = 0.0;
     bool   cached = false;
     if (times != nullptr)
     {
@@ -16769,7 +17403,9 @@ static void emit_build_json(
     char target_buf[128] = {};
     if (plan->target_triple != nullptr && plan->target_triple[0] != '\0')
     {
-        (void)snprintf(target_buf, sizeof(target_buf), "%s", plan->target_triple);
+        (
+            void
+        )snprintf(target_buf, sizeof(target_buf), "%s", plan->target_triple);
     }
     else
     {
@@ -16781,9 +17417,10 @@ static void emit_build_json(
             plan->target_arch != nullptr ? plan->target_arch : host_arch_name()
         );
     }
-    const char *cc = resolve_cc(plan);
-    const char *cstd =
-        (plan->c_std != nullptr && plan->c_std[0] != '\0') ? plan->c_std : "c11";
+    const char *cc   = resolve_cc(plan);
+    const char *cstd = (plan->c_std != nullptr && plan->c_std[0] != '\0')
+                           ? plan->c_std
+                           : "c11";
 
     (void)fputs("{\"schema_version\":1,\"version\":", stdout);
     diag_write_json_str(stdout, TINOC_VERSION);
@@ -16872,7 +17509,8 @@ int tinoc_cli_main(int argc, char **argv)
     {
         diag_fatal(
             DIAG_BUILD,
-            "'--json' is only supported for 'build', 'check', 'test', 'fmt', 'pkg', 'target', 'guide', and 'doc'"
+            "'--json' is only supported for 'build', 'check', 'test', 'fmt', "
+            "'pkg', 'target', 'guide', and 'doc'"
         );
     }
 
@@ -16881,13 +17519,13 @@ int tinoc_cli_main(int argc, char **argv)
         diag_fatal(DIAG_BUILD, "'--plain' is only supported for 'guide'");
     }
 
-    Arena    cfg_arena     = arena_create(kb(128));
-    DiagList cfg_diags     = {};
+    Arena    cfg_arena = arena_create(kb(128));
+    DiagList cfg_diags = {};
     jmp_buf  cfg_trap;
     bool     cfg_json_trap =
-        plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_TEST ||
-                      plan.cmd == CMD_BUILD || plan.cmd == CMD_FMT ||
-                      plan.cmd == CMD_PKG);
+        plan.json &&
+        (plan.cmd == CMD_CHECK || plan.cmd == CMD_TEST ||
+         plan.cmd == CMD_BUILD || plan.cmd == CMD_FMT || plan.cmd == CMD_PKG);
     const char *volatile cfg_file_hint =
         plan.input_path != nullptr ? plan.input_path : "";
 
@@ -16906,7 +17544,14 @@ int tinoc_cli_main(int argc, char **argv)
             }
             else if (plan.cmd == CMD_BUILD)
             {
-                emit_build_json(&plan, cfg_file_hint, "", nullptr, &cfg_diags, false);
+                emit_build_json(
+                    &plan,
+                    cfg_file_hint,
+                    "",
+                    nullptr,
+                    &cfg_diags,
+                    false
+                );
             }
             else if (plan.cmd == CMD_FMT)
             {
@@ -17226,7 +17871,6 @@ int tinoc_cli_main(int argc, char **argv)
         diag_trap_end();
         diag_collect_end();
         diag_list_free(&cfg_diags);
-        cfg_json_trap = false;
     }
 
     if (plan.cmd == CMD_TEST)
@@ -17236,13 +17880,13 @@ int tinoc_cli_main(int argc, char **argv)
         return rc;
     }
 
-    Arena       arena      = arena_create(mb(128));
-    const char *input_path = nullptr;
-    const char *source     = nullptr;
-    const char *diag_file  = nullptr;
-    DiagList             check_diags     = {};
-    jmp_buf              check_trap;
-    bool                 check_json =
+    Arena       arena       = arena_create(mb(128));
+    const char *input_path  = nullptr;
+    const char *source      = nullptr;
+    const char *diag_file   = nullptr;
+    DiagList    check_diags = {};
+    jmp_buf     check_trap;
+    bool        check_json =
         plan.json && (plan.cmd == CMD_CHECK || plan.cmd == CMD_BUILD);
     const char *volatile check_file_hint =
         plan.eval_code != nullptr
@@ -17487,7 +18131,7 @@ int tinoc_cli_main(int argc, char **argv)
         input_path      = resolve_input_path(&plan);
         check_file_hint = input_path;
         source          = read_file_text(&arena, input_path);
-        diag_file  = input_path;
+        diag_file       = input_path;
     }
 
     StageTimes times     = {};
@@ -17608,7 +18252,8 @@ int tinoc_cli_main(int argc, char **argv)
         if (plan.cc == nullptr || plan.cc[0] == '\0')
         {
             const char *env_cc = getenv("CC");
-            plan.cc = (env_cc != nullptr && env_cc[0] != '\0') ? env_cc : "clang";
+            plan.cc =
+                (env_cc != nullptr && env_cc[0] != '\0') ? env_cc : "clang";
         }
     }
 #endif

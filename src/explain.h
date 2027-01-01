@@ -7,11 +7,11 @@
 
 typedef struct
 {
-    const char *code;        // Stable code, e.g. "E0102" or "W0001"
-    const char *alias;       // Optional short alias, e.g. "W001"
-    const char *category;    // "syntax" | "type" | "memory" | "errors" | "warning"
-    const char *title;       // Short one-line title
-    const char *why;         // Plain explanation of why this happens
+    const char *code;     // Stable code, e.g. "E0102" or "W0001"
+    const char *alias;    // Optional short alias, e.g. "W001"
+    const char *category; // "syntax" | "type" | "memory" | "errors" | "warning"
+    const char *title;    // Short one-line title
+    const char *why;      // Plain explanation of why this happens
     const char *bad_snippet; // Minimal failing Tinoc snippet
     const char *fix_snippet; // Minimal fixed Tinoc snippet
     const char *guide_topic; // Related `tinoc guide <topic>` slug

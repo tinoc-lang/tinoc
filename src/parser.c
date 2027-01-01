@@ -2939,7 +2939,7 @@ static Node *primary(Arena *arena, Token **rest, Token *tok)
 }
 
 // Returns true if `tok` begins a generic associated proc header:
-// `Owner($T, $N: usize).method_name(...)`.
+// `Owner($T, $N: usize).proc_name(...)`.
 static bool is_generic_assoc_proc_head(const Token *tok)
 {
     if (tok == nullptr || tok->kind != TK_IDENT || !equal(tok->next, "("))
@@ -3028,7 +3028,8 @@ static Proc *proc_def_ext(
                 .primary = tok_span(tok),
                 .primary_msg =
                     "receiver list must contain exactly one parameter",
-                .help = "put additional parameters after the method name",
+                .help =
+                    "put additional parameters after the receiver proc name",
             };
             diag_emit(&d);
         }
@@ -3064,7 +3065,7 @@ static Proc *proc_def_ext(
                 .stage   = DIAG_PARSE,
                 .primary = inner->span,
                 .primary_msg =
-                    "cannot define methods on a qualified/imported type",
+                    "cannot define receiver procs on a qualified/imported type",
                 .help =
                     "define receiver procedures in the same module as the type",
             };

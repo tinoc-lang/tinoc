@@ -336,7 +336,7 @@ pub proc (w: &mut JsonWriter) end_array(): void {
 }
 
 /// Writes an object field name followed by `:`. Call a `val_*` or `begin_*`
-/// method right after this to write the field's value.
+/// receiver proc right after this to write the field's value.
 pub proc (w: &mut JsonWriter) key(k: str): void {
     if w.&.needs_comma {
         w.&.out.push_byte(44); // ','

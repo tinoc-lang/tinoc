@@ -1130,7 +1130,7 @@ proc Kind.tag(): i32 {
             runner.run(cat, "immutable ref deref r.&. hides &mut scale", lambda: assert_not_in("scale", dot_labels("proc f(r: &Vec2): void { r.&.<|> }\n")))
 
             # Receiver mutability filtering on values, fields, arrays
-            runner.run(cat, "let v shows T & &T methods (copy_len, add)", lambda: (lambda l: (assert_in("copy_len", l), assert_in("add", l)))(dot_labels("proc f(): void { let v = Vec2.zero(); v.<|> }\n")))
+            runner.run(cat, "let v shows T & &T receiver procs (copy_len, add)", lambda: (lambda l: (assert_in("copy_len", l), assert_in("add", l)))(dot_labels("proc f(): void { let v = Vec2.zero(); v.<|> }\n")))
             runner.run(cat, "let v hides &mut scale and *mut zero_out", lambda: (lambda l: (assert_not_in("scale", l), assert_not_in("zero_out", l)))(dot_labels("proc f(): void { let v = Vec2.zero(); v.<|> }\n")))
             runner.run(cat, "mut v shows &mut scale", lambda: assert_in("scale", dot_labels("proc f(): void { mut v = Vec2.zero(); v.<|> }\n")))
             runner.run(cat, "let r: Rect -> r.pos. hides &mut scale", lambda: assert_not_in("scale", dot_labels("proc f(r: Rect): void { r.pos.<|> }\n")))
@@ -2289,7 +2289,7 @@ proc run_hash(): u64 {
             runner.run(cat, "goto-def on generic type arg Key", lambda: assert_eq(extract_target_line(sess.definition(u_con, ln_key, cl_key + 9)), 0))
             runner.run(cat, "hover on generic type arg Key", lambda: assert_true("Key" in (sess.hover_pos(u_con, ln_key, cl_key + 9) or "")))
 
-            # 17b. Strict `.&` reference dot completion parity (no fields/methods on `ref.`, shown on `ref.&.`)
+            # 17b. Strict `.&` reference dot completion parity (no fields/procs on `ref.`, shown on `ref.&.`)
             ref_strict_src = """struct TestRef {
     name: str;
 }
@@ -2364,9 +2364,9 @@ proc f2(b: Box(Tier)): i32 { switch b.item { .<|> } return 0; }
             u_rg, _ = sess.open_doc("ren_gen.tnc", gen_src)
             ln_cnt, cl_cnt = find_pos(gen_src, "s1.count()")
             prep_cnt = sess.prepare_rename(u_rg, ln_cnt, cl_cnt + 4)
-            runner.run(cat, "prepareRename on generic receiver method count succeeds", lambda: assert_eq((prep_cnt.get("result") or {}).get("placeholder"), "count"))
+            runner.run(cat, "prepareRename on generic receiver proc count succeeds", lambda: assert_eq((prep_cnt.get("result") or {}).get("placeholder"), "count"))
             ren_cnt = sess.rename(u_rg, ln_cnt, cl_cnt + 4, "size_of_stack")
-            runner.run(cat, "rename on generic receiver method count succeeds", lambda: assert_true("result" in ren_cnt and ren_cnt["result"] is not None))
+            runner.run(cat, "rename on generic receiver proc count succeeds", lambda: assert_true("result" in ren_cnt and ren_cnt["result"] is not None))
 
             ln_fs, cl_fs = find_pos(gen_src, "struct FixedStack")
             prep_fs = sess.prepare_rename(u_rg, ln_fs, cl_fs + 8)

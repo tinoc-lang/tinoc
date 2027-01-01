@@ -15,7 +15,7 @@ Read this card once before writing any `.tnc` code.
 | `a and b`, `a or b`, `!a` | `a && b`, `a || b` |
 | `r.&` (deref `&T` / `&mut T`) | `*r` / `r.*` |
 | `p.*` (deref `*T` / `*mut T` / `[*]T`) | `*p` / `p.&` |
-| `r.&.method()` (explicit deref on `&T`) | `r.method()` (no auto-deref on `&T`) |
+| `r.&.foo()` (explicit deref on `&T` receiver proc) | `r.foo()` (no auto-deref on `&T`) |
 | `Vec($T)`, `Option($T)` | `Vec<T>`, `Option<T>`, `?T` |
 | `Option(i32).some(1)` / `.none()` | `Some(1)` / `null` |
 | `opt.unwrap()` / `opt.unwrap_or(0)` | `opt.expect("msg")` (does not exist) |

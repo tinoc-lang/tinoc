@@ -263,7 +263,7 @@ proc run_p3c_04(): void {
     @assert(acc.total == 15 and acc.count == 3);
 }
 
-#test "phase3c: variadic pack with &mut elements and receiver methods"
+#test "phase3c: variadic pack with &mut elements and receiver procs"
 proc test_p3c_04(): void {
     run_p3c_04();
 }

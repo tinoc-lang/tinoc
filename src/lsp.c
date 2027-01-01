@@ -3259,7 +3259,8 @@ static const char *lsp_lookup_builtin_or_prim_hover(Str word, bool is_at)
               "`void`." },
             { "has_decl",
               "```tinoc\n@has_decl(T, name): bool\n```\n\nCompile-time check "
-              "whether type `T` defines a method named `name`." },
+              "whether type `T` defines an associated or receiver proc named "
+              "`name`." },
             { "offset_of",
               "```tinoc\n@offset_of(T, field_name): usize\n```\n\nReturns the "
               "byte offset of `field_name` within struct or union `T`." },
@@ -7509,12 +7510,12 @@ static bool lsp_recv_mode_compatible(
     {
         return false;
     }
-    // Raw pointers require explicit `.*` or UFCS (`Type.method(ptr, ...)`).
+    // Raw pointers require explicit `.*` or UFCS (`Type.proc_name(ptr, ...)`).
     if (str_starts_with(obj_ty, STR_LIT("*")))
     {
         return false;
     }
-    // References require explicit `.&` before field or method access.
+    // References require explicit `.&` before field or receiver proc access.
     if (str_starts_with(obj_ty, STR_LIT("&")))
     {
         return false;
@@ -7725,11 +7726,11 @@ static Str lsp_find_member_proc_ret(
     Arena        *scratch,
     const LspDoc *doc,
     Str           owner_ty,
-    Str           method_name
+    Str           proc_name
 )
 {
     if (doc == nullptr || !doc->has_index || owner_ty.len == 0 ||
-        method_name.len == 0)
+        proc_name.len == 0)
     {
         return STR_EMPTY;
     }
@@ -7745,7 +7746,7 @@ static Str lsp_find_member_proc_ret(
         {
             const LspEntry *e = members[mi];
             if (e->is_def && e->kind == LSP_SYM_PROC && e->is_assoc &&
-                str_eq(e->name, method_name))
+                str_eq(e->name, proc_name))
             {
                 Str raw_ret = e->type_name.len > 0
                                   ? e->type_name
@@ -7981,7 +7982,7 @@ static Str lsp_resolve_receiver_type_ex(
                             );
                         }
                     }
-                    // 3c. Receiver method call: `v.add(w)`, `opt.unwrap()`
+                    // 3c. Receiver proc call: `v.add(w)`, `opt.unwrap()`
                     if (ret_ty.len == 0)
                     {
                         Str recv_ty = lsp_resolve_receiver_type_ex(
@@ -8511,7 +8512,7 @@ static Str lsp_extract_proc_param_type_at(const LspEntry *pe, usize arg_idx)
     }
     const char *p   = pe->hover.ptr;
     const char *end = p + pe->hover.len;
-    // Skip receiver `(self: &T)` if receiver method
+    // Skip receiver `(self: &T)` if receiver proc
     const char *lp = nullptr;
     for (const char *q = p; q < end; q++)
     {
@@ -8916,7 +8917,7 @@ static Str lsp_infer_expected_enum(
             {
                 Str             callee = str_from_parts(t + cs, ce - cs);
                 const LspEntry *pe     = nullptr;
-                // Check receiver/assoc method if preceded by `.`
+                // Check receiver/associated proc if preceded by `.`
                 if (cs > 0 && t[cs - 1] == '.')
                 {
                     Str rty = lsp_resolve_receiver_type_ex(
@@ -9654,18 +9655,18 @@ static void lsp_handle_completion(
                                     bool is_variant =
                                         (type_def->kind == LSP_SYM_ENUM &&
                                          e->kind == LSP_SYM_ENUM_VARIANT);
-                                    bool is_method =
+                                    bool is_type_proc =
                                         (e->kind == LSP_SYM_PROC &&
                                          e->is_assoc);
-                                    if (!is_variant && !is_method)
+                                    if (!is_variant && !is_type_proc)
                                     {
                                         continue;
                                     }
-                                    if (is_method && !lsp_is_visible_from(
-                                                         e,
-                                                         doc_path,
-                                                         wroot
-                                                     ))
+                                    if (is_type_proc && !lsp_is_visible_from(
+                                                            e,
+                                                            doc_path,
+                                                            wroot
+                                                        ))
                                     {
                                         continue;
                                     }
@@ -9677,7 +9678,7 @@ static void lsp_handle_completion(
                                     }
                                     strmap_put_ptr(&seen, e->name, (void *)1);
                                     u32 ckind =
-                                        is_method
+                                        is_type_proc
                                             ? (e->recv_kind != RECV_NONE ? 2u
                                                                          : 3u)
                                             : lsp_completion_kind(e->kind);
@@ -9901,7 +9902,7 @@ static void lsp_handle_completion(
                                         bool is_field =
                                             (e->kind == LSP_SYM_FIELD &&
                                              !is_indir);
-                                        bool is_method =
+                                        bool is_type_proc =
                                             (e->kind == LSP_SYM_PROC &&
                                              e->is_assoc &&
                                              lsp_recv_mode_compatible(
@@ -9910,7 +9911,7 @@ static void lsp_handle_completion(
                                                  is_mut_var,
                                                  e->recv_kind
                                              ));
-                                        if (!is_field && !is_method)
+                                        if (!is_field && !is_type_proc)
                                         {
                                             continue;
                                         }
@@ -9937,7 +9938,7 @@ static void lsp_handle_completion(
                                             (void *)1
                                         );
                                         u32 ckind =
-                                            is_method
+                                            is_type_proc
                                                 ? 2u
                                                 : lsp_completion_kind(e->kind);
                                         emit_completion_item_doc(
@@ -11717,7 +11718,7 @@ static void ws_scan_file(LspState *st, const char *filepath)
                 if (kind == LSP_SYM_PROC && tok->next->kind == TK_PUNCT &&
                     tok->next->len == 1 && tok->next->loc[0] == '(')
                 {
-                    // Receiver proc: `proc (self: &T) method_name(...)`
+                    // Receiver proc: `proc (self: &T) proc_name(...)`
                     Token *cur = tok->next->next;
                     int    pd  = 1;
                     while (cur != nullptr && cur->kind != TK_EOF && pd > 0)
@@ -13019,7 +13020,7 @@ static usize lsp_parse_proc_param_names(Str hover, Str out_names[32])
         }
         if (first_rp != nullptr)
         {
-            // If `)` is followed by `.` (Type($T).method) or ` ident(`
+            // If `)` is followed by `.` (Type($T).proc_name) or ` ident(`
             // (receiver proc), skip the first paren group!
             const char *after = first_rp + 1;
             const char *hend  = hover.ptr + hover.len;

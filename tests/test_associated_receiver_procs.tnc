@@ -65,7 +65,7 @@ pub proc (p: *mut Vec2) zero_in_place(): void {
     Vec2.write_xy(p, 0.0, 0.0);
 }
 
-// --- Field vs. Method Disambiguation & TY_FN Field Precedence ---
+// --- Field vs. Receiver Proc Disambiguation & TY_FN Field Precedence ---
 
 pub struct Buf {
     pub len: usize;
@@ -83,7 +83,7 @@ proc triple(x: i32): i32 {
     return x * 3;
 }
 
-// --- Generic Struct + Associated & Receiver Procs + Method-Level $U ---
+// --- Generic Struct + Associated & Receiver Procs + Proc-Level $U ---
 
 pub struct Option($T) {
     pub has_val: bool;
@@ -293,8 +293,8 @@ proc test_vec2_modes(): void {
     @assert(r_mut.&.is_zero());
 }
 
-#test "generic option, fixed stack, and method-level $U"
-proc test_generic_methods(): void {
+#test "generic option, fixed stack, and proc-level $U"
+proc test_generic_type_procs(): void {
     mut opt = Option(i32).some(21);
     @assert(opt.is_some());
     @assert_eq(opt.unwrap_or(0), 21);
@@ -367,7 +367,7 @@ proc main(): i32 {
     Vec2.write_xy(p_null, 1.0, 2.0);
     @assert_eq(Vec2.read_x(p_null), -1.0);
 
-    // 2. Field vs. Method Disambiguation & TY_FN Field Precedence
+    // 2. Field vs. Receiver Proc Disambiguation & TY_FN Field Precedence
     let b = Buf { .len = 7 };
     @assert_eq(b.len, 7);
     @assert_eq(b.len(), 107);

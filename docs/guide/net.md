@@ -25,7 +25,7 @@ defer s.deinit();
 - `Ipv4Addr.parse("127.0.0.1")`, `SocketAddrV4.parse("127.0.0.1:8080")`, `resolve_ipv4(host, port)` (rejects embedded NULs).
 - `TcpListener.bind("127.0.0.1", 8080)` (or `bind_addr`) -> `accept()`, `local_port()`, `close()`.
 - `TcpStream.connect("127.0.0.1", 8080)` (or `connect_addr`) -> `read`, `read_exact`, `read_all_limit(max)`, `write_all`, `set_read_timeout_ms`, `set_write_timeout_ms`, `set_nodelay`, `shutdown_write`/`shutdown_both`, `close()`.
-- `UdpSocket.bind(...)` -> `send_to`, `recv_from`, `set_read_timeout_ms`, `close()` *(no `connect` method)*.
+- `UdpSocket.bind(...)` -> `send_to`, `recv_from`, `set_read_timeout_ms`, `close()` *(no `connect` receiver proc)*.
 
 ## `std.http` (HTTP/1.1 Only, No TLS)
 - `Url.parse(raw)`: supports `http://`, `https://`, `ws://`, `wss://`, RFC 3986 `userinfo@`, and validated bracketed IPv6 literals (`[::1]:8080`).

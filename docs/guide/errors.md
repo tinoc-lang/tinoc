@@ -57,6 +57,6 @@ if a.is_some() {
     let _ = y;
 }
 ```
-Key methods: `some`, `none`, `from_ptr`, `is_some`, `is_none`, `unwrap`, `unwrap_or`,
+Key procs: `some`, `none`, `from_ptr`, `is_some`, `is_none`, `unwrap`, `unwrap_or`,
 `or_else`, `and_then`, `map`, `filter`, `replace`, `take`, `clear`, `eq`.
 *(Note: `expect` does not exist — use `unwrap` or `unwrap_or`.)*

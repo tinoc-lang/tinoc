@@ -51,7 +51,7 @@ proc classify(n: i32): str {
     }
 }
 
-#test "tour: structs, methods, generics, loops, switch"
+#test "tour: structs, procs, generics, loops, switch"
 proc test_tour(): void {
     mut a = Vec2.new(2, 3);
     let b = Vec2.new(4, 1);
@@ -60,7 +60,7 @@ proc test_tour(): void {
     @assert_eq(a.y, 6);
 
     let ra: &Vec2 = &a;
-    // Explicit deref `.&` is required when calling a method on `&T`.
+    // Explicit deref `.&` is required when calling a receiver proc on `&T`.
     @assert_eq(ra.&.dot(&b), 22);
 
     @assert_eq(clamp_val(i32, 15, 0, 10), 10);

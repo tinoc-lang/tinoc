@@ -1218,7 +1218,7 @@ run_fail_test "assoc_test_tag" 'struct V { x: i32; } #test proc V.t(): void {} p
 run_fail_test "assoc_double_ptr_recv" 'struct V { x: i32; } proc (p: **V) foo(): void {} proc main(): i32 { return 0; }'
 run_fail_test "assoc_primitive_recv" 'proc (x: i32) foo(): i32 { return x; } proc main(): i32 { return 0; }'
 run_fail_test "assoc_alias_owner" 'struct V { x: i32; } type A = V; proc A.foo(): void {} proc main(): i32 { return 0; }'
-run_fail_test "assoc_dup_method" 'struct V { x: i32; } proc V.foo(): void {} proc (v: V) foo(): void {} proc main(): i32 { return 0; }'
+run_fail_test "assoc_dup_proc" 'struct V { x: i32; } proc V.foo(): void {} proc (v: V) foo(): void {} proc main(): i32 { return 0; }'
 run_fail_test "assoc_call_assoc_via_dot" 'struct V { x: i32; } proc V.new(x: i32): V { return .{ .x = x }; } proc main(): i32 { let v = V.new(1); let _w = v.new(2); return 0; }'
 run_fail_test "assoc_let_mut_recv" 'struct V { x: i32; } proc (v: &mut V) inc(): void { v.&.x += 1; } proc main(): i32 { let v = V { .x = 1 }; v.inc(); return 0; }'
 run_fail_test "assoc_rvalue_mut_recv" 'struct V { x: i32; } proc V.new(x: i32): V { return .{ .x = x }; } proc (v: &mut V) inc(): void { v.&.x += 1; } proc main(): i32 { V.new(1).inc(); return 0; }'
@@ -1232,7 +1232,7 @@ run_fail_test "assoc_where_fail" 'struct S($T, $N: usize) { data: [$N]$T; } proc
 run_fail_test "assoc_ummm_escape_peek" 'struct S($T, $N: usize) { data: [$N]$T; } proc S($T, $N: usize).init(): S($T, $N) { return .{}; } proc (s: &S($T, $N)) peek(): &$T { return &s.&.data[0]; } proc bad(): &i32 { mut s = S(i32, 4).init(); return s.peek(); } proc main(): i32 { let _r = bad(); return 0; }'
 run_fail_test "assoc_generic_fn_ptr_unbound" 'struct O($T) { v: $T; } proc O($T).some(v: $T): O($T) { return .{ .v = v }; } proc main(): i32 { let _f = O.some; return 0; }'
 
-# Cross-module coherence & private method negative tests
+# Cross-module coherence & private type-proc negative tests
 mkdir -p "$TMP_DIR/mod_assoc_neg"
 cp tests/mod_assoc/geo.tnc "$TMP_DIR/mod_assoc_neg/geo.tnc"
 
@@ -1258,10 +1258,10 @@ proc main(): i32 {
 }
 TNC_EOF
 if "$TINOC" check "$TMP_DIR/mod_assoc_neg/priv_meth.tnc" > /dev/null 2>&1; then
-    printf "  %s✗%s %-34s %s(unexpectedly passed)%s\n" "$C_RED" "$C_RESET" "neg:assoc_private_method" "$C_DIM" "$C_RESET"
+    printf "  %s✗%s %-34s %s(unexpectedly passed)%s\n" "$C_RED" "$C_RESET" "neg:assoc_private_proc" "$C_DIM" "$C_RESET"
     failed=$((failed + 1))
 else
-    printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:assoc_private_method" "$C_DIM" "$C_RESET"
+    printf "  %s✓%s %-34s %srejected%s\n" "$C_GREEN" "$C_RESET" "neg:assoc_private_proc" "$C_DIM" "$C_RESET"
     passed=$((passed + 1))
 fi
 
@@ -2657,11 +2657,11 @@ run_cli_expect "doc_help_routing"          0 "tinoc[DOC]:"              help doc
 run_cli_expect "doc_std_list"              0 "std.mem"                  doc std --plain
 run_cli_expect "doc_std_mem"               0 "Arena"                    doc std.mem --plain
 run_cli_expect "doc_std_vec"               0 'Vec($T)'                  doc std.collections.vec --plain
-run_cli_expect "doc_symbol_arena"          0 "Methods ("                doc std.mem --symbol Arena --plain
+run_cli_expect "doc_symbol_arena"          0 "Receiver Procs ("         doc std.mem --symbol Arena --plain
 run_cli_expect "doc_symbol_ci"             0 "struct std.mem.Arena"     doc std.mem --symbol arena --plain
 run_cli_expect "doc_search_hashmap"        0 "std.collections.hash_map" doc search HashMap --plain
 run_cli_expect "doc_md_module"             0 "# Module \`std.mem\`"     doc std.mem --md
-run_cli_expect "doc_md_symbol"             0 "## Methods"               doc std.mem --symbol Arena --md
+run_cli_expect "doc_md_symbol"             0 "## Receiver Procs"        doc std.mem --symbol Arena --md
 run_cli_expect "doc_missing_mod_err"       1 "error[DOC]:"              doc std.no_such_module_404
 run_cli_expect "doc_missing_sym_err"       1 "error[DOC]:"              doc std.mem --symbol NoSuchSym404
 
@@ -2689,7 +2689,7 @@ run_cli_expect "doc_single_file_private"   0 "secret_helper"            doc "$TM
 doc_json_ok=0
 "$TINOC" doc std --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='doc' and d['ok'] and d['mode']=='list' and d['count']>=40" || doc_json_ok=1
 "$TINOC" doc std.mem --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='module' and d['module']['id']=='std.mem' and len(d['module']['symbols'])>=10" || doc_json_ok=1
-"$TINOC" doc std.mem --symbol Arena --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='symbol' and d['symbol']['name']=='Arena' and len(d['symbol']['methods'])>=10" || doc_json_ok=1
+"$TINOC" doc std.mem --symbol Arena --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='symbol' and d['symbol']['name']=='Arena' and len(d['symbol']['procs'])>=10" || doc_json_ok=1
 "$TINOC" doc search HashMap --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['mode']=='search' and d['count']>=5" || doc_json_ok=1
 "$TINOC" doc std.no_such_mod_404 --json | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['schema_version']==1 and d['command']=='doc' and d['ok'] is False and 'error' in d" || doc_json_ok=1
 if [ "$doc_json_ok" -eq 0 ]; then
@@ -2817,11 +2817,11 @@ assert syms["ApiError"].get("is_error") is True
 assert "#align 8" in syms["Client"]["decl"]
 assert "where Numeric($T)" in syms["small_id"]["signature"]
 assert "API_VERSION" in syms["API_VERSION"].get("source", "")
-meths = {mt["name"]: mt for mt in syms["Client"]["methods"]}
+meths = {mt["name"]: mt for mt in syms["Client"]["procs"]}
 assert meths["new"]["is_static"] is True and "Client.new" in meths["new"].get("source", "")
 assert meths["ping"]["is_static"] is False and "ping" in meths["ping"].get("source", "")
 assert "@media(hover:none){.copy-btn{opacity:0.85;}.anchor{opacity:0.55;}}" in h
-for feat in ["resolveTypeLink", "resolveIntraLink", "renderAll", "helpModal", "kindFilter", "retFilter", "doc-table", "Copy path", "Associated Procedures", "Re-exports", "symBadges", "renderMethodCards"]:
+for feat in ["resolveTypeLink", "resolveIntraLink", "renderAll", "helpModal", "kindFilter", "retFilter", "doc-table", "Copy path", "Associated Procs", "Receiver Procs", "Re-exports", "symBadges", "renderProcCards"]:
     assert feat in h, feat
 md = Path(sys.argv[3]).read_text(encoding="utf-8")
 assert "## Re-exports" in md and "pub import .cdn : avatar_url;" in md

@@ -67,7 +67,7 @@ static bool inspect_parse_target(
     const char *last_colon = strrchr(raw, ':');
     if (last_colon != nullptr && last_colon > raw)
     {
-        const char *p2 = last_colon + 1;
+        const char *p2   = last_colon + 1;
         bool        c_ok = (*p2 != '\0');
         while (*p2 != '\0')
         {
@@ -100,7 +100,7 @@ static bool inspect_parse_target(
                 if (plen < out_cap)
                 {
                     memcpy(out_path, raw, plen);
-                    out_path[plen] = '\0';
+                    out_path[plen]   = '\0';
                     unsigned long ln = strtoul(prev_colon + 1, nullptr, 10);
                     unsigned long cl = strtoul(last_colon + 1, nullptr, 10);
                     *out_line        = (u32)ln;
@@ -115,7 +115,11 @@ static bool inspect_parse_target(
     return false;
 }
 
-static bool inspect_path_matches(Str entry_path, const char *target_path, const char *canon_target)
+static bool inspect_path_matches(
+    Str         entry_path,
+    const char *target_path,
+    const char *canon_target
+)
 {
     if (entry_path.len == 0)
     {
@@ -135,7 +139,7 @@ static bool inspect_path_matches(Str entry_path, const char *target_path, const 
     if (entry_path.len < sizeof(ebuf))
     {
         memcpy(ebuf, entry_path.ptr, entry_path.len);
-        ebuf[entry_path.len] = '\0';
+        ebuf[entry_path.len]  = '\0';
         char ecanon[PATH_MAX] = {};
         if (canon_target != nullptr && canon_target[0] != '\0' &&
             realpath(ebuf, ecanon) != nullptr &&
@@ -229,9 +233,14 @@ int run_inspect_command(const BuildPlan *plan)
         {
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"inspect\",\"ok\":false,\"file\":", stdout);
+            (
+                void
+            )fputs(",\"command\":\"inspect\",\"ok\":false,\"file\":", stdout);
             diag_write_json_str(stdout, file_path);
-            (void)fputs(",\"error\":\"file not found\",\"diagnostics\":[]}\n", stdout);
+            (void)fputs(
+                ",\"error\":\"file not found\",\"diagnostics\":[]}\n",
+                stdout
+            );
             (void)fflush(stdout);
             return 1;
         }
@@ -241,13 +250,13 @@ int run_inspect_command(const BuildPlan *plan)
     char canon_path[PATH_MAX] = {};
     (void)realpath(file_path, canon_path);
 
-    Arena     arena      = arena_create(mb(64));
-    BuildPlan check_plan = *plan;
-    check_plan.cmd       = CMD_CHECK;
+    Arena     arena       = arena_create(mb(64));
+    BuildPlan check_plan  = *plan;
+    check_plan.cmd        = CMD_CHECK;
     check_plan.input_path = file_path;
 
     const char *source = read_file_text(&arena, file_path);
-    LspIndex    idx    = {.arena = &arena};
+    LspIndex    idx    = { .arena = &arena };
     DiagList    diags  = {};
     jmp_buf     trap;
 
@@ -272,10 +281,10 @@ int run_inspect_command(const BuildPlan *plan)
     if (has_cursor && !plan->inspect_symbols)
     {
         // 0-based cursor for LspEntry comparison
-        u32              qline = req_line > 0 ? req_line - 1U : 0U;
-        u32              qcol  = req_col > 0 ? req_col - 1U : 0U;
-        const LspEntry  *best  = nullptr;
-        u32              best_span = UINT_MAX;
+        u32             qline     = req_line > 0 ? req_line - 1U : 0U;
+        u32             qcol      = req_col > 0 ? req_col - 1U : 0U;
+        const LspEntry *best      = nullptr;
+        u32             best_span = UINT_MAX;
 
         for (const LspEntry *e = idx.head; e != nullptr; e = e->next)
         {
@@ -361,15 +370,30 @@ int run_inspect_command(const BuildPlan *plan)
             );
             if (best->hover.len > 0)
             {
-                (void)printf("  %s├─%s sig   " STR_FMT "\n", t.dim, t.reset, STR_ARG(best->hover));
+                (void)printf(
+                    "  %s├─%s sig   " STR_FMT "\n",
+                    t.dim,
+                    t.reset,
+                    STR_ARG(best->hover)
+                );
             }
             if (best->type_name.len > 0)
             {
-                (void)printf("  %s├─%s type  " STR_FMT "\n", t.dim, t.reset, STR_ARG(best->type_name));
+                (void)printf(
+                    "  %s├─%s type  " STR_FMT "\n",
+                    t.dim,
+                    t.reset,
+                    STR_ARG(best->type_name)
+                );
             }
             if (best->doc.len > 0)
             {
-                (void)printf("  %s├─%s doc   " STR_FMT "\n", t.dim, t.reset, STR_ARG(best->doc));
+                (void)printf(
+                    "  %s├─%s doc   " STR_FMT "\n",
+                    t.dim,
+                    t.reset,
+                    STR_ARG(best->doc)
+                );
             }
             (void)printf(
                 "  %s╰─%s def   " STR_FMT ":%u:%u\n",
@@ -432,13 +456,15 @@ int run_inspect_command(const BuildPlan *plan)
         usize count = 0;
         for (const LspEntry *e = idx.head; e != nullptr; e = e->next)
         {
-            if (!e->is_def || !inspect_path_matches(e->path, file_path, canon_path))
+            if (!e->is_def ||
+                !inspect_path_matches(e->path, file_path, canon_path))
             {
                 continue;
             }
             count++;
             (void)printf(
-                "  %s├─%s %s%-8s%s %s" STR_FMT "%s  %s" STR_FMT "%s  %s:%u:%u%s\n",
+                "  %s├─%s %s%-8s%s %s" STR_FMT "%s  %s" STR_FMT
+                "%s  %s:%u:%u%s\n",
                 t.dim,
                 t.reset,
                 t.dim,
@@ -456,12 +482,7 @@ int run_inspect_command(const BuildPlan *plan)
                 t.reset
             );
         }
-        (void)printf(
-            "  %s╰─%s %zu symbol(s)\n",
-            t.dim,
-            t.reset,
-            count
-        );
+        (void)printf("  %s╰─%s %zu symbol(s)\n", t.dim, t.reset, count);
     }
 
     diag_list_free(&diags);

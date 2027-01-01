@@ -193,9 +193,9 @@ void        diag_write_json_str(FILE *out, const char *s);
 void        diag_write_json_str_n(FILE *out, const char *s, usize len);
 void        diag_print_json_items(FILE *out, const DiagList *list);
 void        diag_print_json_list(
-    FILE           *out,
-    const char     *command,
-    const char     *file,
-    const DiagList *list,
-    bool            ok
-);
+           FILE           *out,
+           const char     *command,
+           const char     *file,
+           const DiagList *list,
+           bool            ok
+       );

@@ -12,7 +12,7 @@ Source-verified against `src/parser.c`, `src/sema.c`, `src/cli.c`, `src/codegen.
 | `invalid logical operator '&&'` / `'||'` | Use keyword `and` / `or`. |
 | `'.=' requires an explicit pointer or reference type annotation` | Annotate the type before `.=`, e.g. `let r: &i32 .= val;` (`: &T`, `: &mut T`, `: *T`, `: *mut T`). |
 | `invalid 'main' parameters` | Use `proc main(): c_int` (or `i32`/`void`) or `proc main(argc: c_int, argv: [*]c_str): c_int`. |
-| `receiver list must contain exactly one parameter` | Put extra parameters after the method name: `proc (self: &mut Foo) add(x: i32): void`. |
+| `receiver list must contain exactly one parameter` | Put extra parameters after the receiver proc name: `proc (self: &mut Foo) add(x: i32): void`. |
 | `cannot reassign immutable binding` | Declare with `mut` instead of `let`. |
 | `inaccessible struct field` | Mark the field `pub` (or `pkg` for same-package access). |
 | `use '[]' instead of '.{}' to zero-initialize an array` | Write `mut buf: [128]u8 = [];` (`.{}` is for structs, `[]` is for arrays). |
@@ -25,14 +25,14 @@ Source-verified against `src/parser.c`, `src/sema.c`, `src/cli.c`, `src/codegen.
 | `non-null reference '&T' is not allowed inside a union` | Use a nullable pointer `*T` or `*mut T` inside `union`. |
 | `name already bound in this module` | Rename one import with `as <alias>`. |
 | `assignment to undeclared identifier '_'` | Tinoc has no `_ = expr;` discard assignment; unused locals are not fatal errors. |
-| `no associated procedure or method 'init' on type 'Arena'` | Use `mem.Arena.create(cap)` (or `try_create(cap)` / `from_buf(buf)`), and free with `arena.destroy()`. |
+| `no associated or receiver proc 'init' on type 'Arena'` | Use `mem.Arena.create(cap)` (or `try_create(cap)` / `from_buf(buf)`), and free with `arena.destroy()`. |
 
 ---
 
-## 2. Method Dispatch & Pointer Traps
+## 2. Receiver Proc Dispatch & Pointer Traps
 
-1. **No auto-deref on `&T` / `&mut T` method calls:** If `r: &Foo` or `r: &mut Foo`, calling `r.bar()` is a compile error even when `bar` takes `(self: &Foo)`. Always write **`r.&.bar()`**.
-2. **No dot syntax on `*T` / `*mut T` receivers:** Calling `p.bar()` on a pointer-receiver method `(self: *Foo)` fails; call via UFCS **`Foo.bar(p, ...)`**.
+1. **No auto-deref on `&T` / `&mut T` receiver proc calls:** If `r: &Foo` or `r: &mut Foo`, calling `r.bar()` is a compile error even when `bar` takes `(self: &Foo)`. Always write **`r.&.bar()`**.
+2. **No dot syntax on `*T` / `*mut T` receivers:** Calling `p.bar()` on a pointer-receiver proc `(self: *Foo)` fails; call via UFCS **`Foo.bar(p, ...)`**.
 3. **No implicit integer narrowing or signed/unsigned mixing:** Even `@min`, `@max`, `@clamp`, and `@assert_eq` reject mixed signed/unsigned operands. Cast explicitly with `@cast(T, x)`.
 4. **No language-level `?T` optional:** `&T` is always non-null (`nullptr` -> `&T` is rejected). Use `std.option.Option($T)` or nullable `*T`.
 5. **Escaping stack references/slices:** Returning or storing `&local` or `local_arr[..]` is rejected at compile time. Allocate into a caller `&mut Arena` or return an owned `Vec`/`String`.

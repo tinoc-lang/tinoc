@@ -1525,8 +1525,8 @@ static bool tncc_has_ctrl_char(Str s)
 
 static bool tncc_is_safe_name(Str s, bool allow_dot)
 {
-    if (s.len == 0 || s.ptr == nullptr || s.ptr[0] == '-' ||
-        s.ptr[0] == '.' || s.ptr[s.len - 1] == '.')
+    if (s.len == 0 || s.ptr == nullptr || s.ptr[0] == '-' || s.ptr[0] == '.' ||
+        s.ptr[s.len - 1] == '.')
     {
         return false;
     }
@@ -1629,9 +1629,9 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
 {
     tncc_expect_kind(obj, TNCC_V_OBJ, "package");
     static const char *const ALLOWED[] = {
-        "name", "version", "min_tinoc_version", "fingerprint",
-        "kind", "entry",   "description",       "license",
-        "repository",      "homepage",          "authors",
+        "name",       "version",  "min_tinoc_version", "fingerprint",
+        "kind",       "entry",    "description",       "license",
+        "repository", "homepage", "authors",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -1756,7 +1756,12 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         }
         else if (str_eq_cstr(f->key, "authors"))
         {
-            tncc_read_str_array(arena, f->val, "package.authors", &cfg->authors);
+            tncc_read_str_array(
+                arena,
+                f->val,
+                "package.authors",
+                &cfg->authors
+            );
         }
         else if (str_eq_cstr(f->key, "fingerprint"))
         {

@@ -13,9 +13,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "syntax",
         .title    = "Procedures use 'proc' instead of 'fn' or 'func'",
-        .why =
-            "Tinoc declares procedures with the 'proc' keyword, not 'fn', "
-            "'func', 'function', or 'def'.",
+        .why = "Tinoc declares procedures with the 'proc' keyword, not 'fn', "
+               "'func', 'function', or 'def'.",
         .bad_snippet = "fn add(a: i32, b: i32): i32 {\n    return a + b;\n}",
         .fix_snippet = "proc add(a: i32, b: i32): i32 {\n    return a + b;\n}",
         .guide_topic = "syntax",
@@ -25,9 +24,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "syntax",
         .title    = "Boolean operators use 'and' / 'or' instead of '&&' / '||'",
-        .why =
-            "Tinoc uses word operators 'and', 'or', and 'not' for boolean "
-            "logic. '&' and '|' are reserved for bitwise operations.",
+        .why = "Tinoc uses word operators 'and', 'or', and 'not' for boolean "
+               "logic. '&' and '|' are reserved for bitwise operations.",
         .bad_snippet = "if a > 0 && b > 0 || c == 0 { }",
         .fix_snippet = "if a > 0 and b > 0 or c == 0 { }",
         .guide_topic = "syntax",
@@ -36,11 +34,10 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .code     = "E0003",
         .alias    = nullptr,
         .category = "syntax",
-        .title    = "Mutable parameter syntax uses 'mut' on the type or pointer",
-        .why =
-            "Tinoc does not put 'mut' before parameter names. Use a mutable "
-            "pointer ('*mut T') or mutable slice ('[]mut T') when a proc "
-            "mutates caller data.",
+        .title = "Mutable parameter syntax uses 'mut' on the type or pointer",
+        .why = "Tinoc does not put 'mut' before parameter names. Use a mutable "
+               "pointer ('*mut T') or mutable slice ('[]mut T') when a proc "
+               "mutates caller data.",
         .bad_snippet = "proc bump(mut x: i32): void { x += 1; }",
         .fix_snippet = "proc bump(x: *mut i32): void { x.* += 1; }",
         .guide_topic = "pointers",
@@ -50,9 +47,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "syntax",
         .title    = "Struct literal syntax uses '.field = value'",
-        .why =
-            "Struct literals in Tinoc use '.field = value' (designated "
-            "initializers) instead of 'field: value'.",
+        .why      = "Struct literals in Tinoc use '.field = value' (designated "
+                    "initializers) instead of 'field: value'.",
         .bad_snippet = "let p = Point { x: 1, y: 2 };",
         .fix_snippet = "let p = Point { .x = 1, .y = 2 };",
         .guide_topic = "structs",
@@ -61,14 +57,15 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .code     = "E0005",
         .alias    = nullptr,
         .category = "syntax",
-        .title    = "Dangling doc comment ('///') not attached to a declaration",
+        .title = "Dangling doc comment ('///') not attached to a declaration",
         .why =
             "A '///' doc comment must appear directly above a proc, struct, "
             "enum, field, variant, type alias, or top-level binding. Use '//!' "
             "at the top of a file for module-level docs or '//' for normal "
             "comments.",
         .bad_snippet = "/// orphan comment\n\nproc main(): c_int { return 0; }",
-        .fix_snippet = "//! Module overview.\n\n/// Entry point.\nproc main(): c_int { return 0; }",
+        .fix_snippet = "//! Module overview.\n\n/// Entry point.\nproc main(): "
+                       "c_int { return 0; }",
         .guide_topic = "syntax",
     },
     {
@@ -88,9 +85,9 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "type",
         .title    = "Type mismatch",
-        .why =
-            "Tinoc never silently coerces between incompatible types. Make "
-            "both sides the same type or convert explicitly with '@cast(T, x)'.",
+        .why = "Tinoc never silently coerces between incompatible types. Make "
+               "both sides the same type or convert explicitly with '@cast(T, "
+               "x)'.",
         .bad_snippet = "let x: i32 = \"hello\";",
         .fix_snippet = "let x: str = \"hello\";",
         .guide_topic = "types",
@@ -103,9 +100,11 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .why =
             "Mixing signed (i32, i64, isize) and unsigned (u32, u64, usize) "
             "integers in arithmetic or comparisons is a common C bug. Cast one "
-            "operand explicitly with '@cast' so the intended signedness is clear.",
+            "operand explicitly with '@cast' so the intended signedness is "
+            "clear.",
         .bad_snippet = "let a: i32 = -1;\nlet b: usize = 4;\nlet ok = a < b;",
-        .fix_snippet = "let a: i32 = -1;\nlet b: usize = 4;\nlet ok = a < @cast(i32, b);",
+        .fix_snippet =
+            "let a: i32 = -1;\nlet b: usize = 4;\nlet ok = a < @cast(i32, b);",
         .guide_topic = "types",
     },
     {
@@ -128,8 +127,10 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .title    = "Cannot strip const / immutable qualifier",
         .why =
             "A read-only pointer ('*T') or slice ('[]T') cannot be passed or "
-            "cast to a mutable pointer ('*mut T') or mutable slice ('[]mut T').",
-        .bad_snippet = "proc write_one(p: *u8): void {\n    let m: *mut u8 = p;\n}",
+            "cast to a mutable pointer ('*mut T') or mutable slice ('[]mut "
+            "T').",
+        .bad_snippet =
+            "proc write_one(p: *u8): void {\n    let m: *mut u8 = p;\n}",
         .fix_snippet = "proc write_one(p: *mut u8): void {\n    p.* = 1;\n}",
         .guide_topic = "pointers",
     },
@@ -143,7 +144,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
             "typos, missing 'import' statements, or missing 'pub' visibility "
             "on an imported declaration.",
         .bad_snippet = "proc main(): c_int {\n    return unknown_val;\n}",
-        .fix_snippet = "proc main(): c_int {\n    let val: c_int = 0;\n    return val;\n}",
+        .fix_snippet =
+            "proc main(): c_int {\n    let val: c_int = 0;\n    return val;\n}",
         .guide_topic = "modules",
     },
     {
@@ -151,9 +153,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "type",
         .title    = "Invalid pointer or dereference operation",
-        .why =
-            "Tinoc uses postfix '.&' to take an address and postfix '.*' to "
-            "dereference a pointer (not prefix '&' or '*').",
+        .why = "Tinoc uses postfix '.&' to take an address and postfix '.*' to "
+               "dereference a pointer (not prefix '&' or '*').",
         .bad_snippet = "var x: i32 = 1;\nlet p = &x;\nlet v = *p;",
         .fix_snippet = "var x: i32 = 1;\nlet p = x.&;\nlet v = p.*;",
         .guide_topic = "pointers",
@@ -168,8 +169,10 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
             "returns, so returning a pointer or slice into it would dangle. "
             "Return the value by copy, write into a caller-provided buffer, or "
             "allocate with an Allocator.",
-        .bad_snippet = "proc bad(): *i32 {\n    var x: i32 = 7;\n    return x.&;\n}",
-        .fix_snippet = "proc good(): i32 {\n    var x: i32 = 7;\n    return x;\n}",
+        .bad_snippet =
+            "proc bad(): *i32 {\n    var x: i32 = 7;\n    return x.&;\n}",
+        .fix_snippet =
+            "proc good(): i32 {\n    var x: i32 = 7;\n    return x;\n}",
         .guide_topic = "memory",
     },
     {
@@ -194,7 +197,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
             "Storing a pointer or slice to a short-lived local inside an "
             "outer variable or struct would outlive the local. Keep the value "
             "in an outer scope or allocate it on an Arena/heap allocator.",
-        .bad_snippet = "var out: ?*i32 = nullptr;\nif true {\n    var local: i32 = 1;\n    out = local.&;\n}",
+        .bad_snippet = "var out: ?*i32 = nullptr;\nif true {\n    var local: "
+                       "i32 = 1;\n    out = local.&;\n}",
         .fix_snippet = "var local: i32 = 1;\nvar out: ?*i32 = local.&;",
         .guide_topic = "memory",
     },
@@ -221,8 +225,10 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
             "procedure must return an error union ('E!T') and 'try' cannot be "
             "used inside 'defer' or 'errdefer'. Use 'catch' instead if the "
             "procedure does not return an error union.",
-        .bad_snippet = "proc main(): c_int {\n    let v = try may_fail();\n    return v;\n}",
-        .fix_snippet = "proc main(): c_int {\n    let v = may_fail() catch 0;\n    return v;\n}",
+        .bad_snippet = "proc main(): c_int {\n    let v = try may_fail();\n    "
+                       "return v;\n}",
+        .fix_snippet = "proc main(): c_int {\n    let v = may_fail() catch "
+                       "0;\n    return v;\n}",
         .guide_topic = "errors",
     },
     {
@@ -242,11 +248,11 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = nullptr,
         .category = "errors",
         .title    = "Invalid error union type or operand",
-        .why =
-            "Error unions have the form 'ErrorEnum!Payload' where the error "
-            "side is an enum type and the ok payload is distinct from it.",
+        .why = "Error unions have the form 'ErrorEnum!Payload' where the error "
+               "side is an enum type and the ok payload is distinct from it.",
         .bad_snippet = "proc bad(): i32!i32 { return 1; }",
-        .fix_snippet = "enum MyErr { Failed }\nproc good(): MyErr!i32 { return 1; }",
+        .fix_snippet =
+            "enum MyErr { Failed }\nproc good(): MyErr!i32 { return 1; }",
         .guide_topic = "errors",
     },
     {
@@ -254,9 +260,8 @@ static const ExplainEntry EXPLAIN_ENTRIES[] = {
         .alias    = "W001",
         .category = "warning",
         .title    = "Unused variable or binding",
-        .why =
-            "A declared local variable is never read. Remove it, use it, or "
-            "prefix its name with '_' if ignoring it is intentional.",
+        .why = "A declared local variable is never read. Remove it, use it, or "
+               "prefix its name with '_' if ignoring it is intentional.",
         .bad_snippet = "proc f(): void {\n    let temp: i32 = 42;\n}",
         .fix_snippet = "proc f(): void {\n    let _temp: i32 = 42;\n}",
         .guide_topic = "syntax",
@@ -480,7 +485,7 @@ int run_explain_command(const BuildPlan *plan)
 {
     usize       count = sizeof(EXPLAIN_ENTRIES) / sizeof(EXPLAIN_ENTRIES[0]);
     const char *arg   = plan->explain_code;
-    UiTheme     t     = plan->plain ? ui_theme_fd(-1) : ui_theme_fd(STDOUT_FILENO);
+    UiTheme     t = plan->plain ? ui_theme_fd(-1) : ui_theme_fd(STDOUT_FILENO);
 
     // List all codes when no code or "list" / "--list" is given
     if (arg == nullptr || arg[0] == '\0' || strcmp(arg, "list") == 0 ||
@@ -490,7 +495,9 @@ int run_explain_command(const BuildPlan *plan)
         {
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"explain\",\"ok\":true,\"codes\":[", stdout);
+            (
+                void
+            )fputs(",\"command\":\"explain\",\"ok\":true,\"codes\":[", stdout);
             for (usize i = 0; i < count; i++)
             {
                 if (i > 0)
@@ -541,7 +548,9 @@ int run_explain_command(const BuildPlan *plan)
         {
             (void)fputs("{\"schema_version\":1,\"version\":", stdout);
             diag_write_json_str(stdout, TINOC_VERSION);
-            (void)fputs(",\"command\":\"explain\",\"ok\":false,\"error\":", stdout);
+            (
+                void
+            )fputs(",\"command\":\"explain\",\"ok\":false,\"error\":", stdout);
             diag_write_json_str(stdout, "unknown diagnostic code");
             (void)fputs(",\"code\":", stdout);
             diag_write_json_str(stdout, arg);

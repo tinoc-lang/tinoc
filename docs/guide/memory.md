@@ -10,7 +10,7 @@ arrays have value semantics; slices (`[]T`, `str`) are non-owning `{ ptr, len }`
 | `*T` / `*mut T` | `&raw x` / `&raw mut x` | `p.*` | Nullable raw pointer; check before deref |
 | `[*]T` / `[*]mut T` | pointer / slice `.ptr` | `p[i]` / `p.*` | Multi-item C-style pointer |
 
-- **No auto-deref on `&T`**: call methods as `r.&.method()` and access fields as `r.&.field`.
+- **No auto-deref on `&T`**: call receiver procs as `r.&.foo()` and access fields as `r.&.field`.
 - **Const-pointer provenance**: casting an immutable `*T` to `usize` and back to `*mut T` is rejected by sema (including across `mut` reassignment and arithmetic).
 
 ## `defer` and `errdefer`

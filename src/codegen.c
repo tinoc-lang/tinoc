@@ -5509,7 +5509,8 @@ emit_runtime_helpers(StrBuilder *sb, const RuntimeNeeds *needs, bool test_mode)
     {
         sb_append_cstr(
             sb,
-            "TNC_UNUSED static inline void tinoc_assert(bool cond, const char *msg)\n"
+            "TNC_UNUSED static inline void tinoc_assert(bool cond, const char "
+            "*msg)\n"
             "{\n"
             "    if (!cond)\n"
             "    {\n"
@@ -6211,7 +6212,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "    return ((double)clock() * 1000.0) / (double)CLOCKS_PER_SEC;\n"
         "#endif\n"
         "}\n\n"
-        "typedef struct { char *data; size_t len; size_t cap; bool oom; } TncJBuf;\n\n"
+        "typedef struct { char *data; size_t len; size_t cap; bool oom; } "
+        "TncJBuf;\n\n"
         "static void tnc_jbuf_reserve(TncJBuf *b, size_t extra)\n"
         "{\n"
         "    if (b->oom) return;\n"
@@ -6233,7 +6235,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "{\n"
         "    if (b->oom || s == NULL || n == 0) return;\n"
         "    tnc_jbuf_reserve(b, n);\n"
-        "    if (b->oom || b->data == NULL || b->len + n + 1 > b->cap) { b->oom = true; return; }\n"
+        "    if (b->oom || b->data == NULL || b->len + n + 1 > b->cap) { "
+        "b->oom = true; return; }\n"
         "    memcpy(b->data + b->len, s, n);\n"
         "    b->len += n;\n"
         "    b->data[b->len] = '\\0';\n"
@@ -6242,7 +6245,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "{\n"
         "    if (s != NULL) tnc_jbuf_bytes(b, s, strlen(s));\n"
         "}\n\n"
-        "static void tnc_jbuf_json_body_n(TncJBuf *b, const char *s, size_t n)\n"
+        "static void tnc_jbuf_json_body_n(TncJBuf *b, const char *s, size_t "
+        "n)\n"
         "{\n"
         "    if (s != NULL)\n"
         "    {\n"
@@ -6252,16 +6256,23 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "        {\n"
         "            unsigned char ch = p[i];\n"
         "            if (ch == '\"') { tnc_jbuf_cstr(b, \"\\\\\\\"\"); i++; }\n"
-        "            else if (ch == '\\\\') { tnc_jbuf_cstr(b, \"\\\\\\\\\"); i++; }\n"
-        "            else if (ch == '\\b') { tnc_jbuf_cstr(b, \"\\\\b\"); i++; }\n"
-        "            else if (ch == '\\f') { tnc_jbuf_cstr(b, \"\\\\f\"); i++; }\n"
-        "            else if (ch == '\\n') { tnc_jbuf_cstr(b, \"\\\\n\"); i++; }\n"
-        "            else if (ch == '\\r') { tnc_jbuf_cstr(b, \"\\\\r\"); i++; }\n"
-        "            else if (ch == '\\t') { tnc_jbuf_cstr(b, \"\\\\t\"); i++; }\n"
+        "            else if (ch == '\\\\') { tnc_jbuf_cstr(b, \"\\\\\\\\\"); "
+        "i++; }\n"
+        "            else if (ch == '\\b') { tnc_jbuf_cstr(b, \"\\\\b\"); i++; "
+        "}\n"
+        "            else if (ch == '\\f') { tnc_jbuf_cstr(b, \"\\\\f\"); i++; "
+        "}\n"
+        "            else if (ch == '\\n') { tnc_jbuf_cstr(b, \"\\\\n\"); i++; "
+        "}\n"
+        "            else if (ch == '\\r') { tnc_jbuf_cstr(b, \"\\\\r\"); i++; "
+        "}\n"
+        "            else if (ch == '\\t') { tnc_jbuf_cstr(b, \"\\\\t\"); i++; "
+        "}\n"
         "            else if (ch < 0x20u || ch == 0x7Fu)\n"
         "            {\n"
         "                char u[8];\n"
-        "                (void)snprintf(u, sizeof(u), \"\\\\u%04x\", (unsigned)ch);\n"
+        "                (void)snprintf(u, sizeof(u), \"\\\\u%04x\", "
+        "(unsigned)ch);\n"
         "                tnc_jbuf_cstr(b, u);\n"
         "                i++;\n"
         "            }\n"
@@ -6274,11 +6285,20 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "            else\n"
         "            {\n"
         "                size_t sl = 0;\n"
-        "                if ((ch & 0xE0u) == 0xC0u && i + 1 < n && ch >= 0xC2u && (p[i+1] & 0xC0u) == 0x80u) sl = 2;\n"
-        "                else if ((ch & 0xF0u) == 0xE0u && i + 2 < n && (p[i+1] & 0xC0u) == 0x80u && (p[i+2] & 0xC0u) == 0x80u && !(ch == 0xE0u && p[i+1] < 0xA0u) && !(ch == 0xEDu && p[i+1] >= 0xA0u)) sl = 3;\n"
-        "                else if ((ch & 0xF8u) == 0xF0u && i + 3 < n && ch <= 0xF4u && (p[i+1] & 0xC0u) == 0x80u && (p[i+2] & 0xC0u) == 0x80u && (p[i+3] & 0xC0u) == 0x80u && !(ch == 0xF0u && p[i+1] < 0x90u) && !(ch == 0xF4u && p[i+1] >= 0x90u)) sl = 4;\n"
-        "                if (sl > 0) { tnc_jbuf_bytes(b, (const char *)(p + i), sl); i += sl; }\n"
-        "                else { char u[8]; (void)snprintf(u, sizeof(u), \"\\\\u%04x\", (unsigned)ch); tnc_jbuf_cstr(b, u); i++; }\n"
+        "                if ((ch & 0xE0u) == 0xC0u && i + 1 < n && ch >= 0xC2u "
+        "&& (p[i+1] & 0xC0u) == 0x80u) sl = 2;\n"
+        "                else if ((ch & 0xF0u) == 0xE0u && i + 2 < n && "
+        "(p[i+1] & 0xC0u) == 0x80u && (p[i+2] & 0xC0u) == 0x80u && !(ch == "
+        "0xE0u && p[i+1] < 0xA0u) && !(ch == 0xEDu && p[i+1] >= 0xA0u)) sl = "
+        "3;\n"
+        "                else if ((ch & 0xF8u) == 0xF0u && i + 3 < n && ch <= "
+        "0xF4u && (p[i+1] & 0xC0u) == 0x80u && (p[i+2] & 0xC0u) == 0x80u && "
+        "(p[i+3] & 0xC0u) == 0x80u && !(ch == 0xF0u && p[i+1] < 0x90u) && !(ch "
+        "== 0xF4u && p[i+1] >= 0x90u)) sl = 4;\n"
+        "                if (sl > 0) { tnc_jbuf_bytes(b, (const char *)(p + "
+        "i), sl); i += sl; }\n"
+        "                else { char u[8]; (void)snprintf(u, sizeof(u), "
+        "\"\\\\u%04x\", (unsigned)ch); tnc_jbuf_cstr(b, u); i++; }\n"
         "            }\n"
         "        }\n"
         "    }\n"
@@ -6352,7 +6372,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         sb_append_escaped_cstr(sb, str_from_cstr(TINOC_VERSION));
         sb_append_cstr(
             sb,
-            ");\n    tnc_jbuf_cstr(&jb, \",\\\"command\\\":\\\"test\\\",\\\"suite\\\":\");\n"
+            ");\n    tnc_jbuf_cstr(&jb, "
+            "\",\\\"command\\\":\\\"test\\\",\\\"suite\\\":\");\n"
         );
     }
     else
@@ -6441,7 +6462,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         {
             sb_append_cstr(
                 sb,
-                "            if (cases_emitted++ > 0) tnc_jbuf_cstr(&jb, \",\");\n"
+                "            if (cases_emitted++ > 0) tnc_jbuf_cstr(&jb, "
+                "\",\");\n"
                 "            tnc_jbuf_cstr(&jb, \"{\\\"name\\\":\");\n"
                 "            tnc_jbuf_json_str(&jb, "
             );
@@ -6449,7 +6471,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             sb_append_cstr(
                 sb,
                 ");\n"
-                "            { char dbuf[64]; (void)snprintf(dbuf, sizeof(dbuf), "
+                "            { char dbuf[64]; (void)snprintf(dbuf, "
+                "sizeof(dbuf), "
                 "\",\\\"ok\\\":true,\\\"duration_ms\\\":%.2f}\", dt); "
                 "tnc_jbuf_cstr(&jb, dbuf); }\n"
             );
@@ -6467,12 +6490,14 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
             sb,
             ");\n"
             "            { char dbuf[64]; (void)snprintf(dbuf, sizeof(dbuf), "
-            "\",\\\"ok\\\":false,\\\"duration_ms\\\":%.2f,\\\"error\\\":\", dt); "
+            "\",\\\"ok\\\":false,\\\"duration_ms\\\":%.2f,\\\"error\\\":\", "
+            "dt); "
             "tnc_jbuf_cstr(&jb, dbuf); }\n"
             "            if (g_tnc_test_fail != NULL)\n"
             "            {\n"
             "                tnc_jbuf_cstr(&jb, \"\\\"assertion failed: \");\n"
-            "                tnc_jbuf_json_body_n(&jb, g_tnc_test_fail, strlen(g_tnc_test_fail));\n"
+            "                tnc_jbuf_json_body_n(&jb, g_tnc_test_fail, "
+            "strlen(g_tnc_test_fail));\n"
             "                tnc_jbuf_bytes(&jb, \"\\\"\", 1);\n"
             "            }\n"
         );
@@ -6490,27 +6515,27 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
                       "                str_t en = tinoc_err_name_%s(err_%zu);\n"
                     : "            else if (err_%zu.is_err)\n"
                       "            {\n"
-                      "                str_t en = tinoc_err_name_%s(err_%zu.err);\n",
+                      "                str_t en = "
+                      "tinoc_err_name_%s(err_%zu.err);\n",
                 idx,
                 cname,
                 idx
             );
             sb_append_cstr(
                 sb,
-                "                tnc_jbuf_cstr(&jb, \"\\\"returned error: \");\n"
+                "                tnc_jbuf_cstr(&jb, \"\\\"returned error: "
+                "\");\n"
                 "                tnc_jbuf_json_body_n(&jb, "
             );
             sb_append_escaped_cstr(sb, str_from_cstr(ename));
-            sb_append_cstr(
-                sb,
-                ", strlen("
-            );
+            sb_append_cstr(sb, ", strlen(");
             sb_append_escaped_cstr(sb, str_from_cstr(ename));
             sb_append_cstr(
                 sb,
                 "));\n"
                 "                tnc_jbuf_bytes(&jb, \".\", 1);\n"
-                "                tnc_jbuf_json_body_n(&jb, (const char *)en.ptr, en.len);\n"
+                "                tnc_jbuf_json_body_n(&jb, (const char "
+                "*)en.ptr, en.len);\n"
                 "                tnc_jbuf_bytes(&jb, \"\\\"\", 1);\n"
                 "            }\n"
             );
@@ -6546,7 +6571,8 @@ emit_test_harness_json(StrBuilder *sb, const Program *prog, CodegenOpts opts)
         "    bool write_ok = !jb.oom;\n"
         "    if (write_ok && jb.data != NULL && jb.len > 0)\n"
         "    {\n"
-        "        if (fwrite(jb.data, 1, jb.len, tnc_jout) != jb.len) write_ok = false;\n"
+        "        if (fwrite(jb.data, 1, jb.len, tnc_jout) != jb.len) write_ok "
+        "= false;\n"
         "    }\n"
         "    if (fflush(tnc_jout) != 0 || ferror(tnc_jout)) write_ok = false;\n"
         "    free(jb.data);\n"

@@ -81,7 +81,7 @@ run_expect_trap() {
 
 echo ""
 echo "tinoc ▸ P0-P2 audit regression suite"
-# 25. Strict .& required on reference method calls and field access
+# 25. Strict .& required on reference receiver proc calls and field access
 cat > "$WORK/ref_strict_ok.tnc" << 'EOF'
 struct TestRef {
     name: str;
@@ -119,11 +119,11 @@ proc main(): c_int {
 }
 EOF
 if "$BIN" check "$WORK/ref_strict_bad_meth.tnc" > "$WORK/ref_strict_bad_meth.log" 2>&1; then
-    bad "sema_ref_method_without_deref_rejected (expected error)" "$WORK/ref_strict_bad_meth.log"
+    bad "sema_ref_proc_without_deref_rejected (expected error)" "$WORK/ref_strict_bad_meth.log"
 elif grep -q "dereference explicitly with '.&'" "$WORK/ref_strict_bad_meth.log"; then
-    ok "sema_ref_method_without_deref_rejected"
+    ok "sema_ref_proc_without_deref_rejected"
 else
-    bad "sema_ref_method_without_deref_rejected (missing .& help)" "$WORK/ref_strict_bad_meth.log"
+    bad "sema_ref_proc_without_deref_rejected (missing .& help)" "$WORK/ref_strict_bad_meth.log"
 fi
 
 cat > "$WORK/ref_strict_bad_field.tnc" << 'EOF'
@@ -234,7 +234,7 @@ else
     bad "codegen_bitnot_narrow_int_width" "$WORK/bitnot_width.log"
 fi
 
-# 26. Raw pointer (*T / *mut T) dot-method call rejected (requires UFCS)
+# 26. Raw pointer (*T / *mut T) dot receiver proc call rejected (requires UFCS)
 cat > "$WORK/raw_ptr_dot.tnc" << 'EOF'
 struct Box { v: i32; }
 proc (b: *Box) get(): i32 { return b.*.v; }
@@ -246,9 +246,9 @@ proc main(): c_int {
 }
 EOF
 if "$BIN" check "$WORK/raw_ptr_dot.tnc" > "$WORK/raw_ptr_dot.log" 2>&1; then
-    bad "sema_raw_ptr_method_without_ufcs_rejected (expected rejection)" "$WORK/raw_ptr_dot.log"
+    bad "sema_raw_ptr_proc_without_ufcs_rejected (expected rejection)" "$WORK/raw_ptr_dot.log"
 else
-    ok "sema_raw_ptr_method_without_ufcs_rejected"
+    ok "sema_raw_ptr_proc_without_ufcs_rejected"
 fi
 
 # 27. Array literal element inference + index/slice usize propagation
@@ -378,8 +378,8 @@ enum Empty {}
 proc main(): c_int { return 0; }
 '
 
-# 9. Methods named main allowed
-run_expect_ok "sema_method_named_main" '
+# 9. Receiver procs named main allowed
+run_expect_ok "sema_proc_named_main" '
 struct App {
     code: i32;
 }

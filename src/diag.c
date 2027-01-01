@@ -1402,12 +1402,9 @@ static void diag_fill_capture(const Diag *diag, DiagCapture *cap)
     }
     if (diag->expected != nullptr && diag->expected[0] != '\0')
     {
-        (void)snprintf(
-            cap->expected,
-            sizeof(cap->expected),
-            "%s",
-            diag->expected
-        );
+        (
+            void
+        )snprintf(cap->expected, sizeof(cap->expected), "%s", diag->expected);
     }
     if (diag->note != nullptr && diag->note[0] != '\0')
     {
@@ -2212,15 +2209,15 @@ const char *diag_severity_str(DiagSeverity sev)
 {
     switch (sev)
     {
-    case DIAG_SEV_WARN:
-        return "warning";
-    case DIAG_SEV_INFO:
-        return "info";
-    case DIAG_SEV_HINT:
-        return "hint";
-    case DIAG_SEV_ERROR:
-    default:
-        return "error";
+        case DIAG_SEV_WARN:
+            return "warning";
+        case DIAG_SEV_INFO:
+            return "info";
+        case DIAG_SEV_HINT:
+            return "hint";
+        case DIAG_SEV_ERROR:
+        default:
+            return "error";
     }
 }
 
@@ -2236,83 +2233,82 @@ void diag_write_json_str_n(FILE *out, const char *s, usize len)
             unsigned char ch = p[i];
             switch (ch)
             {
-            case '"':
-                (void)fputs("\\\"", out);
-                i++;
-                break;
-            case '\\':
-                (void)fputs("\\\\", out);
-                i++;
-                break;
-            case '\b':
-                (void)fputs("\\b", out);
-                i++;
-                break;
-            case '\f':
-                (void)fputs("\\f", out);
-                i++;
-                break;
-            case '\n':
-                (void)fputs("\\n", out);
-                i++;
-                break;
-            case '\r':
-                (void)fputs("\\r", out);
-                i++;
-                break;
-            case '\t':
-                (void)fputs("\\t", out);
-                i++;
-                break;
-            default:
-                if (ch < 0x20U || ch == 0x7FU)
-                {
-                    (void)fprintf(out, "\\u%04x", (unsigned int)ch);
+                case '"':
+                    (void)fputs("\\\"", out);
                     i++;
-                }
-                else if (ch < 0x80U)
-                {
-                    (void)fputc((int)ch, out);
+                    break;
+                case '\\':
+                    (void)fputs("\\\\", out);
                     i++;
-                }
-                else
-                {
-                    usize seq_len = 0;
-                    if ((ch & 0xE0U) == 0xC0U && i + 1 < len &&
-                        ch >= 0xC2U && (p[i + 1] & 0xC0U) == 0x80U)
-                    {
-                        seq_len = 2;
-                    }
-                    else if ((ch & 0xF0U) == 0xE0U && i + 2 < len &&
-                             (p[i + 1] & 0xC0U) == 0x80U &&
-                             (p[i + 2] & 0xC0U) == 0x80U &&
-                             !(ch == 0xE0U && p[i + 1] < 0xA0U) &&
-                             !(ch == 0xEDU && p[i + 1] >= 0xA0U))
-                    {
-                        seq_len = 3;
-                    }
-                    else if ((ch & 0xF8U) == 0xF0U && i + 3 < len &&
-                             ch <= 0xF4U &&
-                             (p[i + 1] & 0xC0U) == 0x80U &&
-                             (p[i + 2] & 0xC0U) == 0x80U &&
-                             (p[i + 3] & 0xC0U) == 0x80U &&
-                             !(ch == 0xF0U && p[i + 1] < 0x90U) &&
-                             !(ch == 0xF4U && p[i + 1] >= 0x90U))
-                    {
-                        seq_len = 4;
-                    }
-                    if (seq_len > 0)
-                    {
-                        (void)fwrite(p + i, 1, seq_len, out);
-                        i += seq_len;
-                    }
-                    else
+                    break;
+                case '\b':
+                    (void)fputs("\\b", out);
+                    i++;
+                    break;
+                case '\f':
+                    (void)fputs("\\f", out);
+                    i++;
+                    break;
+                case '\n':
+                    (void)fputs("\\n", out);
+                    i++;
+                    break;
+                case '\r':
+                    (void)fputs("\\r", out);
+                    i++;
+                    break;
+                case '\t':
+                    (void)fputs("\\t", out);
+                    i++;
+                    break;
+                default:
+                    if (ch < 0x20U || ch == 0x7FU)
                     {
                         (void)fprintf(out, "\\u%04x", (unsigned int)ch);
                         i++;
                     }
-                }
-                break;
+                    else if (ch < 0x80U)
+                    {
+                        (void)fputc((int)ch, out);
+                        i++;
+                    }
+                    else
+                    {
+                        usize seq_len = 0;
+                        if ((ch & 0xE0U) == 0xC0U && i + 1 < len &&
+                            ch >= 0xC2U && (p[i + 1] & 0xC0U) == 0x80U)
+                        {
+                            seq_len = 2;
+                        }
+                        else if ((ch & 0xF0U) == 0xE0U && i + 2 < len &&
+                                 (p[i + 1] & 0xC0U) == 0x80U &&
+                                 (p[i + 2] & 0xC0U) == 0x80U &&
+                                 !(ch == 0xE0U && p[i + 1] < 0xA0U) &&
+                                 !(ch == 0xEDU && p[i + 1] >= 0xA0U))
+                        {
+                            seq_len = 3;
+                        }
+                        else if ((ch & 0xF8U) == 0xF0U && i + 3 < len &&
+                                 ch <= 0xF4U && (p[i + 1] & 0xC0U) == 0x80U &&
+                                 (p[i + 2] & 0xC0U) == 0x80U &&
+                                 (p[i + 3] & 0xC0U) == 0x80U &&
+                                 !(ch == 0xF0U && p[i + 1] < 0x90U) &&
+                                 !(ch == 0xF4U && p[i + 1] >= 0x90U))
+                        {
+                            seq_len = 4;
+                        }
+                        if (seq_len > 0)
+                        {
+                            (void)fwrite(p + i, 1, seq_len, out);
+                            i += seq_len;
+                        }
+                        else
+                        {
+                            (void)fprintf(out, "\\u%04x", (unsigned int)ch);
+                            i++;
+                        }
+                    }
+                    break;
             }
         }
     }
@@ -2400,7 +2396,8 @@ void diag_print_json_items(FILE *out, const DiagList *list)
                 diag_write_json_str(out, cap->path);
                 (void)fprintf(
                     out,
-                    ",\"start_line\":%u,\"start_col\":1,\"end_line\":%u,\"end_col\":1,\"new_text\":",
+                    ",\"start_line\":%u,\"start_col\":1,\"end_line\":%u,\"end_"
+                    "col\":1,\"new_text\":",
                     fl1,
                     fl1
                 );

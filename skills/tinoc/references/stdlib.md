@@ -25,8 +25,8 @@ Source-verified against `std/*.tnc` and `std/*/*.tnc` (`std.STD_VERSION == "beta
 
 ### `std.option.Option($T)`
 - Constructors: `Option($T).some(val)`, `Option($T).none()`, `Option($T).from_ptr(ptr: *$T)`
-- Methods: `is_some()`, `is_none()`, `unwrap()`, `unwrap_or(default)`, `or_else(f)`, `and_then(f)`, `map(f)`, `filter(pred)`, `replace(val)`, `take()`, `clear()`, `eq(other)`.
-- **Caveat:** There is **NO `.expect()` method** on `Option($T)`.
+- Receiver procs: `is_some()`, `is_none()`, `unwrap()`, `unwrap_or(default)`, `or_else(f)`, `and_then(f)`, `map(f)`, `filter(pred)`, `replace(val)`, `take()`, `clear()`, `eq(other)`.
+- **Caveat:** There is **NO `.expect()` receiver proc** on `Option($T)`.
 
 ### `std.collections`
 Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. All require **`defer x.deinit();`**.
@@ -69,7 +69,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 
 ### `std.fs`
 - Error: `FsErr { OpenFailed, ReadFailed, WriteFailed, SeekFailed, RemoveFailed, RenameFailed, MkdirFailed, RmdirFailed, StatFailed, Closed }`.
-- `File`: `File.open_read(p)`, `File.create(p)`, `File.open_append(p)`; methods `is_open()`, `read(buf)`, `write(data)`, `write_str(s)`, `flush()`, `size()`, `try_close(): FsErr!void`, `close()`.
+- `File`: `File.open_read(p)`, `File.create(p)`, `File.open_append(p)`; receiver procs `is_open()`, `read(buf)`, `write(data)`, `write_str(s)`, `flush()`, `size()`, `try_close(): FsErr!void`, `close()`.
 - Whole-file & dir helpers: `read_to_string(p): FsErr!String`, `read_file(a: &mut Arena, p): FsErr!str`, `read_bytes(p): FsErr!Vec(u8)`, `write_file(p, s)`, `write_bytes(p, data)`, `append_file(p, s)`, `exists(p)`, `is_dir(p)`, `is_file(p)`, `file_size(p)`, `remove(p)`, `rename(old, new)`, `copy_file(src, dst)`, `mkdir(p)`, `rmdir(p)`.
 
 ### `std.path`
@@ -109,7 +109,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 
 ### `std.log`
 - `Level`: `Trace`, `Debug`, `Info`, `Warn`, `Error`, `Off` (`to_str()`, `short_str()`, `Level.from_str(s)`).
-- `Logger`: `stderr_logger()`, `stdout_logger()`, `fd_logger(fd)`; builders `with_level`, `with_color`, `with_time`, `with_prefix`; methods `trace/debug/info/warn/err` and `tracef/debugf/infof/warnf/errf`.
+- `Logger`: `stderr_logger()`, `stdout_logger()`, `fd_logger(fd)`; builders `with_level`, `with_color`, `with_time`, `with_prefix`; receiver procs `trace/debug/info/warn/err` and `tracef/debugf/infof/warnf/errf`.
 - Global logger (thread-safe via `pthread_once` + mutex): `set_level`, `set_color`, `set_time`, `set_prefix`, `set_fd`, plus `trace..err` and `tracef..errf`.
 
 ---
@@ -140,7 +140,7 @@ Re-exports `Vec`, `String`, `HashMap`, `HashSet`, `Deque`, `BitSet`, `StrPool`. 
 - `Ipv4Addr`, `SocketAddrV4`, `resolve_ipv4(host, port): NetErr!SocketAddrV4`.
 - `TcpStream`: `connect(host, port)`, `connect_addr`, `read`, `read_exact`, `read_all`, `read_all_limit(max)`, `write`, `write_all`, `write_str`, `set_read_timeout_ms`, `set_write_timeout_ms`, `set_nodelay`, `shutdown_write`, `shutdown_both`, `close()`.
 - `TcpListener`: `bind(host, port)`, `bind_addr`, `local_addr`, `local_port`, `accept(): NetErr!TcpStream`, `accept_with_addr(): NetErr!TcpAccept`, `close()`.
-- `UdpSocket`: `bind(host, port)`, `bind_addr`, `send_to`, `send_str_to`, `recv_from`, `set_read_timeout_ms`, `close()`. (**No `UdpSocket.connect` method.**)
+- `UdpSocket`: `bind(host, port)`, `bind_addr`, `send_to`, `send_str_to`, `recv_from`, `set_read_timeout_ms`, `close()`. (**No `UdpSocket.connect` receiver proc.**)
 
 ### `std.http` (HTTP/1.1 only — no TLS/HTTPS)
 - Error: `HttpErr { InvalidUrl, InvalidMethod, InvalidStatus, InvalidHeader, InvalidRequest, InvalidResponse, InvalidChunk, UnsupportedScheme, BodyTooLarge, ConnectionFailed, IoFailed }`.

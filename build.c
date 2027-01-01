@@ -25,11 +25,13 @@
 #define isatty _isatty
 #define unlink _unlink
 #define getcwd _getcwd
-#define close _close
+#define close  _close
+
 struct dirent
 {
     char d_name[MAX_PATH];
 };
+
 typedef struct TinocWinDir
 {
     HANDLE           handle;
@@ -37,6 +39,7 @@ typedef struct TinocWinDir
     bool             first;
     struct dirent    ent;
 } DIR;
+
 static DIR *opendir(const char *path)
 {
     char pat[MAX_PATH] = {};
@@ -59,6 +62,7 @@ static DIR *opendir(const char *path)
     d->first = true;
     return d;
 }
+
 static struct dirent *readdir(DIR *d)
 {
     if (d == nullptr)
@@ -73,9 +77,12 @@ static struct dirent *readdir(DIR *d)
         }
     }
     d->first = false;
-    (void)snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", d->data.cFileName);
+    (
+        void
+    )snprintf(d->ent.d_name, sizeof(d->ent.d_name), "%s", d->data.cFileName);
     return &d->ent;
 }
+
 static int closedir(DIR *d)
 {
     if (d != nullptr)
@@ -85,6 +92,7 @@ static int closedir(DIR *d)
     }
     return 0;
 }
+
 static int tinoc_mkstemp(char *tmpl)
 {
     size_t len = strlen(tmpl);
@@ -95,8 +103,14 @@ static int tinoc_mkstemp(char *tmpl)
     unsigned long pid = (unsigned long)GetCurrentProcessId();
     for (unsigned int i = 0; i < 1000; i++)
     {
-        (void)snprintf(tmpl + len - 6, 7, "%04lx%02x", pid & 0xFFFFUL, i & 0xFFU);
-        int fd = _open(tmpl, _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+        (
+            void
+        )snprintf(tmpl + len - 6, 7, "%04lx%02x", pid & 0xFFFFUL, i & 0xFFU);
+        int fd = _open(
+            tmpl,
+            _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY,
+            _S_IREAD | _S_IWRITE
+        );
         if (fd >= 0)
         {
             return fd;
@@ -104,12 +118,15 @@ static int tinoc_mkstemp(char *tmpl)
     }
     return -1;
 }
+
 #define mkstemp tinoc_mkstemp
+
 static int tinoc_mkdir(const char *p, unsigned int mode)
 {
     (void)mode;
     return _mkdir(p);
 }
+
 #define mkdir tinoc_mkdir
 #else
 #include <dirent.h>
@@ -310,7 +327,8 @@ static bool is_newer_than(const char *src_path, const char *dst_path)
         return true;
     }
 
-#if defined(__APPLE__) && (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
+#if defined(__APPLE__) && \
+    (!defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE))
     time_t src_sec  = src_st.st_mtimespec.tv_sec;
     long   src_nsec = src_st.st_mtimespec.tv_nsec;
     time_t dst_sec  = dst_st.st_mtimespec.tv_sec;
@@ -754,7 +772,8 @@ static bool cmd_run(const Cmd *cmd)
     (void)fflush(stdout);
 
 #ifdef _WIN32
-    intptr_t rc = _spawnvp(_P_WAIT, cmd->items[0], (const char *const *)cmd->items);
+    intptr_t rc =
+        _spawnvp(_P_WAIT, cmd->items[0], (const char *const *)cmd->items);
     if (rc < 0)
     {
         (void)fprintf(

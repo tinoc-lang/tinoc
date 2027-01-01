@@ -2,7 +2,7 @@
 //!
 //! This module gives you `Method`, `Request`, `Response`, `MultipartBuilder`,
 //! and parsers for HTTP/1.1 requests, responses, and chunked transfer bodies.
-//! Every heap-owning struct has an explicit `deinit()` method, so memory stays
+//! Every heap-owning struct has an explicit `deinit()` receiver proc, so memory stays
 //! predictable and easy to free with `defer`.
 //!
 //! Example:
