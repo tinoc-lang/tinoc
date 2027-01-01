@@ -11,10 +11,36 @@
 
 #ifdef _WIN32
 #define GUIDE_STDOUT_FD 1
+#define GUIDE_STDERR_FD 2
 #else
 #include <unistd.h>
 #define GUIDE_STDOUT_FD STDOUT_FILENO
+#define GUIDE_STDERR_FD STDERR_FILENO
 #endif
+
+typedef struct
+{
+    const char *bold;
+    const char *red;
+    const char *green;
+    const char *yellow;
+    const char *cyan;
+    const char *dim;
+    const char *reset;
+} GuideTheme;
+
+static GuideTheme guide_theme(bool use_color)
+{
+    return (GuideTheme){
+        .bold   = term_code(use_color, ANSI_BOLD),
+        .red    = term_code(use_color, ANSI_RED),
+        .green  = term_code(use_color, ANSI_GREEN),
+        .yellow = term_code(use_color, ANSI_YELLOW),
+        .cyan   = term_code(use_color, ANSI_CYAN),
+        .dim    = term_code(use_color, ANSI_DIM),
+        .reset  = term_code(use_color, ANSI_RESET),
+    };
+}
 
 static char guide_ascii_lower(char c)
 {
@@ -174,24 +200,38 @@ static const GuideTopic *guide_find_topic(const char *name)
     return nullptr;
 }
 
+static size_t guide_match_score(const char *name, size_t nlen, const char *cand, size_t clen)
+{
+    if (nlen == 0u || clen == 0u)
+    {
+        return 999u;
+    }
+    size_t d = guide_levenshtein_ci(name, nlen, cand, clen);
+    if (nlen >= 3u && clen >= nlen && guide_streq_ci_n(cand, nlen, name))
+    {
+        if (d > 1u)
+        {
+            d = 1u;
+        }
+    }
+    size_t max_d = (nlen <= 4u || clen <= 4u) ? 1u : 2u;
+    if (d > max_d || d >= nlen || d >= clen)
+    {
+        return 999u;
+    }
+    return d;
+}
+
 static const char *guide_suggest_topic(const char *name)
 {
     size_t      nlen      = strlen(name);
     const char *best_id   = nullptr;
-    size_t      best_dist = 4u;
+    size_t      best_dist = 999u;
 
     for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
     {
-        const GuideTopic *t    = &GUIDE_TOPICS[i];
-        size_t            ilen = strlen(t->id);
-        size_t            d    = guide_levenshtein_ci(name, nlen, t->id, ilen);
-        if (nlen >= 2u && ilen >= nlen && guide_streq_ci_n(t->id, nlen, name))
-        {
-            if (d > 1u)
-            {
-                d = 1u;
-            }
-        }
+        const GuideTopic *t = &GUIDE_TOPICS[i];
+        size_t            d = guide_match_score(name, nlen, t->id, strlen(t->id));
         if (d < best_dist)
         {
             best_dist = d;
@@ -203,14 +243,7 @@ static const char *guide_suggest_topic(const char *name)
         {
             const char *comma = strchr(p, ',');
             size_t      alen  = comma != nullptr ? (size_t)(comma - p) : strlen(p);
-            size_t      ad    = guide_levenshtein_ci(name, nlen, p, alen);
-            if (nlen >= 2u && alen >= nlen && guide_streq_ci_n(p, nlen, name))
-            {
-                if (ad > 1u)
-                {
-                    ad = 1u;
-                }
-            }
+            size_t      ad    = guide_match_score(name, nlen, p, alen);
             if (ad < best_dist)
             {
                 best_dist = ad;
@@ -353,6 +386,90 @@ static int guide_finish_stdout(void)
     return 0;
 }
 
+static void guide_section(FILE *out, GuideTheme t, const char *title)
+{
+    (void)fprintf(
+        out,
+        "\n  %s╭─[%s %s%s%s %s]%s\n",
+        t.dim,
+        t.reset,
+        t.bold,
+        title,
+        t.reset,
+        t.dim,
+        t.reset
+    );
+}
+
+static void guide_row(
+    FILE       *out,
+    GuideTheme  t,
+    bool        is_last,
+    const char *color,
+    const char *item,
+    const char *desc
+)
+{
+    (void)fprintf(
+        out,
+        "  %s%s%s %s%-16s%s %s\n",
+        t.dim,
+        is_last ? "╰─" : "├─",
+        t.reset,
+        color,
+        item,
+        t.reset,
+        desc
+    );
+}
+
+void guide_print_help(bool plain)
+{
+    bool       use_color = !plain && term_has_color(GUIDE_STDERR_FD);
+    GuideTheme t         = guide_theme(use_color);
+
+    (void)fprintf(
+        stderr,
+        "%s%stinoc[GUIDE]%s%s: %s — %zu offline reference cards%s\n"
+        "  %susage:%s tinoc guide [topic | subcommand] [flags]\n",
+        t.bold,
+        t.cyan,
+        t.reset,
+        t.bold,
+        TINOC_VERSION,
+        GUIDE_TOPIC_COUNT,
+        t.reset,
+        t.dim,
+        t.reset
+    );
+
+    guide_section(stderr, t, "subcommands");
+    guide_row(stderr, t, false, t.bold, "(none)", "print 'start' quickstart card + topic index");
+    guide_row(stderr, t, false, t.bold, "<topic>", "show card by id or alias (e.g. memory, errors, std)");
+    guide_row(stderr, t, false, t.bold, "list, ls", "list all topics with summaries and aliases");
+    guide_row(stderr, t, false, t.bold, "search, find <q>", "search all cards (id, aliases, title, summary, body)");
+    guide_row(stderr, t, true, t.bold, "help", "show this guide help");
+
+    guide_section(stderr, t, "flags");
+    guide_row(stderr, t, false, t.yellow, "--all", "print all offline cards sequentially");
+    guide_row(stderr, t, false, t.yellow, "--json", "emit structured JSON on stdout");
+    guide_row(stderr, t, true, t.yellow, "--plain", "disable ANSI colors and box framing");
+
+    guide_section(stderr, t, "topics");
+    for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
+    {
+        const GuideTopic *topic = &GUIDE_TOPICS[i];
+        guide_row(
+            stderr,
+            t,
+            i + 1u == GUIDE_TOPIC_COUNT,
+            t.cyan,
+            topic->id,
+            topic->summary
+        );
+    }
+}
+
 static void guide_print_body(const GuideTopic *t, bool use_color)
 {
     if (!use_color)
@@ -402,36 +519,45 @@ static void guide_print_body(const GuideTopic *t, bool use_color)
     }
 }
 
-static void guide_print_topic_table(bool use_color)
+static void guide_print_topic_table(bool use_color, bool plain)
 {
-    const char *bold  = term_code(use_color, ANSI_BOLD);
-    const char *cyan  = term_code(use_color, ANSI_CYAN);
-    const char *dim   = term_code(use_color, ANSI_DIM);
-    const char *reset = term_code(use_color, ANSI_RESET);
+    if (plain)
+    {
+        (void)fputs("Topics (run 'tinoc guide <topic>' or 'tinoc guide search <query>')\n", stdout);
+        for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
+        {
+            const GuideTopic *topic = &GUIDE_TOPICS[i];
+            (void)fprintf(stdout, "  %-12s  %s\n", topic->id, topic->summary);
+        }
+        return;
+    }
 
-    (void)fprintf(
-        stdout,
-        "%sTopics%s %s(run `tinoc guide <topic>` or `tinoc guide search <query>`)%s\n",
-        bold,
-        reset,
-        dim,
-        reset
-    );
+    GuideTheme t = guide_theme(use_color);
+    guide_section(stdout, t, "Topics");
     for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
     {
-        const GuideTopic *t = &GUIDE_TOPICS[i];
+        const GuideTopic *topic = &GUIDE_TOPICS[i];
         (void)fprintf(
             stdout,
-            "  %s%-12s%s  %s\n",
-            cyan,
-            t->id,
-            reset,
-            t->summary
+            "  %s%s%s %s%-12s%s  %s\n",
+            t.dim,
+            (i + 1u == GUIDE_TOPIC_COUNT) ? "╰─" : "├─",
+            t.reset,
+            t.cyan,
+            topic->id,
+            t.reset,
+            topic->summary
         );
     }
+    (void)fprintf(
+        stdout,
+        "\n  %shint:%s run 'tinoc guide <topic>', 'tinoc guide search <query>', or 'tinoc guide help'\n",
+        t.dim,
+        t.reset
+    );
 }
 
-static int guide_cmd_list(bool json, bool use_color)
+static int guide_cmd_list(bool json, bool use_color, bool plain)
 {
     if (json)
     {
@@ -459,35 +585,57 @@ static int guide_cmd_list(bool json, bool use_color)
         return guide_finish_stdout();
     }
 
-    const char *bold  = term_code(use_color, ANSI_BOLD);
-    const char *cyan  = term_code(use_color, ANSI_CYAN);
-    const char *dim   = term_code(use_color, ANSI_DIM);
-    const char *reset = term_code(use_color, ANSI_RESET);
-
-    (void)fprintf(
-        stdout,
-        "%s%stinoc guide%s %s(%s — %zu offline cards)%s\n\n",
-        bold,
-        cyan,
-        reset,
-        dim,
-        TINOC_VERSION,
-        GUIDE_TOPIC_COUNT,
-        reset
-    );
-    for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
+    if (plain)
     {
-        const GuideTopic *t = &GUIDE_TOPICS[i];
         (void)fprintf(
             stdout,
-            "  %s%-12s%s  %s  %s[%s]%s\n",
-            cyan,
-            t->id,
-            reset,
-            t->summary,
-            dim,
-            t->aliases,
-            reset
+            "tinoc[GUIDE]: %s — %zu offline cards\n\n",
+            TINOC_VERSION,
+            GUIDE_TOPIC_COUNT
+        );
+        for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
+        {
+            const GuideTopic *topic = &GUIDE_TOPICS[i];
+            (void)fprintf(
+                stdout,
+                "  %-12s  %s  [%s]\n",
+                topic->id,
+                topic->summary,
+                topic->aliases
+            );
+        }
+        return guide_finish_stdout();
+    }
+
+    GuideTheme t = guide_theme(use_color);
+    (void)fprintf(
+        stdout,
+        "%s%stinoc[GUIDE]%s%s: %s — %zu offline cards%s\n",
+        t.bold,
+        t.cyan,
+        t.reset,
+        t.bold,
+        TINOC_VERSION,
+        GUIDE_TOPIC_COUNT,
+        t.reset
+    );
+    guide_section(stdout, t, "topics");
+    for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
+    {
+        const GuideTopic *topic = &GUIDE_TOPICS[i];
+        (void)fprintf(
+            stdout,
+            "  %s%s%s %s%-12s%s  %s  %s[%s]%s\n",
+            t.dim,
+            (i + 1u == GUIDE_TOPIC_COUNT) ? "╰─" : "├─",
+            t.reset,
+            t.cyan,
+            topic->id,
+            t.reset,
+            topic->summary,
+            t.dim,
+            topic->aliases,
+            t.reset
         );
     }
     return guide_finish_stdout();
@@ -534,7 +682,7 @@ static int guide_cmd_all(bool json, bool use_color)
     return guide_finish_stdout();
 }
 
-static int guide_cmd_topic(const char *name, bool include_table, bool json, bool use_color)
+static int guide_cmd_topic(const char *name, bool include_table, bool json, bool use_color, bool plain)
 {
     const GuideTopic *t = guide_find_topic(name);
     if (t == nullptr)
@@ -552,17 +700,42 @@ static int guide_cmd_topic(const char *name, bool include_table, bool json, bool
                 guide_fprint_json_str(stdout, sugg, strlen(sugg));
             }
             (void)fputs("}\n", stdout);
-            (void)fflush(stdout);
+            (void)guide_finish_stdout();
             return 1;
         }
-        (void)fputs("error: unknown guide topic '", stderr);
+        bool       err_color = !plain && term_has_color(GUIDE_STDERR_FD);
+        GuideTheme et        = guide_theme(err_color);
+        (void)fprintf(
+            stderr,
+            "%s%serror[GUIDE]%s%s: unknown guide topic '",
+            et.bold,
+            et.red,
+            et.reset,
+            et.bold
+        );
         guide_fprint_safe_text(stderr, name);
-        (void)fputs("'\n", stderr);
+        (void)fprintf(stderr, "'%s\n", et.reset);
         if (sugg != nullptr)
         {
-            (void)fprintf(stderr, "  help: did you mean 'tinoc guide %s'?\n", sugg);
+            (void)fprintf(
+                stderr,
+                "  %s├─%s %shelp:%s did you mean 'tinoc guide %s'?\n",
+                et.dim,
+                et.reset,
+                et.cyan,
+                et.reset,
+                sugg
+            );
         }
-        (void)fprintf(stderr, "  help: run 'tinoc guide list' to see all %zu topics\n", GUIDE_TOPIC_COUNT);
+        (void)fprintf(
+            stderr,
+            "  %s╰─%s %shelp:%s run 'tinoc guide list' to see all %zu topics (or 'tinoc guide help')\n",
+            et.dim,
+            et.reset,
+            et.cyan,
+            et.reset,
+            GUIDE_TOPIC_COUNT
+        );
         return 1;
     }
 
@@ -588,12 +761,12 @@ static int guide_cmd_topic(const char *name, bool include_table, bool json, bool
     if (include_table)
     {
         (void)fputc('\n', stdout);
-        guide_print_topic_table(use_color);
+        guide_print_topic_table(use_color, plain);
     }
     return guide_finish_stdout();
 }
 
-static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
+static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color, bool plain)
 {
     char   query[256] = {};
     size_t qlen       = 0u;
@@ -647,20 +820,32 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
             (void)fputs("{\"version\":", stdout);
             guide_fprint_json_str(stdout, TINOC_VERSION, strlen(TINOC_VERSION));
             (void)fputs(",\"error\":\"expected search query after 'guide search'\"}\n", stdout);
-            (void)fflush(stdout);
+            (void)guide_finish_stdout();
             return 1;
         }
-        (void)fputs("error: expected search query (e.g. 'tinoc guide search Arena')\n", stderr);
+        bool       err_color = !plain && term_has_color(GUIDE_STDERR_FD);
+        GuideTheme et        = guide_theme(err_color);
+        (void)fprintf(
+            stderr,
+            "%s%serror[GUIDE]%s%s: expected search query after 'guide search'%s\n"
+            "  %s╰─%s %shelp:%s e.g. 'tinoc guide search Arena'\n",
+            et.bold,
+            et.red,
+            et.reset,
+            et.bold,
+            et.reset,
+            et.dim,
+            et.reset,
+            et.cyan,
+            et.reset
+        );
         return 1;
     }
 
     const size_t max_hits   = 100u;
     size_t       total_hits = 0u;
     bool         first_json = true;
-    const char  *bold       = term_code(use_color, ANSI_BOLD);
-    const char  *cyan       = term_code(use_color, ANSI_CYAN);
-    const char  *dim        = term_code(use_color, ANSI_DIM);
-    const char  *reset      = term_code(use_color, ANSI_RESET);
+    GuideTheme   gt         = guide_theme(use_color);
 
     if (json)
     {
@@ -669,6 +854,19 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
         (void)fputs(",\"query\":", stdout);
         guide_fprint_json_str(stdout, query, qlen);
         (void)fputs(",\"hits\":[", stdout);
+    }
+    else if (!plain)
+    {
+        (void)fprintf(
+            stdout,
+            "%s%stinoc[GUIDE]%s%s: search '",
+            gt.bold,
+            gt.cyan,
+            gt.reset,
+            gt.bold
+        );
+        guide_fprint_safe_text(stdout, query);
+        (void)fprintf(stdout, "'%s\n", gt.reset);
     }
 
     for (size_t i = 0; i < GUIDE_TOPIC_COUNT; i++)
@@ -702,21 +900,36 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
                     guide_fprint_json_str(stdout, t->summary, strlen(t->summary));
                     (void)fputc('}', stdout);
                 }
+                else if (plain)
+                {
+                    topic_hdr = true;
+                    (void)fprintf(stdout, "%s — %s\n", t->id, t->title);
+                    (void)fprintf(stdout, "  meta %s\n", t->summary);
+                }
                 else
                 {
                     topic_hdr = true;
                     (void)fprintf(
                         stdout,
-                        "%s%s%s%s %s— %s%s\n",
-                        bold,
-                        cyan,
+                        "\n  %s╭─[%s %s%s%s%s %s— %s%s %s]%s\n"
+                        "  %s│%s %smeta%s %s\n",
+                        gt.dim,
+                        gt.reset,
+                        gt.bold,
+                        gt.cyan,
                         t->id,
-                        reset,
-                        dim,
+                        gt.reset,
+                        gt.dim,
                         t->title,
-                        reset
+                        gt.reset,
+                        gt.dim,
+                        gt.reset,
+                        gt.dim,
+                        gt.reset,
+                        gt.dim,
+                        gt.reset,
+                        t->summary
                     );
-                    (void)fprintf(stdout, "  %smeta%s %s\n", dim, reset, t->summary);
                 }
             }
         }
@@ -750,6 +963,17 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
                         guide_fprint_json_str(stdout, p, llen);
                         (void)fputc('}', stdout);
                     }
+                    else if (plain)
+                    {
+                        if (!topic_hdr)
+                        {
+                            topic_hdr = true;
+                            (void)fprintf(stdout, "%s — %s\n", t->id, t->title);
+                        }
+                        (void)fprintf(stdout, "  L%-3zu ", line_no);
+                        (void)fwrite(p, 1u, llen, stdout);
+                        (void)fputc('\n', stdout);
+                    }
                     else
                     {
                         if (!topic_hdr)
@@ -757,17 +981,29 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
                             topic_hdr = true;
                             (void)fprintf(
                                 stdout,
-                                "%s%s%s%s %s— %s%s\n",
-                                bold,
-                                cyan,
+                                "\n  %s╭─[%s %s%s%s%s %s— %s%s %s]%s\n",
+                                gt.dim,
+                                gt.reset,
+                                gt.bold,
+                                gt.cyan,
                                 t->id,
-                                reset,
-                                dim,
+                                gt.reset,
+                                gt.dim,
                                 t->title,
-                                reset
+                                gt.reset,
+                                gt.dim,
+                                gt.reset
                             );
                         }
-                        (void)fprintf(stdout, "  %sL%-3zu%s ", dim, line_no, reset);
+                        (void)fprintf(
+                            stdout,
+                            "  %s│%s %sL%-3zu%s ",
+                            gt.dim,
+                            gt.reset,
+                            gt.dim,
+                            line_no,
+                            gt.reset
+                        );
                         (void)fwrite(p, 1u, llen, stdout);
                         (void)fputc('\n', stdout);
                     }
@@ -791,25 +1027,39 @@ static int guide_cmd_search(const BuildPlan *plan, bool json, bool use_color)
 
     if (total_hits == 0u)
     {
-        (void)fputs("No guide entries matched '", stdout);
-        guide_fprint_safe_text(stdout, query);
-        (void)fputs("'. Run 'tinoc guide list' to browse all topics.\n", stdout);
+        if (plain)
+        {
+            (void)fputs("No guide entries matched '", stdout);
+            guide_fprint_safe_text(stdout, query);
+            (void)fputs("'. Run 'tinoc guide list' to browse all topics.\n", stdout);
+        }
+        else
+        {
+            (void)fprintf(stdout, "  %s╰─%s %sno entries matched '", gt.dim, gt.reset, gt.dim);
+            guide_fprint_safe_text(stdout, query);
+            (void)fprintf(
+                stdout,
+                "'%s  (run 'tinoc guide list' to browse all %zu topics)\n",
+                gt.reset,
+                GUIDE_TOPIC_COUNT
+            );
+        }
     }
     else if (total_hits > max_hits)
     {
         (void)fprintf(
             stdout,
-            "\n%s(showing %zu of %zu matches)%s\n",
-            dim,
+            "\n  %s╰─ showing %zu of %zu matches%s\n",
+            gt.dim,
             max_hits,
             total_hits,
-            reset
+            gt.reset
         );
     }
     return guide_finish_stdout();
 }
 
-static int guide_extra_arg_error(const char *arg, bool json)
+static int guide_extra_arg_error(const char *arg, bool json, bool plain)
 {
     if (json)
     {
@@ -818,15 +1068,29 @@ static int guide_extra_arg_error(const char *arg, bool json)
         (void)fputs(",\"error\":\"unexpected extra argument for 'tinoc guide'\",\"arg\":", stdout);
         guide_fprint_json_str(stdout, arg, strlen(arg));
         (void)fputs("}\n", stdout);
-        (void)fflush(stdout);
+        (void)guide_finish_stdout();
         return 1;
     }
-    (void)fputs("error: unexpected extra argument '", stderr);
+    bool       err_color = !plain && term_has_color(GUIDE_STDERR_FD);
+    GuideTheme et        = guide_theme(err_color);
+    (void)fprintf(
+        stderr,
+        "%s%serror[GUIDE]%s%s: unexpected extra argument '",
+        et.bold,
+        et.red,
+        et.reset,
+        et.bold
+    );
     guide_fprint_safe_text(stderr, arg);
-    (void)fputs(
-        "' for 'tinoc guide'\n"
-        "  help: use 'tinoc guide <topic>' or 'tinoc guide search <query>'\n",
-        stderr
+    (void)fprintf(
+        stderr,
+        "' for 'tinoc guide'%s\n"
+        "  %s╰─%s %shelp:%s use 'tinoc guide <topic>', 'tinoc guide search <query>', or 'tinoc guide help'\n",
+        et.reset,
+        et.dim,
+        et.reset,
+        et.cyan,
+        et.reset
     );
     return 1;
 }
@@ -834,39 +1098,45 @@ static int guide_extra_arg_error(const char *arg, bool json)
 int run_guide_command(const BuildPlan *plan)
 {
     bool json      = plan->json;
-    bool use_color = !json && !plan->plain && term_has_color(GUIDE_STDOUT_FD);
+    bool plain     = plan->plain;
+    bool use_color = !json && !plain && term_has_color(GUIDE_STDOUT_FD);
 
     if (plan->test_all)
     {
         if (plan->guide_arg_count > 0u)
         {
-            return guide_extra_arg_error(plan->guide_args[0], json);
+            return guide_extra_arg_error(plan->guide_args[0], json, plain);
         }
         return guide_cmd_all(json, use_color);
     }
 
     if (plan->guide_arg_count == 0u)
     {
-        return guide_cmd_topic("start", true, json, use_color);
+        return guide_cmd_topic("start", true, json, use_color, plain);
     }
 
     const char *first = plan->guide_args[0];
+    if (guide_streq_ci(first, "help"))
+    {
+        guide_print_help(plain);
+        return 0;
+    }
     if (guide_streq_ci(first, "list") || guide_streq_ci(first, "ls"))
     {
         if (plan->guide_arg_count > 1u)
         {
-            return guide_extra_arg_error(plan->guide_args[1], json);
+            return guide_extra_arg_error(plan->guide_args[1], json, plain);
         }
-        return guide_cmd_list(json, use_color);
+        return guide_cmd_list(json, use_color, plain);
     }
     if (guide_streq_ci(first, "search") || guide_streq_ci(first, "find"))
     {
-        return guide_cmd_search(plan, json, use_color);
+        return guide_cmd_search(plan, json, use_color, plain);
     }
     if (plan->guide_arg_count > 1u)
     {
-        return guide_extra_arg_error(plan->guide_args[1], json);
+        return guide_extra_arg_error(plan->guide_args[1], json, plain);
     }
 
-    return guide_cmd_topic(first, false, json, use_color);
+    return guide_cmd_topic(first, false, json, use_color, plain);
 }

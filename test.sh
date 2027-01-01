@@ -2594,6 +2594,59 @@ run_doc_check "doc_skill_md_synced" 'from pathlib import Path; s=Path("skills/ti
 run_doc_check "doc_ref_tooling_synced" 'from pathlib import Path; s=Path("skills/tinoc/references/tooling.md").read_text(); assert "--features <a,b>" in s and "tinoc guide" in s and "--feature <f>" not in s'
 run_doc_check "doc_ref_lang_synced" 'from pathlib import Path; s=Path("skills/tinoc/references/language.md").read_text(); assert "os.args(@cast(" not in s and "`--feature`" not in s and "`--features`" in s' 
 
+# 5h. CLI Theme, Subcommand Help & Flag Parity tests
+printf "\n%stinoc%s %s▸%s CLI theme, subcommand help & flag parity\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
+printf "%s\n" "$RULE"
+
+run_cli_expect "cli_guide_help_subcmd"      0 "tinoc[GUIDE]:"           guide help
+run_cli_expect "cli_guide_help_flag_h"      0 "tinoc[GUIDE]:"           guide -h
+run_cli_expect "cli_guide_help_flag_long"   0 "tinoc[GUIDE]:"           guide --help
+run_cli_expect "cli_help_guide_routing"     0 "tinoc[GUIDE]:"           help guide
+run_cli_expect "cli_guide_list_themed"      0 "tinoc[GUIDE]:"           guide list
+run_cli_expect "cli_guide_search_themed"    0 "tinoc[GUIDE]:"           guide search zzz_no_such_sym_404
+run_cli_expect "cli_guide_err_themed"       1 "error[GUIDE]:"           guide nope
+# Ensure unrelated 4-char word 'nope' does NOT trigger a bogus topic suggestion
+nope_out=$("$TINOC" guide nope 2>&1 || true)
+if printf '%s' "$nope_out" | grep -Fq "did you mean"; then
+    printf "  %s✗%s %-34s %s(false suggestion for 'nope')%s\n" "$C_RED" "$C_RESET" "cli_guide_no_false_suggest" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %sno false suggestion%s\n" "$C_GREEN" "$C_RESET" "cli_guide_no_false_suggest" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+run_cli_expect "cli_pkg_help_subcmd"        0 "tinoc[PKG]:"             pkg help
+run_cli_expect "cli_pkg_help_flag"          0 "tinoc[PKG]:"             pkg --help
+run_cli_expect "cli_help_pkg_routing"       0 "tinoc[PKG]:"             help pkg
+run_cli_expect "cli_target_help_subcmd"     0 "tinoc[TARGET]:"          target help
+run_cli_expect "cli_target_help_flag"       0 "tinoc[TARGET]:"          target -h
+run_cli_expect "cli_help_target_routing"    0 "tinoc[TARGET]:"          help target
+run_cli_expect "cli_target_list_themed"     0 "tinoc[TARGET]:"          target list
+# Verify piped `tinoc target list` emits zero ANSI escapes on stdout
+if "$TINOC" target list | grep -q "$(printf '\033')"; then
+    printf "  %s✗%s %-34s %s(piped target list emitted ANSI)%s\n" "$C_RED" "$C_RESET" "cli_target_list_no_ansi_pipe" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+else
+    printf "  %s✓%s %-34s %szero ANSI when piped%s\n" "$C_GREEN" "$C_RESET" "cli_target_list_no_ansi_pipe" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+fi
+
+run_cli_expect "cli_build_help_flag"        0 "tinoc[BUILD]:"           build --help
+run_cli_expect "cli_run_help_flag"          0 "tinoc[RUN]:"             run --help
+run_cli_expect "cli_test_help_flag"         0 "tinoc[TEST]:"            test --help
+run_cli_expect "cli_check_help_flag"        0 "tinoc[CHECK]:"           check --help
+run_cli_expect "cli_emit_help_flag"         0 "tinoc[EMIT]:"            emit --help
+run_cli_expect "cli_fmt_help_flag"          0 "tinoc[FMT]:"             fmt --help
+run_cli_expect "cli_lsp_help_flag"          0 "tinoc[LSP]:"             lsp --help
+run_cli_expect "cli_new_help_flag"          0 "tinoc[NEW]:"             new --help
+run_cli_expect "cli_init_help_flag"         0 "tinoc[INIT]:"            init --help
+run_cli_expect "cli_clean_help_flag"        0 "tinoc[CLEAN]:"           clean --help
+run_cli_expect "cli_version_help_flag"      0 "tinoc[VERSION]:"         version -h
+run_cli_expect "cli_version_help_subcmd"    0 "tinoc[VERSION]:"         version help
+run_cli_expect "cli_global_help_synced"     0 "no-build-script"         help
+run_cli_expect "cli_global_help_tip"        0 "tinoc help <command>"    help
+run_cli_expect "cli_plain_rejected_build"   1 "only supported for 'guide'" build --plain
+
 # 6. Standard Library built-in #test suites (all std/*.tnc and submodule directories)
 printf "\n%stinoc%s %s▸%s stdlib built-in #test suites\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"

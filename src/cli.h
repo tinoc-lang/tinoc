@@ -14,16 +14,16 @@ typedef enum
     CMD_CHECK,    // tinoc check [file.tnc]
     CMD_BUILD,    // tinoc build [file.tnc] [-o out]
     CMD_RUN,      // tinoc run [file.tnc] [-- args...]
-    CMD_TEST,     // tinoc test [file_or_dir] [--filter <name>] [--all]
+    CMD_TEST,     // tinoc test [file_or_dir] [--filter <name>] [--all] [--include-std] [--only-fail] [--json]
     CMD_FMT,      // tinoc fmt [paths...] [--style=modern|classic] [--check]
                   // [--stdin]
     CMD_LSP,      // tinoc lsp [--style=modern|classic] [-std=<path>]
     CMD_INIT,     // tinoc init [--bin|--lib] [--name <name>] [--force]
-    CMD_NEW,      // tinoc new <name> [--bin|--lib]
-    CMD_PKG,      // tinoc pkg <add|remove|list> ...
+    CMD_NEW,      // tinoc new <name> [--bin|--lib] [--name <name>] [--force]
+    CMD_PKG,      // tinoc pkg <add|remove|update|sync|list|tree|vendor> ...
     CMD_TARGET,   // tinoc target <list|add|remove|dir> [triple]
     CMD_CLEAN,    // tinoc clean [--all]
-    CMD_GUIDE,    // tinoc guide [topic|list|search <q>|--all] [--json] [--plain]
+    CMD_GUIDE,    // tinoc guide [topic|list|search <q>|help|--all] [--json] [--plain]
     CMD_HELP,     // tinoc help | --help | -h
     CMD_VERSION,  // tinoc version | --version | -V
 } CliCmd;
@@ -75,7 +75,7 @@ typedef struct
     const char *out_path;   // Explicit `-o <path>` (nullptr = default)
     const char *std_path; // Standard library root (`-std=<path>` or $TINOC_STD)
     const char *workspace_root; // Optional LSP workspace root for imports
-    const char *cc;          // C23 compiler override (`--cc`, $CC, or "clang")
+    const char *cc;          // C compiler override (`--cc`, $CC, or "clang")
     const char *test_filter; // Optional substring filter for `tinoc test`
     const char *init_name;   // `tinoc init --name <name>`
     const char *c_std;       // "c23" | "c11" (nullptr = default c11)
@@ -125,6 +125,7 @@ typedef struct
     const char       *fmt_paths[256];
     const char       *guide_args[16];
     CliCmd            cmd;
+    CliCmd            help_target;
     BuildProfile      profile;
     TnccOptLevel      eff_opt;
     TnccLtoMode       eff_lto;
@@ -169,6 +170,7 @@ typedef struct
     bool              offline;
     bool              json;  // --json (structured JSON output)
     bool              plain; // --plain (disable ANSI color in guide)
+    bool              has_help_target;
 } BuildPlan;
 
 typedef const char *(*TinocReadOverlayFn)(const char *path, void *userdata);
