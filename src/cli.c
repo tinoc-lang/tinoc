@@ -4844,6 +4844,14 @@ static const char *resolve_tcc_runtime_dir(Arena *arena)
         {
             return c1;
         }
+
+        StrBuilder b2 = sb_init(arena);
+        sb_append_fmt(&b2, "%s/../third_party/tinycc", exe_dir);
+        const char *c2 = sb_to_cstr(&b2, arena);
+        if (dir_exists(c2))
+        {
+            return c2;
+        }
     }
 
     const char *tinoc_home = getenv("TINOC_HOME");
@@ -5144,6 +5152,7 @@ static bool run_with_libtcc_jit(
                      "'--cc clang'",
         };
         diag_emit(&d);
+        return false;
     }
 
     for (usize i = 0; i < plan->config_c_sources.len; i++)
@@ -5161,6 +5170,7 @@ static bool run_with_libtcc_jit(
                 .help  = "try '--cc clang' or '--cc gcc'",
             };
             diag_emit(&d);
+            return false;
         }
     }
 
@@ -5180,6 +5190,7 @@ static bool run_with_libtcc_jit(
                     .note  = err_buf.has_err ? err_buf.msg : lib,
                 };
                 diag_emit(&d);
+                return false;
             }
         }
     }

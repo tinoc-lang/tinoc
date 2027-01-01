@@ -7136,6 +7136,9 @@ static void emit_program_preamble(
     {
         sb_append_cstr(
             &sb,
+            "#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)\n"
+            "#define _DARWIN_C_SOURCE 1\n"
+            "#endif\n"
             "#if !defined(_WIN32) && !defined(_XOPEN_SOURCE) && "
             "!defined(_GNU_SOURCE)\n"
             "#define _XOPEN_SOURCE 700\n"

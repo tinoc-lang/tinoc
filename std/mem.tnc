@@ -1740,10 +1740,15 @@ proc test_mem_49(): void {
 
 #test "mem: PoolAllocator rejects unsatisfiable alignment"
 proc test_mem_50(): void {
-    mut raw_buf: [512]u8 = [];
-    mut pool: PoolAllocator = PoolAllocator.init(raw_buf[0..512], 16);
+    mut raw_buf: [64]u8 = [0; 64];
+    let base_addr: usize = @cast(usize, raw_buf[0..64].ptr);
+    mut start: usize = 0;
+    if (base_addr & 4095) == 0 {
+        start = 16;
+    }
+    mut pool: PoolAllocator = PoolAllocator.init(raw_buf[start..(start + 16)], 16);
     let a: Allocator = pool.allocator();
-    // 4096-byte alignment cannot be satisfied by a small 512-byte stack buffer
+    // Single 16-byte slot with (addr & 4095) != 0 can never satisfy 4096-byte alignment
     let p: *mut void = a.try_alloc(16, 4096) catch nullptr;
     @assert(p == nullptr);
 }
