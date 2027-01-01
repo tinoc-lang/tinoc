@@ -27,6 +27,7 @@
 #define DOC_STDERR_FD 2
 #define doc_mkdir_one(p) _mkdir(p)
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #define DOC_STDOUT_FD STDOUT_FILENO
 #define DOC_STDERR_FD STDERR_FILENO
@@ -1013,6 +1014,9 @@ typedef struct
     const char        *kind;
     const char        *description;
     const char        *license;
+    const char        *repository;
+    const char        *homepage;
+    StrVec             authors;
     const char        *min_tinoc_ver;
     const char        *readme;
     const char        *root_mod_id;
@@ -1116,14 +1120,75 @@ static bool doc_skip_dir_name(const char *name, bool skip_non_src)
     return false;
 }
 
+static bool doc_glob_match(const char *pat, const char *str)
+{
+    while (*pat != '\0')
+    {
+        if (*pat == '*')
+        {
+            while (*pat == '*') pat++;
+            if (*pat == '\0') return true;
+            for (const char *s = str; *s != '\0'; s++)
+            {
+                if (doc_glob_match(pat, s)) return true;
+            }
+            return false;
+        }
+        if (*str == '\0' || (*pat != '?' && *pat != *str))
+        {
+            return false;
+        }
+        pat++;
+        str++;
+    }
+    return *str == '\0';
+}
+
+static bool doc_is_excluded(
+    const char *const *excludes,
+    usize              exclude_count,
+    const char        *name,
+    const char        *disp_path,
+    const char        *mod_id
+)
+{
+    for (usize i = 0; i < exclude_count; i++)
+    {
+        const char *pat = excludes[i];
+        if (pat == nullptr || pat[0] == '\0') continue;
+        bool has_wild = (strchr(pat, '*') != nullptr || strchr(pat, '?') != nullptr);
+        if (has_wild)
+        {
+            if ((name != nullptr && doc_glob_match(pat, name)) ||
+                (disp_path != nullptr && doc_glob_match(pat, disp_path)) ||
+                (mod_id != nullptr && doc_glob_match(pat, mod_id)))
+            {
+                return true;
+            }
+        }
+        else
+        {
+            if ((name != nullptr && strcmp(name, pat) == 0) ||
+                (disp_path != nullptr && (strcmp(disp_path, pat) == 0 || strstr(disp_path, pat) != nullptr)) ||
+                (mod_id != nullptr && (strcmp(mod_id, pat) == 0 || strstr(mod_id, pat) != nullptr)))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void doc_collect_dir(
-    Arena       *arena,
-    DocFileList *out,
-    const char  *abs_dir,
-    const char  *disp_prefix,
-    const char  *mod_prefix,
-    const char  *root_entry_file,
-    bool         skip_non_src
+    Arena             *arena,
+    DocFileList       *out,
+    const char        *abs_dir,
+    const char        *disp_prefix,
+    const char        *mod_prefix,
+    const char        *root_entry_file,
+    bool               skip_non_src,
+    const char *const *excludes,
+    usize              exclude_count
 )
 {
     DIR *dp = opendir(abs_dir);
@@ -1166,7 +1231,10 @@ static void doc_collect_dir(
                 sb_append_cstr(&mod_sb, name);
             }
             char *child_mod = doc_arena_strdup(arena, mod_sb.items);
-            doc_collect_dir(arena, out, child_abs, child_disp, child_mod, nullptr, false);
+            if (!doc_is_excluded(excludes, exclude_count, name, child_disp, child_mod))
+            {
+                doc_collect_dir(arena, out, child_abs, child_disp, child_mod, nullptr, false, excludes, exclude_count);
+            }
         }
         else
         {
@@ -1192,7 +1260,10 @@ static void doc_collect_dir(
                     sb_append_bytes(&mod_sb, name, stem_len);
                 }
                 char *mod_id = doc_arena_strdup(arena, mod_sb.items);
-                doc_file_list_push(out, child_abs, child_disp, mod_id);
+                if (!doc_is_excluded(excludes, exclude_count, name, child_disp, mod_id))
+                {
+                    doc_file_list_push(out, child_abs, child_disp, mod_id);
+                }
             }
         }
     }
@@ -2837,6 +2908,9 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(DOC_DATA.description)out.push('<p class=\"pkg-subtitle\">'+fmtDoc(DOC_DATA.description,rootId)+'</p>');\n"
     "  var meta=[];\n"
     "  if(DOC_DATA.license)meta.push('<span><strong>License:</strong> '+esc(DOC_DATA.license)+'</span>');\n"
+    "  if(DOC_DATA.authors&&DOC_DATA.authors.length)meta.push('<span><strong>Authors:</strong> '+DOC_DATA.authors.map(esc).join(\", \")+'</span>');\n"
+    "  if(DOC_DATA.repository){var ru=safeHref(DOC_DATA.repository);meta.push('<span><strong>Repo:</strong> '+(ru?'<a href=\"'+esc(ru)+'\" target=\"_blank\" rel=\"noopener\">'+esc(DOC_DATA.repository)+'</a>':esc(DOC_DATA.repository))+'</span>');}\n"
+    "  if(DOC_DATA.homepage){var hu=safeHref(DOC_DATA.homepage);meta.push('<span><strong>Homepage:</strong> '+(hu?'<a href=\"'+esc(hu)+'\" target=\"_blank\" rel=\"noopener\">'+esc(DOC_DATA.homepage)+'</a>':esc(DOC_DATA.homepage))+'</span>');}\n"
     "  if(DOC_DATA.min_tinoc_version)meta.push('<span><strong>Tinoc:</strong> &ge; '+esc(DOC_DATA.min_tinoc_version)+'</span>');\n"
     "  if(DOC_DATA.features&&DOC_DATA.features.length)meta.push('<span><strong>Features:</strong> '+DOC_DATA.features.map(function(f){return esc(f.name);}).join(\", \")+'</span>');\n"
     "  if(DOC_DATA.deps&&DOC_DATA.deps.length)meta.push('<span><strong>Deps:</strong> '+DOC_DATA.deps.map(function(d){return esc(d.name);}).join(\", \")+'</span>');\n"
@@ -2852,7 +2926,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "      out.push('<tr><td class=\"item-name\"><a class=\"k-mod\" href=\"#/mod/'+encodeURIComponent(m.id)+'\">'+esc(m.id)+'</a></td><td class=\"item-desc\">'+(m.short_doc?fmtDoc(m.short_doc,m.id):'')+(st?'<div class=\"mod-stats\">'+esc(st)+'</div>':'')+'</td></tr>');\n"
     "    });\n"
     "    out.push('</tbody></table>');\n"
-    "  }else{\n"
+    "  }else{\n",
     "    out.push('<div class=\"cppref-grid\">');\n"
     "    GROUPS.forEach(function(g){\n"
     "      out.push('<section class=\"cppref-col-group\" data-group-section=\"'+esc(g.name)+'\"><h2 class=\"cppref-group-title\">'+esc(g.name)+'</h2><ul class=\"cppref-mod-list\">');\n"
@@ -2863,7 +2937,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "      out.push('</ul></section>');\n"
     "    });\n"
     "    out.push('</div>');\n"
-    "  }\n",
+    "  }\n"
     "  return out.join(\"\");\n"
     "}\n"
     "function renderAll(){\n"
@@ -2907,7 +2981,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var m=MOD_MAP[modId],out=[];\n"
     "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">Module</span><span class=\"heading-path k-mod\">'+esc(m.id)+'</span></h1><div class=\"heading-actions\"><button type=\"button\" class=\"action-link\" data-copy=\"'+esc(m.id)+'\">Copy path</button><span>'+esc(m.file)+'</span></div></div>');\n"
     "  out.push(codeBox(\"import \"+m.id+\";\",m.id));\n"
-    "  if(m.doc)out.push('<div class=\"docblock\">'+renderDoc(m.doc,m.id)+'</div>');\n"
+    "  if(m.doc)out.push('<div class=\"docblock\">'+renderDoc(m.doc,m.id)+'</div>');\n",
     "  var syms=m.symbols||[];\n"
     "  var structs=syms.filter(function(s){return s.kind===\"struct\"||s.kind===\"union\";});\n"
     "  var enums=syms.filter(function(s){return s.kind===\"enum\";});\n"
@@ -2915,7 +2989,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var consts=syms.filter(function(s){return s.kind===\"const\";});\n"
     "  var procs=syms.filter(function(s){return s.kind===\"proc\";});\n"
     "  var mBase=\"#/mod/\"+encodeURIComponent(m.id);\n"
-    "  if(m.reexports&&m.reexports.length){\n",
+    "  if(m.reexports&&m.reexports.length){\n"
     "    out.push('<h2 id=\"reexports\" class=\"section-header\">Re-exports<a class=\"anchor\" href=\"'+mBase+'#reexports\">&sect;</a></h2><table class=\"item-table\"><tbody>');\n"
     "    m.reexports.forEach(function(r){\n"
     "      var tgt=r.target&&(MOD_MAP[r.target]?r.target:(MOD_MAP[m.id+\".\"+r.target]?m.id+\".\"+r.target:null));\n"
@@ -2927,13 +3001,13 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(structs.length){out.push('<h2 id=\"structs\" class=\"section-header\">Structs<a class=\"anchor\" href=\"'+mBase+'#structs\">&sect;</a></h2><table class=\"item-table\"><tbody>');structs.forEach(function(s){out.push('<tr><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(s.name)+'\">'+esc(s.full_name)+'</a>'+symBadges(s)+'</td><td class=\"item-desc\">'+fmtDoc(s.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(enums.length){out.push('<h2 id=\"enums\" class=\"section-header\">Enums<a class=\"anchor\" href=\"'+mBase+'#enums\">&sect;</a></h2><table class=\"item-table\"><tbody>');enums.forEach(function(e){out.push('<tr><td class=\"item-name\"><a class=\"k-enum\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(e.name)+'\">'+esc(e.full_name)+'</a>'+symBadges(e)+'</td><td class=\"item-desc\">'+fmtDoc(e.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(aliases.length){out.push('<h2 id=\"aliases\" class=\"section-header\">Type Aliases<a class=\"anchor\" href=\"'+mBase+'#aliases\">&sect;</a></h2><table class=\"item-table\"><tbody>');aliases.forEach(function(a){out.push('<tr id=\"s-'+esc(a.name)+'\"><td class=\"item-name\"><a class=\"k-struct\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(a.name)+'\">'+esc(a.full_name)+'</a>'+symBadges(a)+'</td><td class=\"item-desc\">'+fmtDoc(a.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(a.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
-    "  if(consts.length){out.push('<h2 id=\"constants\" class=\"section-header\">Constants<a class=\"anchor\" href=\"'+mBase+'#constants\">&sect;</a></h2><table class=\"item-table\"><tbody>');consts.forEach(function(c){out.push('<tr id=\"s-'+esc(c.name)+'\"><td class=\"item-name\"><a class=\"k-const\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(c.name)+'\">'+esc(c.name)+'</a>'+symBadges(c)+'</td><td class=\"item-type\">'+hl((c.type||\"\")+(c.value?\" = \"+c.value:\"\"),m.id)+'</td><td class=\"item-desc\">'+fmtDoc(c.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n"
+    "  if(consts.length){out.push('<h2 id=\"constants\" class=\"section-header\">Constants<a class=\"anchor\" href=\"'+mBase+'#constants\">&sect;</a></h2><table class=\"item-table\"><tbody>');consts.forEach(function(c){out.push('<tr id=\"s-'+esc(c.name)+'\"><td class=\"item-name\"><a class=\"k-const\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(c.name)+'\">'+esc(c.name)+'</a>'+symBadges(c)+'</td><td class=\"item-type\">'+hl((c.type||\"\")+(c.value?\" = \"+c.value:\"\"),m.id)+'</td><td class=\"item-desc\">'+fmtDoc(c.short_doc,m.id)+'</td></tr>');});out.push('</tbody></table>');}\n",
     "  if(procs.length){out.push('<h2 id=\"procedures\" class=\"section-header\">Procedures<a class=\"anchor\" href=\"'+mBase+'#procedures\">&sect;</a></h2><table class=\"item-table\"><tbody>');procs.forEach(function(p){out.push('<tr id=\"s-'+esc(p.name)+'\"><td class=\"item-name\"><a class=\"k-proc\" href=\"#/sym/'+encodeURIComponent(m.id)+'/'+encodeURIComponent(p.name)+'\">'+esc(p.name)+'</a>'+symBadges(p)+'</td><td class=\"item-desc\">'+fmtDoc(p.short_doc,m.id)+'<div style=\"font-family:var(--mono);font-size:12px;margin-top:2px\">'+hl(p.signature,m.id)+'</div></td></tr>');});out.push('</tbody></table>');}\n"
     "  return out.join(\"\");\n"
     "}\n"
     "function renderMethodCards(list,m,sym,sBase,out){\n"
     "  list.forEach(function(mt){\n"
-    "    var cc=state.allCollapsed?\" collapsed\":\"\",mid=\"m-\"+esc(mt.name),srcId=\"src-\"+mid;\n",
+    "    var cc=state.allCollapsed?\" collapsed\":\"\",mid=\"m-\"+esc(mt.name),srcId=\"src-\"+mid;\n"
     "    var srcBtn=mt.source?'<button type=\"button\" class=\"action-link\" data-toggle-src=\"'+srcId+'\">[src]</button>':'';\n"
     "    var srcPre=mt.source?'<pre id=\"'+srcId+'\" class=\"src-drawer\">'+fmtSrcLines(mt.source,m.id)+'</pre>':'';\n"
     "    var pkgB=mt.visibility===\"pkg\"?'<span class=\"badge badge-pkg\">pkg</span>':'';\n"
@@ -2952,13 +3026,13 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  out.push('<div class=\"defined-in\">Defined in <code>'+esc(m.file)+':'+sym.line+'</code></div>');\n"
     "  out.push(codeBox(sym.decl||sym.signature||\"\",m.id));\n"
     "  if(sym.source)out.push('<pre id=\"item-src\" class=\"src-drawer\">'+fmtSrcLines(sym.source,m.id)+'</pre>');\n"
-    "  if(sym.doc)out.push('<div class=\"docblock\">'+renderDoc(sym.doc,m.id,sym.name)+'</div>');\n"
+    "  if(sym.doc)out.push('<div class=\"docblock\">'+renderDoc(sym.doc,m.id,sym.name)+'</div>');\n",
     "  if(sym.fields&&sym.fields.length){out.push('<h2 id=\"fields\" class=\"section-header\">Fields<a class=\"anchor\" href=\"'+sBase+'#fields\">&sect;</a></h2><table class=\"item-table\"><tbody>');sym.fields.forEach(function(f){var fid=\"f-\"+esc(f.name);out.push('<tr id=\"'+fid+'\"><td class=\"item-name\">'+esc(f.name)+'<a class=\"anchor\" href=\"'+sBase+'#'+fid+'\">&sect;</a></td><td class=\"item-type\">'+hl(f.type,m.id)+'</td><td class=\"item-desc\">'+fmtDoc(f.doc,m.id,sym.name)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.variants&&sym.variants.length){out.push('<h2 id=\"variants\" class=\"section-header\">Variants<a class=\"anchor\" href=\"'+sBase+'#variants\">&sect;</a></h2><table class=\"item-table\"><tbody>');sym.variants.forEach(function(v){var vid=\"v-\"+esc(v.name);out.push('<tr id=\"'+vid+'\"><td class=\"item-name k-enum\">'+esc(sym.name+\".\"+v.name)+(v.value?' = '+esc(v.value):'')+'<a class=\"anchor\" href=\"'+sBase+'#'+vid+'\">&sect;</a></td><td class=\"item-desc\">'+fmtDoc(v.doc,m.id,sym.name)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.methods&&sym.methods.length){\n"
     "    var assoc=sym.methods.filter(function(mt){return !!mt.is_static;});\n"
     "    var recv=sym.methods.filter(function(mt){return !mt.is_static;});\n"
-    "    if(assoc.length){\n",
+    "    if(assoc.length){\n"
     "      out.push('<h2 id=\"associated\" class=\"section-header\">Associated Procedures<a class=\"anchor\" href=\"'+sBase+'#associated\">&sect;</a></h2><div class=\"impl-header\"><span>'+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+assoc.length+' '+(assoc.length===1?\"procedure\":\"procedures\")+'</span></div>');\n"
     "      renderMethodCards(assoc,m,sym,sBase,out);\n"
     "    }\n"
@@ -2992,7 +3066,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var ql=q.toLowerCase(),qdot=ql.replace(/\\s+/g,\".\");\n"
     "  var scored=[];\n"
     "  SEARCH_INDEX.forEach(function(it){\n"
-    "    if(kindFilter){\n"
+    "    if(kindFilter){\n",
     "      if(kindFilter===\"fn\"){if(it.kind!==\"proc\"&&it.kind!==\"method\")return;}\n"
     "      else if(kindFilter===\"struct\"){if(it.kind!==\"struct\"&&it.kind!==\"union\")return;}\n"
     "      else if(it.kind!==kindFilter)return;\n"
@@ -3018,7 +3092,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  scored.sort(function(a,b){return b.sc-a.sc||a.it.name.length-b.it.name.length||a.it.name.localeCompare(b.it.name);});\n"
     "  var ms=scored.slice(0,24).map(function(x){return x.it;});\n"
     "  state.srMatches=ms;state.srIdx=0;\n"
-    "  if(!ms.length)sr.innerHTML='<div class=\"sr-empty\">No results for \"'+esc(raw)+'\"</div>';\n",
+    "  if(!ms.length)sr.innerHTML='<div class=\"sr-empty\">No results for \"'+esc(raw)+'\"</div>';\n"
     "  else sr.innerHTML=ms.map(function(m,i){return '<div class=\"sr-row'+(i===0?\" active\":\"\")+'\" data-sr=\"'+i+'\" role=\"option\"><span class=\"sr-kind\">'+esc(m.kind)+'</span><span class=\"sr-name '+m.cls+'\">'+esc(m.name)+'</span><span class=\"sr-desc\">'+esc(m.desc)+'</span></div>';}).join(\"\");\n"
     "  sr.classList.add(\"open\");\n"
     "}\n"
@@ -3043,7 +3117,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(e.key===\"Escape\"){if(helpEl.classList.contains(\"open\"))toggleHelp(false);if(sbEl.classList.contains(\"open\"))closeDrawer();sr.classList.remove(\"open\");return;}\n"
     "  if(tag===\"INPUT\"||tag===\"TEXTAREA\"||e.ctrlKey||e.metaKey||e.altKey)return;\n"
     "  if(e.key===\"/\"||e.key===\"s\"||e.key===\"S\"){e.preventDefault();si.focus();}\n"
-    "  else if(e.key===\"?\"){e.preventDefault();toggleHelp();}\n"
+    "  else if(e.key===\"?\"){e.preventDefault();toggleHelp();}\n",
     "  else if((e.key===\"+\"||e.key===\"=\")&&state.view===\"sym\"){state.allCollapsed=false;render();}\n"
     "  else if(e.key===\"-\"&&state.view===\"sym\"){state.allCollapsed=true;render();}\n"
     "});\n"
@@ -3054,7 +3128,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  if(e.target&&e.target.id===\"collapseAllBtn\"){state.allCollapsed=!state.allCollapsed;render();}\n"
     "});\n"
     "var sbEl=document.getElementById(\"sidebar\"),bdEl=document.getElementById(\"backdrop\");\n"
-    "function closeDrawer(){sbEl.classList.remove(\"open\");bdEl.classList.remove(\"open\");document.body.style.overflow=\"\";}\n",
+    "function closeDrawer(){sbEl.classList.remove(\"open\");bdEl.classList.remove(\"open\");document.body.style.overflow=\"\";}\n"
     "sbEl.addEventListener(\"click\",function(e){if(e.target&&e.target.id===\"closeDrawerBtn\"){closeDrawer();return;}var gl=e.target.closest(\"[data-scroll-group]\");if(gl){e.preventDefault();var sec=document.querySelector('[data-group-section=\"'+gl.getAttribute(\"data-scroll-group\")+'\"]');if(sec)sec.scrollIntoView({behavior:\"smooth\",block:\"start\"});closeDrawer();return;}if(e.target.closest(\"a\"))closeDrawer();});\n"
     "document.getElementById(\"menuBtn\").addEventListener(\"click\",function(){var o=!sbEl.classList.contains(\"open\");sbEl.classList.toggle(\"open\",o);bdEl.classList.toggle(\"open\",o);document.body.style.overflow=o?\"hidden\":\"\";});\n"
     "bdEl.addEventListener(\"click\",closeDrawer);\n"
@@ -3244,6 +3318,8 @@ static void doc_render_html(
     const char *kind  = (meta->kind != nullptr) ? meta->kind : "Library";
     const char *desc  = (meta->description != nullptr) ? meta->description : "";
     const char *lic   = (meta->license != nullptr) ? meta->license : "";
+    const char *repo  = (meta->repository != nullptr) ? meta->repository : "";
+    const char *homep = (meta->homepage != nullptr) ? meta->homepage : "";
     const char *mver  = (meta->min_tinoc_ver != nullptr) ? meta->min_tinoc_ver : "";
     const char *rmid  = (meta->root_mod_id != nullptr) ? meta->root_mod_id : "";
     const char *rdme  = (meta->readme != nullptr) ? meta->readme : "";
@@ -3265,6 +3341,26 @@ static void doc_render_html(
     {
         (void)fputs(",\"license\":", out);
         doc_write_json_str_safe(out, lic, strlen(lic), true);
+    }
+    if (repo[0] != '\0')
+    {
+        (void)fputs(",\"repository\":", out);
+        doc_write_json_str_safe(out, repo, strlen(repo), true);
+    }
+    if (homep[0] != '\0')
+    {
+        (void)fputs(",\"homepage\":", out);
+        doc_write_json_str_safe(out, homep, strlen(homep), true);
+    }
+    if (meta->authors.len > 0)
+    {
+        (void)fputs(",\"authors\":[", out);
+        for (usize i = 0; i < meta->authors.len; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            doc_write_json_str_safe(out, meta->authors.items[i].ptr, meta->authors.items[i].len, true);
+        }
+        (void)fputc(']', out);
     }
     if (mver[0] != '\0')
     {
@@ -3354,6 +3450,10 @@ void doc_print_help(bool plain)
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit clean Markdown\n", t.dim, t.reset, t.yellow, "--md", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit single-file offline HTML (default: tinoc-out/doc.html)\n", t.dim, t.reset, t.yellow, "--html", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s write output to <path> (or '-' for stdout)\n", t.dim, t.reset, t.yellow, "-o, --out <path>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s fail if any public module, symbol, or method lacks docs\n", t.dim, t.reset, t.yellow, "--check", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s open generated HTML in the default browser\n", t.dim, t.reset, t.yellow, "--open", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s skip matching files, dirs, or modules (repeatable)\n", t.dim, t.reset, t.yellow, "--exclude <pat>", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s skip README.md fallback on the home page\n", t.dim, t.reset, t.yellow, "--no-readme", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s disable ANSI colors\n", t.dim, t.reset, t.yellow, "--plain", t.reset);
     (void)fprintf(stderr, "  %s╰─%s %s%-20s%s override standard library path ($TINOC_STD)\n", t.dim, t.reset, t.yellow, "-std=<path>", t.reset);
 }
@@ -3412,6 +3512,277 @@ static bool doc_resolve_std_module_file(
     return false;
 }
 
+static void doc_open_in_browser(const char *path)
+{
+    if (path == nullptr || path[0] == '\0')
+    {
+        return;
+    }
+#ifdef _WIN32
+    char cmd[1280];
+    int  n = snprintf(cmd, sizeof(cmd), "start \"\" \"%s\"", path);
+    if (n > 0 && (usize)n < sizeof(cmd))
+    {
+        (void)system(cmd);
+    }
+#else
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0)
+        {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) (void)close(devnull);
+        }
+#ifdef __APPLE__
+        const char *prog = "open";
+#else
+        const char *prog = (getenv("TERMUX_VERSION") != nullptr) ? "termux-open" : "xdg-open";
+#endif
+        char *const argv_open[] = { (char *)(uintptr_t)prog, (char *)(uintptr_t)path, nullptr };
+        (void)execvp(prog, argv_open);
+        _exit(127);
+    }
+#endif
+}
+
+typedef struct
+{
+    const char *kind;
+    Str         mod_id;
+    Str         name;
+    Str         file_path;
+    u32         line;
+} DocMissingItem;
+
+static int doc_run_check(FILE *out, const DocModule *mods, usize mod_count, const DocOptions *opts, DocTheme t)
+{
+    usize           total   = 0;
+    usize           mcap    = 32;
+    usize           mcnt    = 0;
+    DocMissingItem *missing = (DocMissingItem *)malloc(mcap * sizeof(DocMissingItem));
+
+    for (usize mi = 0; mi < mod_count; mi++)
+    {
+        const DocModule *m = &mods[mi];
+        total++;
+        if (m->doc.len == 0 && missing != nullptr)
+        {
+            if (mcnt >= mcap)
+            {
+                mcap *= 2;
+                DocMissingItem *nm = (DocMissingItem *)realloc(missing, mcap * sizeof(DocMissingItem));
+                if (nm != nullptr) missing = nm;
+            }
+            if (mcnt < mcap)
+            {
+                missing[mcnt++] = (DocMissingItem){
+                    .kind      = "module",
+                    .mod_id    = m->id,
+                    .name      = m->id,
+                    .file_path = m->file_path,
+                    .line      = 1,
+                };
+            }
+        }
+        for (usize si = 0; si < m->symbol_count; si++)
+        {
+            const DocSymbol *s = &m->symbols[si];
+            if (s->vis != VIS_PUB) continue;
+            total++;
+            if (s->doc.len == 0 && missing != nullptr)
+            {
+                if (mcnt >= mcap)
+                {
+                    mcap *= 2;
+                    DocMissingItem *nm = (DocMissingItem *)realloc(missing, mcap * sizeof(DocMissingItem));
+                    if (nm != nullptr) missing = nm;
+                }
+                if (mcnt < mcap)
+                {
+                    missing[mcnt++] = (DocMissingItem){
+                        .kind      = doc_sym_kind_str(s->kind),
+                        .mod_id    = m->id,
+                        .name      = s->name,
+                        .file_path = m->file_path,
+                        .line      = s->line,
+                    };
+                }
+            }
+            for (usize ki = 0; ki < s->method_count; ki++)
+            {
+                const DocMethod *mt = &s->methods[ki];
+                if (mt->vis != VIS_PUB) continue;
+                total++;
+                if (mt->doc.len == 0 && missing != nullptr)
+                {
+                    if (mcnt >= mcap)
+                    {
+                        mcap *= 2;
+                        DocMissingItem *nm = (DocMissingItem *)realloc(missing, mcap * sizeof(DocMissingItem));
+                        if (nm != nullptr) missing = nm;
+                    }
+                    if (mcnt < mcap)
+                    {
+                        missing[mcnt++] = (DocMissingItem){
+                            .kind      = "method",
+                            .mod_id    = m->id,
+                            .name      = mt->name,
+                            .file_path = m->file_path,
+                            .line      = mt->line,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    double coverage = total > 0 ? (100.0 * (double)(total - mcnt) / (double)total) : 100.0;
+    if (opts->json)
+    {
+        (void)fprintf(
+            out,
+            "{\"schema_version\":1,\"command\":\"doc\",\"ok\":%s,\"mode\":\"check\",\"checked\":%zu,\"missing_count\":%zu,\"coverage\":%.1f,\"missing\":[",
+            mcnt == 0 ? "true" : "false",
+            total,
+            mcnt,
+            coverage
+        );
+        for (usize i = 0; i < mcnt; i++)
+        {
+            if (i > 0) (void)fputc(',', out);
+            (void)fputs("{\"kind\":", out);
+            diag_write_json_str(out, missing[i].kind);
+            (void)fputs(",\"module\":", out);
+            diag_write_json_str_n(out, missing[i].mod_id.ptr, missing[i].mod_id.len);
+            (void)fputs(",\"name\":", out);
+            diag_write_json_str_n(out, missing[i].name.ptr, missing[i].name.len);
+            (void)fputs(",\"file\":", out);
+            diag_write_json_str_n(out, missing[i].file_path.ptr, missing[i].file_path.len);
+            (void)fprintf(out, ",\"line\":%u}", missing[i].line);
+        }
+        (void)fputs("]}\n", out);
+    }
+    else if (mcnt == 0)
+    {
+        (void)fprintf(
+            out,
+            "%s%stinoc[DOC]%s: %sall %zu public items documented (100.0%%)%s\n",
+            t.bold, t.cyan, t.reset, t.green, total, t.reset
+        );
+    }
+    else
+    {
+        (void)fprintf(
+            out,
+            "%s%stinoc[DOC]%s: %smissing docs (%zu/%zu public items undocumented, %.1f%% documented)%s\n",
+            t.bold, t.cyan, t.reset, t.yellow, mcnt, total, coverage, t.reset
+        );
+        for (usize i = 0; i < mcnt; i++)
+        {
+            const DocMissingItem *it = &missing[i];
+            if (strcmp(it->kind, "module") == 0)
+            {
+                (void)fprintf(
+                    out,
+                    "  %s%.*s:%u%s: missing `//!` doc comment for module `%.*s`\n",
+                    t.dim, STR_ARG(it->file_path), it->line, t.reset, STR_ARG(it->mod_id)
+                );
+            }
+            else
+            {
+                (void)fprintf(
+                    out,
+                    "  %s%.*s:%u%s: missing `///` doc comment for %s `%.*s.%.*s`\n",
+                    t.dim, STR_ARG(it->file_path), it->line, t.reset,
+                    it->kind, STR_ARG(it->mod_id), STR_ARG(it->name)
+                );
+            }
+        }
+    }
+    free(missing);
+    return mcnt > 0 ? 1 : 0;
+}
+
+static void doc_collect_project_dir(
+    Arena             *arena,
+    DocFileList       *out,
+    const char        *proj_dir,
+    const char        *disp_base,
+    const TinocConfig *cfg,
+    const char        *pkg_prefix,
+    const char *const *excludes,
+    usize              exclude_count
+)
+{
+    const char *entry_file = "mod.tnc";
+    const char *src_root   = nullptr;
+    const char *disp_root  = disp_base;
+
+    if (cfg != nullptr)
+    {
+        Str ent = (cfg->has_lib && cfg->lib_entry.len > 0) ? cfg->lib_entry : cfg->entry;
+        if (ent.len > 0)
+        {
+            const char *es = doc_arena_strndup(arena, ent.ptr, ent.len);
+            const char *sl = strrchr(es, '/');
+            if (sl != nullptr && sl[1] != '\0')
+            {
+                entry_file = sl + 1;
+                StrBuilder ent_dir = { .arena = arena };
+                sb_append_fmt(&ent_dir, "%s/%.*s", proj_dir, (int)(sl - es), es);
+                if (doc_path_is_dir(ent_dir.items))
+                {
+                    src_root = doc_arena_strdup(arena, ent_dir.items);
+                    StrBuilder db = { .arena = arena };
+                    if (disp_base != nullptr && disp_base[0] != '\0')
+                    {
+                        sb_append_fmt(&db, "%s/%.*s", disp_base, (int)(sl - es), es);
+                    }
+                    else
+                    {
+                        sb_append_bytes(&db, es, (usize)(sl - es));
+                    }
+                    disp_root = doc_arena_strdup(arena, db.items);
+                }
+            }
+            else
+            {
+                entry_file = es;
+            }
+        }
+    }
+
+    if (src_root != nullptr)
+    {
+        doc_collect_dir(arena, out, src_root, disp_root, pkg_prefix, entry_file, false, excludes, exclude_count);
+        return;
+    }
+
+    StrBuilder src_sub = { .arena = arena };
+    sb_append_fmt(&src_sub, "%s/src", proj_dir);
+    if (doc_path_is_dir(src_sub.items))
+    {
+        StrBuilder db = { .arena = arena };
+        if (disp_base != nullptr && disp_base[0] != '\0')
+        {
+            sb_append_fmt(&db, "%s/src", disp_base);
+        }
+        else
+        {
+            sb_append_cstr(&db, "src");
+        }
+        doc_collect_dir(arena, out, src_sub.items, doc_arena_strdup(arena, db.items), pkg_prefix, entry_file, false, excludes, exclude_count);
+    }
+    else
+    {
+        doc_collect_dir(arena, out, proj_dir, disp_base, pkg_prefix, entry_file, true, excludes, exclude_count);
+    }
+}
+
 // === Entry Point ===
 
 int doc_run(const DocOptions *opts)
@@ -3438,7 +3809,7 @@ int doc_run(const DocOptions *opts)
     {
         if (opts->std_dir != nullptr && doc_path_is_dir(opts->std_dir))
         {
-            doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std", "mod.tnc", false);
+            doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std", "mod.tnc", false, opts->excludes, opts->exclude_count);
         }
         if (doc_path_is_dir("src"))
         {
@@ -3450,7 +3821,7 @@ int doc_run(const DocOptions *opts)
                 pkg_pref = doc_arena_strndup(&arena, tncc_cfg.name.ptr, tncc_cfg.name.len);
                 ent_file = (tncc_cfg.kind == TNCC_KIND_BIN && !tncc_cfg.has_lib) ? "main.tnc" : "mod.tnc";
             }
-            doc_collect_dir(&arena, &file_list, "src", "src", pkg_pref, ent_file, false);
+            doc_collect_dir(&arena, &file_list, "src", "src", pkg_pref, ent_file, false, opts->excludes, opts->exclude_count);
         }
         if (file_list.count == 0)
         {
@@ -3466,7 +3837,7 @@ int doc_run(const DocOptions *opts)
             arena_destroy(&arena);
             return doc_fail(opts, "could not locate standard library directory (pass -std=<path> or set TINOC_STD)");
         }
-        doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std", "mod.tnc", false);
+        doc_collect_dir(&arena, &file_list, opts->std_dir, "std", "std", "mod.tnc", false, opts->excludes, opts->exclude_count);
         meta.title       = "std";
         meta.version     = TINOC_VERSION;
         meta.kind        = "Standard Library";
@@ -3514,9 +3885,7 @@ int doc_run(const DocOptions *opts)
     else if (doc_path_is_dir(target))
     {
         const char *pkg_prefix = "";
-        const char *entry_file = "mod.tnc";
-        const char *src_root   = nullptr;
-        const char *disp_root  = "";
+        const char *proj_root  = target;
 
         StrBuilder tncc_path = { .arena = &arena };
         sb_append_fmt(&tncc_path, "%s/tinoc.tncc", target);
@@ -3528,6 +3897,10 @@ int doc_run(const DocOptions *opts)
         else if (strcmp(target, ".") == 0)
         {
             loaded_tncc = tncc_discover_and_load(&arena, ".", &tncc_cfg);
+            if (loaded_tncc && tncc_cfg.root_dir.len > 0)
+            {
+                proj_root = doc_arena_strndup(&arena, tncc_cfg.root_dir.ptr, tncc_cfg.root_dir.len);
+            }
         }
 
         if (loaded_tncc)
@@ -3541,13 +3914,13 @@ int doc_run(const DocOptions *opts)
             }
             else
             {
-                meta.title = doc_dir_basename(&arena, target);
+                meta.title = doc_dir_basename(&arena, proj_root);
             }
             if (tncc_cfg.version.len > 0)
             {
                 meta.version = doc_arena_strndup(&arena, tncc_cfg.version.ptr, tncc_cfg.version.len);
             }
-            if (tncc_cfg.kind == TNCC_KIND_WORKSPACE)
+            if (tncc_cfg.kind == TNCC_KIND_WORKSPACE || tncc_cfg.workspace_members.len > 0)
             {
                 meta.kind = "Workspace";
             }
@@ -3567,34 +3940,21 @@ int doc_run(const DocOptions *opts)
             {
                 meta.license = doc_arena_strndup(&arena, tncc_cfg.license.ptr, tncc_cfg.license.len);
             }
+            if (tncc_cfg.repository.len > 0)
+            {
+                meta.repository = doc_arena_strndup(&arena, tncc_cfg.repository.ptr, tncc_cfg.repository.len);
+            }
+            if (tncc_cfg.homepage.len > 0)
+            {
+                meta.homepage = doc_arena_strndup(&arena, tncc_cfg.homepage.ptr, tncc_cfg.homepage.len);
+            }
+            meta.authors = tncc_cfg.authors;
             if (tncc_cfg.min_tinoc_version.len > 0)
             {
                 meta.min_tinoc_ver = doc_arena_strndup(&arena, tncc_cfg.min_tinoc_version.ptr, tncc_cfg.min_tinoc_version.len);
             }
             meta.features = tncc_cfg.features;
             meta.deps     = tncc_cfg.deps;
-
-            Str ent = (tncc_cfg.has_lib && tncc_cfg.lib_entry.len > 0) ? tncc_cfg.lib_entry : tncc_cfg.entry;
-            if (ent.len > 0)
-            {
-                const char *es = doc_arena_strndup(&arena, ent.ptr, ent.len);
-                const char *sl = strrchr(es, '/');
-                if (sl != nullptr && sl[1] != '\0')
-                {
-                    entry_file = sl + 1;
-                    StrBuilder ent_dir = { .arena = &arena };
-                    sb_append_fmt(&ent_dir, "%s/%.*s", target, (int)(sl - es), es);
-                    if (doc_path_is_dir(ent_dir.items))
-                    {
-                        src_root  = doc_arena_strdup(&arena, ent_dir.items);
-                        disp_root = doc_arena_strndup(&arena, es, (usize)(sl - es));
-                    }
-                }
-                else
-                {
-                    entry_file = es;
-                }
-            }
         }
         else
         {
@@ -3602,46 +3962,84 @@ int doc_run(const DocOptions *opts)
             meta.kind  = "Project";
         }
 
-        StrBuilder readme_p = { .arena = &arena };
-        sb_append_fmt(&readme_p, "%s/README.md", target);
-        if (doc_path_is_file(readme_p.items))
+        if (!opts->no_readme)
         {
-            meta.readme = doc_read_text_file_capped(&arena, readme_p.items, kb(64));
-        }
-        else
-        {
-            StrBuilder readme_lo = { .arena = &arena };
-            sb_append_fmt(&readme_lo, "%s/readme.md", target);
-            if (doc_path_is_file(readme_lo.items))
+            StrBuilder readme_p = { .arena = &arena };
+            sb_append_fmt(&readme_p, "%s/README.md", proj_root);
+            if (doc_path_is_file(readme_p.items))
             {
-                meta.readme = doc_read_text_file_capped(&arena, readme_lo.items, kb(64));
-            }
-        }
-
-        if (src_root != nullptr)
-        {
-            doc_collect_dir(&arena, &file_list, src_root, disp_root, pkg_prefix, entry_file, false);
-        }
-        else
-        {
-            StrBuilder src_sub = { .arena = &arena };
-            sb_append_fmt(&src_sub, "%s/src", target);
-            if (doc_path_is_dir(src_sub.items))
-            {
-                doc_collect_dir(&arena, &file_list, src_sub.items, "src", pkg_prefix, entry_file, false);
+                meta.readme = doc_read_text_file_capped(&arena, readme_p.items, kb(64));
             }
             else
             {
-                doc_collect_dir(
+                StrBuilder readme_lo = { .arena = &arena };
+                sb_append_fmt(&readme_lo, "%s/readme.md", proj_root);
+                if (doc_path_is_file(readme_lo.items))
+                {
+                    meta.readme = doc_read_text_file_capped(&arena, readme_lo.items, kb(64));
+                }
+            }
+        }
+
+        if (loaded_tncc && tncc_cfg.workspace_members.len > 0)
+        {
+            for (usize wi = 0; wi < tncc_cfg.workspace_members.len; wi++)
+            {
+                Str        mrel = tncc_cfg.workspace_members.items[wi];
+                StrBuilder mdir = { .arena = &arena };
+                sb_append_fmt(&mdir, "%s/%.*s", proj_root, STR_ARG(mrel));
+                if (!doc_path_is_dir(mdir.items))
+                {
+                    continue;
+                }
+                const char *mrel_s = doc_arena_strndup(&arena, mrel.ptr, mrel.len);
+                if (doc_is_excluded(opts->excludes, opts->exclude_count, mrel_s, mrel_s, mrel_s))
+                {
+                    continue;
+                }
+                TinocConfig mcfg       = {};
+                bool        has_mcfg   = false;
+                StrBuilder  mtncc_path = { .arena = &arena };
+                sb_append_fmt(&mtncc_path, "%s/tinoc.tncc", mdir.items);
+                if (doc_path_is_file(mtncc_path.items))
+                {
+                    has_mcfg = tncc_load_file(&arena, mtncc_path.items, &mcfg);
+                }
+                const char *m_prefix = (has_mcfg && mcfg.name.len > 0)
+                                           ? doc_arena_strndup(&arena, mcfg.name.ptr, mcfg.name.len)
+                                           : doc_dir_basename(&arena, mdir.items);
+                doc_collect_project_dir(
                     &arena,
                     &file_list,
-                    target,
-                    strcmp(target, ".") == 0 ? "" : target,
-                    pkg_prefix,
-                    entry_file,
-                    true
+                    mdir.items,
+                    mrel_s,
+                    has_mcfg ? &mcfg : nullptr,
+                    m_prefix,
+                    opts->excludes,
+                    opts->exclude_count
                 );
             }
+            // Also include root src/ if present alongside workspace members
+            StrBuilder root_src = { .arena = &arena };
+            sb_append_fmt(&root_src, "%s/src", proj_root);
+            if (doc_path_is_dir(root_src.items))
+            {
+                doc_collect_dir(&arena, &file_list, root_src.items, "src", pkg_prefix, "mod.tnc", false, opts->excludes, opts->exclude_count);
+            }
+        }
+        else
+        {
+            const char *disp_base = (strcmp(proj_root, ".") == 0) ? "" : "";
+            doc_collect_project_dir(
+                &arena,
+                &file_list,
+                proj_root,
+                disp_base,
+                loaded_tncc ? &tncc_cfg : nullptr,
+                pkg_prefix,
+                opts->excludes,
+                opts->exclude_count
+            );
         }
     }
     else
@@ -3694,7 +4092,7 @@ int doc_run(const DocOptions *opts)
     // Open output stream if `-o <path>` (or default `tinoc-doc.html` for `--html`).
     FILE       *out          = stdout;
     const char *written_path = nullptr;
-    if (opts->html)
+    if (!opts->check && opts->html)
     {
         const char *hp = opts->out_path != nullptr ? opts->out_path : "tinoc-out/doc.html";
         if (strcmp(hp, "-") != 0)
@@ -3729,7 +4127,11 @@ int doc_run(const DocOptions *opts)
     DocTheme t         = doc_theme(use_color);
     int      rc        = 0;
 
-    if (opts->html)
+    if (opts->check)
+    {
+        rc = doc_run_check(out, mods, mod_count, opts, t);
+    }
+    else if (opts->html)
     {
         char initial_route[256] = "#/home";
         if (opts->symbol != nullptr && mod_count >= 1)
@@ -4002,6 +4404,26 @@ int doc_run(const DocOptions *opts)
                     (void)fputs(",\"license\":", out);
                     diag_write_json_str(out, meta.license);
                 }
+                if (meta.repository != nullptr && meta.repository[0] != '\0')
+                {
+                    (void)fputs(",\"repository\":", out);
+                    diag_write_json_str(out, meta.repository);
+                }
+                if (meta.homepage != nullptr && meta.homepage[0] != '\0')
+                {
+                    (void)fputs(",\"homepage\":", out);
+                    diag_write_json_str(out, meta.homepage);
+                }
+                if (meta.authors.len > 0)
+                {
+                    (void)fputs(",\"authors\":[", out);
+                    for (usize ai = 0; ai < meta.authors.len; ai++)
+                    {
+                        if (ai > 0) (void)fputc(',', out);
+                        diag_write_json_str_n(out, meta.authors.items[ai].ptr, meta.authors.items[ai].len);
+                    }
+                    (void)fputc(']', out);
+                }
                 (void)fputc('}', out);
             }
             (void)fprintf(out, ",\"count\":%zu,\"modules\":[", mod_count);
@@ -4025,6 +4447,10 @@ int doc_run(const DocOptions *opts)
     if (out != stdout)
     {
         (void)fclose(out);
+    }
+    if (opts->html && opts->open_browser && written_path != nullptr && rc == 0)
+    {
+        doc_open_in_browser(written_path);
     }
     arena_destroy(&arena);
     return rc;

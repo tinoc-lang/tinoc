@@ -115,6 +115,9 @@ typedef struct
     Str      entry;       // package.entry (default src/main.tnc or src/mod.tnc)
     Str      description; // package.description
     Str      license;     // package.license
+    Str      repository;  // package.repository (optional URL)
+    Str      homepage;    // package.homepage (optional URL)
+    StrVec   authors;     // package.authors (optional string list)
 
     Str            c_std;        // build.c_std ("c23" or "c11", default "c11")
     Str            out_dir;      // build.out_dir (default "tinoc-out")

@@ -2478,6 +2478,40 @@ static BuildPlan parse_cli(int argc, char **argv)
             plan.doc_symbol = arg + 9;
             continue;
         }
+        if (strcmp(arg, "--open") == 0)
+        {
+            plan.doc_open = true;
+            continue;
+        }
+        if (strcmp(arg, "--no-readme") == 0)
+        {
+            plan.doc_no_readme = true;
+            continue;
+        }
+        if (strcmp(arg, "--exclude") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                diag_fatal(DIAG_BUILD, "expected pattern after '--exclude'");
+            }
+            if (plan.doc_exclude_count < 16)
+            {
+                plan.doc_excludes[plan.doc_exclude_count++] = argv[++i];
+            }
+            else
+            {
+                i++;
+            }
+            continue;
+        }
+        if (strncmp(arg, "--exclude=", 10) == 0)
+        {
+            if (plan.doc_exclude_count < 16)
+            {
+                plan.doc_excludes[plan.doc_exclude_count++] = arg + 10;
+            }
+            continue;
+        }
 
         if (strcmp(arg, "--c11") == 0)
         {
@@ -16671,7 +16705,12 @@ static int run_doc_command(const BuildPlan *plan)
         .json            = plan->json,
         .md              = plan->doc_md,
         .html            = plan->doc_html,
+        .excludes        = plan->doc_excludes,
+        .exclude_count   = plan->doc_exclude_count,
         .plain           = plan->plain,
+        .check           = plan->fmt_check,
+        .open_browser    = plan->doc_open,
+        .no_readme       = plan->doc_no_readme,
     };
     StrBuilder qsb = { .arena = &std_arena };
     if (plan->doc_arg_count >= 1 && strcmp(plan->doc_args[0], "search") == 0)

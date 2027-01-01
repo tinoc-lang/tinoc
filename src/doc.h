@@ -17,7 +17,12 @@ typedef struct
     bool        json;            // `--json`
     bool        md;              // `--md`
     bool        html;            // `--html`
+    const char *const *excludes; // `--exclude <pattern>` (repeatable)
+    usize       exclude_count;
     bool        plain;           // `--plain` (no ANSI color)
+    bool        check;           // `--check` (missing-docs lint; exits 1 if undocumented)
+    bool        open_browser;    // `--open` (open generated HTML in default browser)
+    bool        no_readme;       // `--no-readme` (skip README.md fallback)
 } DocOptions;
 
 // Prints themed (or plain) subcommand help for `tinoc doc`.

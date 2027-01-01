@@ -2834,6 +2834,108 @@ else
     failed=$((failed + 1))
 fi
 
+doc_p4_ok=0
+rm -rf "$TMP_DIR/doc_p4_ws"
+mkdir -p "$TMP_DIR/doc_p4_ws/crates/core/src" "$TMP_DIR/doc_p4_ws/crates/net/src"
+cat > "$TMP_DIR/doc_p4_ws/tinoc.tncc" << 'DOC_P4_EOF'
+{
+    package: {
+        name: "acme_ws",
+        version: "1.2.0",
+        kind: "workspace",
+        description: "Multi-package workspace.",
+        license: "Apache-2.0",
+        repository: "https://example.com/acme/ws",
+        homepage: "https://example.com/acme",
+        authors: ["Alice", "Bob"],
+    },
+    workspace: {
+        members: ["crates/core", "crates/net"],
+    },
+}
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/README.md" << 'DOC_P4_EOF'
+# Workspace Readme
+Welcome to acme_ws.
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/crates/core/tinoc.tncc" << 'DOC_P4_EOF'
+{
+    package: {
+        name: "core",
+        version: "1.2.0",
+        kind: "lib",
+        entry: "src/mod.tnc",
+    },
+}
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/crates/core/src/mod.tnc" << 'DOC_P4_EOF'
+//! Core utilities.
+
+/// Returns one.
+pub proc one(): i32 {
+    return 1;
+}
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/crates/core/src/internal_gen.tnc" << 'DOC_P4_EOF'
+//! Generated file to exclude.
+
+pub proc undocumented_gen(): void {}
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/crates/net/tinoc.tncc" << 'DOC_P4_EOF'
+{
+    package: {
+        name: "net",
+        version: "1.2.0",
+        kind: "lib",
+        entry: "src/mod.tnc",
+    },
+}
+DOC_P4_EOF
+cat > "$TMP_DIR/doc_p4_ws/crates/net/src/mod.tnc" << 'DOC_P4_EOF'
+//! Network layer.
+
+/// Connects to host.
+pub proc connect(): bool {
+    return true;
+}
+DOC_P4_EOF
+(cd "$TMP_DIR/doc_p4_ws" && "$TINOC_ABS" doc . --exclude "*_gen.tnc" --json > "../doc_p4.json" 2>/dev/null) || doc_p4_ok=1
+(cd "$TMP_DIR/doc_p4_ws" && "$TINOC_ABS" doc . --exclude "*_gen.tnc" --no-readme --html -o "../doc_p4_noreadme.html" >/dev/null 2>&1) || doc_p4_ok=1
+(cd "$TMP_DIR/doc_p4_ws" && "$TINOC_ABS" doc . --exclude "*_gen.tnc" --check --json > "../doc_p4_check_ok.json" 2>/dev/null) || doc_p4_ok=1
+if (cd "$TMP_DIR/doc_p4_ws" && "$TINOC_ABS" doc . --check --json > "../doc_p4_check_fail.json" 2>/dev/null); then
+    doc_p4_ok=1
+fi
+python3 -c '
+import json, re, sys
+from pathlib import Path
+j = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert j["ok"] and j["package"]["kind"] == "Workspace"
+assert j["package"]["repository"] == "https://example.com/acme/ws"
+assert j["package"]["homepage"] == "https://example.com/acme"
+assert j["package"]["authors"] == ["Alice", "Bob"]
+assert [m["id"] for m in j["modules"]] == ["core", "net"]
+h = Path(sys.argv[2]).read_text(encoding="utf-8")
+m = re.search(r"const DOC_DATA = (\{.*?\});\n", h, re.S)
+assert m
+d = json.loads(m.group(1))
+assert "readme" not in d
+assert d["repository"] == "https://example.com/acme/ws"
+assert d["homepage"] == "https://example.com/acme"
+assert d["authors"] == ["Alice", "Bob"]
+cok = json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))
+assert cok["ok"] is True and cok["mode"] == "check" and cok["missing_count"] == 0
+cfail = json.loads(Path(sys.argv[4]).read_text(encoding="utf-8"))
+assert cfail["ok"] is False and cfail["missing_count"] == 1
+assert cfail["missing"][0]["name"] == "undocumented_gen"
+' "$TMP_DIR/doc_p4.json" "$TMP_DIR/doc_p4_noreadme.html" "$TMP_DIR/doc_p4_check_ok.json" "$TMP_DIR/doc_p4_check_fail.json" || doc_p4_ok=1
+if [ "$doc_p4_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %sworkspaces + --check + --exclude + --no-readme + pkg links%s\n" "$C_GREEN" "$C_RESET" "doc_phase4_workspace_and_cli" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(Phase 4 workspace/check/exclude/meta failed)%s\n" "$C_RED" "$C_RESET" "doc_phase4_workspace_and_cli" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
 # 5g. Phase 2 M1/M3/M4 (--json parity, error codes + explain, inspect)
 printf "\n%stinoc%s %s▸%s Phase 2 CLI (--json parity, explain, inspect)\n" "$C_BOLD" "$C_RESET" "$C_CYAN" "$C_RESET"
 printf "%s\n" "$RULE"

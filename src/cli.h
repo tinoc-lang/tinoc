@@ -116,6 +116,8 @@ typedef struct
     usize             guide_arg_count;
     usize             doc_arg_count;
     const char       *doc_symbol;
+    const char       *doc_excludes[16];
+    usize             doc_exclude_count;
     const char       *explain_code;
     const char       *inspect_target;
     char            **run_argv;
@@ -181,6 +183,8 @@ typedef struct
     bool              doc_private; // --private (include non-pub decls in doc)
     bool              doc_md;      // --md (Markdown output in doc)
     bool              doc_html;
+    bool              doc_open;
+    bool              doc_no_readme;
     bool              inspect_symbols;    // --html (offline HTML output in doc)
     bool              has_help_target;
 } BuildPlan;

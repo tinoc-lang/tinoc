@@ -1631,6 +1631,7 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
     static const char *const ALLOWED[] = {
         "name", "version", "min_tinoc_version", "fingerprint",
         "kind", "entry",   "description",       "license",
+        "repository",      "homepage",          "authors",
     };
 
     for (const TnccField *f = obj->fields; f != nullptr; f = f->next)
@@ -1742,6 +1743,20 @@ tncc_parse_package(Arena *arena, const TnccVal *obj, TinocConfig *cfg)
         {
             tncc_expect_kind(f->val, TNCC_V_STR, "package.license");
             cfg->license = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "repository"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.repository");
+            cfg->repository = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "homepage"))
+        {
+            tncc_expect_kind(f->val, TNCC_V_STR, "package.homepage");
+            cfg->homepage = arena_push_str(arena, f->val->sval);
+        }
+        else if (str_eq_cstr(f->key, "authors"))
+        {
+            tncc_read_str_array(arena, f->val, "package.authors", &cfg->authors);
         }
         else if (str_eq_cstr(f->key, "fingerprint"))
         {
