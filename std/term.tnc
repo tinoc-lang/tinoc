@@ -157,7 +157,14 @@ pub proc (c: Color) bg_code(): str {
 }
 
 /// Returns true when `fd` refers to an interactive terminal.
+proc term_require_posix(): void {
+    when @target_os() == "windows" {
+        @compile_error("std.term: POSIX isatty/write backend; Windows support not implemented yet");
+    }
+}
+
 pub proc is_tty(fd: i32): bool {
+    term_require_posix();
     return c_isatty(fd) != 0;
 }
 

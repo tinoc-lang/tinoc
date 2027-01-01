@@ -55,7 +55,14 @@ pub enum IoErr : error {
 }
 
 /// Writes all bytes of `data` to `fd`, retrying partial writes.
+proc io_require_posix(): void {
+    when @target_os() == "windows" {
+        @compile_error("std.io: POSIX read/write backend; Windows support not implemented yet");
+    }
+}
+
 pub proc write_all(fd: i32, data: []u8): IoErr!void {
+    io_require_posix();
     if fd < 0 {
         return IoErr.InvalidFd;
     }
@@ -89,6 +96,7 @@ pub proc write_str(fd: i32, s: str): IoErr!void {
 
 /// Reads up to `buf.len` bytes from `fd`. Returns `0` on EOF.
 pub proc read_some(fd: i32, buf: []mut u8): IoErr!usize {
+    io_require_posix();
     if fd < 0 {
         return IoErr.InvalidFd;
     }

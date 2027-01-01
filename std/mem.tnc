@@ -70,6 +70,9 @@ pub struct ArenaTemp {
 const USIZE_MAX: usize = ~@cast(usize, 0);
 
 proc oom_panic(msg: str): void {
+    when @target_os() == "windows" {
+        @compile_error("std.mem: oom_panic uses POSIX write(); Windows backend not implemented yet");
+    }
     write(2, @cast(*void, msg.ptr), msg.len);
     abort();
 }
@@ -667,6 +670,9 @@ proc heap_alloc_impl(ctx: *mut void, size: usize, align: usize): *mut void {
     let ptr_sz: usize = @size_of(*mut void);
     if eff_align < ptr_sz {
         eff_align = ptr_sz;
+    }
+    when @target_os() == "windows" {
+        @compile_error("std.mem: heap_allocator uses posix_memalign(); Windows backend not implemented yet");
     }
     mut out: *mut void = nullptr;
     if c_posix_memalign(&raw mut out, eff_align, req) != 0 {

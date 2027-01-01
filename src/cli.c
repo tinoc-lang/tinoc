@@ -6961,6 +6961,30 @@ static bool should_skip_sysroot_link_lib(SysrootKind sr_kind, Str lib)
     return false;
 }
 
+static bool should_skip_target_link_lib(
+    const char *target_os,
+    SysrootKind sr_kind,
+    Str         lib
+)
+{
+    if (should_skip_sysroot_link_lib(sr_kind, lib))
+    {
+        return true;
+    }
+    bool is_win = (target_os != nullptr && strcmp(target_os, "windows") == 0);
+#ifdef _WIN32
+    if (target_os == nullptr || target_os[0] == '\0')
+    {
+        is_win = true;
+    }
+#endif
+    if (is_win && str_eq_cstr(lib, "m"))
+    {
+        return true;
+    }
+    return false;
+}
+
 static void append_sysroot_link_prefix(
     Arena           *arena,
     const BuildPlan *plan,
@@ -7475,6 +7499,14 @@ static const char *build_native_binary(
         {
             for (usize i = 0; i < link_libs->len; i++)
             {
+                if (should_skip_target_link_lib(
+                        plan->target_os,
+                        SYSROOT_NONE,
+                        link_libs->items[i]
+                    ))
+                {
+                    continue;
+                }
                 StrBuilder lb = sb_init(arena);
                 sb_append_cstr(&lb, "-l");
                 sb_append_str(&lb, link_libs->items[i]);
@@ -7521,7 +7553,11 @@ static const char *build_native_binary(
         {
             for (usize i = 0; i < link_libs->len; i++)
             {
-                if (should_skip_sysroot_link_lib(sr_kind, link_libs->items[i]))
+                if (should_skip_target_link_lib(
+                        plan->target_os,
+                        sr_kind,
+                        link_libs->items[i]
+                    ))
                 {
                     continue;
                 }
@@ -8866,7 +8902,11 @@ static const char *build_native_modular(
         {
             for (usize i = 0; i < link_libs->len; i++)
             {
-                if (should_skip_sysroot_link_lib(sr_kind, link_libs->items[i]))
+                if (should_skip_target_link_lib(
+                        plan->target_os,
+                        sr_kind,
+                        link_libs->items[i]
+                    ))
                 {
                     continue;
                 }

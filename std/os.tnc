@@ -158,6 +158,7 @@ pub proc has_env(name: str): bool {
 
 /// Sets or overwrites environment variable `name` to `val`.
 pub proc set_env(name: str, val: str): OsErr!void {
+    os_require_posix();
     if name.len == 0 {
         return OsErr.EnvFailed;
     }
@@ -185,7 +186,14 @@ pub proc unset_env(name: str): OsErr!void {
 }
 
 /// Returns the current working directory as an owned `String`.
+proc os_require_posix(): void {
+    when @target_os() == "windows" {
+        @compile_error("std.os: POSIX backend; Windows support not implemented yet");
+    }
+}
+
 pub proc cwd(): OsErr!String {
+    os_require_posix();
     mut buf: [4096]u8 = [0; 4096];
     let p: [*]mut u8 = c_getcwd(@cast([*]mut u8, &mut buf[0]), 4096);
     if p == nullptr {

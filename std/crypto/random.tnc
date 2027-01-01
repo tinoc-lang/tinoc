@@ -86,7 +86,14 @@ pub proc ct_eq_str(a: str, b: str): bool {
 
 /// Fills `dst` with cryptographically secure random bytes from `/dev/urandom`.
 /// Retries automatically if a signal (`EINTR`) interrupts `open` or `read`.
+proc random_require_posix(): void {
+    when @target_os() == "windows" or @target_os() == "wasi" {
+        @compile_error("std.crypto.random: /dev/urandom backend is not supported on this target OS");
+    }
+}
+
 pub proc fill_bytes(dst: []mut u8): CryptoErr!void {
+    random_require_posix();
     if dst.len == 0 {
         return;
     }

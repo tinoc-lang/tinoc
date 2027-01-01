@@ -290,22 +290,30 @@ pub proc exists(path: str): bool {
 pub proc is_dir(path: str): bool {
     mut p: String = String.from_str(path);
     defer p.deinit();
+    fs_require_posix();
     mut st: stat = .{};
     if c_stat(@cast(c_str, p.as_cstr()), &raw mut st) != 0 {
         return false;
     }
-    return (st.st_mode & S_IFMT_MASK) == S_IFDIR_VAL;
+    return (@cast(u32, st.st_mode) & S_IFMT_MASK) == S_IFDIR_VAL;
+}
+
+proc fs_require_posix(): void {
+    when @target_os() == "windows" {
+        @compile_error("std.fs: POSIX-only backend; Windows support not implemented yet");
+    }
 }
 
 /// Returns true when `path` exists and is a regular file (via `stat`).
 pub proc is_file(path: str): bool {
+    fs_require_posix();
     mut p: String = String.from_str(path);
     defer p.deinit();
     mut st: stat = .{};
     if c_stat(@cast(c_str, p.as_cstr()), &raw mut st) != 0 {
         return false;
     }
-    return (st.st_mode & S_IFMT_MASK) == S_IFREG_VAL;
+    return (@cast(u32, st.st_mode) & S_IFMT_MASK) == S_IFREG_VAL;
 }
 
 /// Returns the size of `path` in bytes.

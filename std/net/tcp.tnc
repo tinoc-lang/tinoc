@@ -94,11 +94,56 @@ struct CTimeVal {
     tv_usec: i64;
 }
 
+struct CTimeValDarwin {
+    tv_sec: i64;
+    tv_usec: i32;
+    _pad: i32;
+}
+
+struct CTimeVal32 {
+    tv_sec: i32;
+    tv_usec: i32;
+}
+
 proc make_timeval(ms: u64): CTimeVal {
     return .{
         .tv_sec = @cast(i64, ms / 1000),
         .tv_usec = @cast(i64, (ms % 1000) * 1000),
     };
+}
+
+proc tcp_require_posix(): void {
+    when @target_os() == "windows" or @target_os() == "wasi" {
+        @compile_error("std.net.tcp: POSIX sockets are not supported on this target OS");
+    }
+}
+
+proc tcp_set_timeout_opt(fd: i32, opt: i32, ms: u64): NetErr!void {
+    tcp_require_posix();
+    when @size_of(usize) == 4 {
+        let tv32: CTimeVal32 = .{
+            .tv_sec = @cast(i32, ms / 1000),
+            .tv_usec = @cast(i32, (ms % 1000) * 1000),
+        };
+        if c_setsockopt(fd, C_SOL_SOCKET, opt, @cast(*void, &tv32), @cast(u32, @size_of(CTimeVal32))) < 0 {
+            return NetErr.SetOptFailed;
+        }
+    } else when @target_os() == "macos" or @target_os() == "ios" or @target_os() == "tvos" or @target_os() == "watchos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "dragonfly" {
+        let tvd: CTimeValDarwin = .{
+            .tv_sec = @cast(i64, ms / 1000),
+            .tv_usec = @cast(i32, (ms % 1000) * 1000),
+            ._pad = 0,
+        };
+        if c_setsockopt(fd, C_SOL_SOCKET, opt, @cast(*void, &tvd), @cast(u32, @size_of(CTimeValDarwin))) < 0 {
+            return NetErr.SetOptFailed;
+        }
+    } else {
+        let tv: CTimeVal = make_timeval(ms);
+        if c_setsockopt(fd, C_SOL_SOCKET, opt, @cast(*void, &tv), @cast(u32, @size_of(CTimeVal))) < 0 {
+            return NetErr.SetOptFailed;
+        }
+    }
+    return;
 }
 
 // === TCP Stream ===
@@ -109,7 +154,7 @@ pub struct TcpStream {
 }
 
 proc tcp_send_flags(): i32 {
-    when @target_os() == "macos" or @target_os() == "freebsd" {
+    when @target_os() == "macos" or @target_os() == "ios" or @target_os() == "tvos" or @target_os() == "watchos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "dragonfly" {
         return 0;
     } else {
         return C_MSG_NOSIGNAL;
@@ -117,7 +162,7 @@ proc tcp_send_flags(): i32 {
 }
 
 proc tcp_disable_sigpipe(fd: i32): void {
-    when @target_os() == "macos" or @target_os() == "freebsd" {
+    when @target_os() == "macos" or @target_os() == "ios" or @target_os() == "tvos" or @target_os() == "watchos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "dragonfly" {
         let one: i32 = 1;
         let _ = c_setsockopt(fd, C_SOL_SOCKET, C_SO_NOSIGPIPE, @cast(*void, &one), 4);
     }
@@ -125,6 +170,7 @@ proc tcp_disable_sigpipe(fd: i32): void {
 
 /// Connects to a TCP server by host name (or IPv4 string) and port.
 pub proc TcpStream.connect(host: str, port: u16): NetErr!TcpStream {
+    tcp_require_posix();
     let addr: SocketAddrV4 = try resolve_ipv4(host, port);
     return TcpStream.connect_addr(addr);
 }
@@ -290,11 +336,7 @@ pub proc (s: &mut TcpStream) set_read_timeout_ms(ms: u64): NetErr!void {
     if s.&.fd < 0 {
         return NetErr.Closed;
     }
-    let tv: CTimeVal = make_timeval(ms);
-    if c_setsockopt(s.&.fd, C_SOL_SOCKET, C_SO_RCVTIMEO, @cast(*void, &tv), 16) < 0 {
-        return NetErr.SetOptFailed;
-    }
-    return;
+    return tcp_set_timeout_opt(s.&.fd, C_SO_RCVTIMEO, ms);
 }
 
 /// Sets the write timeout in milliseconds. Pass `0` to disable the timeout.
@@ -302,11 +344,7 @@ pub proc (s: &mut TcpStream) set_write_timeout_ms(ms: u64): NetErr!void {
     if s.&.fd < 0 {
         return NetErr.Closed;
     }
-    let tv: CTimeVal = make_timeval(ms);
-    if c_setsockopt(s.&.fd, C_SOL_SOCKET, C_SO_SNDTIMEO, @cast(*void, &tv), 16) < 0 {
-        return NetErr.SetOptFailed;
-    }
-    return;
+    return tcp_set_timeout_opt(s.&.fd, C_SO_SNDTIMEO, ms);
 }
 
 /// Turns `TCP_NODELAY` on or off to control Nagle's algorithm.

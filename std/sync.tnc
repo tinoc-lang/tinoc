@@ -119,7 +119,14 @@ pub struct Mutex {
 }
 
 /// Creates and initializes a new unlocked `Mutex`.
+proc sync_require_posix(): void {
+    when @target_os() == "windows" or @target_os() == "wasi" {
+        @compile_error("std.sync: pthread backend is not supported on this target OS");
+    }
+}
+
 pub proc Mutex.init(): SyncErr!Mutex {
+    sync_require_posix();
     let raw: *mut void = c_calloc(1, PTHREAD_STORAGE_SIZE);
     if raw == nullptr {
         return SyncErr.OutOfMemory;
@@ -181,12 +188,13 @@ pub struct CondVar {
 /// Uses `CLOCK_MONOTONIC` on platforms that support `pthread_condattr_setclock`
 /// so `wait_timeout_ms` is immune to wall-clock adjustments.
 pub proc CondVar.init(): SyncErr!CondVar {
+    sync_require_posix();
     let raw: *mut void = c_calloc(1, PTHREAD_STORAGE_SIZE);
     if raw == nullptr {
         return SyncErr.OutOfMemory;
     }
     mut use_mono: bool = false;
-    when @target_os() != "macos" {
+    when @target_os() != "macos" and @target_os() != "ios" and @target_os() != "tvos" and @target_os() != "watchos" {
         mut attr_buf: [16]u64 = [0; 16];
         let attr_ptr: *mut void = @cast(*mut void, &raw mut attr_buf[0]);
         if c_condattr_init(attr_ptr) == 0 {
@@ -398,7 +406,7 @@ pub proc (t: &mut Thread) join(): SyncErr!*mut void {
     }
     mut ret: *mut void = nullptr;
     mut rc: i32 = 0;
-    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+    when @target_os() == "macos" or @target_os() == "ios" or @target_os() == "tvos" or @target_os() == "watchos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "dragonfly" {
         rc = c_pthread_join_ptr(@cast(*mut void, t.&.tid), &raw mut ret);
     } else {
         rc = c_pthread_join(t.&.tid, &raw mut ret);
@@ -416,7 +424,7 @@ pub proc (t: &mut Thread) detach(): SyncErr!void {
         return SyncErr.JoinFailed;
     }
     mut rc: i32 = 0;
-    when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" {
+    when @target_os() == "macos" or @target_os() == "ios" or @target_os() == "tvos" or @target_os() == "watchos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "dragonfly" {
         rc = c_pthread_detach_ptr(@cast(*mut void, t.&.tid));
     } else {
         rc = c_pthread_detach(t.&.tid);
@@ -1924,7 +1932,7 @@ proc test_sync_p2_26_monotonic_condvar(): void {
         return;
     };
     defer cv.deinit();
-    when @target_os() != "macos" {
+    when @target_os() != "macos" and @target_os() != "ios" and @target_os() != "tvos" and @target_os() != "watchos" {
         @assert(cv.use_monotonic);
     }
     m.lock();

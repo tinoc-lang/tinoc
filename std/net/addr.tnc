@@ -70,6 +70,24 @@ struct CAddrInfo {
     ai_next: *mut CAddrInfo;
 }
 
+/// Raw POSIX `addrinfo` layout for 32-bit POSIX systems (32 bytes, no 64-bit pad).
+struct CAddrInfo32 {
+    ai_flags: i32;
+    ai_family: i32;
+    ai_socktype: i32;
+    ai_protocol: i32;
+    ai_addrlen: u32;
+    ptr_a: *mut void;
+    ptr_b: *mut void;
+    ai_next: *mut CAddrInfo32;
+}
+
+proc addr_require_posix(): void {
+    when @target_os() == "windows" or @target_os() == "wasi" {
+        @compile_error("std.net.addr: POSIX sockets are not supported on this target OS");
+    }
+}
+
 // === Byte-Order Helpers ===
 
 proc is_little_endian(): bool {
@@ -381,6 +399,42 @@ pub proc resolve_ipv4(host: str, port: u16): NetErr!SocketAddrV4 {
     }
     mut host_c: String = String.from_str(host);
     defer host_c.deinit();
+    addr_require_posix();
+    when @size_of(usize) == 4 {
+        let hints32: CAddrInfo32 = .{
+            .ai_flags = 0,
+            .ai_family = C_AF_INET,
+            .ai_socktype = C_SOCK_STREAM,
+            .ai_protocol = 0,
+            .ai_addrlen = 0,
+            .ptr_a = nullptr,
+            .ptr_b = nullptr,
+            .ai_next = nullptr,
+        };
+        mut res32: *mut CAddrInfo32 = nullptr;
+        let rc32: i32 = c_getaddrinfo(
+            @cast(c_str, host_c.as_cstr()),
+            nullptr,
+            @cast(*void, &hints32),
+            @cast(*mut void, &mut res32)
+        );
+        if rc32 != 0 or res32 == nullptr {
+            return NetErr.ResolveFailed;
+        }
+        defer c_freeaddrinfo(@cast(*mut void, res32));
+        mut raw_addr32: *CSockAddrIn = nullptr;
+        when @target_os() == "macos" or @target_os() == "freebsd" or @target_os() == "openbsd" or @target_os() == "netbsd" or @target_os() == "android" {
+            raw_addr32 = @cast(*CSockAddrIn, res32.*.ptr_b);
+        } else {
+            raw_addr32 = @cast(*CSockAddrIn, res32.*.ptr_a);
+        }
+        if raw_addr32 == nullptr {
+            return NetErr.ResolveFailed;
+        }
+        let ip_be32: u32 = raw_addr32.*.sin_addr;
+        let ip_b32: *u8 = @cast(*u8, &ip_be32);
+        return SocketAddrV4.new(Ipv4Addr.new(ip_b32.*, (ip_b32 + 1).*, (ip_b32 + 2).*, (ip_b32 + 3).*), port);
+    }
     let hints: CAddrInfo = .{
         .ai_flags = 0,
         .ai_family = C_AF_INET,

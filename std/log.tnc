@@ -302,6 +302,9 @@ proc global_logger_init_mu(): void {
 }
 
 proc global_logger_lock(): void {
+    when @target_os() == "windows" {
+        @compile_error("std.log: POSIX pthread/unistd backend; Windows support not implemented yet");
+    }
     when @target_os() == "macos" {
         c_pthread_once(@cast(*mut void, &raw mut global_logger_once_macos[0]), global_logger_init_mu);
     } else {
