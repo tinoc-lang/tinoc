@@ -2778,7 +2778,9 @@ d = json.loads(m.group(1))
 assert d["title"] == "tinocord" and d["version"] == "0.4.2" and d["kind"] == "Library"
 assert d["root_mod_id"] == "tinocord" and d["license"] == "MIT"
 assert [x["id"] for x in d["modules"]] == ["tinocord", "tinocord.cdn"]
-assert "@media(hover:none){.copy-btn{opacity:0.85;}}" in h
+assert "@media(hover:none){.copy-btn{opacity:0.85;}.anchor{opacity:0.55;}}" in h
+for feat in ["resolveTypeLink", "resolveIntraLink", "renderAll", "helpModal", "kindFilter", "retFilter", "doc-table", "Copy path"]:
+    assert feat in h, feat
 ' "$TMP_DIR/doc_tncc.json" "$TMP_DIR/doc_tncc_proj/tinoc-out/doc.html" || doc_tncc_ok=1
 if [ "$doc_tncc_ok" -eq 0 ]; then
     printf "  %s✓%s %-34s %stinoc.tncc metadata + clean module IDs%s\n" "$C_GREEN" "$C_RESET" "doc_project_tncc_meta" "$C_DIM" "$C_RESET"
