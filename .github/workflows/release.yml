@@ -73,6 +73,31 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "tinoc_version=tinoc ${TINOC_VER}" >> "$GITHUB_OUTPUT"
 
+      - name: Cache offline doc fonts
+        if: steps.meta.outputs.should_release == 'true'
+        id: cache-doc-fonts
+        uses: actions/cache@v4
+        with:
+          path: dist_fonts
+          key: tinoc-doc-fonts-${{ hashFiles('scripts/install_doc_fonts.sh') }}-v1
+
+      - name: Fetch offline doc fonts for release archives
+        if: steps.meta.outputs.should_release == 'true' && steps.cache-doc-fonts.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p dist_fonts
+          TINOC_FONTS="${GITHUB_WORKSPACE}/dist_fonts" sh scripts/install_doc_fonts.sh
+          ls -lh dist_fonts
+
+      - name: Upload offline doc fonts artifact
+        if: steps.meta.outputs.should_release == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: doc-fonts
+          path: dist_fonts
+          if-no-files-found: ignore
+
   # Linux releases build inside ubuntu:22.04 container (GLIBC 2.35) with pinned
   # static libtcc from TINYCC_SHA and bundled lib/tcc runtime files.
   build-linux:
@@ -168,6 +193,13 @@ jobs:
 
           ./test.sh --no-build
 
+      - name: Download offline doc fonts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: doc-fonts
+          path: fonts
+
       - name: Package and smoke-test release archive (incl. libtcc JIT)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
@@ -182,6 +214,9 @@ jobs:
           cp -R third_party/tinycc/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh"
           {
@@ -204,6 +239,11 @@ jobs:
           /tmp/verify-prefix/bin/tinoc --version
           printf 'proc main(): c_int { return 0; }\n' > /tmp/smoke.tnc
           (cd /tmp && /tmp/verify-prefix/bin/tinoc run --cc builtin /tmp/smoke.tnc)
+          if [ -d /tmp/verify-prefix/fonts ]; then
+            TINOC_STD=/tmp/verify-prefix/std TINOC_FONTS=/tmp/verify-prefix/fonts /tmp/verify-prefix/bin/tinoc doc std.math --html -o /tmp/verify-doc.html
+            grep -q "@font-face" /tmp/verify-doc.html
+            rm -f /tmp/verify-doc.html
+          fi
           rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
 
       - name: Upload archive
@@ -268,6 +308,13 @@ jobs:
           echo "LIBTCC_STATE=enabled" >> "$GITHUB_ENV"
           ./test.sh --no-build
 
+      - name: Download offline doc fonts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: doc-fonts
+          path: fonts
+
       - name: Package and smoke-test macos-aarch64 (incl. libtcc JIT)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
@@ -281,6 +328,9 @@ jobs:
           cp -R third_party/tinycc/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh"
           {
@@ -301,6 +351,11 @@ jobs:
           /tmp/verify-prefix/bin/tinoc --version
           printf 'proc main(): c_int { return 0; }\n' > /tmp/smoke.tnc
           (cd /tmp && /tmp/verify-prefix/bin/tinoc run --cc builtin /tmp/smoke.tnc)
+          if [ -d /tmp/verify-prefix/fonts ]; then
+            TINOC_STD=/tmp/verify-prefix/std TINOC_FONTS=/tmp/verify-prefix/fonts /tmp/verify-prefix/bin/tinoc doc std.math --html -o /tmp/verify-doc.html
+            grep -q "@font-face" /tmp/verify-doc.html
+            rm -f /tmp/verify-doc.html
+          fi
           rm -rf /tmp/verify-pkg /tmp/verify-prefix /tmp/smoke.tnc
 
       - name: Cross-build and package macos-x86_64 (with libtcc)
@@ -325,6 +380,9 @@ jobs:
           cp -R third_party/tinycc-x86_64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh"
           {
@@ -408,6 +466,13 @@ jobs:
             ./c2str.exe include/tccdefs.h tccdefs_.h && \
             make -j"$(nproc)" libtcc.a)
 
+      - name: Download offline doc fonts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: doc-fonts
+          path: fonts
+
       - name: Build, verify, and package linux-riscv64 (with libtcc)
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
@@ -427,6 +492,9 @@ jobs:
           cp -R third_party/tinycc-riscv64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh"
           {
@@ -462,6 +530,9 @@ jobs:
           cp -R third_party/tinycc-android-arm64/include "${STAGE}/lib/tcc/include"
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.sh LICENSE README.md "${STAGE}/"
           chmod 755 "${STAGE}/install.sh"
           {
@@ -502,6 +573,13 @@ jobs:
           cache: true
           install: gcc zip
 
+      - name: Download offline doc fonts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: doc-fonts
+          path: fonts
+
       - name: Build and package Windows zip
         run: |
           export CC=gcc
@@ -524,6 +602,9 @@ jobs:
           done
           cp -R std "${STAGE}/std"
           cp -R syntax "${STAGE}/syntax"
+          if [ -d fonts ] && ls fonts/*.woff2 >/dev/null 2>&1; then
+            cp -R fonts "${STAGE}/fonts"
+          fi
           cp install.ps1 install.sh LICENSE README.md "${STAGE}/"
           {
             printf 'version=%s\n' "${BIN_VER}"
@@ -566,6 +647,7 @@ jobs:
       - name: Download all release archives
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: artifacts
           merge-multiple: true
 

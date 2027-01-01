@@ -177,6 +177,7 @@ LIB_DIR="$TINOC_HOME/lib"
 TCC_DIR="$LIB_DIR/tcc"
 STD_DIR="$TINOC_HOME/std"
 SYNTAX_DIR="$TINOC_HOME/syntax"
+FONTS_DIR="$TINOC_HOME/fonts"
 BIN_DEST="$BIN_DIR/tinoc"
 VERSION_FILE="$TINOC_HOME/VERSION"
 
@@ -231,11 +232,15 @@ write_rc_block() {
     strip_rc_block "$rc_file"
     q_bin_dir=$(sh_single_quote "$BIN_DIR")
     q_std_dir=$(sh_single_quote "$STD_DIR")
+    q_fonts_dir=$(sh_single_quote "$FONTS_DIR")
     {
         printf '\n# >>> tinoc >>>\n'
         printf 'export PATH=%s:"$PATH"\n' "$q_bin_dir"
         if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ]; then
             printf 'export TINOC_STD=%s\n' "$q_std_dir"
+        fi
+        if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$FONTS_DIR" ]; then
+            printf 'export TINOC_FONTS=%s\n' "$q_fonts_dir"
         fi
         printf '# <<< tinoc <<<\n'
     } >> "$rc_file"
@@ -248,6 +253,9 @@ configure_shell_env() {
         fish -c 'fish_add_path "$argv[1]"' "$BIN_DIR" 2> /dev/null || true
         if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$STD_DIR" ]; then
             fish -c 'set -Ux TINOC_STD "$argv[1]"' "$STD_DIR" 2> /dev/null || true
+        fi
+        if [ "$TINOC_HOME" != "$DEFAULT_HOME" ] && [ -d "$FONTS_DIR" ]; then
+            fish -c 'set -Ux TINOC_FONTS "$argv[1]"' "$FONTS_DIR" 2> /dev/null || true
         fi
         UPDATED_SHELLS="fish"
     fi
@@ -275,6 +283,7 @@ cleanup_shell_env() {
     if command -v fish > /dev/null 2>&1; then
         fish -c 'if set -l idx (contains -i -- "$argv[1]" $fish_user_paths); set -e fish_user_paths[$idx]; end' "$BIN_DIR" 2> /dev/null || true
         fish -c 'if test "$TINOC_STD" = "$argv[1]"; set -eU TINOC_STD; end' "$STD_DIR" 2> /dev/null || true
+        fish -c 'if test "$TINOC_FONTS" = "$argv[1]"; set -eU TINOC_FONTS; end' "$FONTS_DIR" 2> /dev/null || true
     fi
     strip_rc_block "$HOME/.bashrc"
     strip_rc_block "$HOME/.zshrc"
@@ -396,7 +405,7 @@ configure_helix() {
 
 if [ "$DO_UNINSTALL" -eq 1 ]; then
     rm -f "$BIN_DEST"
-    rm -rf "$TCC_DIR" "$STD_DIR" "$SYNTAX_DIR" "$VERSION_FILE"
+    rm -rf "$TCC_DIR" "$STD_DIR" "$SYNTAX_DIR" "$FONTS_DIR" "$VERSION_FILE"
     rmdir "$LIB_DIR" 2> /dev/null || true
     rmdir "$BIN_DIR" 2> /dev/null || true
     rmdir "$TINOC_HOME" 2> /dev/null || true
@@ -407,6 +416,7 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
     printf "  %s├─%s bin    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
     printf "  %s├─%s std    %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$STD_DIR" "$C_RESET" >&2
     printf "  %s├─%s syntax %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$SYNTAX_DIR" "$C_RESET" >&2
+    printf "  %s├─%s fonts  %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$FONTS_DIR" "$C_RESET" >&2
     printf "  %s╰─%s %s%sok%s     removed\n" "$C_DIM" "$C_RESET" "$C_BOLD" "$C_GREEN" "$C_RESET" >&2
     exit 0
 fi
@@ -640,6 +650,17 @@ if [ -d "./syntax" ]; then
     cp -R "./syntax/." "$SYNTAX_DIR/"
 fi
 
+if [ -d "./fonts" ]; then
+    SRC_FONTS_REAL=$(resolve_path "./fonts")
+    DST_FONTS_REAL=$(resolve_path "$FONTS_DIR")
+    if [ "$SRC_FONTS_REAL" = "$DST_FONTS_REAL" ]; then
+        die "refusing to overwrite source directory '$SRC_FONTS_REAL'"
+    fi
+    rm -rf "$FONTS_DIR"
+    mkdir -p "$FONTS_DIR"
+    cp -R "./fonts/." "$FONTS_DIR/"
+fi
+
 # === verify installed binary ===
 
 INSTALLED_VER=$("$BIN_DEST" --version 2> /dev/null | head -n 1 || true)
@@ -676,6 +697,9 @@ if [ -d "$STD_DIR" ]; then
 fi
 if [ -d "$SYNTAX_DIR" ]; then
     printf "  %s├─%s syntax %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$SYNTAX_DIR" "$C_RESET" >&2
+fi
+if [ -d "$FONTS_DIR" ]; then
+    printf "  %s├─%s fonts  %s%s%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$FONTS_DIR" "$C_RESET" >&2
 fi
 printf "  %s├─%s lsp    %s%s lsp%s\n" "$C_DIM" "$C_RESET" "$C_DIM" "$BIN_DEST" "$C_RESET" >&2
 if [ -n "$UPDATED_SHELLS" ]; then

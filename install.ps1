@@ -160,6 +160,7 @@ if ($Help) {
 $BinDir    = Join-Path $Prefix "bin"
 $StdDir    = Join-Path $Prefix "std"
 $SyntaxDir = Join-Path $Prefix "syntax"
+$FontsDir  = Join-Path $Prefix "fonts"
 $BinDest     = Join-Path $BinDir "tinoc.exe"
 $BinOld      = Join-Path $BinDir "tinoc.exe.old"
 $VersionFile = Join-Path $Prefix "VERSION"
@@ -179,6 +180,7 @@ try {
         }
         if (Test-Path $StdDir)      { Remove-Item -Recurse -Force $StdDir }
         if (Test-Path $SyntaxDir)   { Remove-Item -Recurse -Force $SyntaxDir }
+        if (Test-Path $FontsDir)    { Remove-Item -Recurse -Force $FontsDir }
         if (Test-Path $VersionFile) { Remove-Item -Force $VersionFile }
 
         if ((Test-Path $BinDir) -and ((Get-ChildItem -Force $BinDir | Measure-Object).Count -eq 0)) {
@@ -198,11 +200,16 @@ try {
         if ($CurStd -eq $StdDir) {
             [Environment]::SetEnvironmentVariable("TINOC_STD", $null, "User")
         }
+        $CurFonts = [Environment]::GetEnvironmentVariable("TINOC_FONTS", "User")
+        if ($CurFonts -eq $FontsDir) {
+            [Environment]::SetEnvironmentVariable("TINOC_FONTS", $null, "User")
+        }
 
         Write-Host "${C_BOLD}${C_CYAN}tinoc[UNINSTALL]${C_RESET}${C_BOLD}: $Prefix${C_RESET}"
         Write-Host "  ${C_DIM}├─${C_RESET} bin    ${C_DIM}$BinDest${C_RESET}"
         Write-Host "  ${C_DIM}├─${C_RESET} std    ${C_DIM}$StdDir${C_RESET}"
         Write-Host "  ${C_DIM}├─${C_RESET} syntax ${C_DIM}$SyntaxDir${C_RESET}"
+        Write-Host "  ${C_DIM}├─${C_RESET} fonts  ${C_DIM}$FontsDir${C_RESET}"
         Write-Host "  ${C_DIM}╰─${C_RESET} ${C_BOLD}${C_GREEN}ok${C_RESET}     removed"
         exit 0
     }
@@ -366,6 +373,14 @@ try {
         Copy-Item -Recurse -Force ".\syntax\*" $SyntaxDir
     }
 
+    if (Test-Path ".\fonts") {
+        if (Test-Path $FontsDir) {
+            Remove-Item -Recurse -Force $FontsDir
+        }
+        New-Item -ItemType Directory -Force -Path $FontsDir | Out-Null
+        Copy-Item -Recurse -Force ".\fonts\*" $FontsDir
+    }
+
     # === verify installed binary ===
     $InstalledVer = (& $BinDest --version 2>$null | Select-Object -First 1)
     if ([string]::IsNullOrEmpty($InstalledVer)) {
@@ -394,6 +409,10 @@ try {
             [Environment]::SetEnvironmentVariable("TINOC_STD", $StdDir, "User")
             $env:TINOC_STD = $StdDir
         }
+        if (($NormPrefix -ne $NormDefault) -and (Test-Path $FontsDir)) {
+            [Environment]::SetEnvironmentVariable("TINOC_FONTS", $FontsDir, "User")
+            $env:TINOC_FONTS = $FontsDir
+        }
         $EnvStatus = "PATH updated (User)"
     }
 
@@ -411,6 +430,9 @@ try {
     }
     if (Test-Path $SyntaxDir) {
         Write-Host "  ${C_DIM}├─${C_RESET} syntax ${C_DIM}$SyntaxDir${C_RESET}"
+    }
+    if (Test-Path $FontsDir) {
+        Write-Host "  ${C_DIM}├─${C_RESET} fonts  ${C_DIM}$FontsDir${C_RESET}"
     }
     Write-Host "  ${C_DIM}├─${C_RESET} lsp    ${C_DIM}$BinDest lsp${C_RESET}"
     if (-not [string]::IsNullOrEmpty($EnvStatus)) {
