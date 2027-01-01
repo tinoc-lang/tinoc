@@ -21,12 +21,15 @@
 #include <sys/stat.h>
 
 #ifdef _WIN32
+#include <direct.h>
 #define DOC_STDOUT_FD 1
 #define DOC_STDERR_FD 2
+#define doc_mkdir_one(p) _mkdir(p)
 #else
 #include <unistd.h>
 #define DOC_STDOUT_FD STDOUT_FILENO
 #define DOC_STDERR_FD STDERR_FILENO
+#define doc_mkdir_one(p) mkdir((p), 0755)
 #endif
 
 // === Theme ===
@@ -1945,15 +1948,16 @@ static void doc_render_md_search(FILE *out, const char *query, const DocSearchMa
 static const char *const DOC_HTML_HEAD_PARTS[] = {
     "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n"
     "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n"
-    "<title>tinoc doc</title>\n<style>\n"
+    "<title>tinoc doc</title>\n<style>\n",
     ":root{\n"
     "  --bg:#ffffff;--sidebar-bg:#f5f5f5;--code-bg:#f5f5f5;--header-bg:#f0f0f0;--hover-bg:#eaeaea;\n"
     "  --border:#e0e0e0;--border-strong:#c8c8c8;--text:#1c1c1c;--text-muted:#595959;--text-faint:#767676;\n"
     "  --link:#3873ad;--link-hover:#1d4e89;\n"
     "  --c-mod:#8a5600;--c-struct:#0d6a7a;--c-enum:#2a7832;--c-proc:#a3361c;--c-const:#5e478c;\n"
     "  --syn-kw:#8959a8;--syn-ty:#0d6a7a;--syn-fn:#a3361c;--syn-str:#2a7832;--syn-num:#b05a00;--syn-cmt:#757575;\n"
-    "  --sans:-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;\n"
-    "  --mono:ui-monospace,SFMono-Regular,\"SF Mono\",Menlo,Consolas,monospace;\n"
+    "  --sans:\"Inter\",-apple-system,BlinkMacSystemFont,\"Segoe UI\",Roboto,Helvetica,Arial,sans-serif;\n"
+    "  --body:\"Merriweather\",Georgia,\"Liberation Serif\",\"Times New Roman\",serif;\n"
+    "  --mono:\"Cascadia Code\",\"Source Code Pro\",ui-monospace,SFMono-Regular,\"SF Mono\",Menlo,Consolas,monospace;\n"
     "  --sidebar-w:230px;\n"
     "}\n"
     "[data-theme=\"dark\"]{\n"
@@ -2019,8 +2023,16 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".src-drawer{display:none;background:var(--code-bg);border:1px solid var(--border);margin:-8px 0 16px;padding:10px 14px;font-size:12.5px;line-height:1.5;overflow-x:auto;}\n"
     ".src-drawer.open{display:block;}\n"
     ".src-line-num{display:inline-block;width:36px;color:var(--text-faint);user-select:none;text-align:right;padding-right:12px;}\n"
-    ".docblock p{margin:0 0 12px;max-width:74ch;white-space:pre-line;}\n"
-    ".docblock code,.item-desc code{font-size:13px;background:var(--code-bg);padding:1px 4px;border-radius:2px;}\n"
+    ".docblock{font-family:var(--body);font-size:14.5px;line-height:1.72;}\n"
+    ".docblock p{margin:0 0 12px;max-width:70ch;}\n"
+    ".doc-list{margin:0 0 12px;padding-left:20px;max-width:70ch;}\n"
+    ".doc-list li{margin-bottom:4px;}\n"
+    ".docblock code,.item-desc code,.method-body code{font-family:var(--mono);font-size:12.5px;background:var(--code-bg);padding:1px 4px;border-radius:2px;}\n"
+    ".code-wrap{position:relative;margin:8px 0 14px;}\n"
+    ".code-wrap pre{background:var(--code-bg);border:1px solid var(--border);padding:11px 14px;margin:0;font-family:var(--mono);font-size:13px;line-height:1.55;overflow-x:auto;}\n"
+    ".copy-btn{position:absolute;top:7px;right:8px;background:var(--bg);border:1px solid var(--border-strong);color:var(--text-muted);font-family:var(--mono);font-size:11px;padding:2px 7px;cursor:pointer;opacity:0;transition:opacity 0.12s;}\n"
+    ".code-wrap:hover .copy-btn,.copy-btn:focus{opacity:1;}\n"
+    ".copy-btn:hover{color:var(--text);}\n"
     "h2.section-header{font-size:18px;font-weight:600;margin:26px 0 10px;padding-bottom:4px;border-bottom:1px solid var(--border);}\n"
     ".cppref-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 26px;margin-top:16px;}\n"
     ".cppref-col-group{margin-bottom:16px;break-inside:avoid;}\n"
@@ -2043,7 +2055,7 @@ static const char *const DOC_HTML_HEAD_PARTS[] = {
     ".method-sig-left{display:flex;align-items:baseline;gap:8px;min-width:0;flex-wrap:wrap;}\n"
     ".collapse-btn{background:none;border:none;color:var(--text-faint);font-family:var(--mono);font-size:12px;padding:0;cursor:pointer;flex-shrink:0;}\n"
     ".collapse-btn:hover{color:var(--text);}\n"
-    ".method-body{padding:4px 0 6px 26px;color:var(--text);font-size:14px;}\n"
+    ".method-body{padding:4px 0 6px 26px;color:var(--text);font-family:var(--body);font-size:14px;line-height:1.68;}\n"
     ".method-item.collapsed .method-body{display:none;}\n"
     ".hl-kw{color:var(--syn-kw);font-weight:500;}.hl-ty{color:var(--syn-ty);}.hl-fn{color:var(--syn-fn);}.hl-str{color:var(--syn-str);}.hl-num{color:var(--syn-num);}.hl-cmt{color:var(--syn-cmt);font-style:italic;}\n"
     ".footer{margin-top:40px;padding-top:12px;border-top:1px solid var(--border);font-family:var(--mono);font-size:12px;color:var(--text-faint);display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;}\n"
@@ -2088,7 +2100,38 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  });\n"
     "});\n"
     "function esc(s){return String(s||\"\").replace(/&/g,\"&amp;\").replace(/</g,\"&lt;\").replace(/>/g,\"&gt;\").replace(/\"/g,\"&quot;\");}\n"
-    "function fmtDoc(s){return esc(s).replace(/`([^`]+)`/g,\"<code>$1</code>\");}\n"
+    "function fmtDoc(s){return esc(s).replace(/`([^`]+)`/g,\"<code>$1</code>\").replace(/\\*\\*([^*]+)\\*\\*/g,\"<strong>$1</strong>\");}\n"
+    "function codeBox(c){return '<div class=\"code-wrap\"><button type=\"button\" class=\"copy-btn\" data-copy=\"'+esc(c)+'\">Copy</button><pre>'+hl(c)+'</pre></div>';}\n"
+    ,
+    "function renderDoc(raw){\n"
+    "  if(!raw)return \"\";\n"
+    "  var lines=String(raw).replace(/\\r\\n/g,\"\\n\").split(\"\\n\"),out=[],i=0;\n"
+    "  while(i<lines.length){\n"
+    "    var ln=lines[i];\n"
+    "    if(/^```/.test(ln.trim())){\n"
+    "      i++;var cb=[];while(i<lines.length&&!/^```/.test(lines[i].trim())){cb.push(lines[i]);i++;}\n"
+    "      if(i<lines.length)i++;out.push(codeBox(cb.join(\"\\n\")));continue;\n"
+    "    }\n"
+    "    if(/^Example:\\s*$/i.test(ln.trim())&&i+1<lines.length&&(/^\\s{2,}/.test(lines[i+1])||lines[i+1].trim()===\"\")){\n"
+    "      out.push(\"<p><strong>Example:</strong></p>\");i++;\n"
+    "      while(i<lines.length&&lines[i].trim()===\"\")i++;\n"
+    "      var ex=[];while(i<lines.length&&(/^\\s{2,}/.test(lines[i])||lines[i].trim()===\"\")){ex.push(lines[i]);i++;}\n"
+    "      while(ex.length&&ex[ex.length-1].trim()===\"\")ex.pop();\n"
+    "      var minI=99;ex.forEach(function(x){if(x.trim()){var m=x.match(/^(\\s*)/)[1].length;if(m<minI)minI=m;}});\n"
+    "      if(minI<99)ex=ex.map(function(x){return x.slice(minI);});\n"
+    "      out.push(codeBox(ex.join(\"\\n\")));continue;\n"
+    "    }\n"
+    "    if(/^[-*]\\s+/.test(ln.trim())){\n"
+    "      var li=[];while(i<lines.length&&/^[-*]\\s+/.test(lines[i].trim())){li.push(\"<li>\"+fmtDoc(lines[i].trim().slice(2))+\"</li>\");i++;}\n"
+    "      out.push('<ul class=\"doc-list\">'+li.join(\"\")+\"</ul>\");continue;\n"
+    "    }\n"
+    "    if(!ln.trim()){i++;continue;}\n"
+    "    var p=[];while(i<lines.length&&lines[i].trim()&&!/^```/.test(lines[i].trim())&&!/^[-*]\\s+/.test(lines[i].trim())&&!/^Example:\\s*$/i.test(lines[i].trim())){p.push(lines[i].trim());i++;}\n"
+    "    if(p.length)out.push(\"<p>\"+fmtDoc(p.join(\" \"))+\"</p>\");\n"
+    "  }return out.join(\"\");\n"
+    "}\n"
+    "function copyText(txt,btn){function done(){var o=btn.textContent;btn.textContent=\"Copied\";setTimeout(function(){btn.textContent=o;},1200);}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(txt).then(done,function(){fallbackCopy(txt);done();});}else{fallbackCopy(txt);done();}}\n"
+    "function fallbackCopy(txt){var ta=document.createElement(\"textarea\");ta.value=txt;ta.style.position=\"fixed\";ta.style.opacity=\"0\";document.body.appendChild(ta);ta.select();try{document.execCommand(\"copy\");}catch(_){}document.body.removeChild(ta);}\n"
     "var KWS=new Set([\"pub\",\"pkg\",\"proc\",\"struct\",\"union\",\"enum\",\"type\",\"const\",\"mut\",\"let\",\"import\",\"extern\",\"error\",\"return\",\"if\",\"else\",\"for\",\"while\",\"defer\",\"try\",\"catch\",\"nullptr\",\"true\",\"false\"]);\n"
     "var TYS=new Set([\"void\",\"bool\",\"i8\",\"i16\",\"i32\",\"i64\",\"u8\",\"u16\",\"u32\",\"u64\",\"usize\",\"isize\",\"f32\",\"f64\",\"str\",\"char\"]);\n"
     "function hl(code){\n"
@@ -2108,6 +2151,18 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "}\n",
 
     "function groupModules(mods){\n"
+    "  var allStd=mods.length>0&&mods.every(function(m){return m.id===\"std\"||m.id.indexOf(\"std.\")===0;});\n"
+    "  if(!allStd){\n"
+    "    var pb={};\n"
+    "    mods.forEach(function(m){\n"
+    "      var clean=m.id.indexOf(\"src.\")===0?m.id.slice(4):m.id;\n"
+    "      var dot=clean.indexOf(\".\");\n"
+    "      var grp=dot>0?clean.slice(0,dot):\"Root\";\n"
+    "      if(!pb[grp])pb[grp]=[];pb[grp].push(m);\n"
+    "    });\n"
+    "    var keys=Object.keys(pb).sort(function(a,b){if(a===\"Root\")return -1;if(b===\"Root\")return 1;return a.localeCompare(b);});\n"
+    "    return keys.map(function(k){return {name:k,modules:pb[k]};});\n"
+    "  }\n"
     "  var order=[\"Core & Memory\",\"Collections\",\"Strings & Formatting\",\"I/O & Filesystem\",\"Networking & HTTP\",\"Encoding & JSON\",\"Crypto & Hashing\",\"Math & Random\",\"System & Concurrency\",\"Testing & Other\"];\n"
     "  var buckets={};order.forEach(function(k){buckets[k]=[];});\n"
     "  mods.forEach(function(m){\n"
@@ -2204,7 +2259,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  var m=MOD_MAP[modId],out=[];\n"
     "  out.push('<div class=\"main-heading\"><h1><span class=\"heading-kind\">Module</span><span class=\"heading-path k-mod\">'+esc(m.id)+'</span></h1><div class=\"heading-actions\"><span>'+esc(m.file)+'</span></div></div>');\n"
     "  out.push('<pre class=\"decl-pre\">'+hl(\"import \"+m.id+\";\")+'</pre>');\n"
-    "  if(m.doc)out.push('<div class=\"docblock\"><p>'+fmtDoc(m.doc)+'</p></div>');\n"
+    "  if(m.doc)out.push('<div class=\"docblock\">'+renderDoc(m.doc)+'</div>');\n"
     "  var syms=m.symbols||[];\n"
     "  var structs=syms.filter(function(s){return s.kind===\"struct\"||s.kind===\"union\";});\n"
     "  var enums=syms.filter(function(s){return s.kind===\"enum\";});\n"
@@ -2228,14 +2283,14 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "  out.push('<div class=\"defined-in\">Defined in <code>'+esc(m.file)+':'+sym.line+'</code></div>');\n"
     "  out.push('<pre class=\"decl-pre\">'+hl(sym.decl)+'</pre>');\n"
     "  if(sym.source){var sl=sym.source.split(\"\\n\").map(function(ln){var ix=ln.indexOf(\":\");return '<span class=\"src-line-num\">'+esc(ln.slice(0,ix))+'</span>'+hl(ln.slice(ix+1));}).join(\"\\n\");out.push('<pre id=\"item-src\" class=\"src-drawer\">'+sl+'</pre>');}\n"
-    "  if(sym.doc)out.push('<div class=\"docblock\"><p>'+fmtDoc(sym.doc)+'</p></div>');\n"
+    "  if(sym.doc)out.push('<div class=\"docblock\">'+renderDoc(sym.doc)+'</div>');\n"
     "  if(sym.fields&&sym.fields.length){out.push('<h2 id=\"fields\" class=\"section-header\">Fields</h2><table class=\"item-table\"><tbody>');sym.fields.forEach(function(f){out.push('<tr><td class=\"item-name\">'+esc(f.name)+'</td><td class=\"item-type\">'+esc(f.type)+'</td><td class=\"item-desc\">'+fmtDoc(f.doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.variants&&sym.variants.length){out.push('<h2 id=\"variants\" class=\"section-header\">Variants</h2><table class=\"item-table\"><tbody>');sym.variants.forEach(function(v){out.push('<tr><td class=\"item-name k-enum\">'+esc(sym.name+\".\"+v.name)+(v.value?' = '+esc(v.value):'')+'</td><td class=\"item-desc\">'+fmtDoc(v.doc)+'</td></tr>');});out.push('</tbody></table>');}\n"
     "  if(sym.methods&&sym.methods.length){\n"
     "    out.push('<h2 class=\"section-header\">Methods</h2><div class=\"impl-header\"><span>impl '+esc(sym.full_name)+'</span><span class=\"impl-group-note\">'+sym.methods.length+' methods</span></div>');\n"
     "    sym.methods.forEach(function(mt,idx){\n"
     "      var cc=state.allCollapsed?\" collapsed\":\"\";\n"
-    "      out.push('<div id=\"m-'+esc(mt.name)+'\" class=\"method-item'+cc+'\"><div class=\"method-sig-bar\"><div class=\"method-sig-left\"><button type=\"button\" class=\"collapse-btn\" data-toggle-method=\"m-'+esc(mt.name)+'\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button><span>'+hl(mt.signature)+'</span></div><span class=\"defined-in\" style=\"margin:0\">'+esc(m.file)+':'+mt.line+'</span></div><div class=\"method-body\">'+(mt.doc?'<p style=\"margin:0 0 6px;white-space:pre-line\">'+fmtDoc(mt.doc)+'</p>':'')+'</div></div>');\n"
+    "      out.push('<div id=\"m-'+esc(mt.name)+'\" class=\"method-item'+cc+'\"><div class=\"method-sig-bar\"><div class=\"method-sig-left\"><button type=\"button\" class=\"collapse-btn\" data-toggle-method=\"m-'+esc(mt.name)+'\">'+(state.allCollapsed?\"[+]\":\"[-]\")+'</button><span>'+hl(mt.signature)+'</span></div><span class=\"defined-in\" style=\"margin:0\">'+esc(m.file)+':'+mt.line+'</span></div><div class=\"method-body\">'+(mt.doc?renderDoc(mt.doc):'')+'</div></div>');\n"
     "    });\n"
     "  }\n"
     "  return out.join(\"\");\n"
@@ -2275,6 +2330,7 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "document.addEventListener(\"keydown\",function(e){var tag=document.activeElement?document.activeElement.tagName:\"\";if((e.key===\"/\"||e.key===\"s\"||e.key===\"S\")&&tag!==\"INPUT\"&&tag!==\"TEXTAREA\"&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();si.focus();}});\n"
     ,
     "document.getElementById(\"content\").addEventListener(\"click\",function(e){\n"
+    "  var cb=e.target.closest(\"[data-copy]\");if(cb){copyText(cb.getAttribute(\"data-copy\"),cb);return;}\n"
     "  var sb=e.target.closest(\"[data-toggle-src]\");if(sb){var bx=document.getElementById(sb.getAttribute(\"data-toggle-src\"));if(bx)bx.classList.toggle(\"open\");return;}\n"
     "  var mb=e.target.closest(\"[data-toggle-method]\");if(mb){var rw=document.getElementById(mb.getAttribute(\"data-toggle-method\"));if(rw){var c=rw.classList.toggle(\"collapsed\");mb.textContent=c?\"[+]\":\"[-]\";}return;}\n"
     "  if(e.target&&e.target.id===\"collapseAllBtn\"){state.allCollapsed=!state.allCollapsed;render();}\n"
@@ -2292,6 +2348,156 @@ static const char *const DOC_HTML_JS_PARTS[] = {
     "})();\n</script>\n</body>\n</html>\n"
 };
 
+
+static void doc_mkdir_parents(const char *file_path)
+{
+    if (file_path == nullptr || file_path[0] == '\0')
+    {
+        return;
+    }
+    usize len = strlen(file_path);
+    char *buf = (char *)malloc(len + 1);
+    if (buf == nullptr)
+    {
+        return;
+    }
+    memcpy(buf, file_path, len + 1);
+    for (usize i = 1; i < len; i++)
+    {
+        if (buf[i] == '/' || buf[i] == '\\')
+        {
+            char saved = buf[i];
+            buf[i]     = '\0';
+            if (buf[0] != '\0' && !(i == 2 && buf[1] == ':'))
+            {
+                (void)doc_mkdir_one(buf);
+            }
+            buf[i] = saved;
+        }
+    }
+    free(buf);
+}
+
+static void doc_write_base64(FILE *out, const unsigned char *data, usize len)
+{
+    static const char B64[65] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    usize i = 0;
+    while (i < len)
+    {
+        usize        chunk  = len - i;
+        unsigned int a      = data[i++];
+        unsigned int b      = chunk > 1 ? data[i++] : 0U;
+        unsigned int c      = chunk > 2 ? data[i++] : 0U;
+        unsigned int triple = (a << 16U) | (b << 8U) | c;
+        (void)fputc(B64[(triple >> 18U) & 0x3FU], out);
+        (void)fputc(B64[(triple >> 12U) & 0x3FU], out);
+        (void)fputc(chunk > 1 ? B64[(triple >> 6U) & 0x3FU] : '=', out);
+        (void)fputc(chunk > 2 ? B64[triple & 0x3FU] : '=', out);
+    }
+}
+
+typedef struct
+{
+    const char *family;
+    const char *weight;
+    const char *candidates[4];
+} DocFontSpec;
+
+static void doc_emit_embedded_fonts(FILE *out)
+{
+    const char *fonts_env = getenv("TINOC_FONTS");
+    char        dir_buf[1024];
+    const char *fonts_dir = nullptr;
+
+    if (fonts_env != nullptr && fonts_env[0] != '\0' && doc_path_is_dir(fonts_env))
+    {
+        fonts_dir = fonts_env;
+    }
+    else
+    {
+        const char *home = getenv("HOME");
+#ifdef _WIN32
+        if (home == nullptr || home[0] == '\0') home = getenv("USERPROFILE");
+#endif
+        if (home != nullptr && home[0] != '\0')
+        {
+            int n = snprintf(dir_buf, sizeof(dir_buf), "%s/.tinoc/fonts", home);
+            if (n > 0 && (usize)n < sizeof(dir_buf) && doc_path_is_dir(dir_buf))
+            {
+                fonts_dir = dir_buf;
+            }
+        }
+    }
+
+    if (fonts_dir == nullptr)
+    {
+        return;
+    }
+
+    static const DocFontSpec SPECS[] = {
+        { "Inter", "400", { "Inter-Regular.woff2", "inter-regular.woff2", "inter.woff2", nullptr } },
+        { "Inter", "600 700", { "Inter-SemiBold.woff2", "inter-semibold.woff2", "Inter-Bold.woff2", "inter-bold.woff2" } },
+        { "Merriweather", "400", { "Merriweather-Regular.woff2", "merriweather-regular.woff2", "merriweather.woff2", nullptr } },
+        { "Merriweather", "700", { "Merriweather-Bold.woff2", "merriweather-bold.woff2", nullptr, nullptr } },
+        { "Cascadia Code", "400", { "CascadiaCode-Regular.woff2", "cascadia-code.woff2", "CascadiaCode.woff2", nullptr } },
+        { "Source Code Pro", "400", { "SourceCodePro-Regular.woff2", "source-code-pro.woff2", "SourceCodePro.woff2", nullptr } },
+        { "Source Code Pro", "600", { "SourceCodePro-SemiBold.woff2", "source-code-pro-semibold.woff2", nullptr, nullptr } },
+    };
+
+    usize spec_count = sizeof(SPECS) / sizeof(SPECS[0]);
+    for (usize si = 0; si < spec_count; si++)
+    {
+        for (usize ci = 0; ci < 4 && SPECS[si].candidates[ci] != nullptr; ci++)
+        {
+            char fpath[1280];
+            int  n = snprintf(fpath, sizeof(fpath), "%s/%s", fonts_dir, SPECS[si].candidates[ci]);
+            if (n <= 0 || (usize)n >= sizeof(fpath) || !doc_path_is_file(fpath))
+            {
+                continue;
+            }
+            FILE *fp = fopen(fpath, "rb");
+            if (fp == nullptr)
+            {
+                continue;
+            }
+            if (fseek(fp, 0, SEEK_END) != 0)
+            {
+                (void)fclose(fp);
+                continue;
+            }
+            long sz = ftell(fp);
+            if (sz <= 0 || sz > 2 * 1024 * 1024 || fseek(fp, 0, SEEK_SET) != 0)
+            {
+                (void)fclose(fp);
+                continue;
+            }
+            usize          ulen = (usize)sz;
+            unsigned char *buf  = (unsigned char *)malloc(ulen);
+            if (buf == nullptr)
+            {
+                (void)fclose(fp);
+                continue;
+            }
+            usize nread = fread(buf, 1, ulen, fp);
+            (void)fclose(fp);
+            if (nread == ulen)
+            {
+                (void)fprintf(
+                    out,
+                    "@font-face{font-family:\"%s\";font-weight:%s;font-style:normal;font-display:swap;src:url(\"data:font/woff2;base64,",
+                    SPECS[si].family,
+                    SPECS[si].weight
+                );
+                doc_write_base64(out, buf, nread);
+                (void)fputs("\") format(\"woff2\");}\n", out);
+            }
+            free(buf);
+            break;
+        }
+    }
+}
+
 static void doc_render_html(
     FILE            *out,
     const DocModule *mods,
@@ -2304,6 +2510,10 @@ static void doc_render_html(
     for (usize i = 0; i < head_n; i++)
     {
         (void)fputs(DOC_HTML_HEAD_PARTS[i], out);
+        if (i == 0)
+        {
+            doc_emit_embedded_fonts(out);
+        }
     }
 
     (void)fputs("{\"title\":", out);
@@ -2353,7 +2563,7 @@ void doc_print_help(bool plain)
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s include non-pub declarations\n", t.dim, t.reset, t.yellow, "--private", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit structured JSON (schema_version: 1)\n", t.dim, t.reset, t.yellow, "--json", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit clean Markdown\n", t.dim, t.reset, t.yellow, "--md", t.reset);
-    (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit single-file offline HTML (default: tinoc-doc.html)\n", t.dim, t.reset, t.yellow, "--html", t.reset);
+    (void)fprintf(stderr, "  %s├─%s %s%-20s%s emit single-file offline HTML (default: tinoc-out/doc.html)\n", t.dim, t.reset, t.yellow, "--html", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s write output to <path> (or '-' for stdout)\n", t.dim, t.reset, t.yellow, "-o, --out <path>", t.reset);
     (void)fprintf(stderr, "  %s├─%s %s%-20s%s disable ANSI colors\n", t.dim, t.reset, t.yellow, "--plain", t.reset);
     (void)fprintf(stderr, "  %s╰─%s %s%-20s%s override standard library path ($TINOC_STD)\n", t.dim, t.reset, t.yellow, "-std=<path>", t.reset);
@@ -2561,9 +2771,10 @@ int doc_run(const DocOptions *opts)
     const char *written_path = nullptr;
     if (opts->html)
     {
-        const char *hp = opts->out_path != nullptr ? opts->out_path : "tinoc-doc.html";
+        const char *hp = opts->out_path != nullptr ? opts->out_path : "tinoc-out/doc.html";
         if (strcmp(hp, "-") != 0)
         {
+            doc_mkdir_parents(hp);
             out = fopen(hp, "wb");
             if (out == nullptr)
             {
@@ -2577,6 +2788,7 @@ int doc_run(const DocOptions *opts)
     }
     else if (opts->out_path != nullptr && strcmp(opts->out_path, "-") != 0)
     {
+        doc_mkdir_parents(opts->out_path);
         out = fopen(opts->out_path, "wb");
         if (out == nullptr)
         {

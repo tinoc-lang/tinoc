@@ -2703,12 +2703,26 @@ fi
 doc_html_out="$TMP_DIR/tinoc_doc_test.html"
 doc_html_ok=0
 "$TINOC" doc std --html -o "$doc_html_out" >/dev/null 2>&1 || doc_html_ok=1
-python3 -c 'import sys; from pathlib import Path; s=Path(sys.argv[1]).read_text(encoding="utf-8"); assert "<!DOCTYPE html>" in s and "const DOC_DATA =" in s and "std.mem" in s and "ayu" in s and "cppref-grid" in s' "$doc_html_out" || doc_html_ok=1
+python3 -c 'import sys; from pathlib import Path; s=Path(sys.argv[1]).read_text(encoding="utf-8"); assert "<!DOCTYPE html>" in s and "const DOC_DATA =" in s and "std.mem" in s and "ayu" in s and "cppref-grid" in s and "Merriweather" in s and "Cascadia Code" in s and "renderDoc(" in s' "$doc_html_out" || doc_html_ok=1
 if [ "$doc_html_ok" -eq 0 ]; then
     printf "  %s✓%s %-34s %soffline HTML generated (Rustdoc+cppref)%s\n" "$C_GREEN" "$C_RESET" "doc_html_offline" "$C_DIM" "$C_RESET"
     passed=$((passed + 1))
 else
     printf "  %s✗%s %-34s %s(doc --html generation failed)%s\n" "$C_RED" "$C_RESET" "doc_html_offline" "$C_DIM" "$C_RESET"
+    failed=$((failed + 1))
+fi
+
+doc_default_ok=0
+mkdir -p "$TMP_DIR/doc_def_proj/src" "$TMP_DIR/doc_fonts"
+cp "$TMP_DIR/doc_sample.tnc" "$TMP_DIR/doc_def_proj/src/main.tnc"
+printf 'wOF2testfontdata' > "$TMP_DIR/doc_fonts/Inter-Regular.woff2"
+(cd "$TMP_DIR/doc_def_proj" && TINOC_FONTS="../doc_fonts" "$TINOC_ABS" doc . --html >/dev/null 2>&1) || doc_default_ok=1
+python3 -c 'import sys; from pathlib import Path; s=Path(sys.argv[1]).read_text(encoding="utf-8"); assert "@font-face{font-family:\"Inter\"" in s and "data:font/woff2;base64," in s and "Counter" in s' "$TMP_DIR/doc_def_proj/tinoc-out/doc.html" || doc_default_ok=1
+if [ "$doc_default_ok" -eq 0 ]; then
+    printf "  %s✓%s %-34s %stinoc-out/doc.html + ~/.tinoc/fonts embed%s\n" "$C_GREEN" "$C_RESET" "doc_html_default_and_fonts" "$C_DIM" "$C_RESET"
+    passed=$((passed + 1))
+else
+    printf "  %s✗%s %-34s %s(default tinoc-out/doc.html or font embed failed)%s\n" "$C_RED" "$C_RESET" "doc_html_default_and_fonts" "$C_DIM" "$C_RESET"
     failed=$((failed + 1))
 fi
 
