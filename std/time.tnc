@@ -74,19 +74,62 @@ pub proc Duration.from_ns(ns: i64): Duration {
     return .{ .ns = ns };
 }
 
+const I64_MAX_VAL: i64 = 9223372036854775807;
+const I64_MIN_VAL: i64 = -9223372036854775807 - 1;
+
+proc sat_add_i64(a: i64, b: i64): i64 {
+    if b > 0 and a > I64_MAX_VAL - b {
+        return I64_MAX_VAL;
+    }
+    if b < 0 and a < I64_MIN_VAL - b {
+        return I64_MIN_VAL;
+    }
+    return a + b;
+}
+
+proc sat_sub_i64(a: i64, b: i64): i64 {
+    if b < 0 and a > I64_MAX_VAL + b {
+        return I64_MAX_VAL;
+    }
+    if b > 0 and a < I64_MIN_VAL + b {
+        return I64_MIN_VAL;
+    }
+    return a - b;
+}
+
+proc sat_mul_i64(a: i64, b: i64): i64 {
+    if a == 0 or b == 0 {
+        return 0;
+    }
+    if a > 0 {
+        if b > 0 {
+            if a > I64_MAX_VAL / b { return I64_MAX_VAL; }
+        } else {
+            if b < I64_MIN_VAL / a { return I64_MIN_VAL; }
+        }
+    } else {
+        if b > 0 {
+            if a < I64_MIN_VAL / b { return I64_MIN_VAL; }
+        } else {
+            if a < I64_MAX_VAL / b { return I64_MAX_VAL; }
+        }
+    }
+    return a * b;
+}
+
 /// Creates a `Duration` from microseconds.
 pub proc Duration.from_us(us: i64): Duration {
-    return .{ .ns = us * NS_PER_US };
+    return .{ .ns = sat_mul_i64(us, NS_PER_US) };
 }
 
 /// Creates a `Duration` from milliseconds.
 pub proc Duration.from_ms(ms: i64): Duration {
-    return .{ .ns = ms * NS_PER_MS };
+    return .{ .ns = sat_mul_i64(ms, NS_PER_MS) };
 }
 
 /// Creates a `Duration` from whole seconds.
 pub proc Duration.from_secs(secs: i64): Duration {
-    return .{ .ns = secs * NS_PER_SEC };
+    return .{ .ns = sat_mul_i64(secs, NS_PER_SEC) };
 }
 
 /// Returns the total nanoseconds.
@@ -121,17 +164,17 @@ pub proc (d: Duration) is_zero(): bool {
 
 /// Returns the sum of two durations.
 pub proc (d: Duration) add(other: Duration): Duration {
-    return .{ .ns = d.ns + other.ns };
+    return .{ .ns = sat_add_i64(d.ns, other.ns) };
 }
 
 /// Returns the difference `d - other`.
 pub proc (d: Duration) sub(other: Duration): Duration {
-    return .{ .ns = d.ns - other.ns };
+    return .{ .ns = sat_sub_i64(d.ns, other.ns) };
 }
 
 /// Scales the duration by an integer factor.
 pub proc (d: Duration) mul(factor: i64): Duration {
-    return .{ .ns = d.ns * factor };
+    return .{ .ns = sat_mul_i64(d.ns, factor) };
 }
 
 /// Returns true when two durations are equal.
@@ -162,9 +205,9 @@ pub proc Instant.now(): Instant {
 
 /// Returns the duration from `earlier` up to `self`.
 pub proc (self: Instant) duration_since(earlier: Instant): Duration {
-    let dsec: i64 = self.sec - earlier.sec;
-    let dnsec: i64 = self.nsec - earlier.nsec;
-    return .{ .ns = dsec * NS_PER_SEC + dnsec };
+    let dsec: i64 = sat_sub_i64(self.sec, earlier.sec);
+    let dnsec: i64 = sat_sub_i64(self.nsec, earlier.nsec);
+    return .{ .ns = sat_add_i64(sat_mul_i64(dsec, NS_PER_SEC), dnsec) };
 }
 
 /// Returns how much time has passed since `self` was captured.
@@ -247,7 +290,7 @@ pub proc unix_ms(): i64 {
     if c_clock_gettime(C_CLOCK_REALTIME, &raw mut ts) != 0 {
         return 0;
     }
-    return ts.tv_sec * 1000 + ts.tv_nsec / NS_PER_MS;
+    return sat_add_i64(sat_mul_i64(ts.tv_sec, 1000), ts.tv_nsec / NS_PER_MS);
 }
 
 /// Returns the current wall-clock Unix timestamp in nanoseconds.
@@ -257,7 +300,7 @@ pub proc unix_ns(): i64 {
     if c_clock_gettime(C_CLOCK_REALTIME, &raw mut ts) != 0 {
         return 0;
     }
-    return ts.tv_sec * NS_PER_SEC + ts.tv_nsec;
+    return sat_add_i64(sat_mul_i64(ts.tv_sec, NS_PER_SEC), ts.tv_nsec);
 }
 
 proc sleep_timespec(req_in: timespec): void {

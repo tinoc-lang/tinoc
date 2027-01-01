@@ -323,6 +323,9 @@ proc snapshot_global_logger(): Logger {
     return global_logger;
 }
 
+const GLOBAL_PREFIX_CAP: usize = 256;
+mut global_logger_prefix_buf: [256]u8 = [0; 256];
+
 mut global_logger: Logger = .{
     .fd = 2,
     .level = Level.Info,
@@ -359,11 +362,20 @@ pub proc set_time(on: bool): void {
     global_logger.show_time = on;
 }
 
-/// Sets the component prefix on the default global logger.
+/// Sets the component prefix on the default global logger (copies into owned storage).
 pub proc set_prefix(p: str): void {
     global_logger_lock();
     defer global_logger_unlock();
-    global_logger.prefix = p;
+    mut n: usize = p.len;
+    if n > GLOBAL_PREFIX_CAP {
+        n = GLOBAL_PREFIX_CAP;
+    }
+    mut i: usize = 0;
+    while i < n {
+        global_logger_prefix_buf[i] = p.ptr[i];
+        i = i + 1;
+    }
+    global_logger.prefix = @cast(str, global_logger_prefix_buf[0..n]);
 }
 
 /// Changes the output file descriptor for the default global logger.

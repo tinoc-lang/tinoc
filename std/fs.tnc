@@ -87,7 +87,21 @@ pub struct File {
     handle: *mut void;
 }
 
+proc has_interior_nul(s: str): bool {
+    mut i: usize = 0;
+    while i < s.len {
+        if s.ptr[i] == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 proc open_with_mode(path: str, mode: str): FsErr!File {
+    if has_interior_nul(path) or has_interior_nul(mode) {
+        return FsErr.OpenFailed;
+    }
     mut p: String = String.from_str(path);
     defer p.deinit();
     mut m: String = String.from_str(mode);
@@ -283,6 +297,9 @@ pub proc append_file(path: str, content: str): FsErr!void {
 pub proc exists(path: str): bool {
     mut p: String = String.from_str(path);
     defer p.deinit();
+    if has_interior_nul(path) {
+        return false;
+    }
     return c_access(p.as_cstr(), F_OK) == 0;
 }
 
@@ -291,6 +308,9 @@ pub proc is_dir(path: str): bool {
     mut p: String = String.from_str(path);
     defer p.deinit();
     fs_require_posix();
+    if has_interior_nul(path) {
+        return false;
+    }
     mut st: stat = .{};
     if c_stat(@cast(c_str, p.as_cstr()), &raw mut st) != 0 {
         return false;
@@ -307,6 +327,9 @@ proc fs_require_posix(): void {
 /// Returns true when `path` exists and is a regular file (via `stat`).
 pub proc is_file(path: str): bool {
     fs_require_posix();
+    if has_interior_nul(path) {
+        return false;
+    }
     mut p: String = String.from_str(path);
     defer p.deinit();
     mut st: stat = .{};

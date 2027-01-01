@@ -282,13 +282,15 @@ pub proc (b: &BitSet) clone(): BitSet {
     if b.&.word_count == 0 {
         return BitSet.init();
     }
-    mut out: BitSet = BitSet.with_bits(b.&.word_count * 64);
+    let raw: *mut void = c_calloc(b.&.word_count, @size_of(u64));
+    @assert(raw != nullptr);
+    let words: [*]mut u64 = @cast([*]mut u64, raw);
     mut i: usize = 0;
     while i < b.&.word_count {
-        out.words[i] = b.&.words[i];
+        words[i] = b.&.words[i];
         i = i + 1;
     }
-    return out;
+    return .{ .words = words, .word_count = b.&.word_count };
 }
 
 // --- Built-in tests ---

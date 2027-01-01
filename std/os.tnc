@@ -157,9 +157,20 @@ pub proc has_env(name: str): bool {
 }
 
 /// Sets or overwrites environment variable `name` to `val`.
+proc has_interior_nul(s: str): bool {
+    mut i: usize = 0;
+    while i < s.len {
+        if s.ptr[i] == 0 {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
 pub proc set_env(name: str, val: str): OsErr!void {
     os_require_posix();
-    if name.len == 0 {
+    if name.len == 0 or has_interior_nul(name) or has_interior_nul(val) {
         return OsErr.EnvFailed;
     }
     mut k: String = String.from_str(name);
@@ -174,7 +185,7 @@ pub proc set_env(name: str, val: str): OsErr!void {
 
 /// Removes environment variable `name`.
 pub proc unset_env(name: str): OsErr!void {
-    if name.len == 0 {
+    if name.len == 0 or has_interior_nul(name) {
         return OsErr.EnvFailed;
     }
     mut k: String = String.from_str(name);
@@ -204,6 +215,9 @@ pub proc cwd(): OsErr!String {
 
 /// Changes the current working directory to `path`.
 pub proc chdir(path: str): OsErr!void {
+    if has_interior_nul(path) {
+        return OsErr.ChdirFailed;
+    }
     mut p: String = String.from_str(path);
     defer p.deinit();
     if c_chdir(p.as_cstr()) != 0 {

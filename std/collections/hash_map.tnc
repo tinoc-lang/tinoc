@@ -67,7 +67,8 @@ proc next_pow2_min(n: usize): usize {
 
 proc capacity_for_entries(entries: usize): usize {
     @assert(entries <= (MAX_POW2_CAP / 10) * 7);
-    return next_pow2_min((entries * 10) / 7 + 1);
+    let scaled: usize = (entries / 7) * 10 + ((entries % 7) * 10) / 7 + 1;
+    return next_pow2_min(scaled);
 }
 
 /// Creates an empty `HashMap($K, $V)` without allocating.

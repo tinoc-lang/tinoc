@@ -167,7 +167,8 @@ pub proc (m: &mut Mutex) unlock(): void {
 /// Destroys the OS lock and frees its memory. Safe to call more than once.
 pub proc (m: &mut Mutex) deinit(): void {
     if m.&.raw != nullptr {
-        c_mutex_destroy(m.&.raw);
+        let rc: i32 = c_mutex_destroy(m.&.raw);
+        @assert(rc == 0);
         c_free(m.&.raw);
         m.&.raw = nullptr;
     }
@@ -239,7 +240,10 @@ pub proc (cv: &mut CondVar) wait_timeout_ms(m: &mut Mutex, ms: u64): bool {
     if c_clock_gettime(clk_id, &raw mut ts) != 0 {
         return false;
     }
-    let max_sec: i64 = 9223372036854775806;
+    mut max_sec: i64 = 9223372036;
+    when @size_of(usize) == 4 {
+        max_sec = 2147483646;
+    }
     let raw_sec: u64 = ms / 1000;
     let add_nsec: i64 = @cast(i64, ms % 1000) * NS_PER_MS;
     if raw_sec >= @cast(u64, max_sec) or ts.tv_sec > max_sec - @cast(i64, raw_sec) {
@@ -280,7 +284,8 @@ pub proc (cv: &mut CondVar) broadcast(): void {
 /// Destroys the OS condition variable and frees its memory. Safe to call twice.
 pub proc (cv: &mut CondVar) deinit(): void {
     if cv.&.raw != nullptr {
-        c_cond_destroy(cv.&.raw);
+        let rc: i32 = c_cond_destroy(cv.&.raw);
+        @assert(rc == 0);
         c_free(cv.&.raw);
         cv.&.raw = nullptr;
     }
