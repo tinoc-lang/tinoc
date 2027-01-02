@@ -73,7 +73,7 @@ proc build_wire_request(client: &Client, url: &Url, req: &Request): String {
 
     req.&.headers.write_to(&mut out);
 
-    if req.&.body.len() > 0 and !req.&.headers.has("Content-Length") {
+    if req.&.body.len() > 0 and !req.&.headers.has("Content-Length") and !req.&.headers.has("Transfer-Encoding") {
         out.push_str("Content-Length: ");
         out.push_u64(@cast(u64, req.&.body.len()));
         out.push_str("\r\n");

@@ -27,7 +27,7 @@ import .value : JsonErr, JsonEntry, JsonValue;
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
 /// Hard upper bound on nesting depth to prevent stack overflow.
-pub const HARD_MAX_DEPTH: usize = 512;
+pub const HARD_MAX_DEPTH: usize = 128;
 
 const USIZE_MAX: usize = ~@cast(usize, 0);
 

@@ -486,7 +486,7 @@ pub proc (r: &Request) format_http1(host: str): String {
 
     r.&.headers.write_to(&mut out);
 
-    if r.&.body.len() > 0 and !r.&.headers.has("Content-Length") {
+    if r.&.body.len() > 0 and !r.&.headers.has("Content-Length") and !r.&.headers.has("Transfer-Encoding") {
         out.push_str("Content-Length: ");
         out.push_u64(@cast(u64, r.&.body.len()));
         out.push_str("\r\n");
@@ -607,6 +607,9 @@ pub proc decode_chunked(raw: []u8): HttpErr!Vec(u8) {
 
         if chunk_size == 0 {
             if pos + 1 < raw.len and raw[pos] == 13 and raw[pos + 1] == 10 {
+                if pos + 2 != raw.len {
+                    return HttpErr.InvalidChunk;
+                }
                 return out;
             }
             // Skip optional trailer headers ending in \r\n\r\n.
@@ -618,6 +621,9 @@ pub proc decode_chunked(raw: []u8): HttpErr!Vec(u8) {
                 }
                 let tr_end: usize = tr_end_opt.unwrap();
                 if tr_end == pos {
+                    if tr_end + 2 != raw.len {
+                        return HttpErr.InvalidChunk;
+                    }
                     found_end = true;
                     break;
                 }

@@ -232,6 +232,13 @@ pub proc format_f64_prec(out: &mut String, val: f64, decimals: i32): void {
     }
     let count: usize = @cast(usize, n);
     if count < 64 {
+        mut bi: usize = 0;
+        while bi < count {
+            if buf[bi] == 44 {
+                buf[bi] = 46;
+            }
+            bi = bi + 1;
+        }
         out.&.push_str(@cast(str, buf[0..count]));
         return;
     }
@@ -247,6 +254,13 @@ pub proc format_f64_prec(out: &mut String, val: f64, decimals: i32): void {
         mut lim: usize = actual;
         if lim > count {
             lim = count;
+        }
+        mut bi: usize = 0;
+        while bi < lim {
+            if dyn_ptr[bi] == 44 {
+                dyn_ptr[bi] = 46;
+            }
+            bi = bi + 1;
         }
         out.&.push_str(@cast(str, dyn_ptr[0..lim]));
     }

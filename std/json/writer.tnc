@@ -53,6 +53,13 @@ proc write_f64(dst: &mut String, f: f64): void {
         if count >= 64 {
             count = 63;
         }
+        mut bi: usize = 0;
+        while bi < count {
+            if buf[bi] == 44 {
+                buf[bi] = 46;
+            }
+            bi = bi + 1;
+        }
         dst.&.push_str(@cast(str, buf[0..count]));
     }
 }

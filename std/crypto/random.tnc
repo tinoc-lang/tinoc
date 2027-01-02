@@ -18,6 +18,8 @@ extern <fcntl.h> {
     proc c_open(path: c_str, flags: i32): i32;
     #cname "O_RDONLY"
     const C_O_RDONLY: i32;
+    #cname "O_CLOEXEC"
+    const C_O_CLOEXEC: i32;
 }
 
 extern <unistd.h> {
@@ -100,7 +102,7 @@ pub proc fill_bytes(dst: []mut u8): CryptoErr!void {
 
     mut fd: i32 = -1;
     while true {
-        fd = c_open("/dev/urandom", C_O_RDONLY);
+        fd = c_open("/dev/urandom", C_O_RDONLY | C_O_CLOEXEC);
         if fd >= 0 {
             break;
         }
