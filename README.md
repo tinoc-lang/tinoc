@@ -193,6 +193,7 @@ tinoc pkg remove json
 - `tinoc pkg <add|remove|update|sync|list|tree|vendor>` — manage dependencies
 - `tinoc target <list|add|remove|dir>` — manage cross-compilation sysroots
 - `tinoc lsp` — start the language server over stdio
+- `tinoc doc [std|std.<mod>|<file>|search <q>] [--symbol <name>] [--plain|--md|--json|--html]` — generate or browse offline API documentation
 - `tinoc guide [topic|list|search <q>|--all] [--json] [--plain]` — read embedded offline language & stdlib guide cards
 - `tinoc clean [--all]` — delete `tinoc-out/` (and `.tinoc/` with `--all`)
 

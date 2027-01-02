@@ -18236,6 +18236,36 @@ int tinoc_cli_main(int argc, char **argv)
         want_modular ? &mod_res : nullptr,
         &times
     );
+    if (check_json)
+    {
+        usize err_cnt = 0;
+        for (usize i = 0; i < check_diags.count; i++)
+        {
+            if (check_diags.items[i].severity == DIAG_SEV_ERROR ||
+                check_diags.items[i].severity == 0)
+            {
+                err_cnt++;
+            }
+        }
+        if (err_cnt > 0 || diag_error_count_get() > 0)
+        {
+            diag_trap_end();
+            diag_collect_end();
+            emit_build_json(
+                &plan,
+                input_path,
+                "",
+                &times,
+                &check_diags,
+                false
+            );
+            diag_list_free(&check_diags);
+            arena_destroy(&arena);
+            arena_destroy(&cfg_arena);
+            return 1;
+        }
+    }
+
     merge_config_links(&arena, &plan, &link_libs);
 
     if (plan.cmd == CMD_EMIT)

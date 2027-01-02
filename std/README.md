@@ -78,7 +78,7 @@ All collections are published directly by `std/collections/mod.tnc`, so `import 
   - `std.crypto.random`: OS randomness via `/dev/urandom` (`fill_bytes`, `random_u64`, `random_u32`, `random_hex`) and constant-time equality (`ct_eq`, `ct_eq_32`, `ct_eq_str`).
 - `std.json` (`std/json/`):
   - `std.json.value`: Arena-backed `JsonValue` DOM with `JsonKind`, `JsonErr`, `JsonEntry`, object getters (`get`, `get_str`, `get_i64`, `get_f64`, `get_bool`), and typed accessors (`as_array`, `as_object`, `as_str`, `as_i64`, `as_f64`, `as_bool`).
-  - `std.json.parser`: RFC 8259 parser (`parse`, `parse_with_depth`, `HARD_MAX_DEPTH = 512`) with zero-copy unescaped strings, UTF-16 surrogate pair decoding, and depth limits.
+  - `std.json.parser`: RFC 8259 parser (`parse`, `parse_with_depth`, `HARD_MAX_DEPTH = 128`) with zero-copy unescaped strings, UTF-16 surrogate pair decoding, and depth limits.
   - `std.json.writer`: Compact and pretty serializers (`stringify`, `stringify_pretty`, `write_value`, `write_escaped_str`, `MAX_WRITE_DEPTH = 512`), streaming `JsonWriter` (`init` / `init_in`), and reflection-based `encode` / `encode_into` for Tinoc structs.
 
 ### Networking, HTTP, concurrency, and logging

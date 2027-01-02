@@ -1899,21 +1899,27 @@ cat > "$WORK_DIR/p6_cross/tinoc.tncc" << 'TNCC_EOF'
 TNCC_EOF
 
 cat > "$WORK_DIR/p6_cross/src/main.tnc" << 'TNC_EOF'
-import std.io;
+extern <stdio.h> {
+    proc puts(s: c_str): c_int;
+}
+
+extern <stdio.h> {
+    proc printf(fmt: c_str, ...): c_int;
+}
 
 proc main(): i32 {
-    io.println("OS:", @target_os());
-    io.println("ARCH:", @target_arch());
-    io.println("PTR:", @target_pointer_width());
-    io.println("END:", @target_endian());
+    printf("OS:%s\n", @cast(c_str, @target_os().ptr));
+    printf("ARCH:%s\n", @cast(c_str, @target_arch().ptr));
+    printf("PTR:%lld\n", @cast(i64, @target_pointer_width()));
+    printf("END:%s\n", @cast(c_str, @target_endian().ptr));
     when @target_os() == "windows" {
-        io.println("BRANCH:WIN");
+        puts("BRANCH:WIN");
     } else when @target_os() == "macos" {
-        io.println("BRANCH:MAC");
+        puts("BRANCH:MAC");
     } else when @target_os() == "wasi" {
-        io.println("BRANCH:WASI");
+        puts("BRANCH:WASI");
     } else {
-        io.println("BRANCH:OTHER");
+        puts("BRANCH:OTHER");
     }
     return 0;
 }
